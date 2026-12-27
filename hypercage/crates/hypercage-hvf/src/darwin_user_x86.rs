@@ -44,6 +44,7 @@ mod imp {
     use std::thread::JoinHandle;
 
     use crate::hvf_sys::{mmap, munmap, MAP_ANON, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+    const MAP_SHARED: i32 = 0x0001;
     const PROT_NONE: i32 = 0x00;
     const PROT_EXEC: i32 = 0x04;
 
@@ -112,9 +113,17 @@ mod imp {
     }
 
     #[repr(C)]
+    struct DarwinFloatState64 {
+        _pre_xmm: [u8; 168],
+        xmm: [[u8; 16]; 16],
+        _post_xmm: [u8; 104],
+    }
+
+    #[repr(C)]
     struct DarwinMcontext64 {
         es: DarwinExceptionState64,
         ss: DarwinThreadState64,
+        fs: DarwinFloatState64,
     }
 
     #[repr(C)]
@@ -361,9 +370,10 @@ mod imp {
                     }
                     true
                 };
-                if let Some(insn_len) = crate::x86_fs_emu::emulate_fs_instruction(
+                if let Some(insn_len) = crate::x86_fs_emu::emulate_fs_instruction_with_xmm(
                     &insn_buf[..avail],
                     &mut captured,
+                    Some(&mut mc.fs.xmm),
                     fs_base,
                     read_fn,
                     write_fn,
@@ -520,6 +530,7 @@ mod imp {
         va_base: u64,
         len: usize,
         page_perms: std::sync::Mutex<Vec<u8>>,
+        shared_ranges: std::sync::Mutex<Vec<(u64, u64)>>,
     }
 
     // SAFETY: Guest RAM arena lives for the lifetime of `Arc<ArenaRam>` and is unmapped on drop.
@@ -576,6 +587,7 @@ mod imp {
                 va_base: ptr as u64,
                 len: aligned as usize,
                 page_perms: std::sync::Mutex::new(vec![(PROT_READ | PROT_WRITE) as u8; num_pages]),
+                shared_ranges: std::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -643,6 +655,127 @@ mod imp {
                 if (i32::from(p) & need_prot) != need_prot {
                     return Err(MemoryError::OutOfBounds { addr, len });
                 }
+            }
+            Ok(())
+        }
+
+        fn record_shared_range(&self, start: u64, end: u64) {
+            if start >= end {
+                return;
+            }
+            let mut ranges = self.shared_ranges.lock().unwrap();
+            ranges.push((start, end));
+        }
+
+        fn take_overlapping_shared(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+            if start >= end {
+                return Vec::new();
+            }
+            let mut ranges = self.shared_ranges.lock().unwrap();
+            let mut remaining = Vec::with_capacity(ranges.len());
+            let mut cuts = Vec::new();
+            for (rs, re) in ranges.drain(..) {
+                if re <= start || rs >= end {
+                    remaining.push((rs, re));
+                } else {
+                    if rs < start {
+                        remaining.push((rs, start));
+                    }
+                    cuts.push((rs.max(start), re.min(end)));
+                    if re > end {
+                        remaining.push((end, re));
+                    }
+                }
+            }
+            *ranges = remaining;
+            cuts
+        }
+
+        fn map_file_overlay(
+            &self,
+            addr: u64,
+            len: u64,
+            raw_fd: i32,
+            file_offset: u64,
+            shared: bool,
+            writable: bool,
+        ) -> Result<bool, MemoryError> {
+            if (addr & (PAGE_SIZE - 1)) != 0
+                || (len & (PAGE_SIZE - 1)) != 0
+                || (file_offset & (PAGE_SIZE - 1)) != 0
+            {
+                return Err(MemoryError::Unaligned { addr });
+            }
+            if len == 0 || raw_fd < 0 {
+                return Ok(false);
+            }
+            let off = self.translate(addr, len as usize)?;
+            let prot = if shared && writable {
+                PROT_READ | PROT_WRITE
+            } else {
+                PROT_READ
+            };
+            let flags = if shared {
+                MAP_SHARED | MAP_FIXED
+            } else {
+                MAP_PRIVATE | MAP_FIXED
+            };
+            // SAFETY: `[self.base + off, +len)` is page-aligned and strictly inside our live `ArenaRam`.
+            let res = unsafe {
+                mmap(
+                    self.base.add(off),
+                    len as usize,
+                    prot,
+                    flags,
+                    raw_fd,
+                    file_offset as i64,
+                )
+            };
+            if res == MAP_FAILED {
+                return Ok(false);
+            }
+            let first_page = off / (PAGE_SIZE as usize);
+            let count = (len / PAGE_SIZE) as usize;
+            {
+                let mut pp = self.page_perms.lock().unwrap();
+                for slot in &mut pp[first_page..first_page + count] {
+                    *slot = prot as u8;
+                }
+            }
+            self.record_shared_range(addr, addr.saturating_add(len));
+            Ok(true)
+        }
+
+        fn restore_anon_overlay(&self, addr: u64, len: u64) -> Result<(), MemoryError> {
+            if (addr & (PAGE_SIZE - 1)) != 0 || (len & (PAGE_SIZE - 1)) != 0 {
+                return Err(MemoryError::Unaligned { addr });
+            }
+            if len == 0 {
+                return Ok(());
+            }
+            let off = self.translate(addr, len as usize)?;
+            // SAFETY: Restores fresh zero-filled private anonymous RW pages inside `ArenaRam`.
+            let res = unsafe {
+                mmap(
+                    self.base.add(off),
+                    len as usize,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if res == MAP_FAILED {
+                return Err(MemoryError::OutOfBounds {
+                    addr,
+                    len: len as usize,
+                });
+            }
+            let first_page = off / (PAGE_SIZE as usize);
+            let count = (len / PAGE_SIZE) as usize;
+            let mut pp = self.page_perms.lock().unwrap();
+            for slot in &mut pp[first_page..first_page + count] {
+                *slot = (PROT_READ | PROT_WRITE) as u8;
             }
             Ok(())
         }
@@ -876,6 +1009,59 @@ mod imp {
             )
         }
 
+        fn map_shared_file(
+            &mut self,
+            addr: u64,
+            len: u64,
+            raw_fd: i32,
+            file_offset: u64,
+            writable: bool,
+        ) -> Result<bool, MemoryError> {
+            self.ram
+                .map_file_overlay(addr, len, raw_fd, file_offset, true, writable)
+        }
+
+        fn map_private_file(
+            &mut self,
+            addr: u64,
+            len: u64,
+            raw_fd: i32,
+            file_offset: u64,
+        ) -> Result<bool, MemoryError> {
+            self.ram
+                .map_file_overlay(addr, len, raw_fd, file_offset, false, false)
+        }
+
+        fn unmap_shared_file(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+            let end = addr.saturating_add(len);
+            let cuts = self.ram.take_overlapping_shared(addr, end);
+            for (cs, ce) in cuts {
+                self.ram.restore_anon_overlay(cs, ce - cs)?;
+            }
+            Ok(())
+        }
+
+        fn reclaim_anon_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+            if len == 0 {
+                return Ok(());
+            }
+            let end = addr.saturating_add(len);
+            let cuts = self.ram.take_overlapping_shared(addr, end);
+            for (cs, ce) in cuts {
+                self.ram.restore_anon_overlay(cs, ce - cs)?;
+            }
+            if (addr & (PAGE_SIZE - 1)) == 0 && (len & (PAGE_SIZE - 1)) == 0 {
+                // On Darwin, `MAP_PRIVATE | MAP_ANON | MAP_FIXED` drops resident pages
+                // immediately and guarantees demand-zeroed reads (matching Linux `MADV_DONTNEED`).
+                return self.ram.restore_anon_overlay(addr, len);
+            }
+            let n = usize::try_from(len).map_err(|_| MemoryError::OutOfBounds {
+                addr,
+                len: usize::MAX,
+            })?;
+            self.zero_bytes(addr, n)
+        }
+
         fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
             self.channel.fs_base.store(base, Ordering::Release);
             Ok(())
@@ -1049,6 +1235,13 @@ mod imp {
         }
 
         pub fn reset_arena_for_exec(&mut self) -> Result<(), String> {
+            let end = self.ram.va_base.saturating_add(self.ram.len as u64);
+            let cuts = self.ram.take_overlapping_shared(self.ram.va_base, end);
+            for (cs, ce) in cuts {
+                self.ram
+                    .restore_anon_overlay(cs, ce - cs)
+                    .map_err(|e| e.to_string())?;
+            }
             self.ram
                 .protect(self.ram.va_base, self.ram.len as u64, PagePerms::USER_RW)
                 .map_err(|e| e.to_string())
@@ -1203,6 +1396,68 @@ impl GuestMemory for DarwinUserX86Vcpu {
         {
             let _ = len;
             Err(MemoryError::OutOfBounds { addr, len: 0 })
+        }
+    }
+
+    fn map_shared_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+        writable: bool,
+    ) -> Result<bool, MemoryError> {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            self.inner
+                .map_shared_file(addr, len, raw_fd, file_offset, writable)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            let _ = (addr, len, raw_fd, file_offset, writable);
+            Ok(false)
+        }
+    }
+
+    fn map_private_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+    ) -> Result<bool, MemoryError> {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            self.inner.map_private_file(addr, len, raw_fd, file_offset)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            let _ = (addr, len, raw_fd, file_offset);
+            Ok(false)
+        }
+    }
+
+    fn unmap_shared_file(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            self.inner.unmap_shared_file(addr, len)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            let _ = (addr, len);
+            Ok(())
+        }
+    }
+
+    fn reclaim_anon_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            self.inner.reclaim_anon_pages(addr, len)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            let _ = (addr, len);
+            Ok(())
         }
     }
 

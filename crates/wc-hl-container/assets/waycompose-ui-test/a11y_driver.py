@@ -1038,6 +1038,7 @@ class AtspiClient:
         self._dead_peers: Dict[str, float] = {}
         self._peer_timeouts: Dict[str, int] = {}
         self._app_name_cache: Dict[str, str] = {}
+        self._peer_comm_cache: Dict[str, Optional[str]] = {}
 
     def _is_peer_quarantined(self, bus_name: str, extra_dead: Optional[Set[str]] = None) -> bool:
         if extra_dead is not None and bus_name in extra_dead:
@@ -1072,6 +1073,92 @@ class AtspiClient:
     def _mark_peer_alive(self, bus_name: str) -> None:
         self._peer_timeouts.pop(bus_name, None)
         self._dead_peers.pop(bus_name, None)
+
+    def get_peer_comm(self, bus_name: str, *, deadline: Optional[float] = None) -> Optional[str]:
+        """Resolve a D-Bus peer's process comm via the bus daemon + /proc (non-blocking)."""
+        if bus_name in self._peer_comm_cache:
+            return self._peer_comm_cache[bus_name]
+        pid = self.get_bus_peer_pid(bus_name, deadline=deadline)
+        if pid is None:
+            return None
+        comm: Optional[str] = None
+        try:
+            with open(f"/proc/{pid}/comm", "r", encoding="utf-8") as fp:
+                comm = fp.read().strip() or None
+        except OSError:
+            comm = None
+        if not comm:
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as fp:
+                    raw = fp.read(1024).split(b"\x00", 1)[0]
+                if raw:
+                    comm = os.path.basename(raw.decode("utf-8", errors="replace")) or None
+            except OSError:
+                comm = None
+        self._peer_comm_cache[bus_name] = comm
+        return comm
+
+    def has_initializing_peer(
+        self,
+        app_regex: str,
+        *,
+        session_service: Optional[str] = None,
+        deadline: Optional[float] = None,
+    ) -> bool:
+        """Return True if a matching app is running/registered and still initializing."""
+        app_pat = re.compile(app_regex, re.IGNORECASE)
+        if session_service:
+            t = self._eff_timeout(deadline, cap=0.35)
+            if t is not None and self.session_name_has_owner(session_service, timeout=t):
+                return True
+        for app_bus, _app_path in self.get_desktop_app_refs(deadline=deadline):
+            cached_name = self._app_name_cache.get(app_bus)
+            if cached_name and app_pat.search(cached_name):
+                return True
+            comm = self.get_peer_comm(app_bus, deadline=deadline)
+            if comm and app_pat.search(comm):
+                return True
+        return False
+
+    def cap_peer_quarantine(
+        self,
+        max_remaining: float,
+        *,
+        bus_name: Optional[str] = None,
+        app_regex: Optional[str] = None,
+        session_service: Optional[str] = None,
+        deadline: Optional[float] = None,
+    ) -> None:
+        """Cap remaining quarantine duration for an initializing target peer."""
+        now = time.monotonic()
+        cap_until = now + max(0.0, max_remaining)
+        if bus_name is not None:
+            until = self._dead_peers.get(bus_name)
+            if until is not None and until > cap_until:
+                self._dead_peers[bus_name] = cap_until
+            return
+        if not self._dead_peers or not app_regex:
+            return
+        app_pat = re.compile(app_regex, re.IGNORECASE)
+        matched_any = False
+        for peer in list(self._dead_peers):
+            until = self._dead_peers.get(peer)
+            if until is None or until <= cap_until:
+                continue
+            cached_name = self._app_name_cache.get(peer)
+            comm = self.get_peer_comm(peer, deadline=deadline)
+            if (cached_name and app_pat.search(cached_name)) or (comm and app_pat.search(comm)):
+                self._dead_peers[peer] = cap_until
+                matched_any = True
+        if not matched_any and session_service:
+            has_responsive_match = any(app_pat.search(name) for name in self._app_name_cache.values())
+            if not has_responsive_match:
+                t = self._eff_timeout(deadline, cap=0.25)
+                if t is not None and self.session_name_has_owner(session_service, timeout=t):
+                    for peer in list(self._dead_peers):
+                        until = self._dead_peers.get(peer)
+                        if until is not None and until > cap_until and peer not in self._app_name_cache:
+                            self._dead_peers[peer] = cap_until
 
     def _eff_timeout_info(
         self, deadline: Optional[float], cap: Optional[float] = None
@@ -1780,6 +1867,95 @@ class AtspiClient:
             apps.append(entry)
         return apps
 
+    def list_app_top_level_children(
+        self,
+        bus_name: str,
+        root_path: str,
+        app_name: str = "",
+        *,
+        deadline: Optional[float] = None,
+        max_children: int = 32,
+    ) -> List[A11yNode]:
+        """Lightweight inspection of an application's direct top-level windows/frames."""
+        dead_peers: Set[str] = set()
+        if self._is_peer_quarantined(bus_name, dead_peers):
+            return []
+        child_refs = self.get_children_refs(bus_name, root_path, deadline=deadline, dead_peers=dead_peers)
+        if not child_refs:
+            return []
+        nodes: List[A11yNode] = []
+        for c_bus, c_path in child_refs[:max_children]:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            if self._is_peer_quarantined(c_bus, dead_peers):
+                break
+            t, deadline_capped = self._eff_timeout_info(deadline)
+            if t is None:
+                break
+            try:
+                name = str(self.conn.get_property(c_bus, c_path, ATSPI_ACCESSIBLE_IFACE, "Name", timeout=t))
+                self._mark_peer_alive(c_bus)
+            except (TimeoutError, socket.timeout):
+                if not deadline_capped:
+                    self._mark_peer_dead(c_bus, dead_peers)
+                break
+            except (DbusError, OSError):
+                continue
+            role_id, role_name = self._get_role(c_bus, c_path, deadline=deadline)
+            states = self.get_states(c_bus, c_path, deadline=deadline)
+            extents = self.get_extents(c_bus, c_path, deadline=deadline)
+            nodes.append(
+                A11yNode(
+                    bus_name=c_bus,
+                    path=c_path,
+                    app_name=app_name,
+                    name=name,
+                    role_id=role_id,
+                    role_name=role_name,
+                    states=states,
+                    extents=extents,
+                )
+            )
+        return nodes
+
+    def find_nodes_under(
+        self,
+        bus_name: str,
+        root_path: str,
+        *,
+        app_name: str = "",
+        name_regex: Optional[str] = None,
+        role_regex: Optional[str] = None,
+        required_states: Optional[Iterable[str]] = None,
+        nonzero_extents: bool = False,
+        max_depth: int = 10,
+        max_nodes: int = 300,
+        max_matches: Optional[int] = None,
+        deadline: Optional[float] = None,
+        include_root: bool = False,
+    ) -> List[A11yNode]:
+        """Breadth-first lightweight search scoped strictly to one AT-SPI2 subtree."""
+        if include_root:
+            refs = [(bus_name, root_path, app_name)]
+        else:
+            refs = [
+                (c_bus, c_path, app_name)
+                for c_bus, c_path in self.get_children_refs(bus_name, root_path, deadline=deadline)
+            ]
+        if not refs:
+            return []
+        return self.find_nodes(
+            name_regex=name_regex,
+            role_regex=role_regex,
+            required_states=required_states,
+            nonzero_extents=nonzero_extents,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+            max_matches=max_matches,
+            deadline=deadline,
+            root_refs=refs,
+        )
+
     def find_nodes(
         self,
         *,
@@ -1792,6 +1968,7 @@ class AtspiClient:
         max_nodes: int = 2500,
         max_matches: Optional[int] = None,
         deadline: Optional[float] = None,
+        root_refs: Optional[Sequence[Tuple[str, str, str]]] = None,
     ) -> List[A11yNode]:
         """Breadth-first, lightweight AT-SPI2 node search.
 
@@ -1813,47 +1990,55 @@ class AtspiClient:
         matches: List[A11yNode] = []
         dead_peers: Set[str] = set()
         visited = 0
-        queue: deque[Tuple[str, str, int, str]] = deque()
+        queue: deque[Tuple[str, str, int, str, bool]] = deque()
 
-        for app_bus, app_path in self.get_desktop_app_refs(deadline=deadline):
-            if _expired() or visited >= max_nodes:
-                break
-            if self._is_peer_quarantined(app_bus, dead_peers):
-                continue
-            cached_name = self._app_name_cache.get(app_bus)
-            if cached_name is not None:
-                app_name = cached_name
-            else:
-                t, deadline_capped = self._eff_timeout_info(deadline)
-                if t is None:
+        if root_refs is not None:
+            for r_bus, r_path, r_app in root_refs:
+                if _expired() or visited >= max_nodes:
                     break
-                try:
-                    app_name = str(
-                        self.conn.get_property(app_bus, app_path, ATSPI_ACCESSIBLE_IFACE, "Name", timeout=t)
-                    )
-                    self._mark_peer_alive(app_bus)
-                    if app_name:
-                        self._app_name_cache[app_bus] = app_name
-                except (TimeoutError, socket.timeout):
-                    if not deadline_capped:
-                        self._mark_peer_dead(app_bus, dead_peers)
+                if self._is_peer_quarantined(r_bus, dead_peers):
                     continue
-                except (DbusError, OSError):
+                queue.append((r_bus, r_path, 0, r_app, False))
+        else:
+            for app_bus, app_path in self.get_desktop_app_refs(deadline=deadline):
+                if _expired() or visited >= max_nodes:
+                    break
+                if self._is_peer_quarantined(app_bus, dead_peers):
                     continue
-            if app_pat is not None and not app_pat.search(app_name):
-                continue
-            queue.append((app_bus, app_path, 0, app_name))
+                cached_name = self._app_name_cache.get(app_bus)
+                if cached_name is not None:
+                    app_name = cached_name
+                else:
+                    t, deadline_capped = self._eff_timeout_info(deadline)
+                    if t is None:
+                        break
+                    try:
+                        app_name = str(
+                            self.conn.get_property(app_bus, app_path, ATSPI_ACCESSIBLE_IFACE, "Name", timeout=t)
+                        )
+                        self._mark_peer_alive(app_bus)
+                        if app_name:
+                            self._app_name_cache[app_bus] = app_name
+                    except (TimeoutError, socket.timeout):
+                        if not deadline_capped:
+                            self._mark_peer_dead(app_bus, dead_peers)
+                        continue
+                    except (DbusError, OSError):
+                        continue
+                if app_pat is not None and not app_pat.search(app_name):
+                    continue
+                queue.append((app_bus, app_path, 0, app_name, True))
 
         while queue and visited < max_nodes and not _expired():
             if max_matches is not None and len(matches) >= max_matches:
                 break
-            bus, path, depth, app_name = queue.popleft()
+            bus, path, depth, app_name, is_app_root = queue.popleft()
             if self._is_peer_quarantined(bus, dead_peers):
                 continue
             visited += 1
 
-            # 1. Lightweight header: Name (already known for depth 0) + Role.
-            if depth == 0:
+            # 1. Lightweight header: Name (already known for app roots) + Role.
+            if is_app_root:
                 name = app_name
             else:
                 t, deadline_capped = self._eff_timeout_info(deadline)
@@ -1861,6 +2046,7 @@ class AtspiClient:
                     break
                 try:
                     name = str(self.conn.get_property(bus, path, ATSPI_ACCESSIBLE_IFACE, "Name", timeout=t))
+                    self._mark_peer_alive(bus)
                 except (TimeoutError, socket.timeout):
                     if not deadline_capped:
                         self._mark_peer_dead(bus, dead_peers)
@@ -1873,7 +2059,7 @@ class AtspiClient:
             # Skip unmapped top-level dialogs/frames (e.g. KDE Plasma's pre-created
             # hidden popup windows) when the caller requires SHOWING nodes.
             cached_states: Optional[Set[str]] = None
-            if depth == 1 and "SHOWING" in req_states and role_name in ("frame", "window", "dialog"):
+            if root_refs is None and depth == 1 and "SHOWING" in req_states and role_name in ("frame", "window", "dialog"):
                 cached_states = self.get_states(bus, path, deadline=deadline)
                 if "SHOWING" not in cached_states:
                     continue
@@ -1958,7 +2144,7 @@ class AtspiClient:
 
             if depth < max_depth and not _expired():
                 for c_bus, c_path in self.get_children_refs(bus, path, deadline=deadline, dead_peers=dead_peers):
-                    queue.append((c_bus, c_path, depth + 1, app_name))
+                    queue.append((c_bus, c_path, depth + 1, app_name, False))
 
         return matches
 

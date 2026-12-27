@@ -383,6 +383,41 @@ pub fn emulate_fs_instruction<R, W>(
     regs: &mut GuestRegs,
     fs_base: u64,
     read_mem: R,
+    write_mem: W,
+) -> Option<usize>
+where
+    R: Fn(u64, &mut [u8]) -> bool,
+    W: FnMut(u64, &[u8]) -> bool,
+{
+    emulate_fs_instruction_with_xmm(insn, regs, None, fs_base, read_mem, write_mem)
+}
+
+#[inline]
+fn eval_cc(cc: u8, rflags: u64) -> bool {
+    let cf = (rflags & CF) != 0;
+    let pf = (rflags & PF) != 0;
+    let zf = (rflags & ZF) != 0;
+    let sf = (rflags & SF) != 0;
+    let of = (rflags & OF) != 0;
+    let base = match cc & 0xE {
+        0x0 => of,
+        0x2 => cf,
+        0x4 => zf,
+        0x6 => cf || zf,
+        0x8 => sf,
+        0xA => pf,
+        0xC => sf != of,
+        _ => zf || (sf != of),
+    };
+    if (cc & 1) != 0 { !base } else { base }
+}
+
+pub fn emulate_fs_instruction_with_xmm<R, W>(
+    insn: &[u8],
+    regs: &mut GuestRegs,
+    mut xmm: Option<&mut [[u8; 16]; 16]>,
+    fs_base: u64,
+    read_mem: R,
     mut write_mem: W,
 ) -> Option<usize>
 where
@@ -393,6 +428,8 @@ where
     let mut has_fs = false;
     let mut op_size_16 = false;
     let mut addr_size_32 = false;
+    let mut has_f2 = false;
+    let mut has_f3 = false;
     let mut rex: Option<u8> = None;
 
     // Legacy prefixes
@@ -410,7 +447,15 @@ where
                 addr_size_32 = true;
                 pos += 1;
             }
-            0xF0 | 0xF2 | 0xF3 => {
+            0xF0 => {
+                pos += 1;
+            }
+            0xF2 => {
+                has_f2 = true;
+                pos += 1;
+            }
+            0xF3 => {
+                has_f3 = true;
                 pos += 1;
             }
             0x26 | 0x2E | 0x36 | 0x3E | 0x65 => {
@@ -757,6 +802,195 @@ where
             let op2 = *insn.get(pos)?;
             pos += 1;
             match op2 {
+                // SSE 128-bit / 64-bit / 32-bit loads from %fs:
+                // 0x10: MOVUPS (none) / MOVUPD (66) / MOVSS (F3, 4B) / MOVSD (F2, 8B)
+                // 0x28: MOVAPS (none) / MOVAPD (66)
+                // 0x6F: MOVDQA (66) / MOVDQU (F3)
+                0x10 | 0x28 | 0x6F => {
+                    let xmm_regs = xmm.as_deref_mut()?;
+                    let (reg, ea) = decode_fs_modrm(
+                        insn,
+                        &mut pos,
+                        regs,
+                        fs_base,
+                        rex_r,
+                        rex_x,
+                        rex_b,
+                        addr_size_32,
+                    )?;
+                    let xidx = (reg & 15) as usize;
+                    if op2 == 0x10 && has_f3 {
+                        let mut buf = [0u8; 4];
+                        if !read_mem(ea, &mut buf) {
+                            return None;
+                        }
+                        xmm_regs[xidx] = [0u8; 16];
+                        xmm_regs[xidx][..4].copy_from_slice(&buf);
+                    } else if op2 == 0x10 && has_f2 {
+                        let mut buf = [0u8; 8];
+                        if !read_mem(ea, &mut buf) {
+                            return None;
+                        }
+                        xmm_regs[xidx] = [0u8; 16];
+                        xmm_regs[xidx][..8].copy_from_slice(&buf);
+                    } else {
+                        let mut buf = [0u8; 16];
+                        if !read_mem(ea, &mut buf) {
+                            return None;
+                        }
+                        xmm_regs[xidx] = buf;
+                    }
+                    Some(pos)
+                }
+                // SSE 128-bit / 64-bit / 32-bit stores to %fs:
+                // 0x11: MOVUPS (none) / MOVUPD (66) / MOVSS (F3, 4B) / MOVSD (F2, 8B)
+                // 0x29: MOVAPS (none) / MOVAPD (66)
+                // 0x7F: MOVDQA (66) / MOVDQU (F3)
+                0x11 | 0x29 | 0x7F => {
+                    let xmm_regs = xmm.as_deref()?;
+                    let (reg, ea) = decode_fs_modrm(
+                        insn,
+                        &mut pos,
+                        regs,
+                        fs_base,
+                        rex_r,
+                        rex_x,
+                        rex_b,
+                        addr_size_32,
+                    )?;
+                    let xidx = (reg & 15) as usize;
+                    let ok = if op2 == 0x11 && has_f3 {
+                        write_mem(ea, &xmm_regs[xidx][..4])
+                    } else if op2 == 0x11 && has_f2 {
+                        write_mem(ea, &xmm_regs[xidx][..8])
+                    } else {
+                        write_mem(ea, &xmm_regs[xidx])
+                    };
+                    if !ok {
+                        return None;
+                    }
+                    Some(pos)
+                }
+                // MOVLPS/MOVLPD (0x12 load low 8B, 0x13 store low 8B)
+                // MOVHPS/MOVHPD (0x16 load high 8B, 0x17 store high 8B)
+                0x12 | 0x13 | 0x16 | 0x17 => {
+                    let xmm_regs = xmm.as_deref_mut()?;
+                    let (reg, ea) = decode_fs_modrm(
+                        insn,
+                        &mut pos,
+                        regs,
+                        fs_base,
+                        rex_r,
+                        rex_x,
+                        rex_b,
+                        addr_size_32,
+                    )?;
+                    let xidx = (reg & 15) as usize;
+                    let range = if op2 == 0x12 || op2 == 0x13 { 0..8 } else { 8..16 };
+                    if op2 == 0x12 || op2 == 0x16 {
+                        let mut buf = [0u8; 8];
+                        if !read_mem(ea, &mut buf) {
+                            return None;
+                        }
+                        xmm_regs[xidx][range].copy_from_slice(&buf);
+                    } else if !write_mem(ea, &xmm_regs[xidx][range]) {
+                        return None;
+                    }
+                    Some(pos)
+                }
+                // 66 0F 6E: MOVD/MOVQ xmm, m32/m64
+                0x6E if op_size_16 => {
+                    let xmm_regs = xmm.as_deref_mut()?;
+                    let (reg, ea) = decode_fs_modrm(
+                        insn,
+                        &mut pos,
+                        regs,
+                        fs_base,
+                        rex_r,
+                        rex_x,
+                        rex_b,
+                        addr_size_32,
+                    )?;
+                    let xidx = (reg & 15) as usize;
+                    let w = if rex_w { 8 } else { 4 };
+                    let mut buf = [0u8; 8];
+                    if !read_mem(ea, &mut buf[..w]) {
+                        return None;
+                    }
+                    xmm_regs[xidx] = [0u8; 16];
+                    xmm_regs[xidx][..w].copy_from_slice(&buf[..w]);
+                    Some(pos)
+                }
+                // F3 0F 7E: MOVQ xmm, m64; 66 0F 7E: MOVD/MOVQ m32/m64, xmm
+                0x7E if has_f3 || op_size_16 => {
+                    let xmm_regs = xmm.as_deref_mut()?;
+                    let (reg, ea) = decode_fs_modrm(
+                        insn,
+                        &mut pos,
+                        regs,
+                        fs_base,
+                        rex_r,
+                        rex_x,
+                        rex_b,
+                        addr_size_32,
+                    )?;
+                    let xidx = (reg & 15) as usize;
+                    if has_f3 {
+                        let mut buf = [0u8; 8];
+                        if !read_mem(ea, &mut buf) {
+                            return None;
+                        }
+                        xmm_regs[xidx] = [0u8; 16];
+                        xmm_regs[xidx][..8].copy_from_slice(&buf);
+                    } else {
+                        let w = if rex_w { 8 } else { 4 };
+                        if !write_mem(ea, &xmm_regs[xidx][..w]) {
+                            return None;
+                        }
+                    }
+                    Some(pos)
+                }
+                // 66 0F D6: MOVQ m64, xmm
+                0xD6 if op_size_16 => {
+                    let xmm_regs = xmm.as_deref()?;
+                    let (reg, ea) = decode_fs_modrm(
+                        insn,
+                        &mut pos,
+                        regs,
+                        fs_base,
+                        rex_r,
+                        rex_x,
+                        rex_b,
+                        addr_size_32,
+                    )?;
+                    let xidx = (reg & 15) as usize;
+                    if !write_mem(ea, &xmm_regs[xidx][..8]) {
+                        return None;
+                    }
+                    Some(pos)
+                }
+                // CMOVcc r, r/m: 0x40..=0x4F
+                0x40..=0x4F => {
+                    let (reg, ea) = decode_fs_modrm(
+                        insn,
+                        &mut pos,
+                        regs,
+                        fs_base,
+                        rex_r,
+                        rex_x,
+                        rex_b,
+                        addr_size_32,
+                    )?;
+                    let v = read_u64_le(&read_mem, ea, default_width)?;
+                    if eval_cc(op2 & 0xF, regs.rflags) {
+                        write_reg(regs, reg, default_width, has_rex, v);
+                    } else if default_width == 4 {
+                        // On x86_64, 32-bit CMOVcc still zero-extends the upper 32 bits even when false.
+                        let cur = read_reg(regs, reg, 4, has_rex);
+                        write_reg(regs, reg, 4, has_rex, cur);
+                    }
+                    Some(pos)
+                }
                 // MOVZX r, r/m8 (0xB6) or r/m16 (0xB7)
                 0xB6 | 0xB7 => {
                     let src_w = if op2 == 0xB6 { 1 } else { 2 };

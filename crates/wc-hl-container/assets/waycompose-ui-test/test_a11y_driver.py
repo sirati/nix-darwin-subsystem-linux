@@ -2087,6 +2087,516 @@ class TestAtspiDriverAndSuite(unittest.TestCase):
         self.assertEqual(panel.extents, (0, 1051, 1766, 52))
         self.assertEqual(sz, (1766, 1103))
 
+    def test_kde_panel_init_grace_handles_delayed_qml_and_fails_fast_when_missing(self) -> None:
+        """Delayed plasmashell QML init (past initial poll window) extends cleanly when
+        org.kde.plasmashell is owned, while a genuinely missing panel fails fast."""
+        import suite as suite_mod
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        showing_word = (1 << 25) | (1 << 30) | (1 << 8)
+
+        # Subtest A: plasmashell is owned on session bus and busy past base timeout (0.45s),
+        # then finishes QML init at +0.85s (inside init_grace) and exposes panel [0, 1148, 1128, 52].
+        sess_a = os.path.join(tmp.name, "grace-sess.sock")
+        a11y_a = os.path.join(tmp.name, "grace-a11y.sock")
+        ready_at = [0.0]
+
+        nodes_a: Dict[Tuple[str, str], Dict[str, Any]] = {
+            (":1.5", "/org/a11y/atspi/accessible/root"): {
+                "name": "plasmashell",
+                "role_id": 75,
+                "role_name": "application",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1128, 1200),
+                "children": [(":1.5", "/desktop"), (":1.5", "/panel")],
+            },
+            (":1.5", "/desktop"): {
+                "name": "Desktop @ QRect(0,0 1766x1103) ",
+                "role_id": 23,
+                "role_name": "frame",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1128, 1200),
+                "children": [],
+            },
+            (":1.5", "/panel"): {
+                "name": "",
+                "role_id": 23,
+                "role_name": "frame",
+                "states": [showing_word, 0],
+                "extents": (0, 1148, 1128, 52),
+                "children": [],
+            },
+        }
+
+        def sess_ha(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_a}",)
+            if msg.interface == DBUS_BUS_IFACE and msg.member == "NameHasOwner":
+                return "b", (str(msg.body[0]) == "org.kde.plasmashell",)
+            return "", ()
+
+        def a11y_ha(msg: DbusMessage) -> Optional[Tuple[str, Tuple[Any, ...]]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", ([(":1.5", "/org/a11y/atspi/accessible/root")],)
+            if time.monotonic() < ready_at[0]:
+                return None
+            node = nodes_a[(msg.destination or "", msg.path or "")]
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                return "v", (DbusVariant("s", node.get(msg.body[1].lower(), "")),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    return "a(so)", (list(node.get("children", [])),)
+                if msg.member == "GetRole":
+                    return "u", (node["role_id"],)
+                if msg.member == "GetRoleName":
+                    return "s", (node["role_name"],)
+                if msg.member == "GetState":
+                    return "au", (node["states"],)
+                if msg.member == "GetInterfaces":
+                    return "as", ([ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE],)
+            if msg.interface == ATSPI_COMPONENT_IFACE and msg.member == "GetExtents":
+                return "(iiii)", (node["extents"],)
+            raise KeyError(f"{msg.interface}.{msg.member}")
+
+        sa1 = MockDbusServer(sess_a, sess_ha)
+        sa2 = MockDbusServer(a11y_a, a11y_ha)
+        sa1.start()
+        sa2.start()
+        self.addCleanup(sa1.stop)
+        self.addCleanup(sa2.stop)
+
+        with AtspiClient(
+            session_bus_address=f"unix:path={sess_a}",
+            enable_screen_reader=False,
+            timeout=4.0,
+            call_timeout=0.25,
+        ) as client:
+            ready_at[0] = time.monotonic() + 0.85
+            t0 = time.monotonic()
+            panel, sz = suite_mod._wait_for_panel_node(
+                client,
+                "kde",
+                suite_mod.DE_PROFILES["kde"],
+                timeout=0.45,
+                screen_size=(1280, 800),
+                init_grace=2.5,
+            )
+            elapsed_delayed = time.monotonic() - t0
+            self.assertIsNotNone(panel, "delayed plasmashell panel should succeed inside init_grace")
+            assert panel is not None
+            self.assertEqual(panel.extents, (0, 1148, 1128, 52))
+            self.assertEqual(sz, (1128, 1200))
+            self.assertLess(elapsed_delayed, 2.2)
+
+            # Fast boot check: now that plasmashell is ready, returns immediately without extra delay.
+            t1 = time.monotonic()
+            panel_fast, _ = suite_mod._wait_for_panel_node(
+                client,
+                "kde",
+                suite_mod.DE_PROFILES["kde"],
+                timeout=0.45,
+                screen_size=(1128, 1200),
+                init_grace=2.5,
+            )
+            self.assertIsNotNone(panel_fast)
+            self.assertLess(time.monotonic() - t1, 0.3)
+
+        # Subtest B: plasmashell is genuinely missing (not owned, no plasmashell peer) -> fails fast,
+        # never consumes init_grace!
+        sess_b = os.path.join(tmp.name, "missing-sess.sock")
+        a11y_b = os.path.join(tmp.name, "missing-a11y.sock")
+
+        def sess_hb(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_b}",)
+            if msg.interface == DBUS_BUS_IFACE and msg.member == "NameHasOwner":
+                return "b", (False,)
+            return "", ()
+
+        def a11y_hb(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", ([(":1.0", "/root")],)
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                return "v", (DbusVariant("s", "kwin" if msg.body[1] == "Name" else ""),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE and msg.member == "GetChildren":
+                return "a(so)", ([],)
+            raise KeyError(f"{msg.interface}.{msg.member}")
+
+        sb1 = MockDbusServer(sess_b, sess_hb)
+        sb2 = MockDbusServer(a11y_b, a11y_hb)
+        sb1.start()
+        sb2.start()
+        self.addCleanup(sb1.stop)
+        self.addCleanup(sb2.stop)
+
+        with AtspiClient(
+            session_bus_address=f"unix:path={sess_b}",
+            enable_screen_reader=False,
+            timeout=3.0,
+            call_timeout=0.25,
+        ) as client:
+            t_miss = time.monotonic()
+            panel_miss, _ = suite_mod._wait_for_panel_node(
+                client,
+                "kde",
+                suite_mod.DE_PROFILES["kde"],
+                timeout=0.35,
+                screen_size=(1280, 800),
+                init_grace=2.5,
+            )
+            elapsed_miss = time.monotonic() - t_miss
+            self.assertIsNone(panel_miss)
+            self.assertLess(elapsed_miss, 1.0, f"missing panel should not consume init_grace: {elapsed_miss:.2f}s")
+
+    def test_kde_wifi_popup_matches_unnamed_440x440_frame_and_rejects_panel_desktop_false_positives(self) -> None:
+        """Mirror exact Wave 86 Plasma 6 AT-SPI2 frames: match unnamed 440x440 Networks popup
+        (with or without named children, and even after transient post-click stall), while
+        rejecting desktop backdrop, panel bar, panel-embedded labels, and distant Kickoff."""
+        import suite as suite_mod
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "kde-w86-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "kde-w86-a11y.sock")
+        showing_word = (1 << 25) | (1 << 30) | (1 << 8)
+        hidden_word = 1 << 8
+
+        # Modes controlled by test cases:
+        # "none": click does not open any popup (tests false-positive resistance)
+        # "unnamed_440": click briefly stalls main thread then shows unnamed 440x440 frame [680, 708, 440, 440]
+        # "unnamed_440_children": unnamed 440x440 frame with Airplane Mode + Configure Network Connections
+        # "wrong_kickoff": click opens distant unnamed Kickoff frame [8, 647, 649, 501]
+        # "reposition_only": frame moves from None to [680, 708, 440, 440] without SHOWING
+        # "stale_closed": frame already had [680, 708, 440, 440] hidden before click and stays hidden
+        popup_mode = ["none"]
+        popup_open = [False]
+        stall_until = [0.0]
+
+        def build_nodes() -> Dict[Tuple[str, str], Dict[str, Any]]:
+            net_popup_states = [hidden_word, 0]
+            net_popup_extents: Optional[Tuple[int, int, int, int]] = None
+            net_popup_children: List[Tuple[str, str]] = []
+            kickoff_states = [hidden_word, 0]
+            kickoff_extents = (8, 647, 649, 501)
+
+            mode = popup_mode[0]
+            if mode == "stale_closed":
+                net_popup_extents = (680, 708, 440, 440)
+            if popup_open[0]:
+                if mode == "unnamed_440":
+                    net_popup_states = [showing_word, 0]
+                    net_popup_extents = (680, 708, 440, 440)
+                elif mode == "unnamed_440_children":
+                    net_popup_states = [showing_word, 0]
+                    net_popup_extents = (680, 708, 440, 440)
+                    net_popup_children = [(":1.5", "/nm_airplane"), (":1.5", "/nm_configure")]
+                elif mode == "wrong_kickoff":
+                    kickoff_states = [showing_word, 0]
+                elif mode == "reposition_only":
+                    net_popup_states = [hidden_word, 0]
+                    net_popup_extents = (680, 708, 440, 440)
+
+            return {
+                (":1.5", "/org/a11y/atspi/accessible/root"): {
+                    "name": "plasmashell",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (0, 0, 1128, 1200),
+                    "children": [
+                        (":1.5", "/desktop"),
+                        (":1.5", "/panel"),
+                        (":1.5", "/kickoff"),
+                        (":1.5", "/net_popup"),
+                        (":1.5", "/clipboard"),
+                        (":1.5", "/clock"),
+                    ],
+                },
+                (":1.5", "/desktop"): {
+                    "name": "Desktop @ QRect(0,0 1766x1103) ",
+                    "role_id": 23,
+                    "role_name": "frame",
+                    "states": [showing_word, 0],
+                    "extents": (0, 0, 1128, 1200),
+                    "children": [],
+                },
+                (":1.5", "/panel"): {
+                    "name": "",
+                    "role_id": 23,
+                    "role_name": "frame",
+                    "states": [showing_word, 0],
+                    "extents": (0, 1148, 1128, 52),
+                    "children": [
+                        (":1.5", "/launcher"),
+                        (":1.5", "/net_btn"),
+                        (":1.5", "/panel_net_label"),
+                    ],
+                },
+                (":1.5", "/launcher"): {
+                    "name": "Application Launcher",
+                    "role_id": 43,
+                    "role_name": "push button",
+                    "states": [showing_word, 0],
+                    "extents": (15, 1160, 28, 28),
+                    "actions": [("click", "Open Application Launcher", "")],
+                    "children": [],
+                },
+                (":1.5", "/net_btn"): {
+                    "name": "Networks",
+                    "role_id": 43,
+                    "role_name": "push button",
+                    "states": [showing_word, 0],
+                    "extents": (987, 1163, 22, 22),
+                    "actions": [("click", "Open Networks", "")],
+                    "children": [],
+                },
+                (":1.5", "/panel_net_label"): {
+                    "name": "Networks",
+                    "role_id": 29,
+                    "role_name": "label",
+                    "states": [showing_word, 0],
+                    "extents": (987, 1163, 22, 22),
+                    "children": [],
+                },
+                (":1.5", "/kickoff"): {
+                    "name": "",
+                    "role_id": 23,
+                    "role_name": "frame",
+                    "states": kickoff_states,
+                    "extents": kickoff_extents,
+                    "children": [],
+                },
+                (":1.5", "/net_popup"): {
+                    "name": "",
+                    "role_id": 23,
+                    "role_name": "frame",
+                    "states": net_popup_states,
+                    "extents": net_popup_extents,
+                    "children": net_popup_children,
+                },
+                (":1.5", "/nm_airplane"): {
+                    "name": "Airplane Mode",
+                    "role_id": 7,
+                    "role_name": "check box",
+                    "states": [showing_word, 0],
+                    "extents": (700, 720, 160, 28),
+                    "children": [],
+                },
+                (":1.5", "/nm_configure"): {
+                    "name": "Configure Network Connections...",
+                    "role_id": 43,
+                    "role_name": "push button",
+                    "states": [showing_word, 0],
+                    "extents": (1060, 720, 28, 28),
+                    "actions": [("click", "Configure", "")],
+                    "children": [],
+                },
+                (":1.5", "/clipboard"): {
+                    "name": "Clipboard Popup",
+                    "role_id": 23,
+                    "role_name": "frame",
+                    "states": [hidden_word, 0],
+                    "extents": None,
+                    "children": [],
+                },
+                (":1.5", "/clock"): {
+                    "name": "",
+                    "role_id": 23,
+                    "role_name": "frame",
+                    "states": [hidden_word, 0],
+                    "extents": (0, 0, 463, 459),
+                    "children": [],
+                },
+                (":1.apps", "/app"): {
+                    "name": "macOS Apps Manager",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (100, 100, 640, 480),
+                    "children": [],
+                },
+                (":1.hw", "/app"): {
+                    "name": "macOS Hardware Settings",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (120, 120, 640, 480),
+                    "children": [],
+                },
+                (":1.term", "/app"): {
+                    "name": "konsole",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (140, 140, 720, 460),
+                    "children": [],
+                },
+            }
+
+        def sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            if msg.destination == "org.kde.KWin" and msg.member == "supportInformation":
+                return "s", ("Screen 0:\nGeometry: 0,0,1128x1200\n",)
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Optional[Tuple[str, Tuple[Any, ...]]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", (
+                    [
+                        (":1.5", "/org/a11y/atspi/accessible/root"),
+                        (":1.apps", "/app"),
+                        (":1.hw", "/app"),
+                        (":1.term", "/app"),
+                    ],
+                )
+            if msg.destination == ":1.5" and time.monotonic() < stall_until[0]:
+                return None
+            nodes = build_nodes()
+            node = nodes.get((msg.destination or "", msg.path or ""))
+            if node is None:
+                raise KeyError(f"{msg.destination} {msg.path}")
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                return "v", (DbusVariant("s", node.get(msg.body[1].lower(), "")),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    return "a(so)", (list(node.get("children", [])),)
+                if msg.member == "GetRole":
+                    return "u", (node["role_id"],)
+                if msg.member == "GetRoleName":
+                    return "s", (node["role_name"],)
+                if msg.member == "GetState":
+                    return "au", (node["states"],)
+                if msg.member == "GetInterfaces":
+                    ifaces = [ATSPI_ACCESSIBLE_IFACE]
+                    if node.get("extents") is not None:
+                        ifaces.append(ATSPI_COMPONENT_IFACE)
+                    if node.get("actions"):
+                        ifaces.append(ATSPI_ACTION_IFACE)
+                    return "as", (ifaces,)
+            if msg.interface == ATSPI_COMPONENT_IFACE:
+                if msg.member == "GetExtents":
+                    ext = node.get("extents")
+                    if ext is None:
+                        raise KeyError("no extents")
+                    return "(iiii)", (ext,)
+                if msg.member == "GrabFocus":
+                    return "b", (True,)
+            if msg.interface == ATSPI_ACTION_IFACE:
+                if msg.member == "GetActions":
+                    return "a(sss)", (node.get("actions", []),)
+                if msg.member == "DoAction":
+                    if msg.path == "/net_btn":
+                        popup_open[0] = True
+                        if popup_mode[0] == "unnamed_440":
+                            stall_until[0] = time.monotonic() + 0.35
+                    return "b", (True,)
+            raise KeyError(f"{msg.interface}.{msg.member}")
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        with AtspiClient(
+            session_bus_address=f"unix:path={sess_sock}",
+            enable_screen_reader=False,
+            timeout=3.0,
+            call_timeout=0.2,
+        ) as client:
+            # Case 1: Nothing opens -> must NOT false-positive on desktop, panel, or panel "Networks" label.
+            popup_mode[0] = "none"
+            popup_open[0] = False
+            tray_info, pop = suite_mod._open_wifi_popup(
+                client,
+                suite_mod.DE_PROFILES["kde"],
+                de="kde",
+                screen_size=(1128, 1200),
+                tray_timeout=1.0,
+                popup_timeout=0.5,
+            )
+            self.assertTrue(tray_info["found"])
+            self.assertTrue(tray_info["triggered"])
+            self.assertIsNone(pop, "must not false-positive on desktop/panel/panel-label when popup stays closed")
+
+            # Case 2: Distant unnamed Kickoff frame [8, 647, 649, 501] -> must NOT match.
+            popup_mode[0] = "wrong_kickoff"
+            popup_open[0] = False
+            _, pop_kickoff = suite_mod._open_wifi_popup(
+                client,
+                suite_mod.DE_PROFILES["kde"],
+                de="kde",
+                screen_size=(1128, 1200),
+                tray_timeout=1.0,
+                popup_timeout=0.5,
+            )
+            self.assertIsNone(pop_kickoff, "distant Kickoff frame must not match wifi_popup")
+
+            # Case 3: Stale closed frame already at [680, 708, 440, 440] before click -> must NOT match.
+            popup_mode[0] = "stale_closed"
+            popup_open[0] = False
+            _, pop_stale = suite_mod._open_wifi_popup(
+                client,
+                suite_mod.DE_PROFILES["kde"],
+                de="kde",
+                screen_size=(1128, 1200),
+                tray_timeout=1.0,
+                popup_timeout=0.7,
+            )
+            self.assertIsNone(pop_stale, "stale closed popup frame must not false-positive")
+
+            # Case 4: Real Wave 86 unnamed 440x440 popup [680, 708, 440, 440] after transient stall -> full 6/6 ui_smoke PASS!
+            popup_mode[0] = "unnamed_440"
+            popup_open[0] = False
+            smoke_res = run_ui_smoke(
+                client,
+                "kde",
+                timeout=4.0,
+                report_dir=os.path.join(tmp.name, "w86-smoke-fail"),
+                capture_screenshot=False,
+                allow_launch=False,
+            )
+            self.assertTrue(smoke_res["passed"], smoke_res)
+            self.assertTrue(smoke_res["checks"]["panel"]["ok"])
+            self.assertEqual(smoke_res["checks"]["panel"]["extents"], [0, 1148, 1128, 52])
+            self.assertTrue(smoke_res["checks"]["wifi_popup"]["ok"])
+            self.assertEqual(smoke_res["checks"]["wifi_popup"]["popup_name"], "plasmashell:frame(440x440)")
+            self.assertEqual(smoke_res["checks"]["wifi_popup"]["popup_bounds"], [680, 708, 440, 440])
+
+            # Case 5: Unnamed 440x440 popup with real child nodes -> matches named child + records popup_frame_bounds!
+            popup_mode[0] = "unnamed_440_children"
+            popup_open[0] = False
+            tray_ch, pop_ch = suite_mod._open_wifi_popup(
+                client,
+                suite_mod.DE_PROFILES["kde"],
+                de="kde",
+                screen_size=(1128, 1200),
+                tray_timeout=1.0,
+                popup_timeout=1.0,
+            )
+            self.assertIsNotNone(pop_ch)
+            assert pop_ch is not None
+            self.assertIn(pop_ch.name, ("Configure Network Connections...", "Airplane Mode"))
+            self.assertEqual(tray_ch.get("popup_frame_bounds"), [680, 708, 440, 440])
+
+            # Case 6: Unnamed 440x440 frame repositions from None -> [680, 708, 440, 440] near tray without SHOWING.
+            popup_mode[0] = "reposition_only"
+            popup_open[0] = False
+            _, pop_repo = suite_mod._open_wifi_popup(
+                client,
+                suite_mod.DE_PROFILES["kde"],
+                de="kde",
+                screen_size=(1128, 1200),
+                tray_timeout=1.0,
+                popup_timeout=1.0,
+            )
+            self.assertIsNotNone(pop_repo)
+            assert pop_repo is not None
+            self.assertEqual(pop_repo.extents, (680, 708, 440, 440))
+
 
 if __name__ == "__main__":
     unittest.main()

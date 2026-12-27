@@ -289,7 +289,7 @@ impl MemoryManager {
             {
                 return self.brk_current;
             }
-            if mem.zero_bytes(self.brk_mapped_end, delta as usize).is_err() {
+            if mem.reclaim_anon_pages(self.brk_mapped_end, delta).is_err() {
                 return self.brk_current;
             }
             self.brk_mapped_end = new_mapped_end;
@@ -657,11 +657,10 @@ impl MemoryManager {
                 if requires_direct_mmap {
                     return errno::neg(hypercage_abi::errno::ENODEV);
                 }
-                if is_fixed {
-                    // Detach any prior `MAP_SHARED`/`MAP_PRIVATE` file overlay on this VA range
-                    // before zeroing anonymous memory so we never corrupt the previously mapped file.
-                    let _ = mem.unmap_shared_file(target, aligned_len);
-                }
+                // Always detach any prior `MAP_SHARED`/`MAP_PRIVATE` file overlay on this VA range
+                // before writing or zeroing anonymous memory so a truncated prior file can never
+                // cause SIGBUS or cross-file corruption when a freed VA is reused.
+                let _ = mem.unmap_shared_file(target, aligned_len);
                 if mem.map_pages(target, aligned_len, PagePerms::USER_RW).is_err() {
                     return errno::neg(ENOMEM);
                 }
@@ -670,15 +669,15 @@ impl MemoryManager {
                     if copy_len > 0 && mem.write_bytes(target, &bytes[..copy_len]).is_err() {
                         return errno::neg(ENOMEM);
                     }
-                    let tail_len = (aligned_len as usize).saturating_sub(copy_len);
+                    let tail_len = aligned_len.saturating_sub(copy_len as u64);
                     if tail_len > 0
                         && mem
-                            .zero_bytes(target.saturating_add(copy_len as u64), tail_len)
+                            .reclaim_anon_pages(target.saturating_add(copy_len as u64), tail_len)
                             .is_err()
                     {
                         return errno::neg(ENOMEM);
                     }
-                } else if mem.zero_bytes(target, aligned_len as usize).is_err() {
+                } else if mem.reclaim_anon_pages(target, aligned_len).is_err() {
                     return errno::neg(ENOMEM);
                 }
                 if perms != PagePerms::USER_RW && mem.map_pages(target, aligned_len, perms).is_err()
@@ -693,7 +692,7 @@ impl MemoryManager {
                     if mem.map_pages(tail_start, tail_len, PagePerms::USER_RW).is_err() {
                         return errno::neg(ENOMEM);
                     }
-                    if mem.zero_bytes(tail_start, tail_len as usize).is_err() {
+                    if mem.reclaim_anon_pages(tail_start, tail_len).is_err() {
                         return errno::neg(ENOMEM);
                     }
                 }
@@ -746,6 +745,7 @@ impl MemoryManager {
             return errno::neg(EINVAL);
         };
         self.flush_shared_range(mem, addr, aligned_len);
+        let _ = mem.unmap_shared_file(addr, aligned_len);
         if mem.unmap_pages(addr, aligned_len).is_err() {
             return errno::neg(EINVAL);
         }
@@ -1508,7 +1508,7 @@ impl MemoryManager {
                     .collect();
                 for (z_start, z_len) in ranges {
                     let _ = mem.map_pages(z_start, z_len, PagePerms::USER_RW);
-                    let _ = mem.zero_bytes(z_start, z_len as usize);
+                    let _ = mem.reclaim_anon_pages(z_start, z_len);
                 }
                 // Restore original non-RW permissions if any page in [addr, end) was RO/RX.
                 let restore: Vec<(u64, u64, PagePerms)> = self
@@ -2199,9 +2199,18 @@ impl SharedMemoryManager {
         (g.brk_start, g.brk_current, g.mmap_top_limit, vmas)
     }
 
-    /// Restore `brk_current` inside a freshly bootstrapped fork child.
+    /// Restore `brk_current` (and `brk_mapped_end`) inside a freshly bootstrapped fork child
+    /// so the child's next `brk()` expansion never zeroes existing restored heap pages.
     pub fn set_brk_current(&self, brk_current: u64) {
-        self.inner.lock().unwrap().brk_current = brk_current;
+        let mut g = self.inner.lock().unwrap();
+        g.brk_current = brk_current;
+        let mapped_end = page_up(brk_current).unwrap_or(brk_current).max(g.brk_start);
+        let vma_end = g
+            .vmas
+            .get(&g.brk_start)
+            .map(|r| g.brk_start.saturating_add(r.len))
+            .unwrap_or(g.brk_start);
+        g.brk_mapped_end = mapped_end.max(vma_end);
     }
 
     /// Hold the VMA table lock across host `fork()` so no peer vCPU thread leaves it locked in the child.

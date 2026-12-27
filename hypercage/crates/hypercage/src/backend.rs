@@ -356,8 +356,14 @@ where
                 fault_addr,
                 error_code,
             } => {
+                let mut ibuf = [0u8; 15];
+                let insn_hex = if vcpu.read_bytes(pc, &mut ibuf).is_ok() {
+                    format!(" insn={ibuf:02x?}")
+                } else {
+                    String::new()
+                };
                 return Err(SandboxError::Backend(format!(
-                    "unhandled guest fault {name} (vec={vector}) at pc={pc:#x} addr={fault_addr:#x} err={error_code:#x}"
+                    "unhandled guest fault {name} (vec={vector}) at pc={pc:#x} addr={fault_addr:#x} err={error_code:#x}{insn_hex}"
                 )));
             }
             HypervisorExit::Interrupted(vregs) => {
@@ -833,6 +839,10 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 }
                 SyscallOutcome::Wait4(req) => {
                     let ret = handle_hvf_wait4(vcpu, kernel, children, req);
+                    if kernel.is_timed_out() {
+                        kernel.signal_process_exit(124);
+                        return Ok(124);
+                    }
                     if let hypercage_abi::hypervisor::VcpuRegs::Aarch64(ref aregs) = vregs {
                         match kernel.try_deliver_pending_signal_aarch64(vcpu, aregs, ret) {
                             Ok(Some(SignalDelivery::InvokeAarch64Handler {
@@ -861,6 +871,10 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 }
                 SyscallOutcome::WaitId(req) => {
                     let ret = handle_hvf_waitid(vcpu, kernel, children, req);
+                    if kernel.is_timed_out() {
+                        kernel.signal_process_exit(124);
+                        return Ok(124);
+                    }
                     if let hypercage_abi::hypervisor::VcpuRegs::Aarch64(ref aregs) = vregs {
                         match kernel.try_deliver_pending_signal_aarch64(vcpu, aregs, ret) {
                             Ok(Some(SignalDelivery::InvokeAarch64Handler {
@@ -1046,8 +1060,14 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                         _ => {}
                     }
                 }
+                let mut ibuf = [0u8; 15];
+                let insn_hex = if vcpu.read_bytes(pc, &mut ibuf).is_ok() {
+                    format!(" insn={ibuf:02x?}")
+                } else {
+                    String::new()
+                };
                 return Err(SandboxError::Backend(format!(
-                    "unhandled guest fault {name} (vec={vector}) at pc={pc:#x} addr={fault_addr:#x} err={error_code:#x}"
+                    "unhandled guest fault {name} (vec={vector}) at pc={pc:#x} addr={fault_addr:#x} err={error_code:#x}{insn_hex}"
                 )));
             }
             HypervisorExit::Interrupted(vregs) => {
@@ -1338,6 +1358,10 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 }
                 SyscallOutcome::Wait4(req) => {
                     let ret = handle_hvf_wait4(vcpu, kernel, children, req);
+                    if kernel.is_timed_out() {
+                        kernel.signal_process_exit(124);
+                        return Ok(124);
+                    }
                     if let hypercage_abi::hypervisor::VcpuRegs::X86_64(ref xregs) = vregs {
                         match kernel.try_deliver_pending_signal(vcpu, xregs, ret) {
                             Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
@@ -1363,6 +1387,10 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 }
                 SyscallOutcome::WaitId(req) => {
                     let ret = handle_hvf_waitid(vcpu, kernel, children, req);
+                    if kernel.is_timed_out() {
+                        kernel.signal_process_exit(124);
+                        return Ok(124);
+                    }
                     if let hypercage_abi::hypervisor::VcpuRegs::X86_64(ref xregs) = vregs {
                         match kernel.try_deliver_pending_signal(vcpu, xregs, ret) {
                             Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
@@ -1593,8 +1621,14 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     }
                     _ => {}
                 }
+                let mut ibuf = [0u8; 15];
+                let insn_hex = if vcpu.read_bytes(pc, &mut ibuf).is_ok() {
+                    format!(" insn={ibuf:02x?}")
+                } else {
+                    String::new()
+                };
                 return Err(SandboxError::Backend(format!(
-                    "unhandled guest fault {name} (vec={vector}) at pc={pc:#x} addr={fault_addr:#x} err={error_code:#x}"
+                    "unhandled guest fault {name} (vec={vector}) at pc={pc:#x} addr={fault_addr:#x} err={error_code:#x}{insn_hex}"
                 )));
             }
             HypervisorExit::Interrupted(vregs) => {

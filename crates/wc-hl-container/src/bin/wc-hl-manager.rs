@@ -24,8 +24,9 @@ use wc_hl_container::fuse_manager::FuseBrokerServer;
 use wc_hl_container::host_exec::{HostExecConfig, HostExecPolicy, HostExecRlimits};
 use wc_hl_container::hw_display::{full_shell_mode_from_env, sole_wm_mode_from_env};
 use wc_hl_container::kms_presenter::{
-    DEFAULT_KMS_APP_ID, DEFAULT_KMS_HEIGHT, DEFAULT_KMS_TITLE, DEFAULT_KMS_WIDTH, KmsPresenter,
-    KmsPresenterConfig, parse_kms_size,
+    DEFAULT_KMS_APP_ID, DEFAULT_KMS_HEIGHT, DEFAULT_KMS_TITLE, DEFAULT_KMS_WIDTH,
+    KMS_WAYLAND_CONNECT_RETRY_INTERVAL, KMS_WAYLAND_CONNECT_TIMEOUT, KmsPresenter,
+    KmsPresenterConfig, connect_wayland_socket_with_retry_until, parse_kms_size,
 };
 use wc_hl_container::linux_to_mac_apps::{
     AppSeparationConfig, default_linux_desktop_dirs, default_linux_icon_dirs, default_mac_apps_dir,
@@ -428,6 +429,47 @@ fn build_separation_config(
     base
 }
 
+fn kms_connect_timeout_from_env() -> Duration {
+    std::env::var("WC_KMS_CONNECT_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(KMS_WAYLAND_CONNECT_TIMEOUT)
+}
+
+fn prepare_kms_presenter_connection(
+    parsed: &ManagerArgs,
+    timeout: Duration,
+    retry_interval: Duration,
+) -> Result<Option<(PathBuf, std::os::unix::net::UnixStream, KmsPresenterConfig)>, String> {
+    let Some(wl_sock) = parsed.kms_wayland_socket.as_ref() else {
+        return Ok(None);
+    };
+    let sole_wm_mode = parsed.kms_sole_wm || sole_wm_mode_from_env();
+    let full_shell_mode = parsed.kms_full_shell || sole_wm_mode || full_shell_mode_from_env();
+    let cfg = KmsPresenterConfig {
+        prime_socket: parsed.kms_prime_socket.clone(),
+        initial_width: parsed.kms_size.0,
+        initial_height: parsed.kms_size.1,
+        title: parsed.kms_title.clone(),
+        app_id: parsed.kms_app_id.clone(),
+        full_shell_mode,
+        sole_wm_mode,
+        ..KmsPresenterConfig::default()
+    };
+    let stream = connect_wayland_socket_with_retry_until(wl_sock, timeout, retry_interval, || {
+        STOP.load(Ordering::Acquire)
+    })
+    .map_err(|e| {
+        format!(
+            "wc-hl-manager: failed to start KMS presenter on {}: {e}",
+            wl_sock.display()
+        )
+    })?;
+    Ok(Some((wl_sock.clone(), stream, cfg)))
+}
+
 fn main() {
     let parsed = match parse_args(std::env::args().skip(1)) {
         Ok(p) => p,
@@ -460,7 +502,7 @@ fn main() {
     }
 
     let host_exec_cfg = resolve_host_exec_config(&parsed);
-    let Some(socket_path) = parsed.socket else {
+    let Some(socket_path) = parsed.socket.clone() else {
         eprintln!("socket required when not running --sync-linux-apps-once");
         std::process::exit(2);
     };
@@ -494,6 +536,22 @@ fn main() {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
 
+    // Connect to --kms-wayland-socket BEFORE binding $mgr_sock (with bounded
+    // retry/backoff on ENOENT/ECONNREFUSED) so callers waiting on $mgr_sock
+    // never boot a desktop session against a dead compositor socket, and a
+    // failed KMS connect exits non-zero cleanly without leaking $mgr_sock.
+    let kms_pending = match prepare_kms_presenter_connection(
+        &parsed,
+        kms_connect_timeout_from_env(),
+        KMS_WAYLAND_CONNECT_RETRY_INTERVAL,
+    ) {
+        Ok(pending) => pending,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+
     let _network = wc_hl_container::net::start(&socket_path).unwrap_or_else(|e| {
         eprintln!("wc-hl-manager: network broker startup failed: {e}");
         std::process::exit(1);
@@ -514,6 +572,7 @@ fn main() {
                 "wc-hl-manager: failed to bind {}: {e}",
                 socket_path.display()
             );
+            fuse_broker.stop();
             std::process::exit(1);
         }
     };
@@ -522,56 +581,71 @@ fn main() {
         daemon.enable_android_media_stub();
     }
 
-    let logdw_listener = parsed.android_logdw.map(|(sock_path, log_path)| {
-        match AndroidLogdwListener::spawn(sock_path.clone(), log_path.clone()) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!(
-                    "wc-hl-manager: failed to bind android logdw {}: {e}",
-                    sock_path.display()
-                );
-                std::process::exit(1);
+    let logdw_listener = match parsed.android_logdw {
+        Some((sock_path, log_path)) => {
+            match AndroidLogdwListener::spawn(sock_path.clone(), log_path.clone()) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    eprintln!(
+                        "wc-hl-manager: failed to bind android logdw {}: {e}",
+                        sock_path.display()
+                    );
+                    fuse_broker.stop();
+                    daemon.stop();
+                    std::process::exit(1);
+                }
             }
         }
-    });
+        None => None,
+    };
 
-    let lmkd_listener = parsed.android_lmkd.map(|sock_path| {
-        match AndroidLmkdListener::spawn(sock_path.clone()) {
-            Ok(l) => l,
+    let lmkd_listener = match parsed.android_lmkd {
+        Some(sock_path) => match AndroidLmkdListener::spawn(sock_path.clone()) {
+            Ok(l) => Some(l),
             Err(e) => {
                 eprintln!(
                     "wc-hl-manager: failed to bind android lmkd {}: {e}",
                     sock_path.display()
                 );
+                if let Some(logdw) = logdw_listener {
+                    logdw.stop();
+                }
+                fuse_broker.stop();
+                daemon.stop();
                 std::process::exit(1);
             }
-        }
-    });
+        },
+        None => None,
+    };
 
-    let kms_presenter = parsed.kms_wayland_socket.as_ref().map(|wl_sock| {
-        let sole_wm_mode = parsed.kms_sole_wm || sole_wm_mode_from_env();
-        let full_shell_mode = parsed.kms_full_shell || sole_wm_mode || full_shell_mode_from_env();
-        let cfg = KmsPresenterConfig {
-            prime_socket: parsed.kms_prime_socket.clone(),
-            initial_width: parsed.kms_size.0,
-            initial_height: parsed.kms_size.1,
-            title: parsed.kms_title.clone(),
-            app_id: parsed.kms_app_id.clone(),
-            full_shell_mode,
-            sole_wm_mode,
-            ..KmsPresenterConfig::default()
-        };
-        match KmsPresenter::spawn(wl_sock, cfg, daemon.drm(), daemon.evdev(), daemon.uevent()) {
-            Ok(p) => p,
+    let kms_presenter = match kms_pending {
+        Some((wl_sock, stream, cfg)) => match KmsPresenter::spawn_on_connected_socket(
+            &wl_sock,
+            stream,
+            cfg,
+            daemon.drm(),
+            daemon.evdev(),
+            daemon.uevent(),
+        ) {
+            Ok(p) => Some(p),
             Err(e) => {
                 eprintln!(
                     "wc-hl-manager: failed to start KMS presenter on {}: {e}",
                     wl_sock.display()
                 );
+                if let Some(lmkd) = lmkd_listener {
+                    lmkd.stop();
+                }
+                if let Some(logdw) = logdw_listener {
+                    logdw.stop();
+                }
+                fuse_broker.stop();
+                daemon.stop();
                 std::process::exit(1);
             }
-        }
-    });
+        },
+        None => None,
+    };
 
     let (sync_handle, macos_init_sync_thread) = match parsed.sync_macos_apps {
         Some(xdg_dir) => {
@@ -1100,5 +1174,134 @@ mod tests {
 
         daemon.stop();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn kms_wayland_socket_preflight_retries_then_fails_fast_on_stale_econnrefused() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wc-hl-mgr-kms-stale-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr_sock = dir.join("mgr.sock");
+        let wl_sock = dir.join("wayland-0");
+
+        // Create a stale socket inode returning ECONNREFUSED.
+        let stale = UnixListener::bind(&wl_sock).unwrap();
+        drop(stale);
+
+        let parsed = parse_args(
+            [
+                "--socket",
+                mgr_sock.to_str().unwrap(),
+                "--name",
+                "cosmic",
+                "--kms-wayland-socket",
+                wl_sock.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let err = prepare_kms_presenter_connection(
+            &parsed,
+            Duration::from_millis(200),
+            Duration::from_millis(25),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.contains("failed to start KMS presenter") && err.contains("wayland-0"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "must retry before failing fast, elapsed={elapsed:?}"
+        );
+        assert!(
+            !mgr_sock.exists(),
+            "manager socket must not be created before KMS presenter connects"
+        );
+
+        let _ = std::fs::remove_file(&wl_sock);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn kms_wayland_socket_preflight_succeeds_when_stale_socket_recovers_during_retry() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wc-hl-mgr-kms-recover-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr_sock = dir.join("mgr.sock");
+        let wl_sock = dir.join("wayland-0");
+
+        let stale = UnixListener::bind(&wl_sock).unwrap();
+        drop(stale);
+
+        let parsed = parse_args(
+            [
+                "--socket",
+                mgr_sock.to_str().unwrap(),
+                "--name",
+                "cosmic",
+                "--kms-wayland-socket",
+                wl_sock.to_str().unwrap(),
+                "--kms-size",
+                "1312x820",
+                "--kms-title",
+                "Waycompose COSMIC",
+                "--kms-app-id",
+                "org.waycompose.cosmic",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+
+        let rebind_path = wl_sock.clone();
+        let rebinder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            let _ = std::fs::remove_file(&rebind_path);
+            let listener = UnixListener::bind(&rebind_path).unwrap();
+            let (_conn, _) = listener.accept().unwrap();
+        });
+
+        let (sock, stream, cfg) = prepare_kms_presenter_connection(
+            &parsed,
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+        )
+        .expect("preflight must succeed once compositor rebinds wayland-0")
+        .expect("KMS config must be present");
+
+        assert_eq!(sock, wl_sock);
+        assert_eq!(cfg.initial_width, 1312);
+        assert_eq!(cfg.initial_height, 820);
+        assert_eq!(cfg.title, "Waycompose COSMIC");
+        assert_eq!(cfg.app_id, "org.waycompose.cosmic");
+
+        drop(stream);
+        rebinder.join().unwrap();
+        let _ = std::fs::remove_file(&wl_sock);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

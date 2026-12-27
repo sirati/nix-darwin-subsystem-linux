@@ -2,6 +2,7 @@
 //! filter validator, evaluator, and multi-thread `SECCOMP_FILTER_FLAG_TSYNC` store.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hypercage_abi::errno::{EFAULT, EINVAL};
@@ -364,6 +365,7 @@ impl GuestSeccompProgram {
 /// `SECCOMP_FILTER_FLAG_TSYNC` synchronization across all sibling threads.
 #[derive(Debug, Default)]
 pub struct SharedSeccompState {
+    any_active: AtomicBool,
     threads: Mutex<BTreeMap<u32, ThreadSeccompEntry>>,
 }
 
@@ -379,6 +381,7 @@ impl SharedSeccompState {
         let mut map = BTreeMap::new();
         map.insert(main_tid, ThreadSeccompEntry::default());
         Arc::new(Self {
+            any_active: AtomicBool::new(false),
             threads: Mutex::new(map),
         })
     }
@@ -386,6 +389,9 @@ impl SharedSeccompState {
     pub fn register_child_thread(&self, parent_tid: u32, child_tid: u32) {
         let mut map = self.threads.lock().unwrap();
         let cloned = map.get(&parent_tid).cloned().unwrap_or_default();
+        if cloned.mode != 0 {
+            self.any_active.store(true, Ordering::Release);
+        }
         map.insert(child_tid, cloned);
     }
 
@@ -403,14 +409,20 @@ impl SharedSeccompState {
             .get(&calling_tid)
             .cloned()
             .unwrap_or_default();
+        let active = entry.mode != 0;
         let mut map = BTreeMap::new();
         map.insert(child_tid, entry);
         Arc::new(Self {
+            any_active: AtomicBool::new(active),
             threads: Mutex::new(map),
         })
     }
 
+    #[inline]
     pub fn mode_for(&self, tid: u32) -> u32 {
+        if !self.any_active.load(Ordering::Acquire) {
+            return 0;
+        }
         self.threads
             .lock()
             .unwrap()
@@ -419,6 +431,9 @@ impl SharedSeccompState {
     }
 
     pub fn filter_count_for(&self, tid: u32) -> usize {
+        if !self.any_active.load(Ordering::Acquire) {
+            return 0;
+        }
         self.threads
             .lock()
             .unwrap()
@@ -431,6 +446,7 @@ impl SharedSeccompState {
         let entry = map.entry(tid).or_default();
         entry.mode = hypercage_abi::syscall::SECCOMP_MODE_STRICT as u32;
         entry.filter_count += 1;
+        self.any_active.store(true, Ordering::Release);
     }
 
     /// Push a filter onto `tid` (and synchronize all live sibling threads if `tsync` is true).
@@ -478,6 +494,7 @@ impl SharedSeccompState {
                 }
             }
         }
+        self.any_active.store(true, Ordering::Release);
         Ok(())
     }
 

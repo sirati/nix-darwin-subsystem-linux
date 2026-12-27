@@ -65,7 +65,10 @@ pub use net::{KernelHostGateway, VirtNetContext};
 pub use seccomp::{GuestSeccompProgram, SeccompData, SharedSeccompState};
 pub use sync::{AlarmTimer, EventBus, FutexTable, PendingSignal, SignalDelivery, SignalState};
 pub use uring::{KernelUringBackend, SharedGuestRingMemory};
-pub use vfs::{ForkFdKind, ForkFdSpec, JailedFs, MountSpec, StdioMode};
+pub use vfs::{
+    ForkBindMount, ForkFdKind, ForkFdSpec, ForkTmpfsEntry, ForkTmpfsMount, JailedFs, MountSpec,
+    StdioMode,
+};
 pub use virtfs::{
     ContainerProcBridge, IdMapExtent, ProcSnapshot, ProcWritableKind, SetgroupsState, UserNsState,
     VirtualCharDevice, VirtualDeviceFactory, VirtualFsState,
@@ -491,6 +494,8 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub dumpable: u8,
     /// Parent-death signal (`PR_SET_PDEATHSIG` / `PR_GET_PDEATHSIG`).
     pub pdeathsig: u32,
+    /// Child subreaper flag (`PR_SET_CHILD_SUBREAPER` / `PR_GET_CHILD_SUBREAPER`).
+    pub child_subreaper: Arc<AtomicBool>,
     /// UTS namespace hostname (`sethostname` / `uname` / `/proc/sys/kernel/hostname`).
     pub uts_nodename: Arc<Mutex<String>>,
     /// UTS namespace domainname (`setdomainname` / `uname` / `/proc/sys/kernel/domainname`).
@@ -718,6 +723,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             comm: initial_comm,
             dumpable: 1,
             pdeathsig: 0,
+            child_subreaper: Arc::new(AtomicBool::new(false)),
             uts_nodename: Arc::new(Mutex::new("hypercage".to_string())),
             uts_domainname: Arc::new(Mutex::new("(none)".to_string())),
             in_user_ns: Arc::new(AtomicBool::new(false)),
@@ -799,6 +805,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             comm: self.comm.clone(),
             dumpable: self.dumpable,
             pdeathsig: self.pdeathsig,
+            child_subreaper: Arc::clone(&self.child_subreaper),
             uts_nodename: Arc::clone(&self.uts_nodename),
             uts_domainname: Arc::clone(&self.uts_domainname),
             in_user_ns: Arc::clone(&self.in_user_ns),
@@ -1089,6 +1096,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         }
         self.tid = self.config.pid;
         self.umask = Arc::new(AtomicU32::new(self.umask.load(Ordering::Acquire)));
+        self.child_subreaper = Arc::new(AtomicBool::new(false));
         let nodename_copy = self.uts_nodename.lock().unwrap().clone();
         let domainname_copy = self.uts_domainname.lock().unwrap().clone();
         let groups_copy = self.supplementary_groups.lock().unwrap().clone();
@@ -1149,6 +1157,217 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
     /// Current guest `CLOCK_MONOTONIC` duration, synchronized with vDSO `vvar`.
     pub fn monotonic_now(&self) -> Duration {
         self.mono_base.saturating_add(self.start_instant.elapsed())
+    }
+
+    /// Build a lightweight, path-targeted `ProcSnapshot` for VFS syscalls (`openat`,
+    /// `newfstatat`, `statx`, `readlinkat`, `faccessat`, etc.).
+    ///
+    /// For paths outside `/proc`, `/dev/fd`, `/dev/std*`, and `/etc/mtab`, returns
+    /// [`ProcSnapshot::empty_fast()`] with zero mutex locks, zero heap allocations, and
+    /// zero host syscalls. For `/proc/*` paths, populates only the specific fields required
+    /// by that leaf (avoiding expensive `/proc/self/maps`, `/proc/self/smaps`,
+    /// `/proc/self/limits`, FD table walks, and host `/proc/self/stat` reads unless needed).
+    pub fn proc_snapshot_for_path(&self, dirfd: i32, raw_path: &str) -> ProcSnapshot {
+        let needs_proc = if raw_path.starts_with('/') {
+            raw_path.starts_with("/proc")
+                || raw_path.starts_with("/dev/fd")
+                || raw_path.starts_with("/dev/std")
+                || raw_path == "/etc/mtab"
+        } else {
+            dirfd != hypercage_abi::syscall::AT_FDCWD
+                || raw_path.contains("proc")
+                || self.fs.cwd_is_proc_or_dev()
+        };
+        if !needs_proc {
+            return ProcSnapshot::empty_fast();
+        }
+
+        // Ultra-fast path for `/proc/self/stat` (one of the hottest `/proc` reads).
+        if raw_path == "/proc/self/stat" || raw_path == "/proc/thread-self/stat" {
+            let mut snap = ProcSnapshot::empty_fast();
+            snap.pid = self.config.pid;
+            snap.tid = self.tid;
+            snap.ppid = self.config.ppid;
+            snap.pgid = self.config.pgid;
+            snap.sid = self.config.sid;
+            snap.comm = self.comm.clone();
+            snap.vm_size_kb = self.vma.total_mapped_kb();
+            snap.utime_ticks = ((self.start_instant.elapsed().as_millis() / 10) as u64).max(1);
+            return snap;
+        }
+
+        // Targeted `/proc/*` snapshot: skip the heaviest formatters unless specifically queried.
+        let need_maps = raw_path.ends_with("/maps");
+        let need_smaps = raw_path.ends_with("/smaps");
+        let need_limits = raw_path.ends_with("/limits");
+        let need_fds = raw_path.contains("/fd")
+            || raw_path.starts_with("/dev/fd")
+            || raw_path.starts_with("/dev/std");
+        let need_other_pids = raw_path == "/proc"
+            || raw_path == "/proc/"
+            || raw_path
+                .strip_prefix("/proc/")
+                .and_then(|s| s.as_bytes().first())
+                .is_some_and(|b| b.is_ascii_digit());
+
+        let (open_fds, fd_count, fdinfo_extra) = if need_fds {
+            let fds = self.fs.list_open_fds();
+            let count = fds.len();
+            let extra = if raw_path.contains("/fdinfo") {
+                self.fs.list_fdinfo_extras()
+            } else {
+                Vec::new()
+            };
+            (fds, count, extra)
+        } else {
+            (Vec::new(), self.fs.fd_count(), Vec::new())
+        };
+
+        let (known_child_pids, known_child_host_pids, host_ppid) = if need_other_pids {
+            let kp: Vec<i32> = self
+                .known_children
+                .lock()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect();
+            let khp: Vec<(i32, i32)> = self
+                .known_child_host_pids
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(&gp, &hp)| (gp, hp))
+                .collect();
+            let hppid = if raw_path.ends_with("/stat") {
+                read_host_ppid()
+            } else {
+                None
+            };
+            (kp, khp, hppid)
+        } else {
+            (Vec::new(), Vec::new(), None)
+        };
+
+        let seccomp_mode = self
+            .seccomp
+            .mode_for(self.tid)
+            .max(self.guest_seccomp_mode);
+        let seccomp_filters = self
+            .seccomp
+            .filter_count_for(self.tid)
+            .max(self.guest_seccomp_filters);
+        let limits_text = if need_limits {
+            let rlims = *self.rlimits.lock().unwrap();
+            render_proc_limits(&rlims)
+        } else {
+            String::new()
+        };
+        let (ruid, euid, suid, fsuid, rgid, egid, sgid, fsgid) = {
+            let u = self.user_ns.lock().unwrap();
+            (
+                u.ruid, u.euid, u.suid, u.fsuid, u.rgid, u.egid, u.sgid, u.fsgid,
+            )
+        };
+        let need_status_fields = raw_path.ends_with("/status") || !raw_path.starts_with('/');
+        let groups = if need_status_fields {
+            self.supplementary_groups.lock().unwrap().clone()
+        } else {
+            Vec::new()
+        };
+        let live_tids = if need_status_fields || need_other_pids || raw_path.contains("/task") {
+            self.signals.live_tids()
+        } else {
+            Vec::new()
+        };
+        let sleeping_tids = if need_status_fields
+            || need_other_pids
+            || raw_path.contains("/task")
+            || raw_path.ends_with("/stat")
+        {
+            self.futex.sleeping_tids()
+        } else {
+            Vec::new()
+        };
+        let (uts_nodename, uts_domainname) =
+            if raw_path.contains("/sys/kernel/") || !raw_path.starts_with('/') {
+                (
+                    self.uts_nodename.lock().unwrap().clone(),
+                    self.uts_domainname.lock().unwrap().clone(),
+                )
+            } else {
+                (String::new(), String::new())
+            };
+        let need_cwd = raw_path.contains("/cwd") || !raw_path.starts_with('/');
+        let need_cmdline = raw_path.ends_with("/cmdline") || !raw_path.starts_with('/');
+        let need_exe = raw_path.ends_with("/exe") || !raw_path.starts_with('/');
+
+        ProcSnapshot {
+            pid: self.config.pid,
+            tid: self.tid,
+            ppid: self.config.ppid,
+            uid: ruid,
+            euid,
+            suid,
+            fsuid,
+            gid: rgid,
+            egid,
+            sgid,
+            fsgid,
+            groups,
+            umask: self.umask.load(Ordering::Acquire),
+            exe_path: if need_exe {
+                self.config.exe_path.clone()
+            } else {
+                String::new()
+            },
+            cwd: if need_cwd {
+                self.fs.cwd_string()
+            } else {
+                String::new()
+            },
+            comm: self.comm.clone(),
+            cmdline: if need_cmdline {
+                self.config.argv.clone()
+            } else {
+                Vec::new()
+            },
+            cap_effective: self.cap_effective,
+            cap_permitted: self.cap_permitted,
+            cap_inheritable: self.cap_inheritable,
+            cap_bounding: self.cap_bounding,
+            no_new_privs: self.guest_no_new_privs || seccomp_mode != 0,
+            seccomp_mode,
+            seccomp_filters,
+            fd_count,
+            open_fds,
+            fdinfo_extra,
+            maps_text: if need_maps {
+                self.vma.render_proc_maps()
+            } else {
+                String::new()
+            },
+            smaps_text: if need_smaps {
+                self.vma.render_proc_smaps()
+            } else {
+                String::new()
+            },
+            vm_size_kb: self.vma.total_mapped_kb(),
+            vm_lck_kb: self.vma.locked_kb(),
+            timer_slack_ns: self.timer_slack_ns.load(Ordering::Acquire),
+            total_ram_kb: (self.config.ram_size / 1024).max(65536),
+            uptime_secs: self.start_instant.elapsed().as_secs().max(1),
+            utime_ticks: ((self.start_instant.elapsed().as_millis() / 10) as u64).max(1),
+            pgid: self.config.pgid,
+            sid: self.config.sid,
+            known_child_pids,
+            known_child_host_pids,
+            live_tids,
+            sleeping_tids,
+            host_ppid,
+            limits_text,
+            uts_nodename,
+            uts_domainname,
+        }
     }
 
     /// Build a live `ProcSnapshot` for synthesizing `/proc/self/*`.
@@ -1218,6 +1437,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             known_child_pids,
             known_child_host_pids,
             live_tids: self.signals.live_tids(),
+            sleeping_tids: self.futex.sleeping_tids(),
             host_ppid: read_host_ppid(),
             limits_text,
             uts_nodename: self.uts_nodename.lock().unwrap().clone(),

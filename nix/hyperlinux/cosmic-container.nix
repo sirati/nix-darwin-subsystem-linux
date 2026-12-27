@@ -2716,16 +2716,53 @@ let
       uid=$(id -u)
       session="$HOME/Library/Caches/waycompose/session-$uid"
 
+      perl_bin=/usr/bin/perl
+      [[ -x "$perl_bin" ]] || perl_bin=$(command -v perl 2>/dev/null || true)
+
+      probe_unix_sockets() {
+        [[ -n "$perl_bin" ]] || return 1
+        "$perl_bin" -MIO::Socket::UNIX -e '
+          for my $p (@ARGV) {
+            -S $p or exit 1;
+            my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $p, Timeout => 1) or exit 1;
+            close $s;
+          }
+          exit 0;
+        ' "$@" 2>/dev/null
+      }
+
+      find_container_env_pids() {
+        local target_sock="$1"
+        local -a ps_cmd
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+          ps_cmd=(ps -E -ww -U "$uid" -o pid=,command=)
+        else
+          ps_cmd=(ps eww -U "$uid" -o pid=,command=)
+        fi
+        "''${ps_cmd[@]}" 2>/dev/null | awk -v self="$$" -v k="HL_CONTAINER_SOCKET" -v v="$target_sock" '
+          BEGIN { needle = k "=" v; nlen = length(needle) }
+          $1 != self && $2 !~ /(^|\/)(ps|awk|gawk|mawk)$/ {
+            pos = index($0, needle)
+            if (pos > 0) {
+              ch = substr($0, pos + nlen, 1)
+              if (ch == "" || ch == " " || ch == "\t") print $1
+            }
+          }
+        ' || true
+      }
+
       session_svc_pid=
       if [[ "''${HL_COSMIC_HEADLESS:-0}" != "1" ]]; then
-        if [[ ! -f "$session/ready" ]]; then
+        if [[ ! -f "$session/ready" ]] || ! probe_unix_sockets "$session/bus" "$session/pulse/native"; then
           ${sessionServices}/bin/wc-macos-session-services --ensure >/dev/null 2>&1 &
           session_svc_pid=$!
         fi
-        [[ -S "$session/wayland-0" && -S "$session/wayland-0.prime" && -S "$session/sv-gpu" && -S "$session/sv-gpu.bell" && -S "$session/sv-gpu.relay" ]] || ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
-        [[ -S "$session/wayland-0" && -S "$session/sv-gpu" ]] || {
+        if ! [[ -S "$session/sv-gpu" ]] || ! probe_unix_sockets "$session/wayland-0" "$session/wayland-0.prime" "$session/sv-gpu.bell" "$session/sv-gpu.relay"; then
+          ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
+        fi
+        if ! [[ -S "$session/sv-gpu" ]] || ! probe_unix_sockets "$session/wayland-0" "$session/wayland-0.prime" "$session/sv-gpu.bell" "$session/sv-gpu.relay"; then
           echo 'Hyper Linux Wayland/GPU endpoints are not ready' >&2; exit 1;
-        }
+        fi
       else
         mkdir -p "$session"
         chmod 700 "$session" 2>/dev/null || true
@@ -2757,10 +2794,15 @@ let
           old_mgr="$(tr -d '\r\n' < "$cosmic_root/wc-hl-cosmic.mgr.pid" 2>/dev/null || true)"
           [[ "$old_mgr" =~ ^[0-9]+$ ]] && kill -0 "$old_mgr" 2>/dev/null && stale_pids+=("$old_mgr")
         fi
-        stale_pat="^/[^ ]*/bin/hl .*$cosmic_root/|wc-hl-manager.*$mgr_sock|wc-macos-window-bridge.*$bridge_sock|wc-macos-hw-dbus.*$cosmic_root/run/dbus/system_bus_socket|wc-macos-hw-helper.*$cosmic_root/run/hw-sidecar.sock"
+        stale_pat="^/[^ ]*/bin/hl(-c|-rust)? .*$cosmic_root/|wc-hl-manager.*$mgr_sock|wc-macos-window-bridge.*$bridge_sock|wc-macos-hw-dbus.*$cosmic_root/run/dbus/system_bus_socket|wc-macos-hw-helper.*$cosmic_root/run/hw-sidecar.sock"
         while IFS= read -r spid; do
           [[ -n "$spid" && "$spid" != "$$" ]] && stale_pids+=("$spid")
-        done < <(pgrep -f "$stale_pat" 2>/dev/null || true)
+        done < <(
+          {
+            pgrep -f "$stale_pat" 2>/dev/null || true
+            find_container_env_pids "$mgr_sock"
+          } | sort -u
+        )
         if (( ''${#stale_pids[@]} )); then
           kill -TERM "''${stale_pids[@]}" 2>/dev/null || true
           for _ in $(seq 1 15); do
@@ -2850,12 +2892,16 @@ let
         )
       fi
       if [[ "$kms_mode" == "1" ]]; then
-        for _ in $(seq 1 500); do
-          [[ -S "$session/wayland-0" ]] && break
-          sleep 0.01
+        kms_wl_ready=0
+        for _ in $(seq 1 100); do
+          if probe_unix_sockets "$session/wayland-0"; then
+            kms_wl_ready=1
+            break
+          fi
+          sleep 0.05
         done
-        [[ -S "$session/wayland-0" ]] || {
-          echo "darwin-subsystem-linux-cosmic: KMS Wayland socket missing at $session/wayland-0" >&2
+        [[ "$kms_wl_ready" == "1" ]] || {
+          echo "darwin-subsystem-linux-cosmic: KMS Wayland socket at $session/wayland-0 is not accepting connections" >&2
           exit 1
         }
         mgr_args+=(
@@ -2877,6 +2923,7 @@ let
         local status=$?
         set +e
         trap - EXIT INT TERM
+        unset HL_CONTAINER_SOCKET
         # Notify wc-macos-window-bridge of session logout so session-launched
         # macOS apps tagged with WC_SESSION_ID are cleaned up before teardown.
         if [[ -n "$bridge_pid" ]] && kill -0 "$bridge_pid" 2>/dev/null && [[ -S "$bridge_sock" ]]; then
@@ -2892,15 +2939,18 @@ let
         # Unlink the session-scoped TCC helper socket early so wc-macos-hw-helper
         # exits immediately via kqueue EVFILT_VNODE.
         unlink "$cosmic_root/run/hw-sidecar.sock" 2>/dev/null || true
+        if [[ -n "$session_pid" ]]; then
+          kill -TERM -- "-$session_pid" "$session_pid" 2>/dev/null || true
+        fi
         if [[ -n "$systemd_pid" ]]; then
           kill -TERM -- "-$systemd_pid" "$systemd_pid" 2>/dev/null || true
         fi
-        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
+        for p in "$session_svc_pid" "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
         done
         for _ in $(seq 1 10); do
           alive=0
-          for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
+          for p in "$session_svc_pid" "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
             if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
               alive=1
               break
@@ -2909,28 +2959,37 @@ let
           [[ "$alive" == "0" ]] && break
           sleep 0.1
         done
+        if [[ -n "$session_pid" ]]; then
+          kill -KILL -- "-$session_pid" "$session_pid" 2>/dev/null || true
+        fi
         if [[ -n "$systemd_pid" ]]; then
           kill -KILL -- "-$systemd_pid" "$systemd_pid" 2>/dev/null || true
         fi
-        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
+        for p in "$session_svc_pid" "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && kill -KILL "$p" 2>/dev/null || true
         done
-        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
+        for p in "$session_svc_pid" "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
         done
         # Sweep any orphaned COSMIC container processes scoped strictly to $cosmic_root
-        # (including cosmic-comp / cosmic-session / cosmic-* hl children and sidecar helper).
+        # (including cosmic-comp / cosmic-session / cosmic-* hl children even after
+        # setsid() or argv[0] renames, plus sidecar helper).
         local -a leftovers=()
         local pat lpid
-        for pat in \
-          "^/[^ ]*/bin/hl .*$cosmic_root/" \
-          "wc-hl-manager.*$mgr_sock" \
-          "wc-macos-window-bridge.*$bridge_sock" \
-          "wc-macos-hw-dbus.*$cosmic_root/run/dbus/system_bus_socket"; do
-          while IFS= read -r lpid; do
-            [[ -n "$lpid" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
-          done < <(pgrep -f "$pat" 2>/dev/null || true)
-        done
+        while IFS= read -r lpid; do
+          [[ -n "$lpid" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
+        done < <(
+          {
+            for pat in \
+              "^/[^ ]*/bin/hl(-c|-rust)? .*$cosmic_root/" \
+              "wc-hl-manager.*$mgr_sock" \
+              "wc-macos-window-bridge.*$bridge_sock" \
+              "wc-macos-hw-dbus.*$cosmic_root/run/dbus/system_bus_socket"; do
+              pgrep -f "$pat" 2>/dev/null || true
+            done
+            find_container_env_pids "$mgr_sock"
+          } | sort -u
+        )
         if (( ''${#leftovers[@]} )); then
           kill -TERM "''${leftovers[@]}" 2>/dev/null || true
           sleep 0.2
@@ -2960,8 +3019,16 @@ let
       trap 'exit 130' INT
       trap 'exit 143' TERM
 
-      for _ in $(seq 1 500); do [[ -S "$mgr_sock" ]] && break; sleep 0.005; done
-      [[ -S "$mgr_sock" ]] || { echo "wc-hl-manager failed to open $mgr_sock" >&2; exit 1; }
+      for _ in $(seq 1 1600); do
+        [[ -S "$mgr_sock" ]] && break
+        kill -0 "$mgr_pid" 2>/dev/null || break
+        sleep 0.005
+      done
+      if ! kill -0 "$mgr_pid" 2>/dev/null || [[ ! -S "$mgr_sock" ]]; then
+        echo "darwin-subsystem-linux-cosmic: wc-hl-manager failed to open $mgr_sock, see $cosmic_root/hl-cosmic-manager.log" >&2
+        tail -n 20 "$cosmic_root/hl-cosmic-manager.log" >&2 2>/dev/null || true
+        exit 1
+      fi
 
       unset DISPLAY XAUTHORITY WAYLAND_DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND LC_ALL
       cosmic_lang="''${LANG:-}"
@@ -3400,6 +3467,7 @@ let
         bridge_pid=$!
       fi
 
+      set -m
       ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
         ${guestApps.bashNonInteractive}/bin/bash -c '
           kms_flag="$1"; shift
@@ -3415,6 +3483,7 @@ let
           exec ${guestApps.systemd}/bin/systemctl --user start --wait waycompose-cosmic-session.service
         ' -- "$kms_mode" "''${set_env_args[@]}" &
       session_pid=$!
+      set +m
       rc=0
       wait "$session_pid" || rc=$?
       session_pid=

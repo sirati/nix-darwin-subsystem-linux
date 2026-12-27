@@ -814,6 +814,9 @@ pub struct EventFd {
     /// Optional cross-fork OS socketpair carrying 8-byte LE addends so `eventfd`
     /// writes in a forked child are visible to the parent (e.g. LTP `eventfd05`).
     os_pair: Option<(UnixStream, UnixStream)>,
+    /// True once this `EventFd` has been exported/imported across a cross-process
+    /// `fork()` so writers post straight to `os_pair` without draining peer events.
+    cross_process: AtomicBool,
 }
 
 impl EventFd {
@@ -834,11 +837,51 @@ impl EventFd {
             cvar: Condvar::new(),
             bus: Mutex::new(bus),
             os_pair,
+            cross_process: AtomicBool::new(false),
         })
     }
 
     pub fn rebind_bus(&self, new_bus: Arc<EventBus>) {
         *self.bus.lock().unwrap() = new_bus;
+    }
+
+    /// Export raw `(read_fd, write_fd, semaphore)` for transferring an `eventfd`
+    /// across Darwin `posix_spawn("--fork-child")`, flushing any locally buffered
+    /// counter value into the shared OS socketpair so both parent and child see it.
+    pub fn export_fork_raw_fds(&self) -> Option<(i32, i32, bool)> {
+        let (ref r, ref w) = self.os_pair.as_ref()?;
+        self.cross_process.store(true, Ordering::Release);
+        let mut st = self.state.lock().unwrap();
+        if st.counter > 0 {
+            let val = st.counter;
+            if (&*w).write_all(&val.to_le_bytes()).is_ok() {
+                st.counter = 0;
+            }
+        }
+        Some((r.as_raw_fd(), w.as_raw_fd(), st.semaphore))
+    }
+
+    /// Reconstruct a cross-process `EventFd` in a Darwin `--fork-child` process
+    /// sharing the parent's `os_pair` socketpair.
+    pub fn from_fork_os_pair(
+        r: UnixStream,
+        w: UnixStream,
+        semaphore: bool,
+        bus: Arc<EventBus>,
+    ) -> Arc<Self> {
+        let _ = r.set_nonblocking(true);
+        let _ = w.set_nonblocking(true);
+        Arc::new(Self {
+            state: Mutex::new(EventFdState {
+                counter: 0,
+                semaphore,
+                seq: 0,
+            }),
+            cvar: Condvar::new(),
+            bus: Mutex::new(bus),
+            os_pair: Some((r, w)),
+            cross_process: AtomicBool::new(true),
+        })
     }
 
     fn notify_bus(&self) {
@@ -905,6 +948,18 @@ impl EventFd {
             return Err(EINVAL);
         }
         let mut st = self.state.lock().unwrap();
+        if self.cross_process.load(Ordering::Acquire) {
+            if let Some((_, ref w)) = self.os_pair {
+                if add > 0 {
+                    let _ = (&*w).write_all(&add.to_le_bytes());
+                }
+                st.seq = st.seq.wrapping_add(1);
+                self.cvar.notify_all();
+                drop(st);
+                self.notify_bus();
+                return Ok(8);
+            }
+        }
         loop {
             self.drain_os_into(&mut st);
             if st.counter.checked_add(add).is_some_and(|sum| sum < u64::MAX) {
@@ -1754,6 +1809,9 @@ impl UnixSocketEnd {
                 if let Some(ref s) = *c.stream.lock().unwrap() {
                     return Some(s.as_raw_fd());
                 }
+                if let Some(ref l) = *c.listener.lock().unwrap() {
+                    return Some(l.as_raw_fd());
+                }
                 if let Some(ref d) = *c.dgram.lock().unwrap() {
                     return Some(d.as_raw_fd());
                 }
@@ -1762,6 +1820,125 @@ impl UnixSocketEnd {
             UnixSocketKind::OsStream(s) => Some(s.stream.as_raw_fd()),
             UnixSocketKind::OsDgram(d) => Some(d.sock.as_raw_fd()),
             UnixSocketKind::InMem(_) => None,
+        }
+    }
+
+    /// Export raw OS FD + subtype tag for cross-process Darwin `posix_spawn("--fork-child")`.
+    /// Returns `(raw_fd, tag)` where `tag`:
+    /// 0 = OsStream, 1 = OsSeqpacket, 2 = OsDgram, 3 = HostStream, 4 = HostListener, 5 = HostDgram.
+    pub fn fork_export_info(&self) -> Option<(i32, u8)> {
+        match &self.kind {
+            UnixSocketKind::OsStream(s) => Some((
+                s.stream.as_raw_fd(),
+                if s.is_seqpacket { 1 } else { 0 },
+            )),
+            UnixSocketKind::OsDgram(d) => Some((d.sock.as_raw_fd(), 2)),
+            UnixSocketKind::HostClient(c) => {
+                if let Some(ref s) = *c.stream.lock().unwrap() {
+                    return Some((s.as_raw_fd(), 3));
+                }
+                if let Some(ref l) = *c.listener.lock().unwrap() {
+                    return Some((l.as_raw_fd(), 4));
+                }
+                if let Some(ref d) = *c.dgram.lock().unwrap() {
+                    return Some((d.as_raw_fd(), 5));
+                }
+                None
+            }
+            UnixSocketKind::InMem(_) => None,
+        }
+    }
+
+    /// Reconstruct an `OsStream` / `OsSeqpacket` `UnixSocketEnd` in a fork child.
+    pub fn from_fork_os_stream(stream: UnixStream, is_seqpacket: bool, bus: Arc<EventBus>) -> Self {
+        let _ = stream.set_nonblocking(true);
+        Self {
+            kind: UnixSocketKind::OsStream(Arc::new(OsUnixStreamEnd {
+                stream,
+                is_seqpacket,
+                peek_buf: Mutex::new(VecDeque::new()),
+                eof: AtomicBool::new(false),
+                rd_closed: AtomicBool::new(false),
+                wr_closed: AtomicBool::new(false),
+                seq: AtomicU64::new(0),
+                bus,
+            })),
+            tx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Reconstruct an `OsDgram` `UnixSocketEnd` in a fork child.
+    pub fn from_fork_os_dgram(sock: UnixDatagram, bus: Arc<EventBus>) -> Self {
+        let _ = sock.set_nonblocking(true);
+        Self {
+            kind: UnixSocketKind::OsDgram(Arc::new(OsUnixDgramEnd {
+                sock,
+                peek_buf: Mutex::new(VecDeque::new()),
+                rd_closed: AtomicBool::new(false),
+                wr_closed: AtomicBool::new(false),
+                seq: AtomicU64::new(0),
+                bus,
+            })),
+            tx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Reconstruct a connected `HostClient` stream `UnixSocketEnd` in a fork child.
+    pub fn from_fork_host_stream(stream: UnixStream, bus: Arc<EventBus>) -> Self {
+        let _ = stream.set_nonblocking(true);
+        Self {
+            kind: UnixSocketKind::HostClient(Arc::new(HostUnixClient {
+                is_dgram: false,
+                passcred: AtomicBool::new(false),
+                listening: AtomicBool::new(false),
+                bound_vpath: Mutex::new(None),
+                stream: Mutex::new(Some(stream)),
+                listener: Mutex::new(None),
+                dgram: Mutex::new(None),
+                bus,
+            })),
+            tx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Reconstruct a listening `HostClient` `UnixSocketEnd` in a fork child.
+    pub fn from_fork_host_listener(listener: UnixListener, bus: Arc<EventBus>) -> Self {
+        let _ = listener.set_nonblocking(true);
+        Self {
+            kind: UnixSocketKind::HostClient(Arc::new(HostUnixClient {
+                is_dgram: false,
+                passcred: AtomicBool::new(false),
+                listening: AtomicBool::new(true),
+                bound_vpath: Mutex::new(None),
+                stream: Mutex::new(None),
+                listener: Mutex::new(Some(listener)),
+                dgram: Mutex::new(None),
+                bus,
+            })),
+            tx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Reconstruct a `HostClient` datagram `UnixSocketEnd` in a fork child.
+    pub fn from_fork_host_dgram(dgram: UnixDatagram, bus: Arc<EventBus>) -> Self {
+        let _ = dgram.set_nonblocking(true);
+        Self {
+            kind: UnixSocketKind::HostClient(Arc::new(HostUnixClient {
+                is_dgram: true,
+                passcred: AtomicBool::new(false),
+                listening: AtomicBool::new(false),
+                bound_vpath: Mutex::new(None),
+                stream: Mutex::new(None),
+                listener: Mutex::new(None),
+                dgram: Mutex::new(Some(dgram)),
+                bus,
+            })),
+            tx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            rx_rights: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 

@@ -281,6 +281,21 @@ pub trait GuestMemory {
         Ok(())
     }
 
+    /// Reclaim anonymous guest pages in `[addr, addr + len)` so host physical RSS is
+    /// dropped immediately and future reads observe demand-zeroed memory.
+    ///
+    /// Backends without lazy zero-reclaim fall back to `zero_bytes`.
+    fn reclaim_anon_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let n = usize::try_from(len).map_err(|_| MemoryError::OutOfBounds {
+            addr,
+            len: usize::MAX,
+        })?;
+        self.zero_bytes(addr, n)
+    }
+
     /// Set the guest vCPU `FS.base` (used by `arch_prctl(ARCH_SET_FS)`).
     fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError>;
 

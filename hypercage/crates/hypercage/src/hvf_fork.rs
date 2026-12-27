@@ -9,7 +9,7 @@
 //! pipe/file descriptors over `SCM_RIGHTS`.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -29,14 +29,15 @@ use hypercage_abi::syscall::{
 use hypercage_abi::HostFileLockBackend;
 use hypercage_hvf::{DarwinUserX86Vm, HvfConfig, HvfVcpuKicker, HvfVm};
 use hypercage_kernel::{
-    EventBus, ForkFdKind, ForkFdSpec, ForkRequest, FutexTable, GuestKernel, InitialMapping,
-    KernelConfig, KillRequest, LoadedImage, PendingSignal, ProcessControlHooks, SignalState,
-    StdioMode, Wait4Request, WaitIdRequest,
+    EventBus, ForkBindMount, ForkFdKind, ForkFdSpec, ForkRequest, ForkTmpfsEntry, ForkTmpfsMount,
+    FutexTable, GuestKernel, IdMapExtent, InitialMapping, KernelConfig, KillRequest, LoadedImage,
+    PendingSignal, ProcessControlHooks, SetgroupsState, SignalState, StdioMode, UserNsState,
+    Wait4Request, WaitIdRequest,
 };
 use hypercage_kvm::process::LinuxHostFileLockBackend;
 use hypercage_sys::{
-    create_memfd, kill_host_process, posix_spawn_fork_child, recv_fork_bootstrap,
-    send_fork_bootstrap, waitpid_status_nonblocking, ForkBootstrapHeader,
+    kill_host_process, posix_spawn_fork_child, recv_fork_bootstrap, send_fork_bootstrap,
+    waitpid_status_nonblocking, ForkBootstrapHeader,
 };
 
 use crate::backend::{
@@ -54,6 +55,7 @@ const CTRL_SIGNAL: u32 = 1;
 const CTRL_PGID: u32 = 2;
 const CTRL_FUTEX_WAKE: u32 = 3;
 const CTRL_FUTEX_ACK: u32 = 4;
+const CTRL_SIGNAL_PID: u32 = 5;
 
 fn encode_ctrl(tag: u32, a: u32, b: u32, c: u32) -> [u8; 16] {
     let mut buf = [0u8; 16];
@@ -135,7 +137,13 @@ impl ParentCtrlLink {
         children: Arc<HvfChildrenState>,
     ) -> Option<Arc<Self>> {
         let trace = std::env::var_os("HYPERCAGE_TRACE_SYSCALLS").is_some();
+        let raw_fd = status_file.as_raw_fd();
         let sock = UnixStream::from(OwnedFd::from(status_file));
+        if trace {
+            let local = sock.local_addr().ok();
+            let peer = sock.peer_addr().ok();
+            eprintln!("[ctrl pid={}] ParentCtrlLink::start fd={raw_fd} local={local:?} peer={peer:?}", runtime.pid);
+        }
         let write_half = match sock.try_clone() {
             Ok(s) => s,
             Err(e) => {
@@ -188,6 +196,17 @@ impl ParentCtrlLink {
                             }
                             children.notify_waiters();
                         }
+                        CTRL_SIGNAL_PID => {
+                            let signum = a;
+                            let sender_pid = b as i32;
+                            let target_pid = c as i32;
+                            if runtime.pid as i32 == target_pid {
+                                runtime.queue_incoming_signal(signum, sender_pid);
+                                children.notify_waiters();
+                            } else {
+                                let _ = children.kill_child(target_pid, signum as i32, sender_pid);
+                            }
+                        }
                         CTRL_PGID => {
                             runtime.pgid.store(a, Ordering::Release);
                         }
@@ -218,6 +237,10 @@ impl ParentCtrlLink {
 
     pub fn send_signal(&self, signum: u32, sender_pid: i32, target_pgid: u32) {
         self.send_raw(CTRL_SIGNAL, signum, sender_pid as u32, target_pgid);
+    }
+
+    pub fn send_signal_to_pid(&self, signum: u32, sender_pid: i32, target_pid: i32) {
+        self.send_raw(CTRL_SIGNAL_PID, signum, sender_pid as u32, target_pid as u32);
     }
 
     pub fn send_pgid(&self, new_pgid: u32) {
@@ -287,6 +310,46 @@ impl ProcessControlHooks for HvfProcessHooks {
     }
 }
 
+/// Container namespace, mount table, capability, and PID-namespace state
+/// serialized across Darwin `posix_spawn("--fork-child")` so Podman / Nix
+/// sandbox flows (`unshare(CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)`,
+/// `mount(MS_BIND)`, `mount("tmpfs")`, `pivot_root`, `chroot`, `capset`) achieve
+/// full parity with Linux KVM.
+#[derive(Debug, Clone)]
+pub struct HvfForkContainerState {
+    pub parent_view_pid: u32,
+    pub in_user_ns: bool,
+    pub user_ns: UserNsState,
+    pub cap_effective: u64,
+    pub cap_permitted: u64,
+    pub cap_inheritable: u64,
+    pub cap_bounding: u64,
+    pub guest_no_new_privs: bool,
+    pub dumpable: u8,
+    pub umask: u32,
+    pub bind_mounts: Vec<ForkBindMount>,
+    pub tmpfs_mounts: Vec<ForkTmpfsMount>,
+}
+
+impl Default for HvfForkContainerState {
+    fn default() -> Self {
+        Self {
+            parent_view_pid: 0,
+            in_user_ns: false,
+            user_ns: UserNsState::default(),
+            cap_effective: 0,
+            cap_permitted: 0,
+            cap_inheritable: 0,
+            cap_bounding: (1u64 << (hypercage_abi::syscall::CAP_LAST_CAP + 1)) - 1,
+            guest_no_new_privs: false,
+            dumpable: 1,
+            umask: 0o022,
+            bind_mounts: Vec::new(),
+            tmpfs_mounts: Vec::new(),
+        }
+    }
+}
+
 /// Serializable process + memory snapshot written into the fork memfd.
 pub struct HvfForkSnapshot {
     pub regs: Aarch64Regs,
@@ -319,6 +382,7 @@ pub struct HvfForkSnapshot {
     pub sigactions: Vec<(u32, LinuxSigAction)>,
     pub x86_regs: Option<GuestRegs>,
     pub fs_base: u64,
+    pub container: HvfForkContainerState,
 }
 
 fn perms_to_u8(p: PagePerms) -> u8 {
@@ -470,6 +534,73 @@ impl HvfForkSnapshot {
                 out.extend_from_slice(&val.to_le_bytes());
             }
         }
+        // Container/namespace extension block (`CONT`).
+        out.extend_from_slice(b"CONT");
+        let c = &self.container;
+        out.extend_from_slice(&c.parent_view_pid.to_le_bytes());
+        out.push(
+            u8::from(c.in_user_ns)
+                | (u8::from(c.user_ns.active) << 1)
+                | (u8::from(c.guest_no_new_privs) << 2)
+                | (u8::from(c.user_ns.setgroups == SetgroupsState::Deny) << 3),
+        );
+        out.push(c.dumpable);
+        out.extend_from_slice(&c.umask.to_le_bytes());
+        for &v in &[
+            c.user_ns.outer_uid,
+            c.user_ns.outer_gid,
+            c.user_ns.ruid,
+            c.user_ns.euid,
+            c.user_ns.suid,
+            c.user_ns.fsuid,
+            c.user_ns.rgid,
+            c.user_ns.egid,
+            c.user_ns.sgid,
+            c.user_ns.fsgid,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &cap in &[
+            c.cap_effective,
+            c.cap_permitted,
+            c.cap_inheritable,
+            c.cap_bounding,
+        ] {
+            out.extend_from_slice(&cap.to_le_bytes());
+        }
+        let encode_map = |out: &mut Vec<u8>, m: &Option<Vec<IdMapExtent>>| match m {
+            None => out.extend_from_slice(&u32::MAX.to_le_bytes()),
+            Some(exts) => {
+                out.extend_from_slice(&(exts.len() as u32).to_le_bytes());
+                for e in exts {
+                    out.extend_from_slice(&e.inside_id.to_le_bytes());
+                    out.extend_from_slice(&e.outside_id.to_le_bytes());
+                    out.extend_from_slice(&e.length.to_le_bytes());
+                }
+            }
+        };
+        encode_map(&mut out, &c.user_ns.uid_map);
+        encode_map(&mut out, &c.user_ns.gid_map);
+        out.extend_from_slice(&(c.bind_mounts.len() as u32).to_le_bytes());
+        for b in &c.bind_mounts {
+            write_str(&mut out, &b.host_path);
+            write_str(&mut out, &b.guest_path);
+            out.push(u8::from(b.writable) | (u8::from(b.is_old_root) << 1));
+        }
+        out.extend_from_slice(&(c.tmpfs_mounts.len() as u32).to_le_bytes());
+        for tm in &c.tmpfs_mounts {
+            write_str(&mut out, &tm.mount_point);
+            out.push(u8::from(tm.writable));
+            out.extend_from_slice(&(tm.entries.len() as u32).to_le_bytes());
+            for e in &tm.entries {
+                write_str(&mut out, &e.path);
+                out.push(e.kind);
+                out.extend_from_slice(&e.mode.to_le_bytes());
+                out.extend_from_slice(&(e.data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&e.data);
+                write_str(&mut out, &e.symlink_target);
+            }
+        }
         out
     }
 
@@ -602,6 +733,132 @@ impl HvfForkSnapshot {
             (None, 0)
         };
 
+        let container = if cur.len() >= 4 && &cur[..4] == b"CONT" {
+            cur = &cur[4..];
+            let parent_view_pid = read_u32(&mut cur)?;
+            let cflags = read_u8(&mut cur)?;
+            let dumpable = read_u8(&mut cur)?;
+            let umask = read_u32(&mut cur)?;
+            let outer_uid = read_u32(&mut cur)?;
+            let outer_gid = read_u32(&mut cur)?;
+            let ruid = read_u32(&mut cur)?;
+            let euid = read_u32(&mut cur)?;
+            let suid = read_u32(&mut cur)?;
+            let fsuid = read_u32(&mut cur)?;
+            let rgid = read_u32(&mut cur)?;
+            let egid = read_u32(&mut cur)?;
+            let sgid = read_u32(&mut cur)?;
+            let fsgid = read_u32(&mut cur)?;
+            let cap_effective = read_u64(&mut cur)?;
+            let cap_permitted = read_u64(&mut cur)?;
+            let cap_inheritable = read_u64(&mut cur)?;
+            let cap_bounding = read_u64(&mut cur)?;
+            let decode_map = |cur: &mut &[u8]| -> Result<Option<Vec<IdMapExtent>>, i32> {
+                let n = read_u32(cur)?;
+                if n == u32::MAX {
+                    return Ok(None);
+                }
+                let mut exts = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let inside_id = read_u32(cur)?;
+                    let outside_id = read_u32(cur)?;
+                    let length = read_u32(cur)?;
+                    exts.push(IdMapExtent {
+                        inside_id,
+                        outside_id,
+                        length,
+                    });
+                }
+                Ok(Some(exts))
+            };
+            let uid_map = decode_map(&mut cur)?;
+            let gid_map = decode_map(&mut cur)?;
+            let n_binds = read_u32(&mut cur)? as usize;
+            let mut bind_mounts = Vec::with_capacity(n_binds);
+            for _ in 0..n_binds {
+                let host_path = read_str(&mut cur)?;
+                let guest_path = read_str(&mut cur)?;
+                let bfl = read_u8(&mut cur)?;
+                bind_mounts.push(ForkBindMount {
+                    host_path,
+                    guest_path,
+                    writable: (bfl & 1) != 0,
+                    is_old_root: (bfl & 2) != 0,
+                });
+            }
+            let n_tmpfs = read_u32(&mut cur)? as usize;
+            let mut tmpfs_mounts = Vec::with_capacity(n_tmpfs);
+            for _ in 0..n_tmpfs {
+                let mount_point = read_str(&mut cur)?;
+                let writable = read_u8(&mut cur)? != 0;
+                let n_ent = read_u32(&mut cur)? as usize;
+                let mut entries = Vec::with_capacity(n_ent);
+                for _ in 0..n_ent {
+                    let path = read_str(&mut cur)?;
+                    let kind = read_u8(&mut cur)?;
+                    let mode = read_u32(&mut cur)?;
+                    let dlen = read_u32(&mut cur)? as usize;
+                    if cur.len() < dlen {
+                        return Err(EINVAL);
+                    }
+                    let data = cur[..dlen].to_vec();
+                    cur = &cur[dlen..];
+                    let symlink_target = read_str(&mut cur)?;
+                    entries.push(ForkTmpfsEntry {
+                        path,
+                        kind,
+                        mode,
+                        data,
+                        symlink_target,
+                    });
+                }
+                tmpfs_mounts.push(ForkTmpfsMount {
+                    mount_point,
+                    writable,
+                    entries,
+                });
+            }
+            HvfForkContainerState {
+                parent_view_pid,
+                in_user_ns: (cflags & 1) != 0,
+                user_ns: UserNsState {
+                    active: (cflags & 2) != 0,
+                    outer_uid,
+                    outer_gid,
+                    ruid,
+                    euid,
+                    suid,
+                    fsuid,
+                    rgid,
+                    egid,
+                    sgid,
+                    fsgid,
+                    uid_map,
+                    gid_map,
+                    setgroups: if (cflags & 8) != 0 {
+                        SetgroupsState::Deny
+                    } else {
+                        SetgroupsState::Allow
+                    },
+                },
+                cap_effective,
+                cap_permitted,
+                cap_inheritable,
+                cap_bounding,
+                guest_no_new_privs: (cflags & 4) != 0,
+                dumpable,
+                umask,
+                bind_mounts,
+                tmpfs_mounts,
+            }
+        } else {
+            HvfForkContainerState {
+                parent_view_pid: child_pid,
+                user_ns: UserNsState::new(uid, gid),
+                ..HvfForkContainerState::default()
+            }
+        };
+
         Ok(Self {
             regs: Aarch64Regs {
                 x,
@@ -639,6 +896,7 @@ impl HvfForkSnapshot {
             sigactions,
             x86_regs,
             fs_base,
+            container,
         })
     }
 }
@@ -786,6 +1044,22 @@ impl HvfChildrenState {
                                 this.cvar.notify_all();
                             }
                         }
+                        CTRL_SIGNAL_PID => {
+                            let signum = a;
+                            let sender_pid = b as i32;
+                            let target_pid = c as i32;
+                            if this.kill_child(target_pid, signum as i32, sender_pid).is_err() {
+                                let rt = this.local_runtime.lock().unwrap().clone();
+                                if let Some(ref r) = rt {
+                                    if r.pid as i32 == target_pid {
+                                        r.queue_incoming_signal(signum, sender_pid);
+                                        this.cvar.notify_all();
+                                    } else if let Some(ref p) = *this.parent_ctrl.lock().unwrap() {
+                                        p.send_signal_to_pid(signum, sender_pid, target_pid);
+                                    }
+                                }
+                            }
+                        }
                         CTRL_PGID => {
                             let mut g = this.inner.lock().unwrap();
                             if let Some(ch) = g.running.iter_mut().find(|x| x.guest_pid == guest_pid) {
@@ -824,13 +1098,17 @@ impl HvfChildrenState {
                         let (gp, ws) = match reported_exit {
                             Some((rp, w)) => (if rp == 0 { ch.guest_pid } else { rp }, w),
                             None => {
-                                let w = waitpid_status_nonblocking(ch.host_pid).unwrap_or_else(|| {
-                                    if ch.last_signal > 0 {
-                                        ch.last_signal & 0x7F
-                                    } else {
-                                        9
-                                    }
-                                });
+                                let w = if ch.last_signal == 9 {
+                                    9
+                                } else {
+                                    waitpid_status_nonblocking(ch.host_pid).unwrap_or_else(|| {
+                                        if ch.last_signal > 0 {
+                                            ch.last_signal & 0x7F
+                                        } else {
+                                            9
+                                        }
+                                    })
+                                };
                                 (ch.guest_pid, w)
                             }
                         };
@@ -943,9 +1221,12 @@ impl HvfChildrenState {
                 Ok(())
             };
         }
-        ch.last_signal = signum;
+        if ch.last_signal != 9 {
+            ch.last_signal = signum;
+        }
         // SIGKILL (9) terminates the child process immediately on the host when targeting directly.
         if signum == 9 && target_pgid == 0 && ch.host_pid > 0 {
+            ch.last_signal = 9;
             return kill_host_process(ch.host_pid, 9);
         }
         if let Some(ref tx) = ch.ctrl_tx {
@@ -1118,16 +1399,31 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
         }
     }
     let (fd_specs, guest_raw_fds) = kernel.fs.export_fork_fd_specs();
+    let (bind_mounts, tmpfs_mounts) = kernel.fs.export_fork_mounts();
     let sigactions = kernel.signals.snapshot_actions();
+    let new_pid_ns = kernel.pid_ns_for_children.load(Ordering::Acquire);
+    let (child_pid, parent_pid, child_pgid, child_sid) = if new_pid_ns {
+        (1u32, 0u32, 1u32, 1u32)
+    } else {
+        (
+            req.child_guest_pid as u32,
+            kernel.config.pid,
+            kernel.config.pgid,
+            kernel.config.sid,
+        )
+    };
+    let live_root_dir = kernel.fs.root_dir();
+    let live_root_writable = kernel.fs.root_writable();
+    let uns_snap = kernel.user_ns.lock().unwrap().clone();
     let snap = HvfForkSnapshot {
         regs: child_regs,
-        child_pid: req.child_guest_pid as u32,
-        parent_pid: kernel.config.pid,
+        child_pid,
+        parent_pid,
         parent_host_pid: std::process::id() as i32,
-        pgid: kernel.config.pgid,
-        sid: kernel.config.sid,
-        uid: kernel.config.uid,
-        gid: kernel.config.gid,
+        pgid: child_pgid,
+        sid: child_sid,
+        uid: uns_snap.ruid,
+        gid: uns_snap.rgid,
         ram_size: kernel.config.ram_size,
         brk_start,
         brk_current,
@@ -1137,11 +1433,12 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
         child_tid_ptr: req.child_tid_ptr,
         set_child_tid: req.set_child_tid,
         clear_child_tid: req.clear_child_tid,
-        transparent_root: kernel.config.transparent_root,
-        root_writable: kernel.config.root_writable,
+        transparent_root: kernel.config.transparent_root
+            && live_root_dir == std::path::Path::new("/"),
+        root_writable: live_root_writable,
         allow_io_uring: kernel.config.allow_io_uring,
         allow_container_bpf_keyring: kernel.config.allow_container_bpf_keyring,
-        root_dir: kernel.config.root_dir.to_string_lossy().into_owned(),
+        root_dir: live_root_dir.to_string_lossy().into_owned(),
         cwd: kernel.fs.cwd().to_string_lossy().into_owned(),
         exe_path: kernel.config.exe_path.clone(),
         vmas,
@@ -1150,22 +1447,33 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
         sigactions,
         x86_regs,
         fs_base,
+        container: HvfForkContainerState {
+            parent_view_pid: req.child_guest_pid as u32,
+            in_user_ns: kernel.in_user_ns.load(Ordering::Acquire),
+            user_ns: uns_snap,
+            cap_effective: kernel.cap_effective,
+            cap_permitted: kernel.cap_permitted,
+            cap_inheritable: kernel.cap_inheritable,
+            cap_bounding: kernel.cap_bounding,
+            guest_no_new_privs: kernel.guest_no_new_privs,
+            dumpable: kernel.dumpable,
+            umask: kernel.umask.load(Ordering::Acquire),
+            bind_mounts,
+            tmpfs_mounts,
+        },
     };
 
-    let mut snap_file = create_memfd("hl-fork-snap").ok_or(EINVAL)?;
+    // Stream the fork snapshot over an anonymous in-memory `UnixStream::pair()`
+    // rather than a temp file so Darwin `fork()` works even after `pivot_root` +
+    // `umount2` + `chroot` have tightened Seatbelt filesystem rules!
     let encoded = snap.encode();
-    snap_file
-        .write_all(&encoded)
-        .map_err(|e| errno::from_io_error(&e))?;
-    snap_file
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| errno::from_io_error(&e))?;
+    let (mut snap_tx, snap_rx) = UnixStream::pair().map_err(|e| errno::from_io_error(&e))?;
 
-    let (boot_parent, boot_child) = UnixStream::pair().map_err(|e| errno::from_io_error(&e))?;
+    let (mut boot_parent, boot_child) = UnixStream::pair().map_err(|e| errno::from_io_error(&e))?;
     let (status_rx, status_tx) = UnixStream::pair().map_err(|e| errno::from_io_error(&e))?;
 
     let mut transfer_fds: Vec<i32> = Vec::with_capacity(2 + guest_raw_fds.len());
-    transfer_fds.push(snap_file.as_raw_fd());
+    transfer_fds.push(snap_rx.as_raw_fd());
     transfer_fds.push(status_tx.as_raw_fd());
     transfer_fds.extend_from_slice(&guest_raw_fds);
 
@@ -1184,9 +1492,25 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
     let exe = std::env::current_exe().map_err(|e| errno::from_io_error(&e))?;
     let host_pid = posix_spawn_fork_child(&exe, boot_child.as_raw_fd(), &[])?;
     drop(boot_child);
+    // CRITICAL ON MACOS XNU: keep `snap_rx`, `status_tx`, and `boot_parent` open until
+    // the child acknowledges `recvmsg(boot_child)` with 1 byte! Otherwise XNU's `unp_gc` /
+    // `unp_dispose` sees in-flight `AF_UNIX` FDs inside a closed sender socket and
+    // disconnects them, causing immediate EOF!
+    let _ = boot_parent.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut ack = [0u8; 1];
+    let _ = boot_parent.read_exact(&mut ack);
     drop(status_tx);
-    drop(snap_file);
+    drop(snap_rx);
     drop(boot_parent);
+    // Now that the child has acknowledged `recvmsg` and is draining `snap_rx` via
+    // `read_to_end`, stream the full snapshot synchronously before returning so a
+    // parent that exits immediately after `fork()` (e.g. `prctl03` double-fork)
+    // can never truncate the snapshot mid-transfer.
+    let _ = snap_tx.set_write_timeout(Some(Duration::from_secs(5)));
+    snap_tx
+        .write_all(&encoded)
+        .map_err(|e| errno::from_io_error(&e))?;
+    drop(snap_tx);
 
     let exited_flag = Arc::new(AtomicBool::new(false));
     kernel
@@ -1235,7 +1559,8 @@ pub fn handle_hvf_wait4<M: GuestMemory, R: hypercage_abi::ratchet::PrivilegeRatc
         (None, Some((-req.pid) as u32))
     };
     match children.wait_for(want_pid, want_pgid, nonblocking, false, || {
-        kernel.futex.is_exiting()
+        kernel.is_timed_out()
+            || kernel.futex.is_exiting()
             || kernel
                 .signals
                 .has_unblocked_pending(kernel.tid, kernel.sigmask)
@@ -1281,7 +1606,11 @@ pub fn handle_hvf_waitid<M: GuestMemory, R: hypercage_abi::ratchet::PrivilegeRat
         _ => return errno::neg(EINVAL),
     };
     match children.wait_for(want_pid, want_pgid, nonblocking, nowait, || {
-        kernel.futex.is_exiting()
+        kernel.is_timed_out()
+            || kernel.futex.is_exiting()
+            || kernel
+                .signals
+                .has_unblocked_pending(kernel.tid, kernel.sigmask)
     }) {
         Ok(Some((gpid, wstatus))) => {
             if req.infop != 0 {
@@ -1399,6 +1728,15 @@ pub fn handle_hvf_kill<R: hypercage_abi::ratchet::PrivilegeRatchet>(
     if req.pid > 0 {
         return match children.kill_child(req.pid, req.signum as i32, self_pid) {
             Ok(()) => 0,
+            Err(ESRCH) => {
+                if let Some(p) = parent_ctrl {
+                    if req.signum != 0 {
+                        p.send_signal_to_pid(req.signum, self_pid, req.pid);
+                    }
+                    return 0;
+                }
+                errno::neg(ESRCH)
+            }
             Err(e) => errno::neg(e),
         };
     }
@@ -1412,6 +1750,9 @@ pub fn handle_hvf_kill<R: hypercage_abi::ratchet::PrivilegeRatchet>(
 pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
     let (_hdr, _payload, mut files) = recv_fork_bootstrap(bootstrap_fd)
         .map_err(|e| SandboxError::Backend(format!("fork-child bootstrap recv failed: errno {e}")))?;
+    // Acknowledge receipt of all `SCM_RIGHTS` FDs so the parent can safely close
+    // `boot_parent` and `status_tx` without tripping XNU `unp_gc` socket disposal.
+    let _ = hypercage_sys::unix_sendmsg_fds(bootstrap_fd, b"A", &[], 0);
     if files.len() < 2 {
         return Err(SandboxError::Backend(
             "fork-child bootstrap missing snapshot/status FDs".to_string(),
@@ -1421,8 +1762,7 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
     let status_file: File = files.remove(0);
     let mut raw_snap = Vec::new();
     snap_file
-        .seek(SeekFrom::Start(0))
-        .and_then(|_| snap_file.read_to_end(&mut raw_snap))
+        .read_to_end(&mut raw_snap)
         .map_err(|e| SandboxError::Backend(format!("fork-child snapshot read failed: {e}")))?;
     let snap = HvfForkSnapshot::decode(&raw_snap)
         .map_err(|e| SandboxError::Backend(format!("fork-child snapshot decode failed: errno {e}")))?;
@@ -1519,6 +1859,26 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
         kernel.signals.restore_actions(&snap.sigactions);
         kernel.vma.set_brk_current(snap.brk_current);
         kernel.fs.import_fork_fd_specs(&snap.fds, files);
+        kernel
+            .fs
+            .import_fork_mounts(&snap.container.bind_mounts, &snap.container.tmpfs_mounts);
+        kernel
+            .in_user_ns
+            .store(snap.container.in_user_ns, Ordering::Release);
+        *kernel.user_ns.lock().unwrap() = snap.container.user_ns.clone();
+        kernel.fs.set_user_ns(Arc::clone(&kernel.user_ns));
+        kernel.cap_effective = snap.container.cap_effective;
+        kernel.cap_permitted = snap.container.cap_permitted;
+        kernel.cap_inheritable = snap.container.cap_inheritable;
+        kernel.cap_bounding = snap.container.cap_bounding;
+        kernel.guest_no_new_privs = snap.container.guest_no_new_privs;
+        kernel.dumpable = snap.container.dumpable;
+        kernel.umask.store(snap.container.umask, Ordering::Release);
+        kernel.parent_ns_pid = if snap.container.parent_view_pid != 0 {
+            snap.container.parent_view_pid as i32
+        } else {
+            snap.child_pid as i32
+        };
         if snap.vvar_addr != 0 {
             let _ = populate_vcpu_vvar(&mut vcpu, snap.vvar_addr, snap.child_pid, snap.child_pid);
         }
@@ -1560,8 +1920,13 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
         } else {
             (exit_code & 0xFF) << 8
         };
+        let report_pid = if snap.container.parent_view_pid != 0 {
+            snap.container.parent_view_pid as i32
+        } else {
+            snap.child_pid as i32
+        };
         if let Some(ref p) = parent_ctrl {
-            p.send_exit(snap.child_pid as i32, wstatus);
+            p.send_exit(report_pid, wstatus);
         }
         drop(parent_ctrl);
         return Ok(exit_code);
@@ -1654,6 +2019,26 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
     kernel.signals.restore_actions(&snap.sigactions);
     kernel.vma.set_brk_current(snap.brk_current);
     kernel.fs.import_fork_fd_specs(&snap.fds, files);
+    kernel
+        .fs
+        .import_fork_mounts(&snap.container.bind_mounts, &snap.container.tmpfs_mounts);
+    kernel
+        .in_user_ns
+        .store(snap.container.in_user_ns, Ordering::Release);
+    *kernel.user_ns.lock().unwrap() = snap.container.user_ns.clone();
+    kernel.fs.set_user_ns(Arc::clone(&kernel.user_ns));
+    kernel.cap_effective = snap.container.cap_effective;
+    kernel.cap_permitted = snap.container.cap_permitted;
+    kernel.cap_inheritable = snap.container.cap_inheritable;
+    kernel.cap_bounding = snap.container.cap_bounding;
+    kernel.guest_no_new_privs = snap.container.guest_no_new_privs;
+    kernel.dumpable = snap.container.dumpable;
+    kernel.umask.store(snap.container.umask, Ordering::Release);
+    kernel.parent_ns_pid = if snap.container.parent_view_pid != 0 {
+        snap.container.parent_view_pid as i32
+    } else {
+        snap.child_pid as i32
+    };
     if snap.vvar_addr != 0 {
         let _ = populate_vcpu_vvar(&mut vcpu, snap.vvar_addr, snap.child_pid, snap.child_pid);
     }
@@ -1697,8 +2082,13 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
     } else {
         (exit_code & 0xFF) << 8
     };
+    let report_pid = if snap.container.parent_view_pid != 0 {
+        snap.container.parent_view_pid as i32
+    } else {
+        snap.child_pid as i32
+    };
     if let Some(ref p) = parent_ctrl {
-        p.send_exit(snap.child_pid as i32, wstatus);
+        p.send_exit(report_pid, wstatus);
     }
     drop(parent_ctrl);
     Ok(exit_code)
@@ -1764,6 +2154,11 @@ mod tests {
             )],
             x86_regs: None,
             fs_base: 0,
+            container: HvfForkContainerState {
+                parent_view_pid: 1001,
+                user_ns: UserNsState::new(501, 20),
+                ..HvfForkContainerState::default()
+            },
         };
         let wire = snap.encode();
         let dec = HvfForkSnapshot::decode(&wire).expect("decode snapshot");

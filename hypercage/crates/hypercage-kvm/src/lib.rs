@@ -25,16 +25,17 @@ use hypercage_abi::structs::GuestRegs;
 use hypercage_abi::vdso::{VvarData, VVAR_FLAG_MULTITHREADED, VVAR_FLAG_TSC_VALID};
 
 use crate::kvm_sys::{
-    close, fcntl, ioctl, last_errno, mmap, munmap, open, KvmCpuid2Fixed, KvmDtable, KvmMsrEntry,
-    KvmMsrsFixed, KvmRegs, KvmRun, KvmSegment, KvmSregs, KvmUserspaceMemoryRegion, F_DUPFD_CLOEXEC,
-    KVM_API_VERSION, KVM_CAP_SYNC_REGS, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM,
-    KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_IO,
-    KVM_EXIT_IO_OUT, KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN, KVM_GET_API_VERSION, KVM_GET_MSRS,
-    KVM_GET_REGS, KVM_GET_SREGS, KVM_GET_SUPPORTED_CPUID, KVM_GET_TSC_KHZ, KVM_GET_VCPU_MMAP_SIZE,
+    close, fcntl, ioctl, last_errno, madvise, mmap, munmap, open, KvmCpuid2Fixed, KvmDtable,
+    KvmMsrEntry, KvmMsrsFixed, KvmRegs, KvmRun, KvmSegment, KvmSregs, KvmUserspaceMemoryRegion,
+    KvmXcr, KvmXcrs, CR4_OSXSAVE, F_DUPFD_CLOEXEC, KVM_API_VERSION, KVM_CAP_SYNC_REGS,
+    KVM_CAP_XCRS, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM, KVM_EXIT_FAIL_ENTRY,
+    KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_IO, KVM_EXIT_IO_OUT,
+    KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN, KVM_GET_API_VERSION, KVM_GET_MSRS, KVM_GET_REGS,
+    KVM_GET_SREGS, KVM_GET_SUPPORTED_CPUID, KVM_GET_TSC_KHZ, KVM_GET_VCPU_MMAP_SIZE,
     KVM_MEM_READONLY, KVM_RUN, KVM_SET_CPUID2, KVM_SET_MSRS, KVM_SET_REGS, KVM_SET_SREGS,
-    KVM_SET_USER_MEMORY_REGION, KVM_SYNC_X86_REGS, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED,
-    MAP_PRIVATE, MAP_SHARED, MSR_CSTAR, MSR_EFER, MSR_FMASK, MSR_IA32_TSC, MSR_LSTAR, MSR_STAR,
-    O_CLOEXEC, O_RDWR, PROT_READ, PROT_WRITE,
+    KVM_SET_USER_MEMORY_REGION, KVM_SET_XCRS, KVM_SYNC_X86_REGS, MADV_DONTNEED, MAP_ANONYMOUS,
+    MAP_FAILED, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_CSTAR, MSR_EFER, MSR_FMASK, MSR_IA32_TSC,
+    MSR_LSTAR, MSR_STAR, O_CLOEXEC, O_RDWR, PROT_READ, PROT_WRITE, XCR_XFEATURE_ENABLED_MASK,
 };
 use crate::page_tables::{
     write_descriptor_tables, PageTableManager, GDT_GPA, IDT_GPA, PAGE_SIZE, PER_VCPU_TSS_BASE,
@@ -471,6 +472,56 @@ impl SharedKvmRam {
         }
         Ok(())
     }
+
+    /// Release physical host pages in `[addr, addr + len)` via `madvise(MADV_DONTNEED)`
+    /// (with atomic zeroing for any unaligned head/tail sub-page slices), so host RSS drops
+    /// immediately and subsequent guest reads see demand-zeroed memory without faulting pages.
+    fn reclaim_anon_range(&self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr
+            .checked_add(len)
+            .ok_or(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            })?;
+        if addr < USER_MIN_ADDR || end > self.region.len as u64 {
+            return Err(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            });
+        }
+        let page_start = (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let page_end = end & !(PAGE_SIZE - 1);
+        if page_start >= page_end {
+            self.zero_user_range(addr, end);
+            return Ok(());
+        }
+        if addr < page_start {
+            self.zero_user_range(addr, page_start);
+        }
+        let aligned_len = (page_end - page_start) as usize;
+        // SAFETY: `[page_start, page_end)` is page-aligned and strictly inside
+        // `[USER_MIN_ADDR, self.region.len)` of private anonymous slot-0 KVM RAM.
+        // Linux's `madvise(MADV_DONTNEED)` drops physical pages, updates KVM EPT via
+        // `mmu_notifier`, and guarantees fresh zero pages on next access.
+        let rc = unsafe {
+            madvise(
+                self.region.ptr.add(page_start as usize),
+                aligned_len,
+                MADV_DONTNEED,
+            )
+        };
+        if rc != 0 {
+            // Fallback to anonymous overlay replacement if `madvise` is rejected.
+            self.restore_anon_overlay(page_start, page_end - page_start)?;
+        }
+        if page_end < end {
+            self.zero_user_range(page_end, end);
+        }
+        Ok(())
+    }
 }
 
 impl SharedGuestMemory for SharedKvmRam {
@@ -799,6 +850,7 @@ struct KvmVmShared {
     iret_trampoline_gpa: u64,
     lstar: u64,
     cpuid: Option<KvmCpuid2Fixed<128>>,
+    xcr0_mask: u64,
     next_vcpu_id: AtomicU32,
     vvar: Mutex<Option<VvarData>>,
 }
@@ -911,7 +963,11 @@ impl KvmVmShared {
         };
         sregs.cr3 = self.pml4_gpa;
         sregs.cr0 = 0x8001_0033; // PE | MP | ET | NE | WP | PG
-        sregs.cr4 = 0x0620; // PAE | OSFXSR | OSXMMEXCPT
+        sregs.cr4 = if self.xcr0_mask != 0 {
+            0x0620 | CR4_OSXSAVE // PAE | OSFXSR | OSXMMEXCPT | OSXSAVE
+        } else {
+            0x0620 // PAE | OSFXSR | OSXMMEXCPT
+        };
         sregs.efer = 0x0D01; // SCE | LME | LMA | NXE
 
         // SAFETY: `sregs` is a valid long-mode x86_64 configuration.
@@ -921,6 +977,28 @@ impl KvmVmShared {
                 op: "KVM_SET_SREGS",
                 errno: last_errno(),
             });
+        }
+
+        if self.xcr0_mask != 0 {
+            let mut xcrs = KvmXcrs {
+                nr_xcrs: 1,
+                flags: 0,
+                xcrs: [KvmXcr::default(); 16],
+                padding: [0; 16],
+            };
+            xcrs.xcrs[0] = KvmXcr {
+                xcr: XCR_XFEATURE_ENABLED_MASK,
+                reserved: 0,
+                value: self.xcr0_mask,
+            };
+            // SAFETY: `xcrs` has `nr_xcrs = 1` with `XCR0` validated against `KVM_GET_SUPPORTED_CPUID` leaf 0xD.
+            let rc = unsafe { ioctl(vcpu_fd.0, KVM_SET_XCRS, &xcrs as *const KvmXcrs) };
+            if rc < 0 {
+                return Err(KvmError::IoctlFailed {
+                    op: "KVM_SET_XCRS",
+                    errno: last_errno(),
+                });
+            }
         }
 
         let star: u64 = (0x001Bu64 << 48) | (0x0008u64 << 32);
@@ -1135,7 +1213,9 @@ impl KvmVcpu {
                                 st.pt.unmap_page(sup, cur)?;
                                 cur += PAGE_SIZE;
                             }
-                            self.shared.ram.zero_user_range(start, end);
+                            if end > start {
+                                let _ = self.shared.ram.reclaim_anon_range(start, end - start);
+                            }
                         }
                         Ok(())
                     })?;
@@ -1145,6 +1225,21 @@ impl KvmVcpu {
         self.sregs.fs.base = 0;
         self.sregs.cr2 = 0;
         self.sregs_dirty = true;
+        if self.shared.xcr0_mask != 0 {
+            let mut xcrs = KvmXcrs {
+                nr_xcrs: 1,
+                flags: 0,
+                xcrs: [KvmXcr::default(); 16],
+                padding: [0; 16],
+            };
+            xcrs.xcrs[0] = KvmXcr {
+                xcr: XCR_XFEATURE_ENABLED_MASK,
+                reserved: 0,
+                value: self.shared.xcr0_mask,
+            };
+            // SAFETY: `xcrs` restores validated `XCR0` mask after warm VM reset.
+            let _ = unsafe { ioctl(self.vcpu_fd.0, KVM_SET_XCRS, &xcrs as *const KvmXcrs) };
+        }
         self.last_regs = KvmRegs::default();
         // SAFETY: `self.vcpu_run.ptr` points to our exclusively owned `KvmRun` mapping.
         unsafe {
@@ -1328,6 +1423,7 @@ impl KvmVcpu {
     }
 
     /// Resume Ring-3 execution after completing a syscall with return value `ret`.
+    #[inline]
     pub fn complete_syscall(&mut self, ret: i64) -> Result<(), KvmError> {
         self.last_regs.rax = ret as u64;
         if self.shared.sync_regs_enabled {
@@ -1354,7 +1450,7 @@ impl KvmVcpu {
                 });
             }
         }
-        self.flush_sregs_if_dirty()
+        Ok(())
     }
 
     fn flush_sregs_if_dirty(&mut self) -> Result<(), KvmError> {
@@ -1396,46 +1492,45 @@ impl KvmVcpu {
             }
 
             // SAFETY: `self.vcpu_run.ptr` points to the kernel-mapped `struct kvm_run`.
-            let (exit_reason, io_port, io_dir, fail_reason, internal_sub) = unsafe {
-                let run = &*(self.vcpu_run.ptr as *const KvmRun);
-                (
-                    run.exit_reason,
-                    run.payload.io.port,
-                    run.payload.io.direction,
-                    run.payload.fail_entry.hardware_entry_failure_reason,
-                    run.payload.internal.suberror,
-                )
-            };
+            let exit_reason = unsafe { (*(self.vcpu_run.ptr as *const KvmRun)).exit_reason };
 
             match exit_reason {
-                KVM_EXIT_INTR => continue,
-                KVM_EXIT_IO if io_dir == KVM_EXIT_IO_OUT && io_port == PORT_SYSCALL => {
-                    let regs = if self.shared.sync_regs_enabled {
-                        // SAFETY: `KVM_SYNC_X86_REGS` was requested via `kvm_valid_regs`.
-                        unsafe {
-                            let run = &*(self.vcpu_run.ptr as *const KvmRun);
-                            run.s.regs.regs
-                        }
-                    } else {
-                        let mut regs = KvmRegs::default();
-                        // SAFETY: `KVM_GET_REGS` fills `regs` from the paused vCPU.
-                        let rc =
-                            unsafe { ioctl(self.vcpu_fd.0, KVM_GET_REGS, &mut regs as *mut KvmRegs) };
-                        if rc < 0 {
-                            return Err(KvmError::IoctlFailed {
-                                op: "KVM_GET_REGS",
-                                errno: last_errno(),
-                            });
-                        }
-                        regs
+                KVM_EXIT_IO => {
+                    // SAFETY: `exit_reason == KVM_EXIT_IO` guarantees `payload.io` is active.
+                    let (io_dir, io_port) = unsafe {
+                        let io = &(*(self.vcpu_run.ptr as *const KvmRun)).payload.io;
+                        (io.direction, io.port)
                     };
-                    if regs.rcx >= 0x0000_8000_0000_0000 {
-                        return Err(KvmError::NonCanonicalReturnRip(regs.rcx));
+                    if io_dir == KVM_EXIT_IO_OUT && io_port == PORT_SYSCALL {
+                        let regs = if self.shared.sync_regs_enabled {
+                            // SAFETY: `KVM_SYNC_X86_REGS` was requested via `kvm_valid_regs`.
+                            unsafe { (*(self.vcpu_run.ptr as *const KvmRun)).s.regs.regs }
+                        } else {
+                            let mut regs = KvmRegs::default();
+                            // SAFETY: `KVM_GET_REGS` fills `regs` from the paused vCPU.
+                            let rc = unsafe {
+                                ioctl(self.vcpu_fd.0, KVM_GET_REGS, &mut regs as *mut KvmRegs)
+                            };
+                            if rc < 0 {
+                                return Err(KvmError::IoctlFailed {
+                                    op: "KVM_GET_REGS",
+                                    errno: last_errno(),
+                                });
+                            }
+                            regs
+                        };
+                        if regs.rcx >= 0x0000_8000_0000_0000 {
+                            return Err(KvmError::NonCanonicalReturnRip(regs.rcx));
+                        }
+                        self.last_regs = regs;
+                        return Ok(VmExit::Syscall(to_guest_regs(&regs)));
                     }
-                    self.last_regs = regs;
-                    return Ok(VmExit::Syscall(to_guest_regs(&regs)));
-                }
-                KVM_EXIT_IO if io_dir == KVM_EXIT_IO_OUT => {
+                    if io_dir != KVM_EXIT_IO_OUT {
+                        return Err(KvmError::UnexpectedExit {
+                            reason: exit_reason,
+                            detail: u64::from(io_port),
+                        });
+                    }
                     let (vector, name, has_err_code) = match io_port {
                         PORT_FAULT_DE => (0, "#DE Divide Error", false),
                         PORT_FAULT_UD => (6, "#UD Invalid Opcode", false),
@@ -1490,14 +1585,29 @@ impl KvmVcpu {
                         regs: fault_regs,
                     });
                 }
+                KVM_EXIT_INTR => continue,
                 KVM_EXIT_HLT | KVM_EXIT_SHUTDOWN => return Ok(VmExit::Halted),
                 KVM_EXIT_FAIL_ENTRY => {
+                    // SAFETY: `exit_reason == KVM_EXIT_FAIL_ENTRY` guarantees `fail_entry` is active.
+                    let fail_reason = unsafe {
+                        (*(self.vcpu_run.ptr as *const KvmRun))
+                            .payload
+                            .fail_entry
+                            .hardware_entry_failure_reason
+                    };
                     return Err(KvmError::UnexpectedExit {
                         reason: exit_reason,
                         detail: fail_reason,
                     });
                 }
                 KVM_EXIT_INTERNAL_ERROR => {
+                    // SAFETY: `exit_reason == KVM_EXIT_INTERNAL_ERROR` guarantees `internal` is active.
+                    let internal_sub = unsafe {
+                        (*(self.vcpu_run.ptr as *const KvmRun))
+                            .payload
+                            .internal
+                            .suberror
+                    };
                     return Err(KvmError::UnexpectedExit {
                         reason: exit_reason,
                         detail: u64::from(internal_sub),
@@ -1696,6 +1806,7 @@ impl GuestMemory for KvmVcpu {
             for (cs, ce) in shared_cuts {
                 let _ = self.shared.ram.restore_anon_overlay(cs, ce - cs);
             }
+            let _ = self.shared.ram.reclaim_anon_range(addr, end - addr);
         }
         let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
         self.seen_pt_generation = next_gen;
@@ -1753,6 +1864,21 @@ impl GuestMemory for KvmVcpu {
             self.shared.ram.restore_anon_overlay(cs, ce - cs)?;
         }
         Ok(())
+    }
+
+    fn reclaim_anon_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr.saturating_add(len);
+        let cuts = {
+            let mut st = self.shared.pt_state.lock().unwrap();
+            st.take_overlapping_shared(addr, end)
+        };
+        for (cs, ce) in cuts {
+            self.shared.ram.restore_anon_overlay(cs, ce - cs)?;
+        }
+        self.shared.ram.reclaim_anon_range(addr, len)
     }
 
     fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
@@ -1879,6 +2005,8 @@ impl KvmVm {
         // SAFETY: `KVM_CHECK_EXTENSION` takes only a scalar capability ID.
         let sync_caps = unsafe { ioctl(kvm_fd.0, KVM_CHECK_EXTENSION, KVM_CAP_SYNC_REGS) };
         let sync_regs_enabled = sync_caps > 0 && ((sync_caps as u64) & KVM_SYNC_X86_REGS) != 0;
+        // SAFETY: `KVM_CHECK_EXTENSION` takes only a scalar capability ID.
+        let xcrs_supported = unsafe { ioctl(kvm_fd.0, KVM_CHECK_EXTENSION, KVM_CAP_XCRS) } > 0;
 
         // SAFETY: `KVM_CREATE_VM` creates a new VM fd from a valid `/dev/kvm` fd.
         let vm_raw = unsafe { ioctl(kvm_fd.0, KVM_CREATE_VM, 0u64) };
@@ -1950,8 +2078,8 @@ impl KvmVm {
             });
         }
 
-        static CACHED_CPUID: OnceLock<Option<KvmCpuid2Fixed<128>>> = OnceLock::new();
-        let cpuid = *CACHED_CPUID.get_or_init(|| {
+        static CACHED_CPUID: OnceLock<Option<(KvmCpuid2Fixed<128>, u64)>> = OnceLock::new();
+        let (cpuid, xcr0_mask) = match *CACHED_CPUID.get_or_init(|| {
             let mut cpuid_buf = KvmCpuid2Fixed::<128> {
                 nent: 128,
                 padding: 0,
@@ -1966,12 +2094,15 @@ impl KvmVm {
                 )
             } == 0
             {
-                sanitize_cpuid(&mut cpuid_buf);
-                Some(cpuid_buf)
+                let xcr0 = sanitize_cpuid(&mut cpuid_buf, xcrs_supported);
+                Some((cpuid_buf, xcr0))
             } else {
                 None
             }
-        });
+        }) {
+            Some((buf, xcr0)) => (Some(buf), xcr0),
+            None => (None, 0),
+        };
 
         // Write Ring-0 trampoline, GDT, TSS64, IDT, and supervisor page tables.
         let (tramp_bytes, tramp_layout) = trampoline_image();
@@ -2013,6 +2144,7 @@ impl KvmVm {
             iret_trampoline_gpa: TRAMPOLINE_GPA + tramp_layout.iret_to_ring3_off,
             lstar: TRAMPOLINE_GPA + tramp_layout.syscall_handler_off,
             cpuid,
+            xcr0_mask,
             next_vcpu_id: AtomicU32::new(0),
             vvar: Mutex::new(None),
         });
@@ -2156,6 +2288,10 @@ impl GuestMemory for KvmVm {
         self.vcpu0.unmap_shared_file(addr, len)
     }
 
+    fn reclaim_anon_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        self.vcpu0.reclaim_anon_pages(addr, len)
+    }
+
     fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
         self.vcpu0.set_fs_base(base)
     }
@@ -2246,61 +2382,127 @@ pub struct VmMemorySnapshot {
     pub pages: Vec<SnapshotPage>,
 }
 
-fn sanitize_cpuid<const N: usize>(cpuid: &mut KvmCpuid2Fixed<N>) {
+/// Sanitize host KVM CPUID leaves and compute the safe guest `XCR0` feature mask.
+///
+/// Enables host-supported XSAVE/OSXSAVE/AVX/FMA/F16C/AVX2/BMI1/BMI2 (and AVX-512 when
+/// both `KVM_CAP_XCRS` and host CPUID leaf `0xD` support XCR0 bits `0xE7`), while keeping
+/// VMM-managed or unsupported extensions (`FSGSBASE`, `MPX`, `PKU`/`OSPKE`, `CET`, `AMX`)
+/// masked off.
+fn sanitize_cpuid<const N: usize>(cpuid: &mut KvmCpuid2Fixed<N>, xcrs_supported: bool) -> u64 {
+    const XCR0_SSE_AVX: u64 = 0x7; // x87 (0) | SSE (1) | AVX (2)
+    const XCR0_AVX512: u64 = 0xE0; // opmask (5) | ZMM_Hi256 (6) | Hi16_ZMM (7)
+
     let n = (cpuid.nent as usize).min(N);
+    let mut host_xcr0 = 0u64;
+    let mut host_has_xsave_avx = false;
+    for entry in &cpuid.entries[..n] {
+        if entry.function == 0x0000_0001 {
+            let xsave_avx = (1u32 << 26) | (1u32 << 28);
+            host_has_xsave_avx = (entry.ecx & xsave_avx) == xsave_avx;
+        } else if entry.function == 0x0000_000D && entry.index == 0 {
+            host_xcr0 = (u64::from(entry.edx) << 32) | u64::from(entry.eax);
+        }
+    }
+
+    let enabled_xcr0 = if xcrs_supported && host_has_xsave_avx && (host_xcr0 & XCR0_SSE_AVX) == XCR0_SSE_AVX {
+        let mut mask = XCR0_SSE_AVX;
+        if (host_xcr0 & XCR0_AVX512) == XCR0_AVX512 {
+            mask |= XCR0_AVX512;
+        }
+        mask
+    } else {
+        0
+    };
+    let avx_enabled = (enabled_xcr0 & XCR0_SSE_AVX) == XCR0_SSE_AVX;
+    let avx512_enabled = (enabled_xcr0 & XCR0_AVX512) == XCR0_AVX512;
+
     for entry in &mut cpuid.entries[..n] {
         match entry.function {
             0x0000_0001 => {
-                let clear_ecx = (1u32 << 12)
-                    | (1u32 << 26)
-                    | (1u32 << 27)
-                    | (1u32 << 28)
-                    | (1u32 << 29);
-                entry.ecx &= !clear_ecx;
+                if !avx_enabled {
+                    let clear_ecx = (1u32 << 12)
+                        | (1u32 << 26)
+                        | (1u32 << 27)
+                        | (1u32 << 28)
+                        | (1u32 << 29);
+                    entry.ecx &= !clear_ecx;
+                }
             }
             0x0000_0007 if entry.index == 0 => {
-                let clear_ebx = (1u32 << 0)
-                    | (1u32 << 5)
-                    | (1u32 << 14)
-                    | (1u32 << 16)
-                    | (1u32 << 17)
-                    | (1u32 << 21)
-                    | (1u32 << 26)
-                    | (1u32 << 27)
-                    | (1u32 << 28)
-                    | (1u32 << 30)
-                    | (1u32 << 31);
+                // Always clear FSGSBASE (bit 0: VMM tracks FS.base via arch_prctl) and MPX (bit 14).
+                let mut clear_ebx = (1u32 << 0) | (1u32 << 14);
+                if !avx_enabled {
+                    clear_ebx |= 1u32 << 5; // AVX2
+                }
+                if !avx512_enabled {
+                    clear_ebx |= (1u32 << 16)
+                        | (1u32 << 17)
+                        | (1u32 << 21)
+                        | (1u32 << 26)
+                        | (1u32 << 27)
+                        | (1u32 << 28)
+                        | (1u32 << 30)
+                        | (1u32 << 31);
+                }
                 entry.ebx &= !clear_ebx;
-                let clear_ecx = (1u32 << 1)
-                    | (1u32 << 3)
-                    | (1u32 << 4)
-                    | (1u32 << 6)
-                    | (1u32 << 7)
-                    | (1u32 << 9)
-                    | (1u32 << 10)
-                    | (1u32 << 11)
-                    | (1u32 << 12)
-                    | (1u32 << 14);
+
+                // Always clear PKU/OSPKE (bits 3, 4) and CET_SS (bit 7).
+                let mut clear_ecx = (1u32 << 3) | (1u32 << 4) | (1u32 << 7);
+                if !avx512_enabled {
+                    clear_ecx |= (1u32 << 1)
+                        | (1u32 << 6)
+                        | (1u32 << 9)
+                        | (1u32 << 10)
+                        | (1u32 << 11)
+                        | (1u32 << 12)
+                        | (1u32 << 14);
+                }
                 entry.ecx &= !clear_ecx;
-                let clear_edx = (1u32 << 2)
-                    | (1u32 << 3)
-                    | (1u32 << 8)
-                    | (1u32 << 20)
-                    | (1u32 << 22)
-                    | (1u32 << 23)
-                    | (1u32 << 24)
-                    | (1u32 << 25);
+
+                // Always clear CET_IBT (bit 20) and AMX (bits 22, 24, 25).
+                let mut clear_edx = (1u32 << 20) | (1u32 << 22) | (1u32 << 24) | (1u32 << 25);
+                if !avx512_enabled {
+                    clear_edx |= (1u32 << 2) | (1u32 << 3) | (1u32 << 8) | (1u32 << 23);
+                }
                 entry.edx &= !clear_edx;
             }
+            0x0000_000D if entry.index == 0 => {
+                if avx_enabled {
+                    entry.eax = enabled_xcr0 as u32;
+                    entry.edx = (enabled_xcr0 >> 32) as u32;
+                } else {
+                    entry.eax = 0;
+                    entry.ebx = 0;
+                    entry.ecx = 0;
+                    entry.edx = 0;
+                }
+            }
+            0x0000_000D if entry.index == 1 => {
+                if !avx_enabled {
+                    entry.eax = 0;
+                    entry.ebx = 0;
+                    entry.ecx = 0;
+                    entry.edx = 0;
+                } else {
+                    // Clear supervisor XSS bits (ECX/EDX) so guest only uses user XCR0 states.
+                    entry.ecx = 0;
+                    entry.edx = 0;
+                }
+            }
             0x0000_000D => {
-                entry.eax = 0;
-                entry.ebx = 0;
-                entry.ecx = 0;
-                entry.edx = 0;
+                let keep_subleaf = (avx_enabled && entry.index == 2)
+                    || (avx512_enabled && matches!(entry.index, 5..=7));
+                if !keep_subleaf {
+                    entry.eax = 0;
+                    entry.ebx = 0;
+                    entry.ecx = 0;
+                    entry.edx = 0;
+                }
             }
             _ => {}
         }
     }
+    enabled_xcr0
 }
 
 fn calibrate_host_tsc_khz() -> u64 {

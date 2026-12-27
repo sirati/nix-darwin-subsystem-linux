@@ -11,6 +11,7 @@ pub const KVM_CHECK_EXTENSION: u64 = 0xAE03;
 pub const KVM_GET_VCPU_MMAP_SIZE: u64 = 0xAE04;
 pub const KVM_GET_SUPPORTED_CPUID: u64 = 0xC008_AE05;
 
+pub const KVM_CAP_XCRS: u64 = 56;
 pub const KVM_CAP_SYNC_REGS: u64 = 74;
 pub const KVM_SYNC_X86_REGS: u64 = 1 << 0;
 pub const KVM_CREATE_VCPU: u64 = 0xAE41;
@@ -24,6 +25,12 @@ pub const KVM_GET_MSRS: u64 = 0xC008_AE88;
 pub const KVM_SET_MSRS: u64 = 0x4008_AE89;
 pub const KVM_SET_CPUID2: u64 = 0x4008_AE90;
 pub const KVM_GET_TSC_KHZ: u64 = 0xAEA3;
+pub const KVM_GET_XCRS: u64 = 0x8188_AEA6;
+pub const KVM_SET_XCRS: u64 = 0x4188_AEA7;
+
+pub const XCR_XFEATURE_ENABLED_MASK: u32 = 0;
+pub const CR4_OSXSAVE: u64 = 1 << 18;
+pub const MADV_DONTNEED: i32 = 4;
 
 // KVM exit reasons.
 pub const KVM_EXIT_IO: u32 = 2;
@@ -238,10 +245,28 @@ pub struct KvmRun {
     pub s: KvmSyncRegsUnion,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KvmXcr {
+    pub xcr: u32,
+    pub reserved: u32,
+    pub value: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KvmXcrs {
+    pub nr_xcrs: u32,
+    pub flags: u32,
+    pub xcrs: [KvmXcr; 16],
+    pub padding: [u64; 16],
+}
+
 const _: () = {
     assert!(std::mem::size_of::<KvmUserspaceMemoryRegion>() == 32);
     assert!(std::mem::size_of::<KvmRegs>() == 144);
     assert!(std::mem::size_of::<KvmSregs>() == 312);
+    assert!(std::mem::size_of::<KvmXcrs>() == 392);
     assert!(std::mem::offset_of!(KvmRun, kvm_valid_regs) == 288);
     assert!(std::mem::offset_of!(KvmRun, kvm_dirty_regs) == 296);
     assert!(std::mem::offset_of!(KvmRun, s) == 304);
@@ -275,6 +300,7 @@ extern "C" {
         offset: i64,
     ) -> *mut u8;
     pub fn munmap(addr: *mut u8, length: usize) -> i32;
+    pub fn madvise(addr: *mut u8, length: usize, advice: i32) -> i32;
     pub fn syscall(number: i64, ...) -> i64;
 }
 

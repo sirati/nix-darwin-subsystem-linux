@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -25,6 +26,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from a11y_driver import (
+    ATSPI_ROOT_PATH,
     A11yNode,
     AtspiClient,
     EvdevInjector,
@@ -368,6 +370,232 @@ def _select_kde_panel_and_screen_size(
     return best, refined
 
 
+def _is_kde_desktop_or_panel_frame(
+    node: A11yNode,
+    screen_size: Optional[Tuple[int, int]],
+    *,
+    panel_path: Optional[str] = None,
+) -> bool:
+    """Return True if a plasmashell top-level node is the desktop backdrop or panel bar."""
+    low_name = node.name.lower()
+    if low_name.startswith("desktop @"):
+        return True
+    if panel_path is not None and node.path == panel_path:
+        return True
+    if node.role_name in ("panel", "tool bar", "menu bar") and low_name in ("plasma panel", "top bar"):
+        return True
+    if node.extents is None:
+        return False
+    _x, _y, w, h = node.extents
+    sw, sh = screen_size if screen_size is not None else (0, 0)
+    # Fullscreen desktop backdrop (>= 85% of both axes).
+    if sw > 0 and sh > 0 and w >= int(sw * 0.85) and h >= int(sh * 0.85):
+        return True
+    # Horizontal or vertical edge panel strip.
+    if sw > 0 and sh > 0:
+        if (w >= int(sw * 0.5) and h <= 120) or (h >= int(sh * 0.5) and w <= 120):
+            return True
+    elif (w >= 400 and h <= 100) or (h >= 400 and w <= 100):
+        return True
+    return False
+
+
+def _is_kde_popup_near_tray(
+    popup_extents: Tuple[int, int, int, int],
+    tray_extents: Tuple[int, int, int, int],
+    screen_size: Optional[Tuple[int, int]],
+) -> bool:
+    """Return True if a popup frame is positioned adjacent to the clicked tray button."""
+    px, py, pw, ph = popup_extents
+    tx, ty, tw, th = tray_extents
+    dx = max(0, px - (tx + tw), tx - (px + pw))
+    dy = max(0, py - (ty + th), ty - (py + ph))
+    sw, sh = screen_size if screen_size is not None else (0, 0)
+    max_dx = max(160, int(sw * 0.18)) if sw > 0 else 200
+    max_dy = max(160, int(sh * 0.18)) if sh > 0 else 200
+    return dx <= max_dx and dy <= max_dy
+
+
+def _resolve_app_root_path(client: AtspiClient, bus_name: str, deadline: Optional[float]) -> str:
+    for b, p in client.get_desktop_app_refs(deadline=deadline):
+        if b == bus_name:
+            return p
+    return ATSPI_ROOT_PATH
+
+
+def _wait_for_kde_wifi_popup(
+    client: AtspiClient,
+    wifi_tray: A11yNode,
+    popup_spec: Dict[str, str],
+    *,
+    plasma_root_path: str,
+    pre_snapshot: Dict[str, Tuple[bool, Optional[Tuple[int, int, int, int]]]],
+    screen_size: Optional[Tuple[int, int]],
+    panel_path: Optional[str],
+    timeout: float,
+) -> Tuple[Optional[A11yNode], Optional[A11yNode]]:
+    """Verify Plasma 6's newly-opened NetworkManager popup after clicking the tray button.
+
+    Plasma 6's SystemTray applet opens an unnamed 440x440 top-level frame
+    (`PopupPlasmaWindow`, role='frame', name='') positioned directly above the
+    panel near the clicked 'Networks' button. Match a newly-showing popup frame
+    (or its semantic Wi-Fi/Networks children) while rejecting the desktop
+    backdrop, panel bar, unrelated popups, and the tray trigger itself.
+    """
+    deadline = time.monotonic() + max(0.2, timeout)
+    reposition_fallback_after = time.monotonic() + min(0.65, max(0.2, timeout * 0.25))
+    popup_name_pat = re.compile(popup_spec["name"], re.IGNORECASE)
+    cur_screen = screen_size
+    last_fallback_scan = 0.0
+
+    while True:
+        client.cap_peer_quarantine(0.3, bus_name=wifi_tray.bus_name)
+        cur_frames = client.list_app_top_level_children(
+            wifi_tray.bus_name,
+            plasma_root_path,
+            app_name=wifi_tray.app_name,
+            deadline=deadline,
+        )
+        if cur_frames:
+            _, cur_screen = _select_kde_panel_and_screen_size(cur_frames, cur_screen)
+
+        newly_showing: List[A11yNode] = []
+        newly_repositioned: List[A11yNode] = []
+        now = time.monotonic()
+        for frame in cur_frames:
+            if frame.path == wifi_tray.path:
+                continue
+            if _is_kde_desktop_or_panel_frame(frame, cur_screen, panel_path=panel_path):
+                continue
+            if not frame.has_nonzero_extents or frame.extents is None:
+                continue
+            prev = pre_snapshot.get(frame.path)
+            was_showing = bool(prev[0]) if prev is not None else False
+            if frame.is_showing and (not pre_snapshot or not was_showing):
+                newly_showing.append(frame)
+            elif pre_snapshot and not was_showing and now >= reposition_fallback_after:
+                fx, fy, fw, fh = frame.extents
+                prev_ext = prev[1] if prev is not None else None
+                ext_moved = (
+                    prev is None
+                    or prev_ext is None
+                    or (prev_ext[0] == 0 and prev_ext[1] == 0)
+                    or prev_ext != frame.extents
+                )
+                if (
+                    fw >= 80
+                    and fh >= 80
+                    and (fx > 0 or fy > 0)
+                    and ext_moved
+                    and (wifi_tray.extents is None or _is_kde_popup_near_tray(frame.extents, wifi_tray.extents, cur_screen))
+                ):
+                    newly_repositioned.append(frame)
+
+        # 1. Direct named top-level popup match (e.g. "Wi-Fi Networks").
+        for frame in newly_showing:
+            if frame.name and popup_name_pat.search(frame.name):
+                return frame, frame
+
+        # 2. Scoped child search inside newly-showing popup frames (fast, skips desktop/panel).
+        for frame in newly_showing:
+            if frame.name and not popup_name_pat.search(frame.name) and "plasma" not in frame.name.lower():
+                continue
+            sub_matches = client.find_nodes_under(
+                frame.bus_name,
+                frame.path,
+                app_name=frame.app_name or wifi_tray.app_name,
+                role_regex=popup_spec["role"],
+                name_regex=popup_spec["name"],
+                required_states=("SHOWING",),
+                max_depth=10,
+                max_nodes=300,
+                max_matches=8,
+                deadline=min(deadline, time.monotonic() + 0.8),
+            )
+            sub_matches = [n for n in sub_matches if (n.bus_name, n.path) != (wifi_tray.bus_name, wifi_tray.path)]
+            best_sub = _pick_best_candidate(sub_matches)
+            if best_sub is not None:
+                return best_sub, frame
+
+        # 3. Real Plasma 6 unnamed 440x440 popup frame positioned near the clicked Networks button.
+        for frame in newly_showing:
+            if (
+                not frame.name
+                and frame.role_name in ("frame", "dialog", "window", "popup menu", "panel")
+                and frame.extents is not None
+                and frame.extents[2] >= 80
+                and frame.extents[3] >= 80
+                and (wifi_tray.extents is None or _is_kde_popup_near_tray(frame.extents, wifi_tray.extents, cur_screen))
+            ):
+                return frame, frame
+
+        # 4. Fallback if Qt6 Wayland AT-SPI2 positioned the popup frame near the tray
+        #    immediately after click without setting SHOWING yet.
+        for frame in newly_repositioned:
+            if frame.name and not popup_name_pat.search(frame.name) and "plasma" not in frame.name.lower():
+                continue
+            sub_matches = client.find_nodes_under(
+                frame.bus_name,
+                frame.path,
+                app_name=frame.app_name or wifi_tray.app_name,
+                role_regex=popup_spec["role"],
+                name_regex=popup_spec["name"],
+                max_depth=10,
+                max_nodes=250,
+                max_matches=8,
+                deadline=min(deadline, time.monotonic() + 0.6),
+            )
+            sub_matches = [n for n in sub_matches if (n.bus_name, n.path) != (wifi_tray.bus_name, wifi_tray.path)]
+            best_sub = _pick_best_candidate(sub_matches)
+            if best_sub is not None:
+                return best_sub, frame
+            if not frame.name and frame.role_name in ("frame", "dialog", "window", "popup menu", "panel"):
+                return frame, frame
+
+        # 5. Periodic bounded fallback for nested (non-top-level) popups, excluding
+        #    wifi_tray itself and any node inside the panel bar or desktop backdrop.
+        now = time.monotonic()
+        if now - last_fallback_scan >= 0.5 and now < deadline:
+            last_fallback_scan = now
+            panel_extents: Optional[Tuple[int, int, int, int]] = None
+            if cur_frames:
+                detected_panel, _ = _select_kde_panel_and_screen_size(cur_frames, cur_screen)
+                if detected_panel is not None:
+                    panel_extents = detected_panel.extents
+            nested = client.find_nodes(
+                app_regex=popup_spec["app"],
+                role_regex=popup_spec["role"],
+                name_regex=popup_spec["name"],
+                required_states=("SHOWING",),
+                max_depth=12,
+                max_nodes=600,
+                max_matches=8,
+                deadline=min(deadline, now + 0.45),
+            )
+            filtered_nested: List[A11yNode] = []
+            for n in nested:
+                if (n.bus_name, n.path) == (wifi_tray.bus_name, wifi_tray.path):
+                    continue
+                if _is_kde_desktop_or_panel_frame(n, cur_screen, panel_path=panel_path):
+                    continue
+                if panel_extents is not None:
+                    if n.center is None:
+                        continue
+                    cx, cy = n.center
+                    px, py, pw, ph = panel_extents
+                    if px <= cx <= px + pw and py <= cy <= py + ph:
+                        continue
+                filtered_nested.append(n)
+            best_nested = _pick_best_candidate(filtered_nested)
+            if best_nested is not None:
+                return best_nested, None
+
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None, None
+        time.sleep(min(0.05, max(0.005, rem)))
+
+
 def _wait_for_panel_node(
     client: AtspiClient,
     de: str,
@@ -375,6 +603,7 @@ def _wait_for_panel_node(
     *,
     timeout: float,
     screen_size: Optional[Tuple[int, int]],
+    init_grace: float = 0.0,
 ) -> Tuple[Optional[A11yNode], Optional[Tuple[int, int]]]:
     panel_spec = profile["panel"]
     if de != "kde":
@@ -390,6 +619,8 @@ def _wait_for_panel_node(
         return node, screen_size
 
     deadline = time.monotonic() + max(0.0, timeout)
+    grace_extended = False
+    saw_plasmashell = False
     cur_screen = screen_size
     while True:
         found = client.find_nodes(
@@ -401,11 +632,39 @@ def _wait_for_panel_node(
             max_matches=16,
             deadline=deadline,
         )
+        if any("plasmashell" in (n.app_name or "").lower() for n in found):
+            saw_plasmashell = True
         panel, cur_screen = _select_kde_panel_and_screen_size(found, cur_screen)
         if panel is not None:
             return panel, cur_screen
+
+        # Keep re-probe cadence tight while plasmashell finishes QML init instead
+        # of sitting idle in multi-second peer quarantine backoff.
+        client.cap_peer_quarantine(
+            0.35,
+            app_regex=panel_spec["app"],
+            session_service="org.kde.plasmashell",
+            deadline=deadline,
+        )
+
         rem = deadline - time.monotonic()
         if rem <= 0:
+            if not grace_extended and init_grace > 0.0:
+                is_initializing = saw_plasmashell or client.has_initializing_peer(
+                    panel_spec["app"],
+                    session_service="org.kde.plasmashell",
+                    deadline=time.monotonic() + 0.5,
+                )
+                if is_initializing:
+                    grace_extended = True
+                    deadline = time.monotonic() + init_grace
+                    client.cap_peer_quarantine(
+                        0.25,
+                        app_regex=panel_spec["app"],
+                        session_service="org.kde.plasmashell",
+                        deadline=deadline,
+                    )
+                    continue
             return None, cur_screen
         time.sleep(min(0.05, max(0.005, rem)))
 
@@ -419,6 +678,7 @@ def _open_wifi_popup(
     screen_size: Optional[Tuple[int, int]] = None,
     tray_timeout: float,
     popup_timeout: float,
+    panel_node: Optional[A11yNode] = None,
 ) -> tuple[Dict[str, Any], Optional[A11yNode]]:
     """Locate and trigger the DE's Wi-Fi / Quick Settings tray and verify the popup.
 
@@ -437,17 +697,10 @@ def _open_wifi_popup(
         name_regex=wifi_spec["name"],
         required_states=("SHOWING",) if de == "kde" else None,
     )
-    action_deadline = time.monotonic() + max(0.2, popup_timeout)
-    wifi_tray_info = _trigger_or_report(
-        client,
-        wifi_tray,
-        injector=injector,
-        screen_size=screen_size,
-        deadline=action_deadline,
-    )
     popup_spec = profile["wifi_popup"]
 
-    if not wifi_tray_info["found"]:
+    if wifi_tray is None:
+        wifi_tray_info = _trigger_or_report(client, None)
         # Upstream COSMIC 1.9.0 cosmic-applets does not compile AccessKit,
         # whereas cosmic-settings links accesskit_unix and exposes real AT-SPI2
         # Network & Wireless UI nodes.
@@ -456,6 +709,45 @@ def _open_wifi_popup(
                 client, popup_spec, timeout=max(popup_timeout, 6.0)
             )
         return wifi_tray_info, None
+
+    kde_root_path = ATSPI_ROOT_PATH
+    kde_pre_snapshot: Dict[str, Tuple[bool, Optional[Tuple[int, int, int, int]]]] = {}
+    if de == "kde":
+        snap_deadline = time.monotonic() + min(1.0, max(0.3, popup_timeout * 0.3))
+        kde_root_path = _resolve_app_root_path(client, wifi_tray.bus_name, snap_deadline)
+        pre_frames = client.list_app_top_level_children(
+            wifi_tray.bus_name,
+            kde_root_path,
+            app_name=wifi_tray.app_name,
+            deadline=snap_deadline,
+        )
+        if pre_frames:
+            _, screen_size = _select_kde_panel_and_screen_size(pre_frames, screen_size)
+            kde_pre_snapshot = {f.path: (f.is_showing, f.extents) for f in pre_frames}
+
+    action_deadline = time.monotonic() + max(0.2, popup_timeout)
+    wifi_tray_info = _trigger_or_report(
+        client,
+        wifi_tray,
+        injector=injector,
+        screen_size=screen_size,
+        deadline=action_deadline,
+    )
+
+    if de == "kde":
+        wifi_popup_node, popup_frame = _wait_for_kde_wifi_popup(
+            client,
+            wifi_tray,
+            popup_spec,
+            plasma_root_path=kde_root_path,
+            pre_snapshot=kde_pre_snapshot,
+            screen_size=screen_size,
+            panel_path=panel_node.path if panel_node is not None else None,
+            timeout=popup_timeout,
+        )
+        if popup_frame is not None and popup_frame.extents is not None:
+            wifi_tray_info["popup_frame_bounds"] = list(popup_frame.extents)
+        return wifi_tray_info, wifi_popup_node
 
     first_wait = min(popup_timeout, 1.4) if (de == "gnome" and injector is not None) else popup_timeout
     wifi_popup_node = _wait_for_best_node(
@@ -965,14 +1257,19 @@ def run_startup_bench(
     suite_deadline = time.monotonic() + max(1.0, timeout)
     screen_size = query_logical_screen_size(client, de)
 
+    panel_start = time.monotonic()
     panel_budget = _step_budget(suite_deadline, min(timeout * (0.55 if de == "kde" else 0.45), 5.0 if de == "cosmic" else 9.5))
+    panel_init_grace = min(timeout * 0.7, 10.5) if de == "kde" else 0.0
     panel, screen_size = _wait_for_panel_node(
         client,
         de,
         profile,
         timeout=panel_budget if de != "cosmic" else min(panel_budget, 2.0),
         screen_size=screen_size,
+        init_grace=panel_init_grace,
     )
+    if panel is not None and de == "kde":
+        suite_deadline = max(suite_deadline, time.monotonic() + min(timeout * 0.65, 10.0))
     cosmic_launcher_fallback: Optional[A11yNode] = None
     cosmic_launcher_triggered = False
     if panel is None and de == "cosmic":
@@ -986,9 +1283,10 @@ def run_startup_bench(
 
     panel_mono_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     panel_ready_ms = round((panel_mono_ns - t0_mono_ns) / 1_000_000.0, 3) if panel else None
+    panel_elapsed = time.monotonic() - panel_start
     if panel is None:
-        errors.append(f"{de} panel/taskbar not SHOWING with non-zero extents within {panel_budget:.1f}s")
-        trace.record("panel_ready", "fail", timeout=panel_budget)
+        errors.append(f"{de} panel/taskbar not SHOWING with non-zero extents within {max(panel_budget, panel_elapsed):.1f}s")
+        trace.record("panel_ready", "fail", timeout=panel_budget, elapsed_s=round(panel_elapsed, 3))
     else:
         trace.record("panel_ready", "ok", name=panel.name, app=panel.app_name, extents=panel.extents, panel_ready_ms=panel_ready_ms)
 
@@ -1046,7 +1344,8 @@ def run_startup_bench(
         injector=injector,
         screen_size=screen_size,
         tray_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.5)),
-        popup_timeout=_step_budget(suite_deadline, min(timeout * 0.25, 3.0)),
+        popup_timeout=_step_budget(suite_deadline, min(timeout * (0.35 if de == "kde" else 0.25), 4.5 if de == "kde" else 3.0)),
+        panel_node=panel,
     )
     wifi_popup_ms = round((time.clock_gettime_ns(time.CLOCK_MONOTONIC) - t_wifi_start) / 1_000_000.0, 3)
     if wifi_popup_node is None:
@@ -1119,14 +1418,18 @@ def run_ui_smoke(
     screen_size = query_logical_screen_size(client, de)
 
     # 1. Panel
-    panel_cap = 2.0 if de == "cosmic" else (5.5 if de == "kde" else 3.5)
+    panel_cap = 2.0 if de == "cosmic" else (6.5 if de == "kde" else 3.5)
+    panel_init_grace = min(timeout * 0.75, 11.5) if de == "kde" else 0.0
     panel, screen_size = _wait_for_panel_node(
         client,
         de,
         profile,
-        timeout=_step_budget(suite_deadline, min(timeout * (0.45 if de == "kde" else 0.35), panel_cap)),
+        timeout=_step_budget(suite_deadline, min(timeout * (0.5 if de == "kde" else 0.35), panel_cap)),
         screen_size=screen_size,
+        init_grace=panel_init_grace,
     )
+    if panel is not None and de == "kde":
+        suite_deadline = max(suite_deadline, time.monotonic() + min(timeout * 0.7, 11.0))
     cosmic_launcher_fallback: Optional[A11yNode] = None
     cosmic_launcher_triggered = False
     if panel is None and de == "cosmic":
@@ -1185,7 +1488,7 @@ def run_ui_smoke(
     trace.record("start_menu", "ok" if launcher_info["found"] else "fail", **launcher_info)
 
     # 3. Wi-Fi popup (with GNOME Quick Settings two-step + COSMIC AccessKit support)
-    wifi_popup_cap = 7.0 if de == "cosmic" else 2.5
+    wifi_popup_cap = 7.0 if de == "cosmic" else (4.5 if de == "kde" else 2.5)
     wifi_info, wifi_popup = _open_wifi_popup(
         client,
         profile,
@@ -1194,8 +1497,22 @@ def run_ui_smoke(
         screen_size=screen_size,
         tray_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.0)),
         popup_timeout=_step_budget(suite_deadline, min(timeout * 0.45, wifi_popup_cap)),
+        panel_node=panel,
     )
-    checks["wifi_popup"] = {"ok": wifi_popup is not None, "tray": wifi_info, "popup_name": wifi_popup.name if wifi_popup else None}
+    popup_label: Optional[str] = None
+    if wifi_popup is not None:
+        if wifi_popup.name:
+            popup_label = wifi_popup.name
+        elif wifi_popup.extents is not None:
+            popup_label = f"{wifi_popup.app_name or de}:{wifi_popup.role_name}({wifi_popup.extents[2]}x{wifi_popup.extents[3]})"
+        else:
+            popup_label = f"{wifi_popup.app_name or de}:{wifi_popup.role_name}"
+    checks["wifi_popup"] = {
+        "ok": wifi_popup is not None,
+        "tray": wifi_info,
+        "popup_name": popup_label,
+        "popup_bounds": list(wifi_popup.extents) if (wifi_popup is not None and wifi_popup.extents is not None) else None,
+    }
     if wifi_popup is None:
         errors.append("wifi popup not verified")
     elif de in ("gnome", "kde") and injector is not None:

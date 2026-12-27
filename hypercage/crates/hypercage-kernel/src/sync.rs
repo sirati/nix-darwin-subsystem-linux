@@ -20,7 +20,9 @@ use hypercage_abi::syscall::{
 /// `ppoll`, `epoll_wait`, `epoll_pwait`, and `signalfd` readers without spinning.
 #[derive(Debug, Default)]
 pub struct EventBus {
-    state: Mutex<u64>,
+    epoch: std::sync::atomic::AtomicU64,
+    waiters: std::sync::atomic::AtomicU32,
+    state: Mutex<()>,
     cvar: Condvar,
 }
 
@@ -29,16 +31,20 @@ impl EventBus {
         Arc::new(Self::default())
     }
 
-    /// Current notification epoch.
+    /// Current notification epoch (lock-free).
+    #[inline]
     pub fn snapshot(&self) -> u64 {
-        *self.state.lock().unwrap()
+        self.epoch.load(Ordering::Acquire)
     }
 
-    /// Advance the epoch and wake all blocked waiters.
+    /// Advance the epoch and wake any blocked waiters (lock-free when `waiters == 0`).
+    #[inline]
     pub fn notify(&self) {
-        let mut gen = self.state.lock().unwrap();
-        *gen = gen.wrapping_add(1);
-        self.cvar.notify_all();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self.state.lock().unwrap();
+            self.cvar.notify_all();
+        }
     }
 
     /// Hold the `EventBus` lock across host `fork()` so no peer thread leaves it locked in the child.
@@ -49,25 +55,30 @@ impl EventBus {
 
     /// Block until the epoch advances past `since` or `deadline` expires (zero-CPU sleep).
     pub fn wait_until(&self, since: u64, deadline: Option<Instant>) {
-        let mut gen = self.state.lock().unwrap();
-        while *gen == since {
+        if self.epoch.load(Ordering::Acquire) != since {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap();
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        while self.epoch.load(Ordering::SeqCst) == since {
             match deadline {
                 Some(dl) => {
                     let now = Instant::now();
                     if now >= dl {
                         break;
                     }
-                    let (g, res) = self.cvar.wait_timeout(gen, dl - now).unwrap();
-                    gen = g;
+                    let (g, res) = self.cvar.wait_timeout(guard, dl - now).unwrap();
+                    guard = g;
                     if res.timed_out() {
                         break;
                     }
                 }
                 None => {
-                    gen = self.cvar.wait(gen).unwrap();
+                    guard = self.cvar.wait(guard).unwrap();
                 }
             }
         }
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// High-precision wait until the epoch advances past `since` or `deadline` expires.
@@ -79,18 +90,24 @@ impl EventBus {
     /// `nanosleep`, `poll`, `epoll_wait`, and `select` wake within a few microseconds.
     pub fn wait_until_precise(&self, since: u64, deadline: Instant) {
         const SPIN_GUARD: Duration = Duration::from_millis(3);
-        let mut gen = self.state.lock().unwrap();
-        while *gen == since {
+        if self.epoch.load(Ordering::Acquire) != since {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap();
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        while self.epoch.load(Ordering::SeqCst) == since {
             let now = Instant::now();
             if now >= deadline {
+                self.waiters.fetch_sub(1, Ordering::SeqCst);
                 return;
             }
             let rem = deadline - now;
             if rem > SPIN_GUARD {
-                let (g, _res) = self.cvar.wait_timeout(gen, rem - SPIN_GUARD).unwrap();
-                gen = g;
+                let (g, _res) = self.cvar.wait_timeout(guard, rem - SPIN_GUARD).unwrap();
+                guard = g;
             } else {
-                drop(gen);
+                self.waiters.fetch_sub(1, Ordering::SeqCst);
+                drop(guard);
                 let mut spins: u32 = 0;
                 loop {
                     let cur = Instant::now();
@@ -108,18 +125,21 @@ impl EventBus {
                 }
             }
         }
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 struct FutexWaiter {
+    tid: u32,
     bitset: u32,
     woken: Mutex<bool>,
     cvar: Condvar,
 }
 
 impl FutexWaiter {
-    fn new(bitset: u32) -> Arc<Self> {
+    fn new(tid: u32, bitset: u32) -> Arc<Self> {
         Arc::new(Self {
+            tid,
             bitset,
             woken: Mutex::new(false),
             cvar: Condvar::new(),
@@ -156,6 +176,21 @@ impl FutexTable {
 
     pub fn is_exiting(&self) -> bool {
         self.process_exiting.load(Ordering::Acquire)
+    }
+
+    /// Return the guest TIDs currently blocked inside `futex_wait` / `futex_wait_bitset`
+    /// so `/proc/self/task/<tid>/stat` and `/proc/<tid>/stat` report state `'S'`.
+    pub fn sleeping_tids(&self) -> Vec<u32> {
+        let qs = self.queues.lock().unwrap();
+        let mut out = Vec::new();
+        for list in qs.values() {
+            for w in list {
+                if !out.contains(&w.tid) {
+                    out.push(w.tid);
+                }
+            }
+        }
+        out
     }
 
     /// Wake all blocked futex waiters so they re-check pending signals (`SIGALRM`, etc.)
@@ -205,7 +240,7 @@ impl FutexTable {
             return errno::neg(EINVAL);
         }
 
-        let waiter = FutexWaiter::new(bitset);
+        let waiter = FutexWaiter::new(tid, bitset);
         {
             let mut qs = self.queues.lock().unwrap();
             if self.is_exiting() {
@@ -545,7 +580,7 @@ impl FutexTable {
                         return errno::neg(EFAULT);
                     }
                 }
-                let w = FutexWaiter::new(FUTEX_BITSET_MATCH_ANY);
+                let w = FutexWaiter::new(tid, FUTEX_BITSET_MATCH_ANY);
                 qs.entry(uaddr).or_default().push(Arc::clone(&w));
                 w
             };

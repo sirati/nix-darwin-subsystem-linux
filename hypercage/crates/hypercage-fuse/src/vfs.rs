@@ -22,7 +22,8 @@ use crate::abi::{
     FuseInitOut, FuseLseekIn, FuseLseekOut, FuseMkdirIn, FuseOpcode, FuseOpenAtomicIn,
     FuseOpenAtomicOut, FuseOpenIn, FuseOpenOut, FuseReadIn, FuseReleaseIn, FuseRename2In,
     FuseRenameIn, FuseSetattrIn, FuseStatfsOut, FuseSyncfsIn, FuseWriteIn, FuseWriteOut,
-    FATTR_SIZE, FOPEN_DIRECT_IO, FOPEN_IO_URING_ZERO_COPY, FOPEN_NOFLUSH, FOPEN_PASSTHROUGH,
+    FATTR_SIZE, FOPEN_DIRECT_IO, FOPEN_IO_URING_ZERO_COPY, FOPEN_KEEP_CACHE, FOPEN_NOFLUSH,
+    FOPEN_PASSTHROUGH,
     FUSE_ABORT_ERROR, FUSE_CACHE_SYMLINKS, FUSE_DO_READDIRPLUS, FUSE_FSYNC_FDATASYNC,
     FUSE_GETATTR_FH, FUSE_HAS_IO_URING_BUFPOOL, FUSE_HAS_SYNCFS, FUSE_KERNEL_MINOR_VERSION,
     FUSE_KERNEL_VERSION, FUSE_NO_OPENDIR_SUPPORT, FUSE_NO_OPEN_SUPPORT, FUSE_OVER_IO_URING,
@@ -524,6 +525,13 @@ impl FuseVfs {
         flags: u32,
         open_out: FuseOpenOut,
     ) -> FuseResult<OpenFileHandle> {
+        // Per Linux FUSE semantics, opening an inode without `FOPEN_KEEP_CACHE` invalidates
+        // previously cached read pages for that inode.
+        if (open_out.open_flags & (FOPEN_KEEP_CACHE | FOPEN_DIRECT_IO)) == 0
+            && !session.writeback_cache
+        {
+            self.cache.invalidate_read_cache(ino);
+        }
         let passthrough = if (open_out.open_flags & FOPEN_PASSTHROUGH) != 0
             && open_out.backing_id > 0
             && (session.passthrough || session.passthrough_v2)
@@ -744,9 +752,12 @@ impl FuseVfs {
             return Ok(buf);
         }
 
-        // Fast path 2: Coherent writeback / stored page cache hit (0 daemon round-trips).
+        // Fast path 2: Coherent writeback / stored / `FOPEN_KEEP_CACHE` page cache hit (0 round-trips).
         if !handle.is_direct_io() {
-            if let Some(cached) = self.cache.read_cached_full(handle.ino, offset, size as usize) {
+            if let Some(cached) = self
+                .cache
+                .read_cached_for_read(handle.ino, offset, size as usize)
+            {
                 self.transport
                     .metrics()
                     .cache_hits
@@ -766,6 +777,10 @@ impl FuseVfs {
         };
         let mut data = self.submit_raw(FuseOpcode::Read, handle.ino, req.to_bytes())?;
         if !handle.is_direct_io() {
+            if (handle.open_flags & FOPEN_KEEP_CACHE) != 0 {
+                self.cache
+                    .store_read_data(handle.ino, offset, size as usize, &data);
+            }
             self.cache
                 .overlay_writeback(handle.ino, offset, &mut data, size as usize);
         }
@@ -821,6 +836,7 @@ impl FuseVfs {
         let chunk_limit = (max_write as usize).max(4096);
         let mut total_written = 0usize;
 
+        let orig_offset = offset;
         while !remaining.is_empty() {
             let chunk_len = remaining.len().min(chunk_limit);
             let chunk = &remaining[..chunk_len];
@@ -847,8 +863,13 @@ impl FuseVfs {
                 break;
             }
         }
-        // Invalidate stale cached attr size after unbuffered daemon write.
-        self.cache.invalidate_inode(ino, -1, 0);
+        // Invalidate stale cached attr size and written data pages after unbuffered daemon write.
+        if total_written > 0 {
+            self.cache
+                .invalidate_inode(ino, orig_offset as i64, total_written as i64);
+        } else {
+            self.cache.invalidate_inode(ino, -1, 0);
+        }
         Ok(total_written)
     }
 

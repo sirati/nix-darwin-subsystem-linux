@@ -123,11 +123,19 @@ impl HostNetGateway for KernelHostGateway {
 /// the underlying `Arc<Mutex<VirtSocketRouter<KernelHostGateway>>>` across distinct
 /// `NetNsId`s connected via `veth`/`VirtBridge`) so container-to-container TCP/UDP
 /// traffic runs 100% in userspace Rust.
+const SOCK_NOTIFY_SHARDS: usize = 64;
+
+fn new_sock_notify_shards() -> Arc<Vec<Condvar>> {
+    Arc::new((0..SOCK_NOTIFY_SHARDS).map(|_| Condvar::new()).collect())
+}
+
 #[derive(Clone)]
 pub struct VirtNetContext {
     pub ns_id: NetNsId,
     pub router: Arc<Mutex<VirtSocketRouter<KernelHostGateway>>>,
     pub notify: Arc<Condvar>,
+    sock_notify: Arc<Vec<Condvar>>,
+    use_legacy_notify: bool,
     event_buses: Arc<Mutex<Vec<Weak<EventBus>>>>,
 }
 
@@ -170,6 +178,8 @@ impl VirtNetContext {
             ns_id,
             router: Arc::new(Mutex::new(router)),
             notify: Arc::new(Condvar::new()),
+            sock_notify: new_sock_notify_shards(),
+            use_legacy_notify: false,
             event_buses: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -184,6 +194,8 @@ impl VirtNetContext {
             ns_id,
             router,
             notify,
+            sock_notify: new_sock_notify_shards(),
+            use_legacy_notify: true,
             event_buses: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -196,6 +208,8 @@ impl VirtNetContext {
             ns_id: peer_ns_id,
             router: Arc::clone(&self.router),
             notify: Arc::clone(&self.notify),
+            sock_notify: Arc::clone(&self.sock_notify),
+            use_legacy_notify: self.use_legacy_notify,
             event_buses: Arc::clone(&self.event_buses),
         }
     }
@@ -255,25 +269,46 @@ impl VirtNetContext {
             .unwrap_or_default()
     }
 
+    #[inline]
+    fn condvar_for(&self, sock_id: VirtSockId) -> &Condvar {
+        if self.use_legacy_notify {
+            &self.notify
+        } else {
+            &self.sock_notify[(sock_id as usize) & (SOCK_NOTIFY_SHARDS - 1)]
+        }
+    }
+
+    fn wake_event_buses(&self) {
+        let mut buses = self.event_buses.lock().unwrap();
+        let mut any_dead = false;
+        for w in buses.iter() {
+            if let Some(b) = w.upgrade() {
+                b.notify();
+            } else {
+                any_dead = true;
+            }
+        }
+        if any_dead {
+            buses.retain(|w| w.strong_count() > 0);
+        }
+    }
+
+    /// Wake waiters blocked specifically on `sock_id` (avoids O(N) thundering herd on
+    /// high-concurrency TCP churn) plus any registered `EventBus` (`epoll`/`poll`).
+    pub fn wake_sock(&self, sock_id: VirtSockId) {
+        self.condvar_for(sock_id).notify_all();
+        self.wake_event_buses();
+    }
+
     /// Wake any blocking `accept` / `recvfrom` / `poll` / `epoll` waiters sharing this router.
     pub fn wake_all(&self) {
         self.notify.notify_all();
-        let live: Vec<Arc<EventBus>> = {
-            let mut buses = self.event_buses.lock().unwrap();
-            let mut out = Vec::new();
-            buses.retain(|w| {
-                if let Some(b) = w.upgrade() {
-                    out.push(b);
-                    true
-                } else {
-                    false
-                }
-            });
-            out
-        };
-        for bus in live {
-            bus.notify();
+        if !self.use_legacy_notify {
+            for cv in self.sock_notify.iter() {
+                cv.notify_all();
+            }
         }
+        self.wake_event_buses();
     }
 
     /// Accept on a virtual socket, waiting briefly on `notify` if blocking and queue is empty.
@@ -298,6 +333,7 @@ impl VirtNetContext {
     where
         F: Fn() -> bool,
     {
+        let cv = self.condvar_for(sock_id);
         let mut guard = self.router.lock().unwrap();
         loop {
             match guard.accept(sock_id) {
@@ -306,8 +342,7 @@ impl VirtNetContext {
                     if should_interrupt() {
                         return Err(EINTR);
                     }
-                    let (g, _) = self
-                        .notify
+                    let (g, _) = cv
                         .wait_timeout(guard, Duration::from_millis(10))
                         .unwrap();
                     guard = g;
@@ -344,6 +379,7 @@ impl VirtNetContext {
     where
         F: Fn() -> bool,
     {
+        let cv = self.condvar_for(sock_id);
         let mut guard = self.router.lock().unwrap();
         loop {
             match guard.recvfrom_ex(sock_id, max_len, peek) {
@@ -352,8 +388,7 @@ impl VirtNetContext {
                     if should_interrupt() {
                         return Err(EINTR);
                     }
-                    let (g, _) = self
-                        .notify
+                    let (g, _) = cv
                         .wait_timeout(guard, Duration::from_millis(10))
                         .unwrap();
                     guard = g;

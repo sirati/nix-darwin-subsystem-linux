@@ -3038,16 +3038,53 @@ let
       uid=$(id -u)
       session="$HOME/Library/Caches/waycompose/session-$uid"
 
+      perl_bin=/usr/bin/perl
+      [[ -x "$perl_bin" ]] || perl_bin=$(command -v perl 2>/dev/null || true)
+
+      probe_unix_sockets() {
+        [[ -n "$perl_bin" ]] || return 1
+        "$perl_bin" -MIO::Socket::UNIX -e '
+          for my $p (@ARGV) {
+            -S $p or exit 1;
+            my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $p, Timeout => 1) or exit 1;
+            close $s;
+          }
+          exit 0;
+        ' "$@" 2>/dev/null
+      }
+
+      find_container_env_pids() {
+        local target_sock="$1"
+        local -a ps_cmd
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+          ps_cmd=(ps -E -ww -U "$uid" -o pid=,command=)
+        else
+          ps_cmd=(ps eww -U "$uid" -o pid=,command=)
+        fi
+        "''${ps_cmd[@]}" 2>/dev/null | awk -v self="$$" -v k="HL_CONTAINER_SOCKET" -v v="$target_sock" '
+          BEGIN { needle = k "=" v; nlen = length(needle) }
+          $1 != self && $2 !~ /(^|\/)(ps|awk|gawk|mawk)$/ {
+            pos = index($0, needle)
+            if (pos > 0) {
+              ch = substr($0, pos + nlen, 1)
+              if (ch == "" || ch == " " || ch == "\t") print $1
+            }
+          }
+        ' || true
+      }
+
       session_svc_pid=
       if [[ "''${HL_GNOME_HEADLESS:-0}" != "1" ]]; then
-        if [[ ! -f "$session/ready" ]]; then
+        if [[ ! -f "$session/ready" ]] || ! probe_unix_sockets "$session/bus" "$session/pulse/native"; then
           ${sessionServices}/bin/wc-macos-session-services --ensure >/dev/null 2>&1 &
           session_svc_pid=$!
         fi
-        [[ -S "$session/wayland-0" && -S "$session/wayland-0.prime" && -S "$session/sv-gpu" && -S "$session/sv-gpu.bell" && -S "$session/sv-gpu.relay" ]] || ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
-        [[ -S "$session/wayland-0" && -S "$session/sv-gpu" ]] || {
+        if ! [[ -S "$session/sv-gpu" ]] || ! probe_unix_sockets "$session/wayland-0" "$session/wayland-0.prime" "$session/sv-gpu.bell" "$session/sv-gpu.relay"; then
+          ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
+        fi
+        if ! [[ -S "$session/sv-gpu" ]] || ! probe_unix_sockets "$session/wayland-0" "$session/wayland-0.prime" "$session/sv-gpu.bell" "$session/sv-gpu.relay"; then
           echo 'Hyper Linux Wayland/GPU endpoints are not ready' >&2; exit 1;
-        }
+        fi
       else
         mkdir -p "$session"
         chmod 700 "$session" 2>/dev/null || true
@@ -3064,6 +3101,37 @@ let
       wc_session_id="waycompose-gnome-$$"
       export WC_SESSION_ID="$wc_session_id"
       gnome_res="''${HL_GNOME_RES:-1280x800}"
+      # Tear down any stale GNOME-scoped processes left by an interrupted prior run
+      # before starting a fresh session (strictly scoped to $gnome_root).
+      if [[ -d "$gnome_root" && ( -s "$gnome_root/wc-hl-gnome.mgr.pid" || -S "$mgr_sock" || -S "$bridge_sock" || -S "$gnome_root/run/dbus/system_bus_socket" ) ]]; then
+        unlink "$gnome_root/run/hw-sidecar.sock" 2>/dev/null || true
+        stale_pids=()
+        if [[ -s "$gnome_root/wc-hl-gnome.mgr.pid" ]]; then
+          old_mgr="$(tr -d '\r\n' < "$gnome_root/wc-hl-gnome.mgr.pid" 2>/dev/null || true)"
+          [[ "$old_mgr" =~ ^[0-9]+$ ]] && kill -0 "$old_mgr" 2>/dev/null && stale_pids+=("$old_mgr")
+        fi
+        stale_pat="^/[^ ]*/bin/hl(-c|-rust)? .*$gnome_root/|wc-hl-manager.*$mgr_sock|wc-macos-window-bridge.*$bridge_sock|wc-macos-hw-dbus.*$gnome_root/run/dbus/system_bus_socket|wc-macos-hw-helper.*$gnome_root/run/hw-sidecar.sock"
+        while IFS= read -r spid; do
+          [[ -n "$spid" && "$spid" != "$$" ]] && stale_pids+=("$spid")
+        done < <(
+          {
+            pgrep -f "$stale_pat" 2>/dev/null || true
+            find_container_env_pids "$mgr_sock"
+          } | sort -u
+        )
+        if (( ''${#stale_pids[@]} )); then
+          kill -TERM "''${stale_pids[@]}" 2>/dev/null || true
+          for _ in $(seq 1 15); do
+            still=0
+            for spid in "''${stale_pids[@]}"; do
+              kill -0 "$spid" 2>/dev/null && { still=1; break; }
+            done
+            [[ "$still" == "0" ]] && break
+            sleep 0.05
+          done
+          kill -KILL "''${stale_pids[@]}" 2>/dev/null || true
+        fi
+      fi
       mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME/.config"
       mkdir -p "$gnome_root"/{run/dbus,run/cups,run/log/journal,tmp/.X11-unix,shm,runtime,var/lib,var/log,binfmt} \
                "$gnome_runtime/dictation-api" \
@@ -3125,12 +3193,16 @@ let
         )
       fi
       if [[ "$kms_mode" == "1" ]]; then
-        for _ in $(seq 1 500); do
-          [[ -S "$session/wayland-0" ]] && break
-          sleep 0.01
+        kms_wl_ready=0
+        for _ in $(seq 1 100); do
+          if probe_unix_sockets "$session/wayland-0"; then
+            kms_wl_ready=1
+            break
+          fi
+          sleep 0.05
         done
-        [[ -S "$session/wayland-0" ]] || {
-          echo "darwin-subsystem-linux-gnome: KMS Wayland socket missing at $session/wayland-0" >&2
+        [[ "$kms_wl_ready" == "1" ]] || {
+          echo "darwin-subsystem-linux-gnome: KMS Wayland socket at $session/wayland-0 is not accepting connections" >&2
           exit 1
         }
         mgr_args+=(
@@ -3152,6 +3224,7 @@ let
         local status=$?
         set +e
         trap - EXIT INT TERM
+        unset HL_CONTAINER_SOCKET
         # Notify wc-macos-window-bridge of session logout so session-launched
         # macOS apps tagged with WC_SESSION_ID are cleaned up before teardown.
         if [[ -S "$bridge_sock" ]]; then
@@ -3167,12 +3240,18 @@ let
         # Unlink the session-scoped TCC helper socket early so wc-macos-hw-helper
         # exits immediately via kqueue EVFILT_VNODE.
         unlink "$gnome_root/run/hw-sidecar.sock" 2>/dev/null || true
-        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
+        if [[ -n "$session_pid" ]]; then
+          kill -TERM -- "-$session_pid" "$session_pid" 2>/dev/null || true
+        fi
+        if [[ -n "$systemd_pid" ]]; then
+          kill -TERM -- "-$systemd_pid" "$systemd_pid" 2>/dev/null || true
+        fi
+        for p in "$session_svc_pid" "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
         done
         for _ in $(seq 1 15); do
           alive=0
-          for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
+          for p in "$session_svc_pid" "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
             if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
               alive=1
               break
@@ -3181,12 +3260,52 @@ let
           [[ "$alive" == "0" ]] && break
           sleep 0.1
         done
-        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
+        if [[ -n "$session_pid" ]]; then
+          kill -KILL -- "-$session_pid" "$session_pid" 2>/dev/null || true
+        fi
+        if [[ -n "$systemd_pid" ]]; then
+          kill -KILL -- "-$systemd_pid" "$systemd_pid" 2>/dev/null || true
+        fi
+        for p in "$session_svc_pid" "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && kill -KILL "$p" 2>/dev/null || true
         done
-        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
+        for p in "$session_svc_pid" "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
         done
+        # Sweep any orphaned GNOME container processes scoped strictly to $gnome_root
+        # (including gnome-shell / gnome-session / hl children even after setsid() or argv[0] renames).
+        local -a leftovers=()
+        local pat lpid
+        while IFS= read -r lpid; do
+          [[ -n "$lpid" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
+        done < <(
+          {
+            for pat in \
+              "^/[^ ]*/bin/hl(-c|-rust)? .*$gnome_root/" \
+              "wc-hl-manager.*$mgr_sock" \
+              "wc-macos-window-bridge.*$bridge_sock" \
+              "wc-macos-hw-dbus.*$gnome_root/run/dbus/system_bus_socket"; do
+              pgrep -f "$pat" 2>/dev/null || true
+            done
+            find_container_env_pids "$mgr_sock"
+          } | sort -u
+        )
+        if (( ''${#leftovers[@]} )); then
+          kill -TERM "''${leftovers[@]}" 2>/dev/null || true
+          sleep 0.2
+          kill -KILL "''${leftovers[@]}" 2>/dev/null || true
+        fi
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+          for _ in $(seq 1 10); do
+            pgrep -f "wc-macos-hw-helper.*$gnome_root/run/hw-sidecar.sock" >/dev/null 2>&1 || break
+            sleep 0.05
+          done
+          if pgrep -f "wc-macos-hw-helper.*$gnome_root/run/hw-sidecar.sock" >/dev/null 2>&1; then
+            pkill -TERM -f "wc-macos-hw-helper.*$gnome_root/run/hw-sidecar.sock" 2>/dev/null || true
+            sleep 0.2
+            pkill -KILL -f "wc-macos-hw-helper.*$gnome_root/run/hw-sidecar.sock" 2>/dev/null || true
+          fi
+        fi
         # Clean ONLY GNOME's isolated container subdir, leaving host $session and $session/kde intact.
         chmod -R u+rwx -- "$gnome_root" 2>/dev/null || true
         rm -rf -- "$gnome_root/run" "$gnome_root/tmp" "$gnome_root/shm" "$gnome_root/runtime" "$gnome_root/binfmt"
@@ -3200,8 +3319,16 @@ let
       trap 'exit 130' INT
       trap 'exit 143' TERM
 
-      for _ in $(seq 1 500); do [[ -S "$mgr_sock" ]] && break; sleep 0.005; done
-      [[ -S "$mgr_sock" ]] || { echo "wc-hl-manager failed to open $mgr_sock" >&2; exit 1; }
+      for _ in $(seq 1 1600); do
+        [[ -S "$mgr_sock" ]] && break
+        kill -0 "$mgr_pid" 2>/dev/null || break
+        sleep 0.005
+      done
+      if ! kill -0 "$mgr_pid" 2>/dev/null || [[ ! -S "$mgr_sock" ]]; then
+        echo "darwin-subsystem-linux-gnome: wc-hl-manager failed to open $mgr_sock, see $gnome_root/hl-gnome-manager.log" >&2
+        tail -n 20 "$gnome_root/hl-gnome-manager.log" >&2 2>/dev/null || true
+        exit 1
+      fi
 
       unset DISPLAY XAUTHORITY
       export HL_CONTAINER_SOCKET="$mgr_sock"
@@ -3412,6 +3539,7 @@ let
         exit 1
       }
 
+      set -m
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.coreutils}/bin/env \
           "''${systemd_env_args[@]}" \
@@ -3419,6 +3547,7 @@ let
         --log-level=info --log-target=console \
         >"$gnome_root/hl-gnome-systemd-user.log" 2>&1 &
       systemd_pid=$!
+      set +m
 
       # 2b. Lightweight org.freedesktop.systemd1 system-bus responder (with
       #     integrated async login1 CreateSession in KMS mode, avoiding a
@@ -3581,6 +3710,7 @@ let
         bridge_pid=$!
       fi
 
+      set -m
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.coreutils}/bin/env \
           "''${set_env_args[@]}" \
@@ -3596,6 +3726,7 @@ let
           exec ${guestApps.gnome-session}/bin/gnome-session --session=gnome "$@"
         ' -- "''${#set_env_args[@]}" "''${set_env_args[@]}" "$@" &
       session_pid=$!
+      set +m
       rc=0
       wait "$session_pid" || rc=$?
       session_pid=

@@ -3082,15 +3082,44 @@ impl PresenterState {
     }
 }
 
+/// Default retry budget when connecting `wc-kms-presenter` to the host
+/// Wayland compositor socket (`--kms-wayland-socket`).
+pub const KMS_WAYLAND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Poll/backoff interval between transient KMS Wayland socket connect retries.
+pub const KMS_WAYLAND_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Connect to the host Wayland compositor socket, retrying transient
-/// `NotFound` / `ConnectionRefused` / `Interrupted` errors while a freshly
+/// `NotFound` (`ENOENT`), `ConnectionRefused` (`ECONNREFUSED`), and
+/// `Interrupted` (`EINTR`) errors for up to `timeout` while a freshly
 /// restarted compositor finishes unlinking and re-binding `wayland-0`.
-fn connect_wayland_socket_with_retry(
+pub fn connect_wayland_socket_with_retry(
     wayland_socket: &Path,
     timeout: Duration,
 ) -> io::Result<UnixStream> {
-    let deadline = Instant::now() + timeout;
+    connect_wayland_socket_with_retry_until(
+        wayland_socket,
+        timeout,
+        KMS_WAYLAND_CONNECT_RETRY_INTERVAL,
+        || false,
+    )
+}
+
+/// Connect to the host Wayland compositor socket with explicit retry backoff
+/// and cancellation predicate.
+pub fn connect_wayland_socket_with_retry_until<F>(
+    wayland_socket: &Path,
+    timeout: Duration,
+    retry_interval: Duration,
+    mut should_stop: F,
+) -> io::Result<UnixStream>
+where
+    F: FnMut() -> bool,
+{
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut attempts: u32 = 0;
     loop {
+        attempts = attempts.saturating_add(1);
         match UnixStream::connect(wayland_socket) {
             Ok(stream) => return Ok(stream),
             Err(err)
@@ -3099,9 +3128,32 @@ fn connect_wayland_socket_with_retry(
                     io::ErrorKind::NotFound
                         | io::ErrorKind::ConnectionRefused
                         | io::ErrorKind::Interrupted
-                ) && Instant::now() < deadline =>
+                ) =>
             {
-                thread::sleep(Duration::from_millis(20));
+                if should_stop() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        format!(
+                            "interrupted while connecting to KMS Wayland socket {} after {} attempts: {err}",
+                            wayland_socket.display(),
+                            attempts
+                        ),
+                    ));
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!(
+                            "could not connect to KMS Wayland socket {} after {} attempts ({:.2}s): {err}",
+                            wayland_socket.display(),
+                            attempts,
+                            started.elapsed().as_secs_f64()
+                        ),
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(retry_interval.min(remaining));
             }
             Err(err) => return Err(err),
         }
@@ -3148,7 +3200,37 @@ impl KmsPresenter {
         if config.prime_socket.is_none() {
             config.prime_socket = Some(default_prime_socket_for(wayland_socket));
         }
-        let stream = connect_wayland_socket_with_retry(wayland_socket, Duration::from_secs(3))?;
+        let stream =
+            connect_wayland_socket_with_retry(wayland_socket, KMS_WAYLAND_CONNECT_TIMEOUT)?;
+        Self::spawn_on_stream_with_display_backend(
+            stream,
+            config,
+            drm,
+            evdev,
+            uevent,
+            display_backend,
+        )
+    }
+
+    /// Start the `wc-kms-presenter` thread on an already-connected host Wayland
+    /// socket stream, resolving default PRIME socket and display backend from
+    /// `wayland_socket` and `config`.
+    pub fn spawn_on_connected_socket(
+        wayland_socket: &Path,
+        stream: UnixStream,
+        mut config: KmsPresenterConfig,
+        drm: Arc<Mutex<DrmBroker>>,
+        evdev: Arc<Mutex<EvdevBroker>>,
+        uevent: Arc<Mutex<UeventBroker>>,
+    ) -> io::Result<Self> {
+        if config.prime_socket.is_none() {
+            config.prime_socket = Some(default_prime_socket_for(wayland_socket));
+        }
+        let display_backend = if config.full_shell_mode {
+            default_host_display_backend()
+        } else {
+            None
+        };
         Self::spawn_on_stream_with_display_backend(
             stream,
             config,
@@ -7406,6 +7488,124 @@ mod tests {
         drop(stream);
         binder.join().unwrap();
         let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn kms_presenter_retries_stale_econnrefused_socket_and_succeeds_when_rebound() {
+        let unique = format!(
+            "wc-kms-stale-recover-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("wayland-0");
+
+        // Create a real stale Unix socket inode on disk (bind then drop listener
+        // without unlinking) so immediate connect() returns ECONNREFUSED.
+        let stale = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        drop(stale);
+        assert_eq!(
+            UnixStream::connect(&sock_path).unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+
+        let rebind_path = sock_path.clone();
+        let rebinder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            let _ = std::fs::remove_file(&rebind_path);
+            let listener = std::os::unix::net::UnixListener::bind(&rebind_path).unwrap();
+            let (_conn, _) = listener.accept().unwrap();
+        });
+
+        let stream = connect_wayland_socket_with_retry(&sock_path, Duration::from_secs(2))
+            .expect("retry helper must succeed once stale ECONNREFUSED socket is replaced");
+        drop(stream);
+        rebinder.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn kms_presenter_fails_fast_on_persistent_stale_econnrefused_socket() {
+        let unique = format!(
+            "wc-kms-stale-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("wayland-0");
+
+        let stale = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        drop(stale);
+
+        let started = Instant::now();
+        let err = connect_wayland_socket_with_retry_until(
+            &sock_path,
+            Duration::from_millis(200),
+            Duration::from_millis(25),
+            || false,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "must retry across the configured budget before failing, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "must fail fast once budget expires, elapsed={elapsed:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("wayland-0") && msg.contains("attempts"),
+            "error should report socket path and attempts, got: {msg}"
+        );
+
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn kms_presenter_fails_fast_on_missing_enoent_socket() {
+        let unique = format!(
+            "wc-kms-missing-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("wayland-0");
+
+        let started = Instant::now();
+        let err = connect_wayland_socket_with_retry_until(
+            &sock_path,
+            Duration::from_millis(150),
+            Duration::from_millis(25),
+            || false,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            elapsed >= Duration::from_millis(120),
+            "must retry ENOENT across the configured budget, elapsed={elapsed:?}"
+        );
+
         let _ = std::fs::remove_dir(&dir);
     }
 

@@ -232,8 +232,10 @@ struct CacheInner {
     attrs: HashMap<u64, CachedAttr>,
     symlinks: HashMap<u64, CachedSymlink>,
     writeback: HashMap<u64, WritebackBuffer>,
-    /// Page cache populated by `FUSE_NOTIFY_STORE` for coherent reads / `FUSE_NOTIFY_RETRIEVE`.
+    /// Page cache populated by `FUSE_NOTIFY_STORE` or `FOPEN_KEEP_CACHE` reads.
     stored_pages: HashMap<u64, WritebackBuffer>,
+    /// Known cached EOF size per inode (set on short `FUSE_READ` when `FOPEN_KEEP_CACHE` is active).
+    cached_eof: HashMap<u64, u64>,
 }
 
 /// Thread-safe zero-roundtrip FUSE VFS cache.
@@ -510,6 +512,11 @@ impl FuseCache {
         let wb = inner.writeback.entry(ino).or_default();
         wb.write(offset, data);
         let new_end = offset.saturating_add(data.len() as u64);
+        if let Some(eof) = inner.cached_eof.get_mut(&ino) {
+            if new_end > *eof {
+                *eof = new_end;
+            }
+        }
         if let Some(cached_attr) = inner.attrs.get_mut(&ino) {
             if new_end > cached_attr.attr.size {
                 cached_attr.attr.size = new_end;
@@ -517,7 +524,8 @@ impl FuseCache {
         }
     }
 
-    /// Try to satisfy a read completely from dirty writeback extents or `NOTIFY_STORE` cache.
+    /// Try to satisfy a read completely from dirty writeback extents or `NOTIFY_STORE` /
+    /// `FOPEN_KEEP_CACHE` page cache.
     pub fn read_cached_full(&self, ino: u64, offset: u64, len: usize) -> Option<Vec<u8>> {
         let inner = self.inner.read().unwrap();
         if let Some(wb) = inner.writeback.get(&ino) {
@@ -526,11 +534,89 @@ impl FuseCache {
             }
         }
         if let Some(stored) = inner.stored_pages.get(&ino) {
-            if let Some(bytes) = stored.read_full(offset, len) {
+            if let Some(mut bytes) = stored.read_full(offset, len) {
+                if let Some(wb) = inner.writeback.get(&ino) {
+                    wb.overlay(offset, &mut bytes, len);
+                }
                 return Some(bytes);
             }
         }
         None
+    }
+
+    /// Try to satisfy a `FUSE_READ` of up to `len` bytes at `offset` directly from the
+    /// in-VMM page cache (including EOF-clamped short reads when `FOPEN_KEEP_CACHE` cached
+    /// the file's EOF).
+    pub fn read_cached_for_read(&self, ino: u64, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let inner = self.inner.read().unwrap();
+        if let Some(wb) = inner.writeback.get(&ino) {
+            if let Some(bytes) = wb.read_full(offset, len) {
+                return Some(bytes);
+            }
+        }
+        let wb_max = inner.writeback.get(&ino).and_then(WritebackBuffer::max_end);
+        if let Some(stored) = inner.stored_pages.get(&ino) {
+            if let Some(mut bytes) = stored.read_full(offset, len) {
+                if let Some(wb) = inner.writeback.get(&ino) {
+                    wb.overlay(offset, &mut bytes, len);
+                }
+                return Some(bytes);
+            }
+            if let Some(&eof) = inner.cached_eof.get(&ino) {
+                let effective_eof = wb_max.map_or(eof, |w| w.max(eof));
+                if offset >= effective_eof {
+                    return Some(Vec::new());
+                }
+                let req_end = offset.saturating_add(len as u64);
+                if req_end >= effective_eof {
+                    let clamped = (effective_eof - offset) as usize;
+                    if let Some(mut bytes) = stored.read_full(offset, clamped) {
+                        if let Some(wb) = inner.writeback.get(&ino) {
+                            wb.overlay(offset, &mut bytes, len);
+                        }
+                        return Some(bytes);
+                    }
+                }
+            }
+        } else if let Some(&eof) = inner.cached_eof.get(&ino) {
+            let effective_eof = wb_max.map_or(eof, |w| w.max(eof));
+            if offset >= effective_eof {
+                return Some(Vec::new());
+            }
+        }
+        None
+    }
+
+    /// Cache bytes returned by `FUSE_READ` for an `FOPEN_KEEP_CACHE` handle, recording
+    /// EOF when the daemon returns fewer than `req_size` bytes.
+    pub fn store_read_data(&self, ino: u64, offset: u64, req_size: usize, data: &[u8]) {
+        const MAX_CACHED_READ_CHUNK: usize = 4 * 1024 * 1024;
+        if data.len() > MAX_CACHED_READ_CHUNK {
+            return;
+        }
+        let mut inner = self.inner.write().unwrap();
+        if !data.is_empty() {
+            let buf = inner.stored_pages.entry(ino).or_default();
+            // Keep per-inode cached data bounded to avoid unbounded memory growth on huge files.
+            let total_cached: usize = buf.extents.iter().map(|e| e.data.len()).sum();
+            if total_cached.saturating_add(data.len()) <= 16 * 1024 * 1024 {
+                buf.write(offset, data);
+            } else {
+                return;
+            }
+        }
+        if data.len() < req_size {
+            inner
+                .cached_eof
+                .insert(ino, offset.saturating_add(data.len() as u64));
+        }
+    }
+
+    /// Drop cached read pages for `ino` (invoked on `open` without `FOPEN_KEEP_CACHE`).
+    pub fn invalidate_read_cache(&self, ino: u64) {
+        let mut inner = self.inner.write().unwrap();
+        inner.stored_pages.remove(&ino);
+        inner.cached_eof.remove(&ino);
     }
 
     /// Overlay any buffered dirty writeback bytes on top of a buffer fetched from the daemon.
@@ -587,6 +673,7 @@ impl FuseCache {
         inner.attrs.remove(&ino);
         inner.symlinks.remove(&ino);
         if off >= 0 {
+            inner.cached_eof.remove(&ino);
             if let Some(wb) = inner.writeback.get_mut(&ino) {
                 wb.invalidate_range(off as u64, len);
             }

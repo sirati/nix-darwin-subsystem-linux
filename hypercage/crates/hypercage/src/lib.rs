@@ -468,8 +468,10 @@ impl hypercage_kernel::ContainerProcBridge for WcHlManagerProcBridge {
 fn sync_initial_host_caps(kcfg: &mut KernelConfig) {
     if let Ok(st) = hypercage_host_security::read_proc_status() {
         let valid_mask = (1u64 << (hypercage_abi::syscall::CAP_LAST_CAP + 1)) - 1;
-        kcfg.initial_cap_effective = st.cap_eff & valid_mask;
-        kcfg.initial_cap_permitted = st.cap_prm & valid_mask;
+        if kcfg.initial_cap_effective == 0 && kcfg.initial_cap_permitted == 0 {
+            kcfg.initial_cap_effective = st.cap_eff & valid_mask;
+            kcfg.initial_cap_permitted = st.cap_prm & valid_mask;
+        }
         kcfg.initial_cap_inheritable = st.cap_inh & valid_mask;
         kcfg.initial_cap_bounding = st.cap_bnd & valid_mask;
     }
@@ -1221,7 +1223,9 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
     vvar_addr: u64,
 ) {
     loop {
-        if kernel.futex.is_exiting() || kernel.is_timed_out() {
+        if kernel.futex.is_exiting()
+            || ((kernel.stats.total_syscalls & 63) == 0 && kernel.is_timed_out())
+        {
             kernel.handle_thread_exit(&mut vcpu);
             return;
         }
@@ -1693,7 +1697,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
     };
 
     loop {
-        if kernel.is_timed_out() {
+        if (kernel.stats.total_syscalls & 63) == 0 && kernel.is_timed_out() {
             let _ = finish_exit(
                 124,
                 None,

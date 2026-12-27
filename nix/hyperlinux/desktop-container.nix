@@ -2964,12 +2964,52 @@ let
         exec ${hostRunner}/bin/wc-dsl-launch --cmd "$@"
       fi
 
+      perl_bin=/usr/bin/perl
+      [[ -x "$perl_bin" ]] || perl_bin=$(command -v perl 2>/dev/null || true)
+
+      probe_unix_sockets() {
+        [[ -n "$perl_bin" ]] || return 1
+        "$perl_bin" -MIO::Socket::UNIX -e '
+          for my $p (@ARGV) {
+            -S $p or exit 1;
+            my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $p, Timeout => 1) or exit 1;
+            close $s;
+          }
+          exit 0;
+        ' "$@" 2>/dev/null
+      }
+
+      find_container_env_pids() {
+        local target_sock="$1"
+        local -a ps_cmd
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+          ps_cmd=(ps -E -ww -U "$uid" -o pid=,command=)
+        else
+          ps_cmd=(ps eww -U "$uid" -o pid=,command=)
+        fi
+        "''${ps_cmd[@]}" 2>/dev/null | awk -v self="$$" -v k="HL_CONTAINER_SOCKET" -v v="$target_sock" '
+          BEGIN { needle = k "=" v; nlen = length(needle) }
+          $1 != self && $2 !~ /(^|\/)(ps|awk|gawk|mawk)$/ {
+            pos = index($0, needle)
+            if (pos > 0) {
+              ch = substr($0, pos + nlen, 1)
+              if (ch == "" || ch == " " || ch == "\t") print $1
+            }
+          }
+        ' || true
+      }
+
       session_svc_pid=
-      if [[ ! -f "$session/ready" ]]; then
+      if [[ ! -f "$session/ready" ]] || ! probe_unix_sockets "$session/bus" "$session/pulse/native"; then
         ${sessionServices}/bin/wc-macos-session-services --ensure >/dev/null 2>&1 &
         session_svc_pid=$!
       fi
-      [[ -S "$session/wayland-0" && -S "$session/wayland-0.prime" && -S "$session/sv-gpu" && -S "$session/sv-gpu.bell" && -S "$session/sv-gpu.relay" ]] || ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
+      if ! [[ -S "$session/sv-gpu" ]] || ! probe_unix_sockets "$session/wayland-0" "$session/wayland-0.prime" "$session/sv-gpu.bell" "$session/sv-gpu.relay"; then
+        ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
+      fi
+      if ! [[ -S "$session/sv-gpu" ]] || ! probe_unix_sockets "$session/wayland-0" "$session/wayland-0.prime" "$session/sv-gpu.bell" "$session/sv-gpu.relay"; then
+        echo 'Hyper Linux Wayland/GPU endpoints are not ready' >&2; exit 1;
+      fi
       user=$(id -un)
       kwin_backend="''${WC_KWIN_BACKEND:-drm}"
       case "$kwin_backend" in
@@ -2997,10 +3037,15 @@ let
           old_mgr="$(tr -d '\r\n' < "$kde_root/wc-hl-desktop.mgr.pid" 2>/dev/null || true)"
           [[ "$old_mgr" =~ ^[0-9]+$ ]] && kill -0 "$old_mgr" 2>/dev/null && stale_pids+=("$old_mgr")
         fi
-        stale_pat="^/[^ ]*/bin/hl .*$kde_root/|wc-hl-manager.*$mgr_sock|wc-macos-window-bridge.*$bridge_sock|wc-macos-hw-dbus.*$kde_root/run/dbus/system_bus_socket|wc-macos-hw-helper.*$kde_root/run/hw-sidecar.sock"
+        stale_pat="^/[^ ]*/bin/hl(-c|-rust)? .*$kde_root/|wc-hl-manager.*$mgr_sock|wc-macos-window-bridge.*$bridge_sock|wc-macos-hw-dbus.*$kde_root/run/dbus/system_bus_socket|wc-macos-hw-helper.*$kde_root/run/hw-sidecar.sock"
         while IFS= read -r spid; do
           [[ -n "$spid" && "$spid" != "$$" ]] && stale_pids+=("$spid")
-        done < <(pgrep -f "$stale_pat" 2>/dev/null || true)
+        done < <(
+          {
+            pgrep -f "$stale_pat" 2>/dev/null || true
+            find_container_env_pids "$mgr_sock"
+          } | sort -u
+        )
         if (( ''${#stale_pids[@]} )); then
           kill -TERM "''${stale_pids[@]}" 2>/dev/null || true
           for _ in $(seq 1 15); do
@@ -3085,12 +3130,16 @@ let
         )
       fi
       if [[ "$kwin_backend" == "drm" && "''${HL_KWIN_HEADLESS:-0}" != "1" ]]; then
-        for _ in $(seq 1 500); do
-          [[ -S "$session/wayland-0" ]] && break
-          sleep 0.01
+        kms_wl_ready=0
+        for _ in $(seq 1 100); do
+          if probe_unix_sockets "$session/wayland-0"; then
+            kms_wl_ready=1
+            break
+          fi
+          sleep 0.05
         done
-        [[ -S "$session/wayland-0" ]] || {
-          echo "darwin-subsystem-linux-desktop: KMS Wayland socket missing at $session/wayland-0" >&2
+        [[ "$kms_wl_ready" == "1" ]] || {
+          echo "darwin-subsystem-linux-desktop: KMS Wayland socket at $session/wayland-0 is not accepting connections" >&2
           exit 1
         }
         mgr_args+=(
@@ -3116,6 +3165,7 @@ let
         local status=$?
         set +e
         trap - EXIT INT TERM
+        unset HL_CONTAINER_SOCKET
         # Notify wc-macos-window-bridge of session logout so session-launched
         # macOS apps tagged with WC_SESSION_ID are cleaned up before teardown.
         if [[ -S "$bridge_sock" ]]; then
@@ -3139,8 +3189,11 @@ let
           done
           kill -KILL -- "-$child_pid" "$child_pid" 2>/dev/null || true
         fi
+        if [[ -n "$systemd_pid" ]]; then
+          kill -TERM -- "-$systemd_pid" "$systemd_pid" 2>/dev/null || true
+        fi
         local p alive
-        local services=("$bridge_pid" "$systemd_pid" "$session_leader_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid")
+        local services=("$session_svc_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid")
         for p in "''${services[@]}"; do
           [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null
         done
@@ -3152,23 +3205,32 @@ let
           [[ -n "$alive" ]] || break
           sleep 0.1
         done
+        if [[ -n "$systemd_pid" ]]; then
+          kill -KILL -- "-$systemd_pid" "$systemd_pid" 2>/dev/null || true
+        fi
         for p in "$child_pid" "''${services[@]}"; do
           [[ -n "$p" ]] || continue
           kill -KILL "$p" 2>/dev/null
           wait "$p" 2>/dev/null
         done
-        # Sweep any orphaned KDE container processes scoped strictly to $kde_root.
+        # Sweep any orphaned KDE container processes scoped strictly to $kde_root
+        # (including kwin / plasmashell / hl children even after setsid() or argv[0] renames).
         local -a leftovers=()
         local pat lpid
-        for pat in \
-          "^/[^ ]*/bin/hl .*$kde_root/" \
-          "wc-hl-manager.*$mgr_sock" \
-          "wc-macos-window-bridge.*$bridge_sock" \
-          "wc-macos-hw-dbus.*$kde_root/run/dbus/system_bus_socket"; do
-          while IFS= read -r lpid; do
-            [[ -n "$lpid" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
-          done < <(pgrep -f "$pat" 2>/dev/null || true)
-        done
+        while IFS= read -r lpid; do
+          [[ -n "$lpid" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
+        done < <(
+          {
+            for pat in \
+              "^/[^ ]*/bin/hl(-c|-rust)? .*$kde_root/" \
+              "wc-hl-manager.*$mgr_sock" \
+              "wc-macos-window-bridge.*$bridge_sock" \
+              "wc-macos-hw-dbus.*$kde_root/run/dbus/system_bus_socket"; do
+              pgrep -f "$pat" 2>/dev/null || true
+            done
+            find_container_env_pids "$mgr_sock"
+          } | sort -u
+        )
         if (( ''${#leftovers[@]} )); then
           kill -TERM "''${leftovers[@]}" 2>/dev/null || true
           sleep 0.2
@@ -3197,15 +3259,16 @@ let
       trap cleanup EXIT
       trap 'exit 130' INT
       trap 'exit 143' TERM
-      for _ in $(seq 1 500); do
+      for _ in $(seq 1 1600); do
         [[ -S "$mgr_sock" ]] && break
         kill -0 "$mgr_pid" 2>/dev/null || break
         sleep 0.005
       done
-      [[ -S "$mgr_sock" ]] || {
-        echo "darwin-subsystem-linux-desktop: manager socket unavailable, see $kde_root/hl-manager.log" >&2
+      if ! kill -0 "$mgr_pid" 2>/dev/null || [[ ! -S "$mgr_sock" ]]; then
+        echo "darwin-subsystem-linux-desktop: manager socket unavailable ($mgr_sock), see $kde_root/hl-manager.log" >&2
+        tail -n 20 "$kde_root/hl-manager.log" >&2 2>/dev/null || true
         exit 1
-      }
+      fi
       unset DISPLAY WAYLAND_DISPLAY
       export HL_CONTAINER_SOCKET="$mgr_sock"
       export WC_RFKILL_STATE_FILE="$kde_root/run/waycompose-rfkill.json"
@@ -3427,6 +3490,7 @@ let
 
       # Launch systemd --user directly in parallel with system-dbus / logind
       # (no bash/cgroup wrapper fork).
+      set -m
       ${containerRunner}/bin/wc-hl-container-runner "$session" \
         ${guestApps.coreutils}/bin/env \
           "''${systemd_env_args[@]}" \
@@ -3434,6 +3498,7 @@ let
           --log-level=info --log-target=console \
         >"$kde_root/hl-systemd-user.log" 2>&1 &
       systemd_pid=$!
+      set +m
 
       if [[ "$kwin_backend" == "drm" ]]; then
         for _ in $(seq 1 1000); do
@@ -5394,8 +5459,25 @@ EOF
       fi
       trap - INT
 
-      [[ -f "$session/ready" ]] || ${sessionServices}/bin/wc-macos-session-services --ensure
-      [[ -S "$session/wayland-0" && -S "$session/wayland-0.prime" && -S "$session/sv-gpu" && -S "$session/sv-gpu.bell" && -S "$session/sv-gpu.relay" ]] || ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
+      lepton_perl=/usr/bin/perl
+      [[ -x "$lepton_perl" ]] || lepton_perl=$(command -v perl 2>/dev/null || true)
+      lepton_probe_sockets() {
+        [[ -n "$lepton_perl" ]] || return 1
+        "$lepton_perl" -MIO::Socket::UNIX -e '
+          for my $p (@ARGV) {
+            -S $p or exit 1;
+            my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $p, Timeout => 1) or exit 1;
+            close $s;
+          }
+          exit 0;
+        ' "$@" 2>/dev/null
+      }
+      if [[ ! -f "$session/ready" ]] || ! lepton_probe_sockets "$session/bus" "$session/pulse/native"; then
+        ${sessionServices}/bin/wc-macos-session-services --ensure
+      fi
+      if ! [[ -S "$session/sv-gpu" ]] || ! lepton_probe_sockets "$session/wayland-0" "$session/wayland-0.prime" "$session/sv-gpu.bell" "$session/sv-gpu.relay"; then
+        ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
+      fi
 
       mkdir -p "$data_dir/misc/keystore" "$work"/{dev/socket,dev/__properties__,mnt,cache,acct,apex,linkerconfig,storage,metadata,tmp,run,sock,cg}
       chmod 700 "$data_dir/misc/keystore"

@@ -135,10 +135,37 @@ enum TmpfsNode {
     },
 }
 
+#[inline]
+fn is_clean_absolute_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'/' || bytes[bytes.len() - 1] == b'/' {
+        return false;
+    }
+    let mut prev_slash = true;
+    for &b in &bytes[1..] {
+        if prev_slash && (b == b'/' || b == b'.') {
+            return false;
+        }
+        prev_slash = b == b'/';
+    }
+    true
+}
+
+#[inline]
+fn is_direct_virtual_fast_path(raw: &str) -> bool {
+    matches!(raw, "/dev/null" | "/dev/zero" | "/dev/full" | "/dev/urandom")
+        || (raw.starts_with("/proc/")
+            && !raw.contains("/root")
+            && !raw.contains("/cwd")
+            && !raw.contains("/fd")
+            && !raw.ends_with("/exe"))
+}
+
 /// Pure-Rust in-memory `tmpfs` mount working even under `--sandbox --drop-caps --seccomp-vmm --ro-root`.
 #[derive(Debug)]
 pub struct TmpfsMount {
     writable: bool,
+    has_symlinks: bool,
     next_ino: u64,
     dev_id: u64,
     nodes: BTreeMap<PathBuf, TmpfsNode>,
@@ -161,6 +188,7 @@ impl TmpfsMount {
         );
         Self {
             writable,
+            has_symlinks: false,
             next_ino: 2,
             dev_id,
             nodes,
@@ -1680,6 +1708,7 @@ impl JailedFsCore {
             FdEntry::RegularFile { host_path, .. }
             | FdEntry::Directory { host_path, .. }
             | FdEntry::PathOnly { host_path, .. } => Some(host_path.clone()),
+            FdEntry::MemFd { name, .. } => Some(PathBuf::from(format!("/memfd:{name}"))),
             _ => None,
         }
     }
@@ -2151,6 +2180,32 @@ impl JailedFsCore {
         proc_snap: &ProcSnapshot,
     ) -> Result<i32, i32> {
         let nofollow = (flags & O_NOFOLLOW) != 0;
+        // Fast path for clean canonical absolute virtual paths (`/dev/null`, `/proc/self/stat`,
+        // etc.) and symlink-free in-memory `--tmpfs` paths: avoids redundant host `lstat` walks.
+        if is_clean_absolute_path(raw_path) {
+            if is_direct_virtual_fast_path(raw_path) {
+                let vpath = PathBuf::from(raw_path);
+                if let Some(vtarget) = lookup_virtual_path(&vpath, proc_snap, &self.virt) {
+                    return self.open_virtual_target(vpath, vtarget, flags, proc_snap);
+                }
+            }
+            if !self.tmpfs_mounts.is_empty() {
+                let vpath_ref = Path::new(raw_path);
+                if let Some((mp, mount, rel)) = self.resolve_tmpfs_mount(vpath_ref) {
+                    let no_symlinks = !mount.lock().unwrap().has_symlinks;
+                    if no_symlinks && !self.has_submount_under(vpath_ref, &mp) {
+                        return self.open_tmpfs_target(
+                            PathBuf::from(raw_path),
+                            mount,
+                            rel,
+                            flags,
+                            mode,
+                            umask,
+                        );
+                    }
+                }
+            }
+        }
         let base_dir = if raw_path.starts_with('/') {
             PathBuf::from("/")
         } else {
@@ -3253,8 +3308,12 @@ impl JailedFsCore {
             }
             FdEntry::VirtSocket { sock_id, .. } if Arc::strong_count(&sock_id) == 1 => {
                 if let Some(ref net) = self.virt_net {
-                    let _ = net.router.lock().unwrap().close(*sock_id);
-                    net.wake_all();
+                    let wake = net.router.lock().unwrap().close_with_wake(*sock_id).ok().flatten();
+                    if let Some(peer) = wake {
+                        net.wake_sock(peer);
+                    } else {
+                        net.wake_all();
+                    }
                 }
             }
             FdEntry::IoUring(ring) if Arc::strong_count(&ring) == 1 => {
@@ -3973,8 +4032,12 @@ impl JailedFsCore {
         {
             let sid = **sock_id;
             let net = self.virt_net.as_ref().ok_or(EBADF)?;
-            let n = net.router.lock().unwrap().send(sid, data)?;
-            net.wake_all();
+            let (n, wake) = net.router.lock().unwrap().sendto_with_wake(sid, data, None)?;
+            if let Some(peer) = wake {
+                net.wake_sock(peer);
+            } else {
+                net.wake_all();
+            }
             return Ok(n);
         }
 
@@ -4660,6 +4723,18 @@ impl JailedFsCore {
         }
     }
 
+    fn has_submount_under(&self, vpath: &Path, mount_point: &Path) -> bool {
+        let mp_len = mount_point.as_os_str().len();
+        self.bind_mounts
+            .iter()
+            .any(|b| b.guest_path.as_os_str().len() > mp_len && vpath.starts_with(&b.guest_path))
+            || self.resolve_fuse_mount(vpath).is_some()
+            || self
+                .overlay_mounts
+                .keys()
+                .any(|o| o.as_os_str().len() > mp_len && vpath.starts_with(o))
+    }
+
     pub fn stat_path_ex(
         &self,
         dirfd: i32,
@@ -4667,6 +4742,30 @@ impl JailedFsCore {
         nofollow: bool,
         proc_snap: &ProcSnapshot,
     ) -> Result<LinuxStat, i32> {
+        // Fast path for clean canonical absolute virtual paths (`/dev/null`, `/proc/self/stat`,
+        // etc.) and symlink-free in-memory `--tmpfs` paths: avoids redundant host `lstat` walks.
+        if is_clean_absolute_path(raw_path) {
+            if is_direct_virtual_fast_path(raw_path) {
+                let vpath = Path::new(raw_path);
+                if let Some(vt) = lookup_virtual_path(vpath, proc_snap, &self.virt) {
+                    if let VirtualTarget::Denied(err) = vt {
+                        return Err(err);
+                    }
+                    if !matches!(vt, VirtualTarget::Symlink(_) | VirtualTarget::FdLink { .. }) {
+                        return Ok(stat_for_virtual_target(&vt, &self.virt));
+                    }
+                }
+            }
+            if !self.tmpfs_mounts.is_empty() {
+                let vpath_ref = Path::new(raw_path);
+                if let Some((mp, mount, rel)) = self.resolve_tmpfs_mount(vpath_ref) {
+                    let m = mount.lock().unwrap();
+                    if !m.has_symlinks && !self.has_submount_under(vpath_ref, &mp) {
+                        return m.stat_node(&rel);
+                    }
+                }
+            }
+        }
         let base_dir = if raw_path.starts_with('/') {
             PathBuf::from("/")
         } else {
@@ -6155,6 +6254,7 @@ impl JailedFsCore {
             m.parent_is_dir(&rel)?;
             let ino = m.alloc_ino();
             let now = SystemTime::now();
+            m.has_symlinks = true;
             m.nodes.insert(
                 rel,
                 TmpfsNode::Symlink {
@@ -7537,6 +7637,12 @@ impl JailedFs {
 
     pub fn cwd(&self) -> PathBuf {
         self.inner.lock().unwrap().cwd().to_path_buf()
+    }
+
+    pub fn cwd_is_proc_or_dev(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        let c = g.cwd();
+        c.starts_with("/proc") || c.starts_with("/dev")
     }
 
     pub fn fd_count(&self) -> usize {
@@ -9046,6 +9152,67 @@ impl JailedFs {
                         scm_index: Some(idx),
                     });
                 }
+                FdEntry::UnixSocket(u) => {
+                    if let Some((raw, tag)) = u.fork_export_info() {
+                        let kind = match tag {
+                            0 => ForkFdKind::UnixStream,
+                            1 => ForkFdKind::UnixSeqpacket,
+                            2 => ForkFdKind::UnixDgram,
+                            3 => ForkFdKind::UnixHostStream,
+                            4 => ForkFdKind::UnixHostListener,
+                            5 => ForkFdKind::UnixHostDgram,
+                            _ => continue,
+                        };
+                        let idx = raw_fds.len() as u32;
+                        raw_fds.push(raw);
+                        specs.push(ForkFdSpec {
+                            guest_fd,
+                            kind,
+                            cloexec: slot.cloexec,
+                            status_flags: slot.status_flags,
+                            writable: true,
+                            vpath: String::new(),
+                            hpath: String::new(),
+                            scm_index: Some(idx),
+                        });
+                    }
+                }
+                FdEntry::MemFd {
+                    name,
+                    file: Some(f),
+                    seals,
+                    ..
+                } => {
+                    let idx = raw_fds.len() as u32;
+                    raw_fds.push(f.as_raw_fd());
+                    specs.push(ForkFdSpec {
+                        guest_fd,
+                        kind: ForkFdKind::MemFd,
+                        cloexec: slot.cloexec,
+                        status_flags: (*seals.lock().unwrap()) as i32,
+                        writable: true,
+                        vpath: name.clone(),
+                        hpath: String::new(),
+                        scm_index: Some(idx),
+                    });
+                }
+                FdEntry::EventFd(ef) => {
+                    if let Some((r_raw, w_raw, sem)) = ef.export_fork_raw_fds() {
+                        let idx = raw_fds.len() as u32;
+                        raw_fds.push(r_raw);
+                        raw_fds.push(w_raw);
+                        specs.push(ForkFdSpec {
+                            guest_fd,
+                            kind: ForkFdKind::EventFd,
+                            cloexec: slot.cloexec,
+                            status_flags: slot.status_flags,
+                            writable: sem,
+                            vpath: String::new(),
+                            hpath: String::new(),
+                            scm_index: Some(idx),
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -9099,11 +9266,245 @@ impl JailedFs {
                         writable: spec.writable,
                     }
                 }
+                ForkFdKind::UnixStream | ForkFdKind::UnixSeqpacket => {
+                    let Some(idx) = spec.scm_index.map(|i| i as usize) else {
+                        continue;
+                    };
+                    let Some(f) = file_slots.get_mut(idx).and_then(Option::take) else {
+                        continue;
+                    };
+                    let stream = UnixStream::from(OwnedFd::from(f));
+                    FdEntry::UnixSocket(UnixSocketEnd::from_fork_os_stream(
+                        stream,
+                        spec.kind == ForkFdKind::UnixSeqpacket,
+                        Arc::clone(&bus),
+                    ))
+                }
+                ForkFdKind::UnixDgram => {
+                    let Some(idx) = spec.scm_index.map(|i| i as usize) else {
+                        continue;
+                    };
+                    let Some(f) = file_slots.get_mut(idx).and_then(Option::take) else {
+                        continue;
+                    };
+                    let dgram = std::os::unix::net::UnixDatagram::from(OwnedFd::from(f));
+                    FdEntry::UnixSocket(UnixSocketEnd::from_fork_os_dgram(
+                        dgram,
+                        Arc::clone(&bus),
+                    ))
+                }
+                ForkFdKind::UnixHostStream => {
+                    let Some(idx) = spec.scm_index.map(|i| i as usize) else {
+                        continue;
+                    };
+                    let Some(f) = file_slots.get_mut(idx).and_then(Option::take) else {
+                        continue;
+                    };
+                    let stream = UnixStream::from(OwnedFd::from(f));
+                    FdEntry::UnixSocket(UnixSocketEnd::from_fork_host_stream(
+                        stream,
+                        Arc::clone(&bus),
+                    ))
+                }
+                ForkFdKind::UnixHostListener => {
+                    let Some(idx) = spec.scm_index.map(|i| i as usize) else {
+                        continue;
+                    };
+                    let Some(f) = file_slots.get_mut(idx).and_then(Option::take) else {
+                        continue;
+                    };
+                    let listener = std::os::unix::net::UnixListener::from(OwnedFd::from(f));
+                    FdEntry::UnixSocket(UnixSocketEnd::from_fork_host_listener(
+                        listener,
+                        Arc::clone(&bus),
+                    ))
+                }
+                ForkFdKind::UnixHostDgram => {
+                    let Some(idx) = spec.scm_index.map(|i| i as usize) else {
+                        continue;
+                    };
+                    let Some(f) = file_slots.get_mut(idx).and_then(Option::take) else {
+                        continue;
+                    };
+                    let dgram = std::os::unix::net::UnixDatagram::from(OwnedFd::from(f));
+                    FdEntry::UnixSocket(UnixSocketEnd::from_fork_host_dgram(
+                        dgram,
+                        Arc::clone(&bus),
+                    ))
+                }
+                ForkFdKind::MemFd => {
+                    let Some(idx) = spec.scm_index.map(|i| i as usize) else {
+                        continue;
+                    };
+                    let Some(f) = file_slots.get_mut(idx).and_then(Option::take) else {
+                        continue;
+                    };
+                    FdEntry::MemFd {
+                        name: spec.vpath.clone(),
+                        file: Some(Arc::new(f)),
+                        data: Arc::new(Mutex::new(Vec::new())),
+                        offset: 0,
+                        seals: Arc::new(Mutex::new(spec.status_flags as u32)),
+                    }
+                }
+                ForkFdKind::EventFd => {
+                    let Some(idx) = spec.scm_index.map(|i| i as usize) else {
+                        continue;
+                    };
+                    let Some(rf) = file_slots.get_mut(idx).and_then(Option::take) else {
+                        continue;
+                    };
+                    let Some(wf) = file_slots.get_mut(idx + 1).and_then(Option::take) else {
+                        continue;
+                    };
+                    let r_stream = UnixStream::from(OwnedFd::from(rf));
+                    let w_stream = UnixStream::from(OwnedFd::from(wf));
+                    FdEntry::EventFd(EventFd::from_fork_os_pair(
+                        r_stream,
+                        w_stream,
+                        spec.writable,
+                        Arc::clone(&bus),
+                    ))
+                }
             };
-            g.fds.insert(
-                spec.guest_fd,
-                FdSlot::new(entry, spec.cloexec, spec.status_flags),
-            );
+            let sflags = if spec.kind == ForkFdKind::MemFd {
+                O_RDWR
+            } else {
+                spec.status_flags
+            };
+            g.fds.insert(spec.guest_fd, FdSlot::new(entry, spec.cloexec, sflags));
+        }
+    }
+
+    pub fn root_writable(&self) -> bool {
+        self.inner.lock().unwrap().root_writable
+    }
+
+    /// Snapshot active bind mounts and in-memory `tmpfs` mounts for cross-process
+    /// Darwin `posix_spawn("--fork-child")` container namespace parity.
+    pub fn export_fork_mounts(&self) -> (Vec<ForkBindMount>, Vec<ForkTmpfsMount>) {
+        let g = self.inner.lock().unwrap();
+        let binds = g
+            .bind_mounts
+            .iter()
+            .map(|b| ForkBindMount {
+                host_path: b.host_path.to_string_lossy().into_owned(),
+                guest_path: b.guest_path.to_string_lossy().into_owned(),
+                writable: b.writable,
+                is_old_root: b.is_old_root,
+            })
+            .collect();
+        let mut tmpfs = Vec::with_capacity(g.tmpfs_mounts.len());
+        for (mp, m_arc) in &g.tmpfs_mounts {
+            let m = m_arc.lock().unwrap();
+            let mut entries = Vec::with_capacity(m.nodes.len());
+            for (path, node) in &m.nodes {
+                match node {
+                    TmpfsNode::Dir { mode, .. } => entries.push(ForkTmpfsEntry {
+                        path: path.to_string_lossy().into_owned(),
+                        kind: 0,
+                        mode: *mode,
+                        data: Vec::new(),
+                        symlink_target: String::new(),
+                    }),
+                    TmpfsNode::File { data, mode, .. } => entries.push(ForkTmpfsEntry {
+                        path: path.to_string_lossy().into_owned(),
+                        kind: 1,
+                        mode: *mode,
+                        data: data.lock().unwrap().clone(),
+                        symlink_target: String::new(),
+                    }),
+                    TmpfsNode::Symlink { target, .. } => entries.push(ForkTmpfsEntry {
+                        path: path.to_string_lossy().into_owned(),
+                        kind: 2,
+                        mode: 0o777,
+                        data: Vec::new(),
+                        symlink_target: target.clone(),
+                    }),
+                }
+            }
+            tmpfs.push(ForkTmpfsMount {
+                mount_point: mp.to_string_lossy().into_owned(),
+                writable: m.writable,
+                entries,
+            });
+        }
+        (binds, tmpfs)
+    }
+
+    /// Restore bind mounts and in-memory `tmpfs` mounts inside a freshly spawned
+    /// Darwin `--fork-child` process (preserving `mount(MS_BIND)`, `mount("tmpfs")`,
+    /// `pivot_root`, and `chroot` state across `fork()`).
+    pub fn import_fork_mounts(&mut self, binds: &[ForkBindMount], tmpfs: &[ForkTmpfsMount]) {
+        let mut g = self.inner.lock().unwrap();
+        g.bind_mounts = binds
+            .iter()
+            .map(|b| BindMount {
+                host_path: PathBuf::from(&b.host_path),
+                guest_path: PathBuf::from(&b.guest_path),
+                writable: b.writable,
+                is_old_root: b.is_old_root,
+            })
+            .collect();
+        g.ro_binds = g
+            .bind_mounts
+            .iter()
+            .filter(|b| !b.writable)
+            .map(|b| MountSpec {
+                host_path: b.host_path.clone(),
+                guest_path: b.guest_path.clone(),
+            })
+            .collect();
+        g.tmpfs_mounts.clear();
+        let now = SystemTime::now();
+        for tm in tmpfs {
+            let mut mount = TmpfsMount::new(tm.writable);
+            mount.nodes.clear();
+            let mut next_ino = 1u64;
+            for ent in &tm.entries {
+                let ino = next_ino;
+                next_ino += 1;
+                let node = match ent.kind {
+                    0 => TmpfsNode::Dir {
+                        ino,
+                        mode: ent.mode,
+                        atime: now,
+                        mtime: now,
+                    },
+                    1 => TmpfsNode::File {
+                        ino,
+                        data: Arc::new(Mutex::new(ent.data.clone())),
+                        mode: ent.mode,
+                        atime: now,
+                        mtime: now,
+                    },
+                    _ => {
+                        mount.has_symlinks = true;
+                        TmpfsNode::Symlink {
+                            ino,
+                            target: ent.symlink_target.clone(),
+                            atime: now,
+                            mtime: now,
+                        }
+                    }
+                };
+                mount.nodes.insert(PathBuf::from(&ent.path), node);
+            }
+            if !mount.nodes.contains_key(Path::new("/")) {
+                mount.nodes.insert(
+                    PathBuf::from("/"),
+                    TmpfsNode::Dir {
+                        ino: next_ino,
+                        mode: 0o1777,
+                        atime: now,
+                        mtime: now,
+                    },
+                );
+                next_ino += 1;
+            }
+            mount.next_ino = next_ino.max(2);
+            g.tmpfs_mounts
+                .insert(PathBuf::from(&tm.mount_point), Arc::new(Mutex::new(mount)));
         }
     }
 
@@ -9778,6 +10179,14 @@ pub enum ForkFdKind {
     PipeRead = 4,
     PipeWrite = 5,
     RegularFile = 6,
+    UnixStream = 7,
+    UnixSeqpacket = 8,
+    UnixDgram = 9,
+    UnixHostStream = 10,
+    UnixHostListener = 11,
+    UnixHostDgram = 12,
+    MemFd = 13,
+    EventFd = 14,
 }
 
 impl ForkFdKind {
@@ -9790,9 +10199,45 @@ impl ForkFdKind {
             4 => Some(Self::PipeRead),
             5 => Some(Self::PipeWrite),
             6 => Some(Self::RegularFile),
+            7 => Some(Self::UnixStream),
+            8 => Some(Self::UnixSeqpacket),
+            9 => Some(Self::UnixDgram),
+            10 => Some(Self::UnixHostStream),
+            11 => Some(Self::UnixHostListener),
+            12 => Some(Self::UnixHostDgram),
+            13 => Some(Self::MemFd),
+            14 => Some(Self::EventFd),
             _ => None,
         }
     }
+}
+
+/// Serializable bind mount record transferred across Darwin `posix_spawn("--fork-child")`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkBindMount {
+    pub host_path: String,
+    pub guest_path: String,
+    pub writable: bool,
+    pub is_old_root: bool,
+}
+
+/// Serializable entry inside an in-memory `tmpfs` mount transferred across Darwin `fork()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkTmpfsEntry {
+    pub path: String,
+    /// `0` = dir, `1` = file, `2` = symlink.
+    pub kind: u8,
+    pub mode: u32,
+    pub data: Vec<u8>,
+    pub symlink_target: String,
+}
+
+/// Serializable in-memory `tmpfs` mount transferred across Darwin `posix_spawn("--fork-child")`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkTmpfsMount {
+    pub mount_point: String,
+    pub writable: bool,
+    pub entries: Vec<ForkTmpfsEntry>,
 }
 
 /// Serializable descriptor for one open guest FD sent across `posix_spawn("--fork-child")`.

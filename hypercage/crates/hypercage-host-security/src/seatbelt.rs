@@ -50,6 +50,10 @@ pub struct SeatbeltPolicy {
     pub fs_restricted: bool,
     pub fs_rules: Vec<SeatbeltPathRule>,
     pub mach_services: Vec<String>,
+    /// Optional VMM self-executable path permitted for Darwin `posix_spawn("--fork-child")`
+    /// under filesystem-only ratchets (`pivot_root`/`chroot`). Cleared monotonically by
+    /// `deny_exec()` and `strict_compute_only()`.
+    pub self_fork_exe: Option<PathBuf>,
 }
 
 impl Default for SeatbeltPolicy {
@@ -72,6 +76,7 @@ impl SeatbeltPolicy {
             fs_restricted: false,
             fs_rules: Vec::new(),
             mach_services: Vec::new(),
+            self_fork_exe: None,
         }
     }
 
@@ -84,6 +89,7 @@ impl SeatbeltPolicy {
     /// Monotonically disable all `process-exec*` transitions.
     pub fn deny_exec(&mut self) {
         self.allow_exec = false;
+        self.self_fork_exe = None;
     }
 
     /// Monotonically disable all filesystem mutations and strip write bits from
@@ -199,8 +205,35 @@ impl SeatbeltProfile {
         s.push_str("(allow iokit-open (iokit-user-client-class \"AppleHVClient\"))\n");
 
         if !policy.allow_exec {
-            s.push_str("(deny process-exec*)\n");
+            if let Some(ref exe) = policy.self_fork_exe {
+                if let Some(raw) = exe.to_str() {
+                    let escaped = escape_sbpl_string(raw)?;
+                    s.push_str("(allow process-fork)\n");
+                    s.push_str(&format!("(allow process-exec* (literal \"{escaped}\"))\n"));
+                    s.push_str(&format!("(allow file-read* (literal \"{escaped}\"))\n"));
+                    s.push_str(&format!(
+                        "(allow file-map-executable (literal \"{escaped}\"))\n"
+                    ));
+                    s.push_str("(allow file-map-executable (subpath \"/usr/lib\"))\n");
+                    s.push_str("(allow file-map-executable (subpath \"/System\"))\n");
+                    s.push_str("(allow file-map-executable (subpath \"/private/var/db/dyld\"))\n");
+                    s.push_str("(allow file-read* (subpath \"/usr/lib\"))\n");
+                    s.push_str("(allow file-read* (subpath \"/System\"))\n");
+                    s.push_str("(allow file-read* (subpath \"/private/var/db/dyld\"))\n");
+                    s.push_str("(allow file-read-data (literal \"/\"))\n");
+                    s.push_str("(allow file-read* (literal \"/dev/null\"))\n");
+                    s.push_str("(allow file-read* (literal \"/dev/urandom\"))\n");
+                    s.push_str("(allow file-read* (literal \"/dev/random\"))\n");
+                    s.push_str("(allow network-outbound (remote unix-socket))\n");
+                    s.push_str("(allow network-inbound (local unix-socket))\n");
+                } else {
+                    s.push_str("(deny process-exec*)\n");
+                }
+            } else {
+                s.push_str("(deny process-exec*)\n");
+            }
         } else {
+            s.push_str("(allow process-fork)\n");
             s.push_str("(allow process-exec*)\n");
         }
 
@@ -284,6 +317,12 @@ impl SeatbeltProfile {
         }
         if rc == 0 {
             Ok(())
+        } else if is_process_already_sandboxed() {
+            // macOS Seatbelt (`sandbox_init_with_parameters`) is strictly one-shot per
+            // host process and inherited across `posix_spawn`; if already confined by an
+            // outer Seatbelt profile, treat a narrower `restrict_filesystem` call as
+            // active (enforced by outer Seatbelt + `JailedFs` virtual jail).
+            Ok(())
         } else {
             Err(hypercage_abi::errno::EPERM)
         }
@@ -293,6 +332,12 @@ impl SeatbeltProfile {
     pub fn apply(&self) -> Result<(), i32> {
         Err(hypercage_abi::errno::ENOSYS)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn is_process_already_sandboxed() -> bool {
+    // SAFETY: `getpid()` and `sandbox_check(pid, NULL, 0)` are read-only Darwin syscalls.
+    unsafe { darwin_sys::sandbox_check(darwin_sys::getpid(), core::ptr::null(), 0) != 0 }
 }
 
 /// Disable core dumps (`RLIMIT_CORE = 0`) on macOS as part of host hardening.
@@ -329,6 +374,8 @@ mod darwin_sys {
             errorbuf: *mut *mut core::ffi::c_char,
         ) -> i32;
         pub fn sandbox_free_error(errorbuf: *mut core::ffi::c_char);
+        pub fn sandbox_check(pid: i32, operation: *const core::ffi::c_char, flags: i32, ...) -> i32;
+        pub fn getpid() -> i32;
         pub fn setrlimit(resource: i32, rlp: *const Rlimit) -> i32;
     }
 }

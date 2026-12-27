@@ -676,6 +676,7 @@ pub struct ProcSnapshot {
     pub known_child_pids: Vec<i32>,
     pub known_child_host_pids: Vec<(i32, i32)>,
     pub live_tids: Vec<u32>,
+    pub sleeping_tids: Vec<u32>,
     pub host_ppid: Option<u32>,
     pub limits_text: String,
     pub uts_nodename: String,
@@ -729,10 +730,66 @@ impl Default for ProcSnapshot {
             known_child_pids: Vec::new(),
             known_child_host_pids: Vec::new(),
             live_tids: vec![1000],
+            sleeping_tids: Vec::new(),
             host_ppid: None,
             limits_text: String::new(),
             uts_nodename: "hypercage".to_string(),
             uts_domainname: "(none)".to_string(),
+        }
+    }
+}
+
+impl ProcSnapshot {
+    /// Zero-allocation placeholder snapshot for paths that cannot reference `/proc`
+    /// or `/dev/fd` (avoids all mutex locks, string formatting, and host `/proc` reads).
+    #[inline]
+    pub fn empty_fast() -> Self {
+        Self {
+            pid: 0,
+            tid: 0,
+            ppid: 0,
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            fsuid: 0,
+            gid: 0,
+            egid: 0,
+            sgid: 0,
+            fsgid: 0,
+            groups: Vec::new(),
+            umask: 0,
+            exe_path: String::new(),
+            cwd: String::new(),
+            comm: String::new(),
+            cmdline: Vec::new(),
+            cap_effective: 0,
+            cap_permitted: 0,
+            cap_inheritable: 0,
+            cap_bounding: 0,
+            no_new_privs: false,
+            seccomp_mode: 0,
+            seccomp_filters: 0,
+            fd_count: 0,
+            open_fds: Vec::new(),
+            fdinfo_extra: Vec::new(),
+            maps_text: String::new(),
+            smaps_text: String::new(),
+            vm_size_kb: 0,
+            vm_lck_kb: 0,
+            timer_slack_ns: 0,
+            total_ram_kb: 0,
+            uptime_secs: 0,
+            utime_ticks: 0,
+            pgid: 0,
+            sid: 0,
+            known_child_pids: Vec::new(),
+            known_child_host_pids: Vec::new(),
+            live_tids: Vec::new(),
+            sleeping_tids: Vec::new(),
+            host_ppid: None,
+            limits_text: String::new(),
+            uts_nodename: String::new(),
+            uts_domainname: String::new(),
         }
     }
 }
@@ -1088,19 +1145,26 @@ pub fn lookup_virtual_path(
         "/proc/self/comm" => Some(VirtualTarget::ReadOnlyFile(
             format!("{}\n", proc_snap.comm).into_bytes(),
         )),
-        "/proc/self/stat" => Some(VirtualTarget::ReadOnlyFile(
-            render_proc_stat(
-                proc_snap.pid,
-                &proc_snap.comm,
-                'R',
-                proc_snap.ppid,
-                proc_snap.pgid,
-                proc_snap.sid,
-                proc_snap.vm_size_kb,
-                proc_snap.utime_ticks,
-            )
-            .into_bytes(),
-        )),
+        "/proc/self/stat" => {
+            let state_ch = if proc_snap.sleeping_tids.contains(&proc_snap.pid) {
+                'S'
+            } else {
+                'R'
+            };
+            Some(VirtualTarget::ReadOnlyFile(
+                render_proc_stat(
+                    proc_snap.pid,
+                    &proc_snap.comm,
+                    state_ch,
+                    proc_snap.ppid,
+                    proc_snap.pgid,
+                    proc_snap.sid,
+                    proc_snap.vm_size_kb,
+                    proc_snap.utime_ticks,
+                )
+                .into_bytes(),
+            ))
+        }
         "/proc/self/statm" => {
             let pages = proc_snap.vm_size_kb / 4;
             Some(VirtualTarget::ReadOnlyFile(
@@ -1328,11 +1392,16 @@ pub fn lookup_virtual_path(
                                 ));
                             }
                             Some("stat") => {
+                                let state_ch = if proc_snap.sleeping_tids.contains(&t) {
+                                    'S'
+                                } else {
+                                    'R'
+                                };
                                 return Some(VirtualTarget::ReadOnlyFile(
                                     render_proc_stat(
                                         t,
                                         &proc_snap.comm,
-                                        'R',
+                                        state_ch,
                                         proc_snap.ppid,
                                         proc_snap.pgid,
                                         proc_snap.sid,
@@ -1419,6 +1488,12 @@ pub fn lookup_virtual_path(
                                         .find(|&&(gp, _)| gp == cpid)
                                         .map(|&(_, hp)| hp as u32);
                                     read_host_proc_state(child_hpid).unwrap_or('S')
+                                } else if is_live_tid {
+                                    if proc_snap.sleeping_tids.contains(&(cpid as u32)) {
+                                        'S'
+                                    } else {
+                                        'R'
+                                    }
                                 } else {
                                     'S'
                                 };
@@ -1636,6 +1711,11 @@ fn render_proc_status(p: &ProcSnapshot) -> String {
 
 fn render_proc_status_for_tid(p: &ProcSnapshot, tid_override: Option<u32>) -> String {
     let report_pid = tid_override.unwrap_or(p.pid);
+    let state_line = if p.sleeping_tids.contains(&report_pid) {
+        "S (sleeping)"
+    } else {
+        "R (running)"
+    };
     let threads = p.live_tids.len().max(1);
     let groups_str = if p.groups.is_empty() {
         String::new()
@@ -1649,7 +1729,7 @@ fn render_proc_status_for_tid(p: &ProcSnapshot, tid_override: Option<u32>) -> St
     format!(
         "Name:\t{comm}\n\
          Umask:\t{umask:04o}\n\
-         State:\tR (running)\n\
+         State:\t{state_line}\n\
          Tgid:\t{tgid}\n\
          Ngid:\t0\n\
          Pid:\t{pid}\n\

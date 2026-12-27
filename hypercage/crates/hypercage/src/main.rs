@@ -113,16 +113,77 @@ fn run_hl_subcommand(args: &[String]) -> ExitCode {
     }
 }
 
+/// Resolve a guest path inside `root` while keeping absolute symlinks anchored
+/// to `root` (e.g. Nix rootfs `/bin/python3 -> /nix/store/.../bin/python3`).
+fn resolve_guest_path_in_root(root: &std::path::Path, guest_path: &std::path::Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    let mut pending: Vec<std::ffi::OsString> = Vec::new();
+    let push_path = |p: &std::path::Path, out: &mut Vec<std::ffi::OsString>| {
+        let mut items = Vec::new();
+        for c in p.components() {
+            match c {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => items.push(std::ffi::OsString::from("..")),
+                Component::Normal(s) => items.push(s.to_os_string()),
+                Component::Prefix(_) => {}
+            }
+        }
+        items.reverse();
+        out.extend(items);
+    };
+    push_path(guest_path, &mut pending);
+    let mut hops = 0u32;
+    while let Some(comp) = pending.pop() {
+        if comp == ".." {
+            stack.pop();
+            continue;
+        }
+        stack.push(comp);
+        let mut candidate = root.to_path_buf();
+        for s in &stack {
+            candidate.push(s);
+        }
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > 40 {
+                    return None;
+                }
+                let target = std::fs::read_link(&candidate).ok()?;
+                stack.pop();
+                if target.is_absolute() {
+                    stack.clear();
+                }
+                push_path(&target, &mut pending);
+            }
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+    let mut final_path = root.to_path_buf();
+    for s in &stack {
+        final_path.push(s);
+    }
+    if final_path.is_file() {
+        Some(final_path)
+    } else {
+        None
+    }
+}
+
 fn execute_hl_options(opts: HlRunOptions) -> ExitCode {
     let mut cfg = opts.to_sandbox_config();
     let cmd_path = PathBuf::from(&opts.guest_cmd[0]);
     let host_bin = if !cfg.transparent_root && cmd_path.is_absolute() {
-        let joined = cfg.root_dir.join(cmd_path.strip_prefix("/").unwrap_or(&cmd_path));
-        if joined.is_file() {
-            joined
-        } else {
-            cmd_path.clone()
-        }
+        resolve_guest_path_in_root(&cfg.root_dir, &cmd_path).unwrap_or_else(|| {
+            let joined = cfg.root_dir.join(cmd_path.strip_prefix("/").unwrap_or(&cmd_path));
+            if joined.is_file() {
+                joined
+            } else {
+                cmd_path.clone()
+            }
+        })
     } else {
         cmd_path.clone()
     };
@@ -532,10 +593,15 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
         };
     }
 
-    let elf_bytes = match std::fs::read(&elf_path) {
+    let resolved_elf_path = if !transparent_root && elf_path.is_absolute() {
+        resolve_guest_path_in_root(&resolved_root, &elf_path).unwrap_or_else(|| elf_path.clone())
+    } else {
+        elf_path.clone()
+    };
+    let elf_bytes = match std::fs::read(&resolved_elf_path) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("hypercage: failed to read '{}': {e}", elf_path.display());
+            eprintln!("hypercage: failed to read '{}': {e}", resolved_elf_path.display());
             return ExitCode::from(1);
         }
     };

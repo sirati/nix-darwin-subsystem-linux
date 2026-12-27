@@ -1200,12 +1200,18 @@ impl Default for HostPrivilegeRatchet {
 
 impl HostPrivilegeRatchet {
     pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        let seatbelt_policy = {
+            let mut pol = SeatbeltPolicy::vmm_baseline(false);
+            pol.self_fork_exe = std::env::current_exe()
+                .ok()
+                .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)));
+            std::sync::Arc::new(std::sync::Mutex::new(pol))
+        };
         Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(RatchetSnapshot::default())),
             #[cfg(target_os = "macos")]
-            seatbelt_policy: std::sync::Arc::new(std::sync::Mutex::new(
-                SeatbeltPolicy::vmm_baseline(false),
-            )),
+            seatbelt_policy,
             thread_scoped: false,
         }
     }
@@ -1247,6 +1253,7 @@ impl HostPrivilegeRatchet {
         {
             let _ = self.thread_scoped;
             let mut pol = self.seatbelt_policy.lock().unwrap();
+            pol.deny_exec();
             if !allow_unix_portals {
                 pol.deny_network();
             }

@@ -592,6 +592,7 @@ enum SocketState {
     ConnectedVirtual {
         stream_id: u64,
         side: StreamSide,
+        peer_sock_id: VirtSockId,
         peer_addr: SocketAddr,
         route: VirtualRouteTarget,
     },
@@ -625,6 +626,8 @@ pub struct VirtSocketRouter<G: HostNetGateway> {
     gateway: G,
     sockets: BTreeMap<VirtSockId, VirtSocket>,
     streams: BTreeMap<u64, VirtStream>,
+    active_ports: std::collections::HashMap<(NetNsId, SockType, u16), usize>,
+    time_wait_ports: std::collections::HashMap<(NetNsId, SockType, u16), usize>,
     next_sock_id: VirtSockId,
     next_stream_id: u64,
     next_ephemeral_port: u16,
@@ -640,12 +643,61 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
             gateway,
             sockets: BTreeMap::new(),
             streams: BTreeMap::new(),
+            active_ports: std::collections::HashMap::new(),
+            time_wait_ports: std::collections::HashMap::new(),
             next_sock_id: 1,
             next_stream_id: 1,
             next_ephemeral_port: 32768,
             time_wait: VecDeque::new(),
             time_wait_ttl: Duration::from_millis(50),
             time_wait_recycled: 0,
+        }
+    }
+
+    #[inline]
+    fn track_active_port(&mut self, ns_id: NetNsId, sock_type: SockType, port: u16) {
+        if port != 0 {
+            *self.active_ports.entry((ns_id, sock_type, port)).or_insert(0) += 1;
+        }
+    }
+
+    #[inline]
+    fn untrack_active_port(&mut self, ns_id: NetNsId, sock_type: SockType, port: u16) {
+        if port != 0 {
+            let key = (ns_id, sock_type, port);
+            if let Some(cnt) = self.active_ports.get_mut(&key) {
+                if *cnt <= 1 {
+                    self.active_ports.remove(&key);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn track_tw_port(&mut self, ns_id: NetNsId, sock_type: SockType, port: u16) {
+        *self.time_wait_ports.entry((ns_id, sock_type, port)).or_insert(0) += 1;
+    }
+
+    #[inline]
+    fn untrack_tw_port(&mut self, ns_id: NetNsId, sock_type: SockType, port: u16) {
+        let key = (ns_id, sock_type, port);
+        if let Some(cnt) = self.time_wait_ports.get_mut(&key) {
+            if *cnt <= 1 {
+                self.time_wait_ports.remove(&key);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+
+    /// Return the peer virtual socket ID for a connected virtual stream socket, if any.
+    #[inline]
+    pub fn peer_sock_id(&self, sock_id: VirtSockId) -> Option<VirtSockId> {
+        match &self.sockets.get(&sock_id)?.state {
+            SocketState::ConnectedVirtual { peer_sock_id, .. } => Some(*peer_sock_id),
+            _ => None,
         }
     }
 
@@ -766,6 +818,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         if sock.sock_type == SockType::Stream {
             sock.state = SocketState::Bound;
         }
+        self.track_active_port(ns_id, sock_type, addr.port());
         let _ = domain;
         Ok(())
     }
@@ -776,7 +829,9 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         if sock.sock_type != SockType::Stream {
             return Err(EOPNOTSUPP);
         }
-        let backlog = backlog.clamp(1, 1024);
+        // Provide generous SYN+accept queue headroom (matching Linux `somaxconn=4096`)
+        // so high-concurrency short-lived loopback bursts never spuriously drop with ECONNREFUSED.
+        let backlog = backlog.clamp(512, 4096);
         match &mut sock.state {
             SocketState::Bound => {
                 sock.state = SocketState::Listening {
@@ -812,12 +867,34 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         Ok((child_id, peer_addr))
     }
 
+    /// Connect a socket to `remote`, returning `Some(listener_sock_id)` when a virtual
+    /// listener accepted a new pending connection (for targeted O(1) wakeup).
+    pub fn connect_with_wake(
+        &mut self,
+        sock_id: VirtSockId,
+        remote: SocketAddr,
+    ) -> Result<Option<VirtSockId>, i32> {
+        let mut wake_target = None;
+        self.connect_inner(sock_id, remote, &mut wake_target)?;
+        Ok(wake_target)
+    }
+
     /// Connect a socket to `remote`.
     ///
     /// Loopback and virtual switch peers connect completely in userspace Rust with
     /// zero `HostNetGateway` calls. External destinations consult `FirewallPolicy`
     /// and only call `HostNetGateway` on `HostForwardDecision::Forward`.
     pub fn connect(&mut self, sock_id: VirtSockId, remote: SocketAddr) -> Result<(), i32> {
+        let mut wake_target = None;
+        self.connect_inner(sock_id, remote, &mut wake_target)
+    }
+
+    fn connect_inner(
+        &mut self,
+        sock_id: VirtSockId,
+        remote: SocketAddr,
+        wake_target: &mut Option<VirtSockId>,
+    ) -> Result<(), i32> {
         // Linux routes connect() to unspecified 0.0.0.0 / :: to local loopback 127.0.0.1 / ::1.
         let remote = match remote {
             SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
@@ -913,11 +990,13 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                             state: SocketState::ConnectedVirtual {
                                 stream_id,
                                 side: StreamSide::B,
+                                peer_sock_id: sock_id,
                                 peer_addr: local_addr,
                                 route: reverse_route,
                             },
                         },
                     );
+                    self.track_active_port(route.dst_ns, SockType::Stream, server_local.port());
 
                     if let Some(listener) = self.sockets.get_mut(&listener_id) {
                         listener.activity_seq = listener.activity_seq.wrapping_add(1);
@@ -926,22 +1005,32 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                         }
                     }
 
+                    let had_local = self.sockets.get(&sock_id).and_then(|s| s.local_addr).is_some();
                     if let Some(client) = self.sockets.get_mut(&sock_id) {
                         client.local_addr = Some(local_addr);
                         client.state = SocketState::ConnectedVirtual {
                             stream_id,
                             side: StreamSide::A,
+                            peer_sock_id: server_sock_id,
                             peer_addr: remote,
                             route,
                         };
                     }
+                    if !had_local {
+                        self.track_active_port(ns_id, SockType::Stream, local_addr.port());
+                    }
+                    *wake_target = Some(listener_id);
                     return Ok(());
                 }
                 SockType::Dgram => {
+                    let had_local = self.sockets.get(&sock_id).and_then(|s| s.local_addr).is_some();
                     let sock = self.sockets.get_mut(&sock_id).ok_or(EBADF)?;
                     sock.local_addr = Some(local_addr);
                     if let SocketState::Dgram { peer_addr, .. } = &mut sock.state {
                         *peer_addr = Some(remote);
+                    }
+                    if !had_local {
+                        self.track_active_port(ns_id, SockType::Dgram, local_addr.port());
                     }
                     return Ok(());
                 }
@@ -979,18 +1068,23 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         match sock_type {
             SockType::Stream => {
                 let (handle, host_local) = self.gateway.connect_stream(&ctx, remote)?;
+                let chosen = existing_local.unwrap_or(host_local);
                 let sock = self.sockets.get_mut(&sock_id).ok_or(EBADF)?;
-                sock.local_addr = Some(existing_local.unwrap_or(host_local));
+                sock.local_addr = Some(chosen);
                 sock.state = SocketState::ConnectedHost {
                     handle,
                     peer_addr: remote,
                 };
+                if existing_local.is_none() {
+                    self.track_active_port(ns_id, sock_type, chosen.port());
+                }
                 Ok(())
             }
             SockType::Dgram => {
                 let (handle, host_local) = self.gateway.open_dgram(&ctx, None)?;
+                let chosen = existing_local.unwrap_or(host_local);
                 let sock = self.sockets.get_mut(&sock_id).ok_or(EBADF)?;
-                sock.local_addr = Some(existing_local.unwrap_or(host_local));
+                sock.local_addr = Some(chosen);
                 if let SocketState::Dgram {
                     peer_addr,
                     host_handle,
@@ -999,6 +1093,9 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                 {
                     *peer_addr = Some(remote);
                     *host_handle = Some(handle);
+                }
+                if existing_local.is_none() {
+                    self.track_active_port(ns_id, sock_type, chosen.port());
                 }
                 Ok(())
             }
@@ -1010,12 +1107,36 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         self.sendto(sock_id, data, None)
     }
 
+    /// Send data on a stream or datagram socket, optionally specifying `dest`,
+    /// returning `(bytes_sent, optional_peer_sock_id_to_wake)`.
+    pub fn sendto_with_wake(
+        &mut self,
+        sock_id: VirtSockId,
+        data: &[u8],
+        dest: Option<SocketAddr>,
+    ) -> Result<(usize, Option<VirtSockId>), i32> {
+        let mut wake_target = None;
+        let n = self.sendto_inner(sock_id, data, dest, &mut wake_target)?;
+        Ok((n, wake_target))
+    }
+
     /// Send data on a stream or datagram socket, optionally specifying `dest`.
     pub fn sendto(
         &mut self,
         sock_id: VirtSockId,
         data: &[u8],
         dest: Option<SocketAddr>,
+    ) -> Result<usize, i32> {
+        let mut wake_target = None;
+        self.sendto_inner(sock_id, data, dest, &mut wake_target)
+    }
+
+    fn sendto_inner(
+        &mut self,
+        sock_id: VirtSockId,
+        data: &[u8],
+        dest: Option<SocketAddr>,
+        wake_target: &mut Option<VirtSockId>,
     ) -> Result<usize, i32> {
         let (ns_id, domain, sock_type, write_shutdown, local_addr) = {
             let sock = self.sockets.get(&sock_id).ok_or(EBADF)?;
@@ -1038,6 +1159,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                     SocketState::ConnectedVirtual {
                         stream_id,
                         side,
+                        peer_sock_id,
                         peer_addr,
                         route,
                     } => {
@@ -1077,6 +1199,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                                 stream.b_to_a_seq = stream.b_to_a_seq.wrapping_add(1);
                             }
                         }
+                        *wake_target = Some(peer_sock_id);
                         Ok(data.len())
                     }
                     SocketState::ConnectedHost { handle, peer_addr } => {
@@ -1119,6 +1242,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                         if let Some(s) = self.sockets.get_mut(&sock_id) {
                             s.local_addr = Some(bound);
                         }
+                        self.track_active_port(ns_id, SockType::Dgram, bound.port());
                         bound
                     }
                 };
@@ -1152,6 +1276,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                                         payload: data.to_vec(),
                                     });
                                 }
+                                *wake_target = Some(dst_sock_id);
                             }
                         }
                     }
@@ -1469,19 +1594,45 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         }
     }
 
+    /// Close a virtual socket and return the peer virtual socket ID to wake, if any.
+    pub fn close_with_wake(&mut self, sock_id: VirtSockId) -> Result<Option<VirtSockId>, i32> {
+        let mut wake_target = None;
+        self.close_inner(sock_id, &mut wake_target)?;
+        Ok(wake_target)
+    }
+
     /// Close a virtual socket and release any associated stream or host gateway handle.
     pub fn close(&mut self, sock_id: VirtSockId) -> Result<(), i32> {
+        let mut wake_target = None;
+        self.close_inner(sock_id, &mut wake_target)
+    }
+
+    fn close_inner(
+        &mut self,
+        sock_id: VirtSockId,
+        wake_target: &mut Option<VirtSockId>,
+    ) -> Result<(), i32> {
         let sock = self.sockets.remove(&sock_id).ok_or(EBADF)?;
-        let closed_connected_stream = matches!(
+        if let Some(local) = sock.local_addr {
+            self.untrack_active_port(sock.ns_id, sock.sock_type, local.port());
+        }
+        // Only client-initiated ephemeral ports (`StreamSide::A` or `ConnectedHost`) enter
+        // TIME_WAIT; accepted server-side sockets (`StreamSide::B`) share the listener port.
+        let owns_ephemeral_client_port = matches!(
             sock.state,
-            SocketState::ConnectedVirtual { .. } | SocketState::ConnectedHost { .. }
+            SocketState::ConnectedVirtual {
+                side: StreamSide::A,
+                ..
+            } | SocketState::ConnectedHost { .. }
         );
-        if closed_connected_stream && !self.time_wait_ttl.is_zero() {
+        if owns_ephemeral_client_port && !self.time_wait_ttl.is_zero() {
             if let Some(local) = sock.local_addr {
                 if local.port() >= 32768 && local.port() < 61000 {
                     self.prune_expired_time_wait();
                     if self.time_wait.len() >= 4096 {
-                        self.time_wait.pop_front();
+                        if let Some((old_ns, old_type, old_addr, _)) = self.time_wait.pop_front() {
+                            self.untrack_tw_port(old_ns, old_type, old_addr.port());
+                        }
                         self.time_wait_recycled = self.time_wait_recycled.saturating_add(1);
                     }
                     self.time_wait.push_back((
@@ -1490,13 +1641,18 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                         local,
                         Instant::now() + self.time_wait_ttl,
                     ));
+                    self.track_tw_port(sock.ns_id, sock.sock_type, local.port());
                 }
             }
         }
         match sock.state {
             SocketState::ConnectedVirtual {
-                stream_id, side, ..
+                stream_id,
+                side,
+                peer_sock_id,
+                ..
             } => {
+                *wake_target = Some(peer_sock_id);
                 let remove_stream = if let Some(stream) = self.streams.get_mut(&stream_id) {
                     match side {
                         StreamSide::A => {
@@ -1630,23 +1786,14 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         let now = Instant::now();
         while let Some(&(_, _, _, exp)) = self.time_wait.front() {
             if exp <= now {
-                self.time_wait.pop_front();
+                if let Some((old_ns, old_type, old_addr, _)) = self.time_wait.pop_front() {
+                    self.untrack_tw_port(old_ns, old_type, old_addr.port());
+                }
                 self.time_wait_recycled = self.time_wait_recycled.saturating_add(1);
             } else {
                 break;
             }
         }
-    }
-
-    fn port_in_time_wait(&self, ns_id: NetNsId, sock_type: SockType, addr: SocketAddr) -> bool {
-        self.time_wait.iter().any(|&(tw_ns, tw_type, tw_addr, _)| {
-            tw_ns == ns_id
-                && tw_type == sock_type
-                && tw_addr.port() == addr.port()
-                && (tw_addr.ip() == addr.ip()
-                    || tw_addr.ip().is_unspecified()
-                    || addr.ip().is_unspecified())
-        })
     }
 
     fn alloc_ephemeral_port(
@@ -1657,7 +1804,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
     ) -> Result<u16, i32> {
         self.prune_expired_time_wait();
         const RANGE: u16 = 61000 - 32768;
-        // Pass 1: prefer ports neither active nor in TIME_WAIT.
+        // Pass 1: O(1) hash probe for a port neither active nor in TIME_WAIT.
         for _ in 0..RANGE {
             let port = self.next_ephemeral_port;
             self.next_ephemeral_port = if self.next_ephemeral_port >= 60999 {
@@ -1665,10 +1812,8 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
             } else {
                 self.next_ephemeral_port + 1
             };
-            let cand = SocketAddr::new(ip, port);
-            if !self.port_in_use(ns_id, sock_type, cand)
-                && !self.port_in_time_wait(ns_id, sock_type, cand)
-            {
+            let key = (ns_id, sock_type, port);
+            if !self.active_ports.contains_key(&key) && !self.time_wait_ports.contains_key(&key) {
                 return Ok(port);
             }
         }
@@ -1678,7 +1823,8 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                 && tw_type == sock_type
                 && !self.port_in_use(ns_id, sock_type, SocketAddr::new(ip, tw_addr.port()))
         }) {
-            let (_, _, tw_addr, _) = self.time_wait.remove(pos).unwrap();
+            let (tw_ns, tw_type, tw_addr, _) = self.time_wait.remove(pos).unwrap();
+            self.untrack_tw_port(tw_ns, tw_type, tw_addr.port());
             self.time_wait_recycled = self.time_wait_recycled.saturating_add(1);
             return Ok(tw_addr.port());
         }
