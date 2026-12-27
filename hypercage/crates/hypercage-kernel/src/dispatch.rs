@@ -4252,6 +4252,10 @@ fn sys_ioctl<M: GuestMemory, R: PrivilegeRatchet>(
             };
         }
     }
+    // Handle virtual `/dev/dri/card0` & `/dev/dri/renderD128` KMS/PRIME ioctls with direct GuestMemory access.
+    if let Some(drm_arc) = kernel.fs.drm_device_session(fd) {
+        return handle_drm_ioctl(kernel, mem, &drm_arc, req, arg);
+    }
     if let Some(res) = kernel.fs.ioctl_char_dev(fd, req, arg) {
         return match res {
             Ok(v) => v,
@@ -4322,6 +4326,293 @@ fn sys_ioctl<M: GuestMemory, R: PrivilegeRatchet>(
             Ok(()) => 0,
             Err(e) => errno::neg(e),
         },
+        _ => errno::neg(ENOTTY),
+    }
+}
+
+/// Pure-safe Linux DRM/KMS/PRIME ioctl dispatcher for virtual `/dev/dri/card0`
+/// and `/dev/dri/renderD128`, enforcing `WC_HL_MEMFD` sealed `SVDMABF1` tokens
+/// and optional `WC_HL_PRIME` socket registration.
+fn handle_drm_ioctl<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &mut M,
+    drm_arc: &std::sync::Arc<std::sync::Mutex<hypercage_android::DrmNodeSession>>,
+    req: u64,
+    arg: u64,
+) -> i64 {
+    use hypercage_android::{
+        register_prime_payload_with_wc_hl_prime, DRM_IOCTL_DROP_MASTER, DRM_IOCTL_GEM_CLOSE,
+        DRM_IOCTL_GET_CAP, DRM_IOCTL_MODE_ADDFB2, DRM_IOCTL_MODE_CREATE_DUMB,
+        DRM_IOCTL_MODE_DESTROY_DUMB, DRM_IOCTL_MODE_GETPLANERESOURCES,
+        DRM_IOCTL_MODE_GETRESOURCES, DRM_IOCTL_MODE_MAP_DUMB, DRM_IOCTL_MODE_RMFB,
+        DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD, DRM_IOCTL_SET_CLIENT_CAP,
+        DRM_IOCTL_SET_MASTER, DRM_IOCTL_VERSION, REQUIRED_MEMFD_TOKEN_SEALS,
+    };
+
+    let read_u32_at = |m: &M, addr: u64| -> Result<u32, i64> {
+        m.read_u32(addr).map_err(|_| errno::neg(EFAULT))
+    };
+    let read_u64_at = |m: &M, addr: u64| -> Result<u64, i64> {
+        let mut b = [0u8; 8];
+        m.read_bytes(addr, &mut b).map_err(|_| errno::neg(EFAULT))?;
+        Ok(u64::from_le_bytes(b))
+    };
+    let write_u64_at = |m: &mut M, addr: u64, v: u64| -> Result<(), i64> {
+        m.write_bytes(addr, &v.to_le_bytes())
+            .map_err(|_| errno::neg(EFAULT))
+    };
+
+    match req {
+        DRM_IOCTL_SET_MASTER | DRM_IOCTL_DROP_MASTER => {
+            match drm_arc.lock().unwrap().ioctl_scalar(req) {
+                Ok(v) => v,
+                Err(e) => errno::neg(e),
+            }
+        }
+        DRM_IOCTL_VERSION => {
+            // struct drm_version (64 bytes on x86_64/aarch64):
+            // 0: version_major(i32), 4: minor(i32), 8: patchlevel(i32), 12: pad
+            // 16: name_len(u64), 24: name(ptr), 32: date_len(u64), 40: date(ptr),
+            // 48: desc_len(u64), 56: desc(ptr)
+            let v = drm_arc.lock().unwrap().version();
+            let Ok(name_cap) = read_u64_at(mem, arg + 16) else { return errno::neg(EFAULT); };
+            let Ok(name_ptr) = read_u64_at(mem, arg + 24) else { return errno::neg(EFAULT); };
+            let Ok(date_cap) = read_u64_at(mem, arg + 32) else { return errno::neg(EFAULT); };
+            let Ok(date_ptr) = read_u64_at(mem, arg + 40) else { return errno::neg(EFAULT); };
+            let Ok(desc_cap) = read_u64_at(mem, arg + 48) else { return errno::neg(EFAULT); };
+            let Ok(desc_ptr) = read_u64_at(mem, arg + 56) else { return errno::neg(EFAULT); };
+            if mem.write_u32(arg, v.major as u32).is_err()
+                || mem.write_u32(arg + 4, v.minor as u32).is_err()
+                || mem.write_u32(arg + 8, v.patchlevel as u32).is_err()
+                || write_u64_at(mem, arg + 16, v.name.len() as u64).is_err()
+                || write_u64_at(mem, arg + 32, v.date.len() as u64).is_err()
+                || write_u64_at(mem, arg + 48, v.desc.len() as u64).is_err()
+            {
+                return errno::neg(EFAULT);
+            }
+            for (ptr, cap, s) in [
+                (name_ptr, name_cap, v.name.as_bytes()),
+                (date_ptr, date_cap, v.date.as_bytes()),
+                (desc_ptr, desc_cap, v.desc.as_bytes()),
+            ] {
+                if ptr != 0 && cap > 0 {
+                    let n = (cap as usize).min(s.len());
+                    if mem.write_bytes(ptr, &s[..n]).is_err() {
+                        return errno::neg(EFAULT);
+                    }
+                }
+            }
+            0
+        }
+        DRM_IOCTL_GET_CAP => {
+            let Ok(cap) = read_u64_at(mem, arg) else { return errno::neg(EFAULT); };
+            match drm_arc.lock().unwrap().get_cap(cap) {
+                Ok(res) => match write_u64_at(mem, arg + 8, res.value) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                },
+                Err(e) => errno::neg(e),
+            }
+        }
+        DRM_IOCTL_SET_CLIENT_CAP => {
+            let Ok(cap) = read_u64_at(mem, arg) else { return errno::neg(EFAULT); };
+            let Ok(val) = read_u64_at(mem, arg + 8) else { return errno::neg(EFAULT); };
+            match drm_arc.lock().unwrap().set_client_cap(cap, val) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        DRM_IOCTL_MODE_GETRESOURCES => {
+            // struct drm_mode_card_res (64 bytes):
+            // 0..32: fb/crtc/connector/encoder ptrs (4x u64)
+            // 32..48: count_fbs/crtcs/connectors/encoders (4x u32)
+            // 48..64: min_w/max_w/min_h/max_h (4x u32)
+            let res = match drm_arc.lock().unwrap().mode_get_resources() {
+                Ok(r) => r,
+                Err(e) => return errno::neg(e),
+            };
+            let ptrs_and_counts = [
+                (0u64, 32u64, res.fb_ids.as_slice()),
+                (8, 36, res.crtc_ids.as_slice()),
+                (16, 40, res.connector_ids.as_slice()),
+                (24, 44, res.encoder_ids.as_slice()),
+            ];
+            for (ptr_off, cnt_off, ids) in ptrs_and_counts {
+                let Ok(dst_ptr) = read_u64_at(mem, arg + ptr_off) else {
+                    return errno::neg(EFAULT);
+                };
+                let Ok(dst_cnt) = read_u32_at(mem, arg + cnt_off) else {
+                    return errno::neg(EFAULT);
+                };
+                if dst_ptr != 0 && dst_cnt as usize >= ids.len() {
+                    for (i, &id) in ids.iter().enumerate() {
+                        if mem.write_u32(dst_ptr + (i as u64) * 4, id).is_err() {
+                            return errno::neg(EFAULT);
+                        }
+                    }
+                }
+                if mem.write_u32(arg + cnt_off, ids.len() as u32).is_err() {
+                    return errno::neg(EFAULT);
+                }
+            }
+            if mem.write_u32(arg + 48, res.min_width).is_err()
+                || mem.write_u32(arg + 52, res.max_width).is_err()
+                || mem.write_u32(arg + 56, res.min_height).is_err()
+                || mem.write_u32(arg + 60, res.max_height).is_err()
+            {
+                return errno::neg(EFAULT);
+            }
+            0
+        }
+        DRM_IOCTL_MODE_GETPLANERESOURCES => {
+            let planes = drm_arc.lock().unwrap().mode_get_plane_resources();
+            let Ok(dst_ptr) = read_u64_at(mem, arg) else { return errno::neg(EFAULT); };
+            let Ok(dst_cnt) = read_u32_at(mem, arg + 8) else { return errno::neg(EFAULT); };
+            if dst_ptr != 0 && dst_cnt as usize >= planes.len() {
+                for (i, &id) in planes.iter().enumerate() {
+                    if mem.write_u32(dst_ptr + (i as u64) * 4, id).is_err() {
+                        return errno::neg(EFAULT);
+                    }
+                }
+            }
+            if mem.write_u32(arg + 8, planes.len() as u32).is_err() {
+                return errno::neg(EFAULT);
+            }
+            0
+        }
+        DRM_IOCTL_MODE_CREATE_DUMB => {
+            // struct drm_mode_create_dumb (32 bytes):
+            // 0: height, 4: width, 8: bpp, 12: flags, 16: handle, 20: pitch, 24: size(u64)
+            let Ok(height) = read_u32_at(mem, arg) else { return errno::neg(EFAULT); };
+            let Ok(width) = read_u32_at(mem, arg + 4) else { return errno::neg(EFAULT); };
+            let Ok(bpp) = read_u32_at(mem, arg + 8) else { return errno::neg(EFAULT); };
+            match drm_arc.lock().unwrap().mode_create_dumb(width, height, bpp) {
+                Ok((handle, dumb)) => {
+                    if mem.write_u32(arg + 16, handle).is_err()
+                        || mem.write_u32(arg + 20, dumb.pitch).is_err()
+                        || write_u64_at(mem, arg + 24, dumb.size).is_err()
+                    {
+                        return errno::neg(EFAULT);
+                    }
+                    0
+                }
+                Err(e) => errno::neg(e),
+            }
+        }
+        DRM_IOCTL_MODE_MAP_DUMB => {
+            let Ok(handle) = read_u32_at(mem, arg) else { return errno::neg(EFAULT); };
+            match drm_arc.lock().unwrap().mode_map_dumb(handle) {
+                Ok(off) => match write_u64_at(mem, arg + 8, off) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                },
+                Err(e) => errno::neg(e),
+            }
+        }
+        DRM_IOCTL_MODE_DESTROY_DUMB => {
+            let Ok(handle) = read_u32_at(mem, arg) else { return errno::neg(EFAULT); };
+            match drm_arc.lock().unwrap().gem_close(handle) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        DRM_IOCTL_MODE_ADDFB2 => {
+            // struct drm_mode_fb_cmd2 (104 bytes):
+            // 0: fb_id, 4: width, 8: height, 12: pixel_format, 16: flags,
+            // 20: handles[0], 36: pitches[0], 72: modifier[0](u64)
+            let Ok(width) = read_u32_at(mem, arg + 4) else { return errno::neg(EFAULT); };
+            let Ok(height) = read_u32_at(mem, arg + 8) else { return errno::neg(EFAULT); };
+            let Ok(fourcc) = read_u32_at(mem, arg + 12) else { return errno::neg(EFAULT); };
+            let Ok(handle) = read_u32_at(mem, arg + 20) else { return errno::neg(EFAULT); };
+            let Ok(pitch) = read_u32_at(mem, arg + 36) else { return errno::neg(EFAULT); };
+            let Ok(modifier) = read_u64_at(mem, arg + 72) else { return errno::neg(EFAULT); };
+            match drm_arc
+                .lock()
+                .unwrap()
+                .mode_add_fb2(handle, width, height, pitch, fourcc, modifier)
+            {
+                Ok(fb_id) => {
+                    if mem.write_u32(arg, fb_id).is_err() {
+                        errno::neg(EFAULT)
+                    } else {
+                        0
+                    }
+                }
+                Err(e) => errno::neg(e),
+            }
+        }
+        DRM_IOCTL_MODE_RMFB => {
+            let Ok(fb_id) = read_u32_at(mem, arg) else { return errno::neg(EFAULT); };
+            match drm_arc.lock().unwrap().mode_rm_fb(fb_id) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        DRM_IOCTL_GEM_CLOSE => {
+            let Ok(handle) = read_u32_at(mem, arg) else { return errno::neg(EFAULT); };
+            match drm_arc.lock().unwrap().gem_close(handle) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        DRM_IOCTL_PRIME_HANDLE_TO_FD => {
+            // struct drm_prime_handle (12 bytes): 0: handle(u32), 4: flags(u32), 8: fd(i32)
+            let Ok(handle) = read_u32_at(mem, arg) else { return errno::neg(EFAULT); };
+            let Ok(flags) = read_u32_at(mem, arg + 4) else { return errno::neg(EFAULT); };
+            let (img, _tok) = match drm_arc.lock().unwrap().prime_handle_to_token_image(handle) {
+                Ok(pair) => pair,
+                Err(e) => return errno::neg(e),
+            };
+            let cloexec = (flags & (O_CLOEXEC as u32)) != 0;
+            let new_fd = match kernel.fs.create_sealed_memfd_bytes(
+                "wc-hl-prime",
+                &img,
+                REQUIRED_MEMFD_TOKEN_SEALS,
+                cloexec,
+            ) {
+                Ok(fd) => fd,
+                Err(e) => return errno::neg(e),
+            };
+            if mem.write_u32(arg + 8, new_fd as u32).is_err() {
+                let _ = kernel.fs.close(new_fd);
+                return errno::neg(EFAULT);
+            }
+            0
+        }
+        DRM_IOCTL_PRIME_FD_TO_HANDLE => {
+            // struct drm_prime_handle (12 bytes): 0: handle(u32), 4: flags(u32), 8: fd(i32)
+            let Ok(prime_fd_u32) = read_u32_at(mem, arg + 8) else {
+                return errno::neg(EFAULT);
+            };
+            let prime_fd = prime_fd_u32 as i32;
+            let seals = kernel.fs.fd_memfd_seals(prime_fd).unwrap_or(0);
+            let Ok(bytes) = kernel.fs.read_fd_bytes(prime_fd) else {
+                return errno::neg(EBADF);
+            };
+            let (handle, tok) = match drm_arc
+                .lock()
+                .unwrap()
+                .prime_import_sealed_token(seals, &bytes)
+            {
+                Ok(pair) => pair,
+                Err(e) => return errno::neg(e),
+            };
+            if let Some(ref sock_path) = kernel.config.wc_hl_prime_socket {
+                let Ok(encoded) = tok.encode() else {
+                    return errno::neg(EINVAL);
+                };
+                if let Err(e) =
+                    register_prime_payload_with_wc_hl_prime(sock_path, &encoded, &bytes)
+                {
+                    let _ = drm_arc.lock().unwrap().gem_close(handle);
+                    return errno::neg(e);
+                }
+            }
+            if mem.write_u32(arg, handle).is_err() {
+                return errno::neg(EFAULT);
+            }
+            0
+        }
         _ => errno::neg(ENOTTY),
     }
 }

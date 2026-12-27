@@ -39,7 +39,7 @@ const MAX_RAM_SIZE: u64 = 1024 * 1024 * 1024;
 mod imp {
     use super::*;
     use core::ffi::c_void;
-    use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
     use std::sync::Once;
     use std::thread::JoinHandle;
 
@@ -126,17 +126,28 @@ mod imp {
     extern "C" {
         fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
         fn pipe(fds: *mut i32) -> i32;
+        fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
         fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
         fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
         fn close(fd: i32) -> i32;
         fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
         fn sigaltstack(ss: *const StackT, oss: *mut StackT) -> i32;
         fn pthread_self() -> usize;
+        fn pthread_kill(thread: usize, sig: i32) -> i32;
     }
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    const POLLIN: i16 = 0x0001;
 
     /// Fixed-size async-signal-safe registry mapping guest worker `pthread_self()`
     /// to its active `TrapChannel`.
-    const MAX_SLOTS: usize = 16;
+    const MAX_SLOTS: usize = 64;
     static SLOT_THREADS: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
     static SLOT_CHANNELS: [AtomicPtr<TrapChannel>; MAX_SLOTS] =
         [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_SLOTS];
@@ -146,6 +157,12 @@ mod imp {
     struct TrapChannel {
         to_vmm_wr: i32,
         from_vmm_rd: i32,
+        ram_va_base: u64,
+        ram_len: u64,
+        fs_base: AtomicU64,
+        guest_tid: AtomicU64,
+        abort_requested: AtomicBool,
+        initial_boot: AtomicBool,
         host_exit_rsp: AtomicU64,
         host_exit_rip: AtomicU64,
         fault_vector: AtomicU8,
@@ -221,8 +238,12 @@ mod imp {
         let tid = unsafe { pthread_self() } as u64;
         let ch_ptr = lookup_channel(tid);
         if ch_ptr.is_null() || ucontext.is_null() {
-            // Restore default action for faults on non-guest host threads so host bugs
-            // never spin infinitely in the signal handler.
+            // Never reset `SIGSYS` to `SIG_DFL` (a harmless late teardown `pthread_kill`
+            // on an already-unregistered worker must not disable Linux syscall trapping
+            // for sibling vCPU threads). Only restore `SIG_DFL` for fatal host faults.
+            if sig == SIGSYS {
+                return;
+            }
             let dfl = SigAction {
                 sa_sigaction: 0, // SIG_DFL
                 sa_mask: 0,
@@ -245,6 +266,41 @@ mod imp {
         let mc = unsafe { &mut *uc.uc_mcontext };
         let ss = &mut mc.ss;
 
+        // Abort/timeout request from VMM thread (e.g. deadline exceeded or Drop):
+        // unwind cleanly back to the worker host stack without touching pipes.
+        if ch.abort_requested.load(Ordering::Acquire) {
+            ss.rip = ch.host_exit_rip.load(Ordering::Acquire);
+            ss.rsp = ch.host_exit_rsp.load(Ordering::Acquire);
+            return;
+        }
+
+        // First-entry bootstrap trap: atomically load all 16 GPRs, `rsp`, `rip`, and
+        // `rflags` into XNU's signal frame so `sigreturn` enters guest code cleanly
+        // without touching a single byte of the guest stack or red zone.
+        if sig == SIGSYS && ch.initial_boot.swap(false, Ordering::AcqRel) {
+            // SAFETY: VMM populated `ch.regs` before spawning this worker thread.
+            let init = unsafe { *ch.regs.get() };
+            ss.rax = init.rax;
+            ss.rbx = init.rbx;
+            ss.rcx = init.rcx;
+            ss.rdx = init.rdx;
+            ss.rsi = init.rsi;
+            ss.rdi = init.rdi;
+            ss.rsp = init.rsp;
+            ss.rbp = init.rbp;
+            ss.r8 = init.r8;
+            ss.r9 = init.r9;
+            ss.r10 = init.r10;
+            ss.r11 = init.r11;
+            ss.r12 = init.r12;
+            ss.r13 = init.r13;
+            ss.r14 = init.r14;
+            ss.r15 = init.r15;
+            ss.rip = init.rip;
+            ss.rflags = if init.rflags != 0 { init.rflags } else { 0x202 };
+            return;
+        }
+
         let mut captured = GuestRegs {
             rax: ss.rax,
             rbx: ss.rbx,
@@ -265,6 +321,75 @@ mod imp {
             rip: ss.rip,
             rflags: ss.rflags,
         };
+
+        // Fast-path in-handler `%fs:` (0x64 prefix) TLS emulation on macOS x86_64:
+        // XNU keeps `IA32_FS_BASE == 0`, so glibc/libpthread `%fs:` accesses trap with
+        // `SIGSEGV`. Emulate the single instruction directly against `ch.fs_base` with
+        // zero VMM pipe round-trip!
+        if sig == SIGSEGV {
+            let fs_base = ch.fs_base.load(Ordering::Acquire);
+            let ram_base = ch.ram_va_base;
+            let ram_end = ram_base.saturating_add(ch.ram_len);
+            if fs_base != 0 && ss.rip >= ram_base && ss.rip < ram_end {
+                let avail = (ram_end - ss.rip).min(15) as usize;
+                let mut insn_buf = [0u8; 15];
+                // SAFETY: `ss.rip` is the faulting executable instruction inside `ArenaRam`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        ss.rip as *const u8,
+                        insn_buf.as_mut_ptr(),
+                        avail,
+                    );
+                }
+                let read_fn = |addr: u64, dst: &mut [u8]| -> bool {
+                    if addr < ram_base || addr.saturating_add(dst.len() as u64) > ram_end {
+                        return false;
+                    }
+                    // SAFETY: `[addr, addr + dst.len())` lies inside live `ArenaRam`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len());
+                    }
+                    true
+                };
+                let write_fn = |addr: u64, src: &[u8]| -> bool {
+                    if addr < ram_base || addr.saturating_add(src.len() as u64) > ram_end {
+                        return false;
+                    }
+                    // SAFETY: `[addr, addr + src.len())` lies inside live `ArenaRam`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(src.as_ptr(), addr as *mut u8, src.len());
+                    }
+                    true
+                };
+                if let Some(insn_len) = crate::x86_fs_emu::emulate_fs_instruction(
+                    &insn_buf[..avail],
+                    &mut captured,
+                    fs_base,
+                    read_fn,
+                    write_fn,
+                ) {
+                    ss.rax = captured.rax;
+                    ss.rbx = captured.rbx;
+                    ss.rcx = captured.rcx;
+                    ss.rdx = captured.rdx;
+                    ss.rsi = captured.rsi;
+                    ss.rdi = captured.rdi;
+                    ss.rsp = captured.rsp;
+                    ss.rbp = captured.rbp;
+                    ss.r8 = captured.r8;
+                    ss.r9 = captured.r9;
+                    ss.r10 = captured.r10;
+                    ss.r11 = captured.r11;
+                    ss.r12 = captured.r12;
+                    ss.r13 = captured.r13;
+                    ss.r14 = captured.r14;
+                    ss.r15 = captured.r15;
+                    ss.rflags = captured.rflags;
+                    ss.rip = ss.rip.wrapping_add(insn_len as u64);
+                    return;
+                }
+            }
+        }
         if sig == SIGSYS {
             // Match x86_64 SYSCALL architectural semantics (`rcx = return RIP`, `r11 = RFLAGS`)
             // expected by `hypercage-kernel`'s signal delivery & `SA_RESTART` paths.
@@ -345,10 +470,11 @@ mod imp {
         });
     }
 
-    /// Switch from the host worker stack onto the guest stack and enter `entry_rip`,
+    /// Enter guest execution via an initial `SIGSYS` bootstrap trap that atomically
+    /// loads all 16 GPRs, `rsp`, `rip`, and `rflags` from `ch.regs` via XNU `sigreturn`,
     /// recording the host return stack/RIP in `ch` so `CMD_EXIT` unwinds cleanly back here.
     #[inline(never)]
-    unsafe fn enter_guest_trampoline(entry_rip: u64, entry_rsp: u64, ch: *const TrapChannel) {
+    unsafe fn enter_guest_trampoline(ch: *const TrapChannel) {
         // SAFETY: `ch` is a valid non-null pointer to a live `TrapChannel`.
         let (host_rsp_ptr, host_rip_ptr) = unsafe {
             (
@@ -357,8 +483,9 @@ mod imp {
             )
         };
         // SAFETY: Saves all callee-saved x86_64 registers on the host stack, records
-        // the return trampoline `2f` and host RSP into `ch`, clears GPRs, switches RSP
-        // to the mapped Linux guest stack, and jumps into the loaded x86_64 ELF.
+        // the return trampoline `2f` and host RSP into `ch`, then executes a single
+        // Linux-class `syscall` (`rax = 0`) which traps as `SIGSYS` with `initial_boot == true`
+        // so `darwin_trap_handler` loads the full guest `GuestRegs` frame cleanly.
         unsafe {
             core::arch::asm!(
                 "push rbx",
@@ -370,23 +497,8 @@ mod imp {
                 "mov [{rsp_slot}], rsp",
                 "lea rax, [rip + 2f]",
                 "mov [{rip_slot}], rax",
-                "mov rsp, {g_rsp}",
-                "mov r11, {g_rip}",
                 "xor eax, eax",
-                "xor ebx, ebx",
-                "xor ecx, ecx",
-                "xor edx, edx",
-                "xor esi, esi",
-                "xor edi, edi",
-                "xor ebp, ebp",
-                "xor r8d, r8d",
-                "xor r9d, r9d",
-                "xor r10d, r10d",
-                "xor r12d, r12d",
-                "xor r13d, r13d",
-                "xor r14d, r14d",
-                "xor r15d, r15d",
-                "jmp r11",
+                "syscall",
                 "2:",
                 "pop r15",
                 "pop r14",
@@ -396,9 +508,8 @@ mod imp {
                 "pop rbx",
                 rsp_slot = in(reg) host_rsp_ptr,
                 rip_slot = in(reg) host_rip_ptr,
-                g_rsp = in(reg) entry_rsp,
-                g_rip = in(reg) entry_rip,
                 out("rax") _,
+                out("rcx") _,
                 out("r11") _,
             );
         }
@@ -616,7 +727,7 @@ mod imp {
 
     pub struct DarwinUserX86VmInner {
         ram: Arc<ArenaRam>,
-        next_vcpu_id: AtomicU32,
+        next_vcpu_id: Arc<AtomicU32>,
     }
 
     impl DarwinUserX86VmInner {
@@ -625,7 +736,7 @@ mod imp {
             let ram = Arc::new(ArenaRam::new(ram_size)?);
             Ok(Self {
                 ram,
-                next_vcpu_id: AtomicU32::new(0),
+                next_vcpu_id: Arc::new(AtomicU32::new(0)),
             })
         }
 
@@ -653,6 +764,12 @@ mod imp {
             let channel = Arc::new(TrapChannel {
                 to_vmm_wr: to_vmm[1],
                 from_vmm_rd: from_vmm[0],
+                ram_va_base: self.ram.va_base,
+                ram_len: self.ram.len as u64,
+                fs_base: AtomicU64::new(0),
+                guest_tid: AtomicU64::new(0),
+                abort_requested: AtomicBool::new(false),
+                initial_boot: AtomicBool::new(true),
                 host_exit_rsp: AtomicU64::new(0),
                 host_exit_rip: AtomicU64::new(0),
                 fault_vector: AtomicU8::new(0),
@@ -662,38 +779,53 @@ mod imp {
             });
             Ok(DarwinUserX86VcpuInner {
                 vcpu_id,
-                fs_base_val: 0,
                 ram: Arc::clone(&self.ram),
+                next_vcpu_id: Arc::clone(&self.next_vcpu_id),
                 to_vmm_rd: to_vmm[0],
                 to_vmm_wr: to_vmm[1],
                 from_vmm_rd: from_vmm[0],
                 from_vmm_wr: from_vmm[1],
                 channel,
                 worker: None,
-                initial_entry: None,
+                initial_ready: false,
                 pending_cmd: None,
+                deadline: None,
+                timed_out: false,
             })
         }
     }
 
     pub struct DarwinUserX86VcpuInner {
         vcpu_id: u32,
-        fs_base_val: u64,
         ram: Arc<ArenaRam>,
+        next_vcpu_id: Arc<AtomicU32>,
         to_vmm_rd: i32,
         to_vmm_wr: i32,
         from_vmm_rd: i32,
         from_vmm_wr: i32,
         channel: Arc<TrapChannel>,
         worker: Option<JoinHandle<()>>,
-        initial_entry: Option<(u64, u64)>,
+        initial_ready: bool,
         pending_cmd: Option<u8>,
+        deadline: Option<std::time::Instant>,
+        timed_out: bool,
     }
 
     impl Drop for DarwinUserX86VcpuInner {
         fn drop(&mut self) {
             if let Some(handle) = self.worker.take() {
+                self.channel.abort_requested.store(true, Ordering::Release);
                 write_byte_nosig(self.from_vmm_wr, CMD_EXIT);
+                if self.timed_out {
+                    let gtid = self.channel.guest_tid.load(Ordering::Acquire);
+                    if gtid != 0 {
+                        // SAFETY: `gtid` is the live guest worker pthread still unjoined; `SIGSYS`
+                        // invokes `darwin_trap_handler`, which sees `abort_requested` and unwinds.
+                        unsafe {
+                            let _ = pthread_kill(gtid as usize, SIGSYS);
+                        }
+                    }
+                }
                 let _ = handle.join();
             }
             // SAFETY: Closes owned pipe endpoints exactly once on drop.
@@ -745,12 +877,12 @@ mod imp {
         }
 
         fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
-            self.fs_base_val = base;
+            self.channel.fs_base.store(base, Ordering::Release);
             Ok(())
         }
 
         fn fs_base(&self) -> u64 {
-            self.fs_base_val
+            self.channel.fs_base.load(Ordering::Acquire)
         }
     }
 
@@ -764,17 +896,17 @@ mod imp {
         }
 
         fn enter_user(&mut self, entry_pc: u64, initial_sp: u64) -> Result<(), String> {
+            let mut regs = GuestRegs::default();
+            regs.rip = entry_pc;
+            regs.rsp = initial_sp;
+            regs.rflags = 0x202;
+            // SAFETY: Either worker has not started yet or is paused inside `darwin_trap_handler`.
+            unsafe {
+                *self.channel.regs.get() = regs;
+            }
             if self.worker.is_none() {
-                self.initial_entry = Some((entry_pc, initial_sp));
+                self.initial_ready = true;
             } else {
-                let mut regs = GuestRegs::default();
-                regs.rip = entry_pc;
-                regs.rsp = initial_sp;
-                regs.rflags = 0x202;
-                // SAFETY: Guest worker is paused inside `darwin_trap_handler` awaiting `from_vmm`.
-                unsafe {
-                    *self.channel.regs.get() = regs;
-                }
                 self.pending_cmd = Some(CMD_SET_REGS);
             }
             Ok(())
@@ -784,17 +916,13 @@ mod imp {
             let VcpuRegs::X86_64(r) = regs else {
                 return Err("DarwinUserX86Vcpu expects X86_64 registers".into());
             };
+            // SAFETY: Either worker has not started yet or is paused inside `darwin_trap_handler`.
+            unsafe {
+                *self.channel.regs.get() = *r;
+            }
             if self.worker.is_none() {
-                self.initial_entry = Some((r.rip, r.rsp));
-                // SAFETY: Worker has not started yet.
-                unsafe {
-                    *self.channel.regs.get() = *r;
-                }
+                self.initial_ready = true;
             } else {
-                // SAFETY: Guest worker is paused inside `darwin_trap_handler` awaiting `from_vmm`.
-                unsafe {
-                    *self.channel.regs.get() = *r;
-                }
                 self.pending_cmd = Some(CMD_SET_REGS);
             }
             Ok(())
@@ -811,13 +939,14 @@ mod imp {
 
         fn run_until_exit(&mut self) -> Result<HypervisorExit, String> {
             if self.worker.is_none() {
-                let Some((entry_rip, entry_rsp)) = self.initial_entry else {
+                if !self.initial_ready {
                     return Err("enter_user must be called before run_until_exit".into());
-                };
+                }
+                self.channel.initial_boot.store(true, Ordering::Release);
                 let ch = Arc::clone(&self.channel);
                 let _ram_keepalive = Arc::clone(&self.ram);
                 let handle = std::thread::Builder::new()
-                    .name("darwin-x86-guest".to_string())
+                    .name(format!("darwin-x86-vcpu-{}", self.vcpu_id))
                     .spawn(move || {
                         let _keep = _ram_keepalive;
                         // Allocate a 64 KiB dedicated `sigaltstack` for this guest thread.
@@ -833,14 +962,17 @@ mod imp {
                         }
                         // SAFETY: `pthread_self()` returns the current OS thread handle.
                         let tid = unsafe { pthread_self() } as u64;
+                        ch.guest_tid.store(tid, Ordering::Release);
                         let ch_ptr = Arc::as_ptr(&ch) as *mut TrapChannel;
                         let Some(slot_idx) = register_channel(tid, ch_ptr) else {
+                            ch.guest_tid.store(0, Ordering::Release);
                             return;
                         };
-                        // SAFETY: `entry_rip` and `entry_rsp` were mapped in `ArenaRam` by the loader.
+                        // SAFETY: `ch.regs` was initialized with valid mapped guest entry state.
                         unsafe {
-                            enter_guest_trampoline(entry_rip, entry_rsp, ch_ptr);
+                            enter_guest_trampoline(ch_ptr);
                         }
+                        ch.guest_tid.store(0, Ordering::Release);
                         unregister_channel(slot_idx);
                     })
                     .map_err(|e| format!("spawn darwin-x86-guest failed: {e}"))?;
@@ -849,6 +981,27 @@ mod imp {
                 write_byte_nosig(self.from_vmm_wr, cmd);
             }
 
+            // Poll `to_vmm_rd` with 50ms slices so execution deadlines terminate even
+            // when a guest spins in Ring-3 without issuing syscalls.
+            loop {
+                if let Some(dl) = self.deadline {
+                    if std::time::Instant::now() >= dl {
+                        self.timed_out = true;
+                        return Ok(HypervisorExit::Halted);
+                    }
+                }
+                let mut pfd = PollFd {
+                    fd: self.to_vmm_rd,
+                    events: POLLIN,
+                    revents: 0,
+                };
+                let timeout_ms = if self.deadline.is_some() { 50 } else { 200 };
+                // SAFETY: `pfd` points to a valid 1-element `PollFd` array for an open pipe fd.
+                let pr = unsafe { poll(&mut pfd, 1, timeout_ms) };
+                if pr > 0 {
+                    break;
+                }
+            }
             let ev = read_byte_nosig(self.to_vmm_rd);
             // SAFETY: Guest worker is now blocked inside `darwin_trap_handler` waiting on `from_vmm`.
             let regs = unsafe { *self.channel.regs.get() };
@@ -879,6 +1032,22 @@ mod imp {
     }
 
     impl DarwinUserX86VcpuInner {
+        pub fn clone_vm_handle(&self) -> DarwinUserX86VmInner {
+            DarwinUserX86VmInner {
+                ram: Arc::clone(&self.ram),
+                next_vcpu_id: Arc::clone(&self.next_vcpu_id),
+            }
+        }
+
+        pub fn read_last_regs(&self) -> GuestRegs {
+            // SAFETY: VMM calls this only while the guest worker is paused in `darwin_trap_handler`.
+            unsafe { *self.channel.regs.get() }
+        }
+
+        pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+            self.deadline = deadline;
+        }
+
         pub fn reset_arena_for_exec(&mut self) -> Result<(), String> {
             self.ram
                 .protect(self.ram.va_base, self.ram.len as u64, PagePerms::USER_RW)
@@ -1126,6 +1295,41 @@ impl HypervisorVcpu for DarwinUserX86Vcpu {
 }
 
 impl DarwinUserX86Vcpu {
+    pub fn clone_vm_handle(&self) -> Result<DarwinUserX86Vm, HvfError> {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            Ok(DarwinUserX86Vm {
+                inner: self.inner.clone_vm_handle(),
+            })
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            Err(HvfError::UnsupportedPlatform)
+        }
+    }
+
+    pub fn read_last_regs(&self) -> hypercage_abi::structs::GuestRegs {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            self.inner.read_last_regs()
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            hypercage_abi::structs::GuestRegs::default()
+        }
+    }
+
+    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            self.inner.set_deadline(deadline);
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            let _ = deadline;
+        }
+    }
+
     pub fn reset_arena_for_exec(&mut self) -> Result<(), String> {
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         {

@@ -6442,6 +6442,28 @@ impl JailedFsCore {
         ))
     }
 
+    /// Extract the shared `DrmNodeSession` from a guest `/dev/dri/card0` or `/dev/dri/renderD128` FD.
+    pub fn drm_device_session(
+        &self,
+        fd: i32,
+    ) -> Option<Arc<Mutex<hypercage_android::DrmNodeSession>>> {
+        let slot = self.fds.get(&fd)?;
+        let FdEntry::VirtualCharDev { dev, .. } = &slot.entry else {
+            return None;
+        };
+        dev.as_any()?
+            .downcast_ref::<crate::AndroidCharDevice>()?
+            .drm_session()
+    }
+
+    /// Attach a cross-process `wc-hl-manager` `/proc/<vpid>` bridge.
+    pub fn set_container_proc_bridge(
+        &mut self,
+        bridge: Arc<dyn crate::virtfs::ContainerProcBridge>,
+    ) {
+        self.virt.container_proc_bridge = Some(bridge);
+    }
+
     /// Replace a `/dev/fuse` FD with a cloned session handle from `src_fd` (`FUSE_DEV_IOC_CLONE`).
     pub fn clone_fuse_device_fd(&mut self, dst_fd: i32, src_fd: i32) -> Result<(), i32> {
         let cloned = {
@@ -7881,6 +7903,54 @@ impl JailedFs {
 
     pub fn memfd_create(&mut self, name: &str, flags: u32) -> Result<i32, i32> {
         self.inner.lock().unwrap().memfd_create(name, flags)
+    }
+
+    /// Create a guest memfd pre-populated with `data` and locked with `seals`
+    /// (used by `DRM_IOCTL_PRIME_HANDLE_TO_FD` to emit `WC_HL_MEMFD` / `SVDMABF1` tokens).
+    pub fn create_sealed_memfd_bytes(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        seals: u32,
+        cloexec: bool,
+    ) -> Result<i32, i32> {
+        let mut g = self.inner.lock().unwrap();
+        let flags = MFD_ALLOW_SEALING | if cloexec { MFD_CLOEXEC } else { 0 };
+        let fd = g.memfd_create(name, flags)?;
+        if let Some(slot) = g.fds.get_mut(&fd) {
+            if let FdEntry::MemFd {
+                file: ref backing,
+                data: ref buf,
+                seals: ref seal_lock,
+                ..
+            } = slot.entry
+            {
+                if let Some(ref f) = backing {
+                    use std::os::unix::fs::FileExt;
+                    f.write_all_at(data, 0)
+                        .map_err(|e| e.raw_os_error().unwrap_or(hypercage_abi::errno::EIO))?;
+                }
+                *buf.lock().unwrap() = data.to_vec();
+                *seal_lock.lock().unwrap() = seals;
+            }
+        }
+        Ok(fd)
+    }
+
+    /// Extract the shared `DrmNodeSession` from a guest `/dev/dri/card0` or `/dev/dri/renderD128` FD.
+    pub fn drm_device_session(
+        &self,
+        fd: i32,
+    ) -> Option<Arc<Mutex<hypercage_android::DrmNodeSession>>> {
+        self.inner.lock().unwrap().drm_device_session(fd)
+    }
+
+    /// Attach a cross-process `wc-hl-manager` `/proc/<vpid>` bridge.
+    pub fn set_container_proc_bridge(
+        &mut self,
+        bridge: Arc<dyn crate::virtfs::ContainerProcBridge>,
+    ) {
+        self.inner.lock().unwrap().set_container_proc_bridge(bridge);
     }
 
     pub fn pidfd_open(

@@ -48384,7 +48384,7 @@ index fef7b30..86fc12e 100644
      mov     x8, #169
      svc     #0
 diff --git a/src/vfs.c b/src/vfs.c
-index 1344a92..62a634e 100644
+index 1344a92..786bb1f 100644
 --- a/src/vfs.c
 +++ b/src/vfs.c
 @@ -6,6 +6,7 @@
@@ -48395,7 +48395,7 @@ index 1344a92..62a634e 100644
  #include "trace.h"
  #include "fd_object.h"
  #include "hl_fd_lifecycle.h"
-@@ -20,11 +21,235 @@
+@@ -20,11 +21,243 @@
  #include <limits.h>
  #include <sys/stat.h>
  #include <pthread.h>
@@ -48406,14 +48406,22 @@ index 1344a92..62a634e 100644
  static int g_vfs_inited = 0;
  
 +/* Lock-free seqlock cache for positive interior components (S_ISDIR and
-+ * S_ISLNK) inside HL_MOUNT_RO bind mounts (e.g. /nix/store). Eliminates
-+ * 7-9 redundant lstat()/readlink() syscalls per statx/openat/faccessat on
-+ * deep immutable paths. Never caches ENOENT or RW mounts. */
-+#define VFS_RO_CACHE_SIZE     2048U
++ * S_ISLNK) inside HL_MOUNT_RO bind mounts (e.g. /nix/store), plus negative
++ * ENOENT entries strictly below realized /nix/store/<hash>-name/ subpaths.
++ * Eliminates redundant lstat()/readlink() syscalls per statx/openat/faccessat
++ * on deep immutable paths. Never caches top-level /nix/store entries or RW mounts. */
++#define VFS_RO_CACHE_SIZE     4096U
 +#define VFS_RO_CACHE_KEY_MAX  256U
 +#define VFS_RO_CACHE_LINK_MAX 256U
 +#define VFS_RO_KIND_DIR       1U
 +#define VFS_RO_KIND_LNK       2U
++#define VFS_RO_KIND_ENOENT    3U
++
++static int vfs_is_immutable_nix_subpath(const hl_mount_t *pm, const char *suf) {
++    return pm && (pm->flags & HL_MOUNT_RO) &&
++           strcmp(pm->guest_prefix, "/nix/store") == 0 &&
++           suf && strchr(suf, '/') != NULL;
++}
 +
 +typedef struct {
 +    _Atomic uint32_t seq; /* even = stable, odd = writer active */
@@ -48631,7 +48639,7 @@ index 1344a92..62a634e 100644
  hl_vfs_t *hl_vfs_get(void) {
      if (!g_vfs_inited) hl_vfs_init_defaults();
      return &g_vfs;
-@@ -51,6 +276,8 @@ void hl_vfs_reset(void) {
+@@ -51,6 +284,8 @@ void hl_vfs_reset(void) {
      g_vfs.next_mount_id = 1;
      g_vfs_inited = 1;
      pthread_mutex_unlock(&vfs_lock);
@@ -48640,7 +48648,7 @@ index 1344a92..62a634e 100644
  }
  
  hl_fs_mode_t hl_vfs_mode(void) {
-@@ -131,6 +358,11 @@ static void strip_trailing_slash(char *s) {
+@@ -131,6 +366,11 @@ static void strip_trailing_slash(char *s) {
          s[--n] = '\0';
  }
  
@@ -48652,7 +48660,7 @@ index 1344a92..62a634e 100644
  /* realpath() for a path whose tail may not exist yet.
   *
   * Plain realpath() fails outright on a missing component, and the caller
-@@ -140,10 +372,16 @@ static void strip_trailing_slash(char *s) {
+@@ -140,10 +380,16 @@ static void strip_trailing_slash(char *s) {
   * root, never matched, and every access to that mount failed with EACCES —
   * permanently, even once the directory was created. Resolve the deepest
   * existing ancestor and re-attach the missing tail.
@@ -48671,7 +48679,7 @@ index 1344a92..62a634e 100644
  
      char work[HL_VFS_PATH_MAX];
      if ((size_t)snprintf(work, sizeof(work), "%s", path) >= sizeof(work))
-@@ -182,6 +420,8 @@ int hl_vfs_add_bind(const char *guest_prefix, const char *host_path,
+@@ -182,6 +428,8 @@ int hl_vfs_add_bind(const char *guest_prefix, const char *host_path,
      if (!guest_prefix || guest_prefix[0] != '/') return -1;
      if (v->nmounts >= HL_VFS_MAX_MOUNTS) return -1;
  
@@ -48680,7 +48688,7 @@ index 1344a92..62a634e 100644
      hl_mount_t *m = &v->mounts[v->nmounts];
      memset(m, 0, sizeof(*m));
      m->id = v->next_mount_id++;
-@@ -196,16 +436,20 @@ int hl_vfs_add_bind(const char *guest_prefix, const char *host_path,
+@@ -196,16 +444,20 @@ int hl_vfs_add_bind(const char *guest_prefix, const char *host_path,
           * stops a bind root from being mistaken for a symlink to re-map.
           * If the path does not exist yet, keep it verbatim. */
          char real[HL_VFS_PATH_MAX];
@@ -48703,7 +48711,7 @@ index 1344a92..62a634e 100644
  
      if (hl_trace_on(HL_TRACE_FS))
          hl_trace(HL_TRACE_FS, "bind guest=%s host=%s flags=0x%x id=%llu",
-@@ -214,6 +458,348 @@ int hl_vfs_add_bind(const char *guest_prefix, const char *host_path,
+@@ -214,6 +466,348 @@ int hl_vfs_add_bind(const char *guest_prefix, const char *host_path,
      return 0;
  }
  
@@ -49052,7 +49060,7 @@ index 1344a92..62a634e 100644
  /* Accept "HOST:GUEST" (host path may contain ':') by splitting on the last
   * ':' that introduces an absolute guest path, or the legacy "GUEST=HOST".
   * An optional ":ro" suffix makes the mount read-only.
-@@ -278,7 +864,11 @@ static const hl_mount_t *find_mount(const hl_vfs_t *v, const char *guest_abs) {
+@@ -278,7 +872,11 @@ static const hl_mount_t *find_mount(const hl_vfs_t *v, const char *guest_abs) {
          if (guest_abs[len] != '\0' && guest_abs[len] != '/' &&
              !(len == 1 && m->guest_prefix[0] == '/'))
              continue;
@@ -49065,7 +49073,7 @@ index 1344a92..62a634e 100644
              best = m;
              best_len = len;
          }
-@@ -344,6 +934,24 @@ static int normalize_guest(char *path) {
+@@ -344,6 +942,24 @@ static int normalize_guest(char *path) {
      return 0;
  }
  
@@ -49090,7 +49098,7 @@ index 1344a92..62a634e 100644
  /* Read-only synthetic directory: "/" and the interior path components that
   * lead to a mount point. HL_MOUNT_VIRTUAL keeps callers from treating the
   * guest path as a host path for mutation ops. */
-@@ -428,6 +1036,7 @@ int hl_vfs_list_synthetic(const char *guest_abs, char (*names)[HL_VFS_NAME_MAX],
+@@ -428,6 +1044,7 @@ int hl_vfs_list_synthetic(const char *guest_abs, char (*names)[HL_VFS_NAME_MAX],
  
      int n = 0;
      for (int i = 0; i < v->nmounts && n < max; i++) {
@@ -49098,7 +49106,7 @@ index 1344a92..62a634e 100644
          const char *gp = v->mounts[i].guest_prefix;
          if (!gp || gp[0] != '/') continue;
          const char *rest;
-@@ -455,12 +1064,82 @@ int hl_vfs_list_synthetic(const char *guest_abs, char (*names)[HL_VFS_NAME_MAX],
+@@ -455,12 +1072,82 @@ int hl_vfs_list_synthetic(const char *guest_abs, char (*names)[HL_VFS_NAME_MAX],
      return n;
  }
  
@@ -49181,7 +49189,7 @@ index 1344a92..62a634e 100644
          const char *gp = v->mounts[i].guest_prefix;
          if (strncmp(gp, guest_abs, len) == 0 && gp[len] == '/')
              return 1;
-@@ -538,6 +1217,10 @@ static int dirfd_guest_path(int guest_fd, char *out, size_t out_sz) {
+@@ -538,6 +1225,10 @@ static int dirfd_guest_path(int guest_fd, char *out, size_t out_sz) {
      return rc;
  }
  
@@ -49192,7 +49200,7 @@ index 1344a92..62a634e 100644
  /* The root of an empty chroot (a dead /proc/<pid>/fdinfo): one read-only
   * empty directory and nothing below it. A stable native empty directory
   * stands in for it so open/stat/getdents behave as for any directory. */
-@@ -565,6 +1248,27 @@ static int vfs_empty_root(const char *root, hl_vfs_resolve_t *out) {
+@@ -565,6 +1256,27 @@ static int vfs_empty_root(const char *root, hl_vfs_resolve_t *out) {
      return 0;
  }
  
@@ -49220,7 +49228,7 @@ index 1344a92..62a634e 100644
  int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
                        int follow_final_symlink, int create_mode,
                        hl_vfs_resolve_t *out) {
-@@ -621,11 +1325,192 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
+@@ -621,11 +1333,200 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
  
      if (normalize_guest(base) < 0) return -LINUX_EINVAL;
      snprintf(out->guest_abs, sizeof(out->guest_abs), "%s", base);
@@ -49286,6 +49294,11 @@ index 1344a92..62a634e 100644
 +                        if (cached_kind == VFS_RO_KIND_DIR) {
 +                            p = sl + 1;
 +                            continue;
++                        }
++                        if (cached_kind == VFS_RO_KIND_ENOENT && pm == m) {
++                            out->mount = m;
++                            out->phase = 3;
++                            return -LINUX_ENOENT;
 +                        }
 +                        if (cached_kind == VFS_RO_KIND_LNK) {
 +                            char rest[HL_VFS_PATH_MAX];
@@ -49385,6 +49398,9 @@ index 1344a92..62a634e 100644
 +                            int e = errno;
 +                            if (pm == m) {
 +                                if (e == ENOENT) {
++                                    if (vfs_is_immutable_nix_subpath(pm, psuf))
++                                        vfs_ro_cache_store(pm->id, psuf, psuf_len,
++                                                           VFS_RO_KIND_ENOENT, NULL, 0);
 +                                    out->mount = m;
 +                                    out->phase = 3;
 +                                    return -LINUX_ENOENT;
@@ -49413,7 +49429,7 @@ index 1344a92..62a634e 100644
          out->mount = m;
          if (!m) {
              /* "/" and the interior directories leading to a mount must
-@@ -686,70 +1571,72 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
+@@ -686,70 +1587,84 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
  
          /* Containment check.
           *
@@ -49497,6 +49513,15 @@ index 1344a92..62a634e 100644
 +        }
 +
 +        if (follow_final_symlink) {
++            size_t suf_len = strlen(suffix);
++            if (!create_mode && vfs_is_immutable_nix_subpath(m, suffix)) {
++                uint8_t fkind = 0;
++                if (vfs_ro_cache_lookup(m->id, suffix, suf_len, &fkind, NULL, 0) &&
++                    fkind == VFS_RO_KIND_ENOENT) {
++                    out->phase = 3;
++                    return -LINUX_ENOENT;
++                }
++            }
 +            struct stat st;
 +            if (lstat(out->host_path, &st) == 0) {
 +                if (S_ISLNK(st.st_mode)) {
@@ -49539,6 +49564,9 @@ index 1344a92..62a634e 100644
 +            } else if (!create_mode) {
 +                int e = errno;
 +                if (e == ENOENT || e == ENOTDIR) {
++                    if (e == ENOENT && vfs_is_immutable_nix_subpath(m, suffix))
++                        vfs_ro_cache_store(m->id, suffix, suf_len,
++                                           VFS_RO_KIND_ENOENT, NULL, 0);
 +                    out->phase = 3;
 +                    return (e == ENOTDIR) ? -LINUX_ENOTDIR : -LINUX_ENOENT;
 +                }
@@ -49549,7 +49577,7 @@ index 1344a92..62a634e 100644
          }
          break;
      }
-@@ -765,6 +1652,193 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
+@@ -765,6 +1680,193 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
      return 0;
  }
  
@@ -49743,7 +49771,7 @@ index 1344a92..62a634e 100644
  int hl_vfs_host_to_guest(const char *host_path, char *guest_out, size_t out_sz) {
      if (!host_path || !guest_out || out_sz == 0) return -1;
      hl_vfs_t *v = hl_vfs_get();
-@@ -784,7 +1858,9 @@ int hl_vfs_host_to_guest(const char *host_path, char *guest_out, size_t out_sz)
+@@ -784,7 +1886,9 @@ int hl_vfs_host_to_guest(const char *host_path, char *guest_out, size_t out_sz)
           * require a component boundary so /foo does not match /foobar. */
          if (!(hl == 1 && m->host_path[0] == '/') &&
              host_path[hl] != '\0' && host_path[hl] != '/') continue;
@@ -49754,7 +49782,7 @@ index 1344a92..62a634e 100644
              best = m;
              best_len = hl;
          }
-@@ -905,4 +1981,6 @@ void hl_vfs_fork_import(const hl_vfs_t *src) {
+@@ -905,4 +2009,6 @@ void hl_vfs_fork_import(const hl_vfs_t *src) {
      g_vfs = *src;
      g_vfs_inited = 1;
      pthread_mutex_unlock(&vfs_lock);

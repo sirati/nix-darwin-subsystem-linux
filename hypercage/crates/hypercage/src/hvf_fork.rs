@@ -21,13 +21,13 @@ use hypercage_abi::errno::{self, ECHILD, EFAULT, EINVAL, ENOSYS, ESRCH};
 use hypercage_abi::hypervisor::{Aarch64Regs, Arch, HypervisorVcpu, VcpuRegs};
 use hypercage_abi::memory::{GuestMemory, PagePerms};
 use hypercage_abi::ratchet::NoopPrivilegeRatchet;
-use hypercage_abi::structs::{LinuxSigAction, LinuxSigInfo};
+use hypercage_abi::structs::{GuestRegs, LinuxSigAction, LinuxSigInfo};
 use hypercage_abi::syscall::{
     CLD_EXITED, CLD_KILLED, FUTEX_BITSET_MATCH_ANY, P_ALL, P_PGID, P_PID, SIGCHLD, SI_USER,
     WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
 };
 use hypercage_abi::HostFileLockBackend;
-use hypercage_hvf::{HvfConfig, HvfVcpuKicker, HvfVm};
+use hypercage_hvf::{DarwinUserX86Vm, HvfConfig, HvfVcpuKicker, HvfVm};
 use hypercage_kernel::{
     EventBus, ForkFdKind, ForkFdSpec, ForkRequest, FutexTable, GuestKernel, InitialMapping,
     KernelConfig, KillRequest, LoadedImage, PendingSignal, ProcessControlHooks, SignalState,
@@ -39,7 +39,9 @@ use hypercage_sys::{
     send_fork_bootstrap, waitpid_status_nonblocking, ForkBootstrapHeader,
 };
 
-use crate::backend::{populate_vcpu_vvar, run_hvf_aarch64_loop_internal};
+use crate::backend::{
+    populate_vcpu_vvar, run_darwin_x86_loop_internal, run_hvf_aarch64_loop_internal,
+};
 use crate::{SandboxConfig, SandboxError};
 
 const SNAP_MAGIC: [u8; 4] = *b"HVFS";
@@ -315,6 +317,8 @@ pub struct HvfForkSnapshot {
     pub pages: Vec<(u64, u8, Vec<u8>)>,
     pub fds: Vec<ForkFdSpec>,
     pub sigactions: Vec<(u32, LinuxSigAction)>,
+    pub x86_regs: Option<GuestRegs>,
+    pub fs_base: u64,
 }
 
 fn perms_to_u8(p: PagePerms) -> u8 {
@@ -457,6 +461,15 @@ impl HvfForkSnapshot {
             out.extend_from_slice(&act.sa_restorer.to_le_bytes());
             out.extend_from_slice(&act.sa_mask.to_le_bytes());
         }
+        if let Some(ref xr) = self.x86_regs {
+            out.extend_from_slice(b"X86R");
+            for &val in &[
+                xr.rax, xr.rbx, xr.rcx, xr.rdx, xr.rsi, xr.rdi, xr.rsp, xr.rbp, xr.r8, xr.r9,
+                xr.r10, xr.r11, xr.r12, xr.r13, xr.r14, xr.r15, xr.rip, xr.rflags, self.fs_base,
+            ] {
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+        }
         out
     }
 
@@ -561,6 +574,34 @@ impl HvfForkSnapshot {
             ));
         }
 
+        let (x86_regs, fs_base) = if cur.len() >= 4 && &cur[..4] == b"X86R" {
+            cur = &cur[4..];
+            let xr = GuestRegs {
+                rax: read_u64(&mut cur)?,
+                rbx: read_u64(&mut cur)?,
+                rcx: read_u64(&mut cur)?,
+                rdx: read_u64(&mut cur)?,
+                rsi: read_u64(&mut cur)?,
+                rdi: read_u64(&mut cur)?,
+                rsp: read_u64(&mut cur)?,
+                rbp: read_u64(&mut cur)?,
+                r8: read_u64(&mut cur)?,
+                r9: read_u64(&mut cur)?,
+                r10: read_u64(&mut cur)?,
+                r11: read_u64(&mut cur)?,
+                r12: read_u64(&mut cur)?,
+                r13: read_u64(&mut cur)?,
+                r14: read_u64(&mut cur)?,
+                r15: read_u64(&mut cur)?,
+                rip: read_u64(&mut cur)?,
+                rflags: read_u64(&mut cur)?,
+            };
+            let fsb = read_u64(&mut cur)?;
+            (Some(xr), fsb)
+        } else {
+            (None, 0)
+        };
+
         Ok(Self {
             regs: Aarch64Regs {
                 x,
@@ -596,6 +637,8 @@ impl HvfForkSnapshot {
             pages,
             fds,
             sigactions,
+            x86_regs,
+            fs_base,
         })
     }
 }
@@ -1040,8 +1083,20 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
     vvar_addr: u64,
     children: &Arc<HvfChildrenState>,
 ) -> Result<i32, i32> {
-    let Some(child_regs) = req.child_aarch64_regs else {
-        return Err(ENOSYS);
+    let (child_regs, x86_regs, fs_base, entry_pc, initial_sp) = match req.child_aarch64_regs {
+        Some(aregs) => (aregs, None, 0u64, aregs.pc, aregs.sp),
+        None if kernel.config.guest_arch == Arch::X86_64 => {
+            let mut xr = req.child_regs;
+            xr.rax = 0;
+            (
+                Aarch64Regs::default(),
+                Some(xr),
+                mem.fs_base(),
+                xr.rip,
+                xr.rsp,
+            )
+        }
+        None => return Err(ENOSYS),
     };
     let (brk_start, brk_current, mmap_top, vmas) = kernel.vma.snapshot_vmas();
     let mut pages: Vec<(u64, u8, Vec<u8>)> = Vec::new();
@@ -1093,6 +1148,8 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
         pages,
         fds: fd_specs,
         sigactions,
+        x86_regs,
+        fs_base,
     };
 
     let mut snap_file = create_memfd("hl-fork-snap").ok_or(EINVAL)?;
@@ -1116,8 +1173,8 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
         child_guest_pid: req.child_guest_pid,
         parent_guest_pid: kernel.config.pid as i32,
         ram_size: kernel.config.ram_size,
-        entry_pc: child_regs.pc,
-        initial_sp: child_regs.sp,
+        entry_pc,
+        initial_sp,
         fd_count: transfer_fds.len() as u32,
         flags: 0,
         payload_len: 0,
@@ -1370,6 +1427,146 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
     let snap = HvfForkSnapshot::decode(&raw_snap)
         .map_err(|e| SandboxError::Backend(format!("fork-child snapshot decode failed: errno {e}")))?;
 
+    if let Some(xregs) = snap.x86_regs {
+        let vm = DarwinUserX86Vm::new(snap.ram_size)
+            .map_err(|e| SandboxError::Backend(e.to_string()))?;
+        let mut vcpu = vm
+            .spawn_vcpu()
+            .map_err(|e| SandboxError::Backend(e.to_string()))?;
+        let mut init_maps = Vec::with_capacity(snap.vmas.len());
+        for &(start, len, perms, _) in &snap.vmas {
+            if perms.read || perms.write || perms.exec {
+                vcpu.map_pages(start, len, PagePerms::USER_RW)
+                    .map_err(|e| SandboxError::Backend(format!("fork-child map_pages rw: {e}")))?;
+            }
+            init_maps.push(InitialMapping {
+                start,
+                len,
+                perms,
+                label: "fork-vma".to_string(),
+            });
+        }
+        for (va, _pb, data) in &snap.pages {
+            vcpu.write_bytes(*va, data)
+                .map_err(|e| SandboxError::Backend(format!("fork-child write_bytes: {e}")))?;
+        }
+        for &(start, len, perms, _) in &snap.vmas {
+            if perms.read || perms.write || perms.exec {
+                vcpu.map_pages(start, len, perms)
+                    .map_err(|e| SandboxError::Backend(format!("fork-child protect: {e}")))?;
+            } else {
+                let _ = vcpu.unmap_pages(start, len);
+            }
+        }
+        let _ = vcpu.set_fs_base(snap.fs_base);
+
+        let mut cfg = if snap.transparent_root {
+            SandboxConfig::transparent()
+        } else {
+            SandboxConfig::new(PathBuf::from(&snap.root_dir))
+        };
+        cfg.root_writable = snap.root_writable;
+        cfg.initial_cwd = PathBuf::from(&snap.cwd);
+        cfg.ram_size = snap.ram_size;
+        cfg.stdio = StdioMode::InheritHost;
+
+        let mut kcfg = if snap.transparent_root {
+            KernelConfig::transparent()
+        } else {
+            KernelConfig::new(PathBuf::from(&snap.root_dir))
+        };
+        kcfg.guest_arch = Arch::X86_64;
+        kcfg.root_writable = snap.root_writable;
+        kcfg.initial_cwd = PathBuf::from(&snap.cwd);
+        kcfg.pid = snap.child_pid;
+        kcfg.ppid = snap.parent_pid;
+        kcfg.pgid = snap.pgid;
+        kcfg.sid = snap.sid;
+        kcfg.uid = snap.uid;
+        kcfg.gid = snap.gid;
+        kcfg.ram_size = snap.ram_size;
+        kcfg.exe_path = snap.exe_path.clone();
+        kcfg.allow_io_uring = snap.allow_io_uring;
+        kcfg.allow_container_bpf_keyring = snap.allow_container_bpf_keyring;
+        let lock_backend = Arc::new(LinuxHostFileLockBackend::new());
+        if snap.parent_host_pid > 0 {
+            lock_backend.register_pid_mapping(snap.parent_host_pid, snap.parent_pid as i32);
+        }
+        kcfg.host_lock_backend = Some(lock_backend);
+
+        let loaded = LoadedImage {
+            arch: Arch::X86_64,
+            entry_rip: xregs.rip,
+            initial_rsp: xregs.rsp,
+            brk_start: snap.brk_start,
+            mmap_top: snap.mmap_top,
+            stack_bottom: xregs.rsp & !0xFFF,
+            stack_top: snap.mmap_top,
+            vvar_addr: snap.vvar_addr,
+            vdso_addr: 0,
+            vdso_rt_sigreturn_addr: snap.vdso_rt_sigreturn_addr,
+            interp_base: None,
+            initial_mappings: init_maps,
+        };
+        let mut kernel = GuestKernel::new(
+            kcfg,
+            &loaded,
+            StdioMode::InheritHost,
+            NoopPrivilegeRatchet::default(),
+        )?;
+        let pid_base = (((std::process::id() as i32) & 0x3FFF) * 64) + 100_000;
+        kernel.next_child_pid.store(pid_base, Ordering::Release);
+        kernel.signals.restore_actions(&snap.sigactions);
+        kernel.vma.set_brk_current(snap.brk_current);
+        kernel.fs.import_fork_fd_specs(&snap.fds, files);
+        if snap.vvar_addr != 0 {
+            let _ = populate_vcpu_vvar(&mut vcpu, snap.vvar_addr, snap.child_pid, snap.child_pid);
+        }
+        if snap.set_child_tid && snap.child_tid_ptr != 0 {
+            let _ = vcpu.write_u32(snap.child_tid_ptr, snap.child_pid);
+        }
+        if snap.clear_child_tid && snap.child_tid_ptr != 0 {
+            kernel.clear_child_tid = snap.child_tid_ptr;
+        }
+
+        let children = HvfChildrenState::new();
+        let local_pgid = Arc::new(AtomicU32::new(snap.pgid));
+        let runtime = Arc::new(HvfLocalRuntime {
+            pid: snap.child_pid,
+            uid: snap.uid,
+            pgid: Arc::clone(&local_pgid),
+            signals: Arc::clone(&kernel.signals),
+            event_bus: kernel.fs.event_bus(),
+            futex: Arc::clone(&kernel.futex),
+            kicker: HvfVcpuKicker::noop(),
+        });
+        let parent_ctrl =
+            ParentCtrlLink::start(status_file, Arc::clone(&runtime), Arc::clone(&children));
+
+        vcpu.enter_user_with_regs(&VcpuRegs::X86_64(xregs))
+            .map_err(SandboxError::Backend)?;
+        let exit_code = run_darwin_x86_loop_internal(
+            &mut vcpu,
+            &mut kernel,
+            Some(&cfg),
+            snap.vvar_addr,
+            Some(children),
+            Some(runtime),
+            parent_ctrl.clone(),
+        )?;
+        let term_sig = kernel.exit_group_signal.load(Ordering::Acquire);
+        let wstatus = if term_sig > 0 {
+            term_sig & 0x7F
+        } else {
+            (exit_code & 0xFF) << 8
+        };
+        if let Some(ref p) = parent_ctrl {
+            p.send_exit(snap.child_pid as i32, wstatus);
+        }
+        drop(parent_ctrl);
+        return Ok(exit_code);
+    }
+
     let vm = HvfVm::new(HvfConfig {
         ram_size: snap.ram_size,
         ..HvfConfig::default()
@@ -1565,6 +1762,8 @@ mod tests {
                     sa_mask: 0,
                 },
             )],
+            x86_regs: None,
+            fs_base: 0,
         };
         let wire = snap.encode();
         let dec = HvfForkSnapshot::decode(&wire).expect("decode snapshot");

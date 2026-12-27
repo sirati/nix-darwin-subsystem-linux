@@ -131,6 +131,11 @@ pub struct SandboxConfig {
     /// Opt-in Android/DRM devices (`/dev/binder`, `/dev/ashmem`, `/dev/dri/card0`,
     /// `/dev/dri/renderD128`; default `false` so strict sandboxes keep them absent).
     pub allow_android_devices: bool,
+    /// Opt-in virtual `/dev/dri/card0` & `/dev/dri/renderD128` KMS/PRIME nodes
+    /// (`WC_HL_DRM` / `WC_HL_PRIME` / `WC_HL_MEMFD` sealed token protocol).
+    pub allow_drm_virtual: bool,
+    /// Optional host `WC_HL_PRIME` Unix socket path for registering sealed PRIME tokens.
+    pub wc_hl_prime_socket: Option<PathBuf>,
 }
 
 impl fmt::Debug for SandboxConfig {
@@ -200,6 +205,8 @@ impl SandboxConfig {
             container_socket: None,
             allow_container_bpf_keyring: false,
             allow_android_devices: false,
+            allow_drm_virtual: false,
+            wc_hl_prime_socket: None,
         }
     }
 
@@ -256,6 +263,8 @@ impl SandboxConfig {
             container_socket: None,
             allow_container_bpf_keyring: false,
             allow_android_devices: false,
+            allow_drm_virtual: false,
+            wc_hl_prime_socket: None,
         }
     }
 }
@@ -389,6 +398,13 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     kcfg.host_exec_policy = config.host_exec_policy;
     kcfg.allow_container_bpf_keyring = config.allow_container_bpf_keyring;
     kcfg.allow_android_devices = config.allow_android_devices;
+    kcfg.allow_drm_virtual = config.allow_drm_virtual;
+    kcfg.wc_hl_prime_socket = config.wc_hl_prime_socket.clone();
+    if let Some(ref sock_path) = config.container_socket {
+        kcfg.container_proc_bridge = Some(Arc::new(WcHlManagerProcBridge {
+            sock_path: sock_path.clone(),
+        }));
+    }
     if let Some(uid) = config.guest_uid {
         kcfg.uid = uid;
         if uid == 0 && !config.drop_caps {
@@ -401,6 +417,50 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
         kcfg.gid = gid;
     }
     kcfg
+}
+
+/// Cross-process `wc-hl-manager` (`HL_CONTAINER_SOCKET`) `/proc/<vpid>` and PID bridge.
+struct WcHlManagerProcBridge {
+    sock_path: PathBuf,
+}
+
+impl WcHlManagerProcBridge {
+    fn connect(&self) -> Result<hypercage_container::ManagerClient, i32> {
+        hypercage_container::ManagerClient::connect(&self.sock_path, None)
+            .map_err(|e| -(e.raw_os_error().unwrap_or(hypercage_abi::errno::EIO)))
+    }
+}
+
+impl hypercage_kernel::ContainerProcBridge for WcHlManagerProcBridge {
+    fn proc_read(&self, caller_vpid: i32, rel_path: &str) -> Result<Vec<u8>, i32> {
+        let mut client = self.connect()?;
+        client.proc_read(caller_vpid, rel_path)
+    }
+
+    fn proc_readlink(&self, caller_vpid: i32, rel_path: &str) -> Result<String, i32> {
+        let mut client = self.connect()?;
+        client.proc_readlink(caller_vpid, rel_path)
+    }
+
+    fn proc_readdir(&self, rel_path: &str) -> Result<Vec<(String, u64, bool)>, i32> {
+        let mut client = self.connect()?;
+        let entries = client.proc_readdir(rel_path)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| {
+                (
+                    e.name,
+                    e.ino,
+                    e.kind == hypercage_container::VfsEntryKind::Dir,
+                )
+            })
+            .collect())
+    }
+
+    fn resolve_host_pid(&self, vpid: i32) -> Result<i32, i32> {
+        let mut client = self.connect()?;
+        client.resolve_host_pid(vpid)
+    }
 }
 
 /// Synchronize initial guest capability sets with the live outer host process so
@@ -608,7 +668,7 @@ impl SharedChildrenState {
 
     fn watcher_loop(&self) {
         loop {
-            let mut newly_exited: Vec<(i32, i32)> = Vec::new();
+            let mut newly_exited: Vec<(i32, i32, i32, u32)> = Vec::new();
             let mut parent_signals: Vec<(u32, i32, i32, Option<u64>)> = Vec::new();
             {
                 let mut g = self.inner.lock().unwrap();
@@ -634,21 +694,22 @@ impl SharedChildrenState {
                                 gpid
                             };
                             let (removed, pgid) = g.running.remove(i);
-                            g.exited.push((actual_gpid, removed.host_pid, wstatus, pgid));
-                            newly_exited.push((actual_gpid, wstatus));
+                            newly_exited.push((actual_gpid, removed.host_pid, wstatus, pgid));
                         }
                         Ok(None) => {
                             i += 1;
                         }
                         Err(_) => {
                             let (removed, pgid) = g.running.remove(i);
-                            g.exited.push((removed.guest_pid, removed.host_pid, 9, pgid));
-                            newly_exited.push((removed.guest_pid, 9));
+                            newly_exited.push((removed.guest_pid, removed.host_pid, 9, pgid));
                         }
                     }
                 }
             }
             let had_activity = !parent_signals.is_empty() || !newly_exited.is_empty();
+            // Queue all child->parent signals BEFORE publishing child exit status into
+            // `g.exited`, so a parent returning from `waitpid(child)` is guaranteed to
+            // observe any signal the child sent prior to `_exit()`.
             for (signum, si_code, si_pid, si_value) in parent_signals {
                 self.signals.queue_to_process(PendingSignal {
                     signum,
@@ -661,7 +722,13 @@ impl SharedChildrenState {
                 self.event_bus.notify();
             }
             if !newly_exited.is_empty() {
-                for (gpid, wstatus) in newly_exited {
+                {
+                    let mut g = self.inner.lock().unwrap();
+                    for &(gpid, host_pid, wstatus, pgid) in &newly_exited {
+                        g.exited.push((gpid, host_pid, wstatus, pgid));
+                    }
+                }
+                for (gpid, _host_pid, wstatus, _pgid) in newly_exited {
                     self.mark_child_exited(gpid);
                     let sig = wstatus & 0x7F;
                     let si_code = if sig == 0 { CLD_EXITED } else { CLD_KILLED };

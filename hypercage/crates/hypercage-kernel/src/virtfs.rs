@@ -737,6 +737,19 @@ impl Default for ProcSnapshot {
     }
 }
 
+/// Pure-safe bridge for cross-process `HL_CONTAINER_SOCKET` (`wc-hl-manager`)
+/// `/proc/<vpid>` queries and virtual PID resolution.
+pub trait ContainerProcBridge: Send + Sync {
+    /// Query `OP_PROC_READ(caller_vpid, rel_path)` (e.g. `"2/status"`, `"2/cmdline"`).
+    fn proc_read(&self, caller_vpid: i32, rel_path: &str) -> Result<Vec<u8>, i32>;
+    /// Query `OP_PROC_READLINK(caller_vpid, rel_path)` (e.g. `"2/exe"`).
+    fn proc_readlink(&self, caller_vpid: i32, rel_path: &str) -> Result<String, i32>;
+    /// Query `OP_PROC_READDIR(rel_path)` returning `(name, ino, is_dir)`.
+    fn proc_readdir(&self, rel_path: &str) -> Result<Vec<(String, u64, bool)>, i32>;
+    /// Query `OP_RESOLVE_PID(vpid)` returning the host OS PID.
+    fn resolve_host_pid(&self, vpid: i32) -> Result<i32, i32>;
+}
+
 /// Per-process mutable virtual `/proc` state (such as `oom_score_adj`) and
 /// registered character-device factories.
 #[derive(Default)]
@@ -746,6 +759,7 @@ pub struct VirtualFsState {
     pub user_ns: Arc<Mutex<UserNsState>>,
     pub custom_devices: BTreeMap<PathBuf, Arc<dyn VirtualDeviceFactory>>,
     pub virt_net: Option<VirtNetContext>,
+    pub container_proc_bridge: Option<Arc<dyn ContainerProcBridge>>,
 }
 
 impl Clone for VirtualFsState {
@@ -756,6 +770,7 @@ impl Clone for VirtualFsState {
             user_ns: Arc::clone(&self.user_ns),
             custom_devices: self.custom_devices.clone(),
             virt_net: self.virt_net.clone(),
+            container_proc_bridge: self.container_proc_bridge.clone(),
         }
     }
 }
@@ -931,6 +946,15 @@ pub fn lookup_virtual_path(
             ];
             if vstate.virt_net.is_some() {
                 entries.push((105, 4, "net".to_string()));
+            }
+            if let Some(ref bridge) = vstate.container_proc_bridge {
+                if let Ok(remote) = bridge.proc_readdir("") {
+                    for (name, ino, is_dir) in remote {
+                        if !entries.iter().any(|(_, _, existing)| existing == &name) {
+                            entries.push((ino.max(40_000), if is_dir { 4 } else { 8 }, name));
+                        }
+                    }
+                }
             }
             entries.sort_by(|a, b| a.2.cmp(&b.2));
             Some(VirtualTarget::Directory(entries))
@@ -1231,15 +1255,38 @@ pub fn lookup_virtual_path(
                 (308, 10, "stderr".to_string()),
             ];
             let mut ino = 310u64;
+            let mut has_dri = false;
             for path in vstate.custom_devices.keys() {
                 if path.parent() == Some(Path::new("/dev")) {
                     if let Some(name) = path.file_name() {
                         entries.push((ino, 2, name.to_string_lossy().into_owned()));
                         ino += 1;
                     }
+                } else if path.parent() == Some(Path::new("/dev/dri")) {
+                    has_dri = true;
                 }
             }
+            if has_dri {
+                entries.push((350, 4, "dri".to_string()));
+            }
             Some(VirtualTarget::Directory(entries))
+        }
+        "/dev/dri" => {
+            let mut entries = vec![(350, 4, ".".to_string()), (300, 4, "..".to_string())];
+            let mut ino = 351u64;
+            for path in vstate.custom_devices.keys() {
+                if path.parent() == Some(Path::new("/dev/dri")) {
+                    if let Some(name) = path.file_name() {
+                        entries.push((ino, 2, name.to_string_lossy().into_owned()));
+                        ino += 1;
+                    }
+                }
+            }
+            if entries.len() > 2 {
+                Some(VirtualTarget::Directory(entries))
+            } else {
+                None
+            }
         }
         "/dev/null" => Some(VirtualTarget::DevNull),
         "/dev/zero" => Some(VirtualTarget::DevZero),
@@ -1311,6 +1358,42 @@ pub fn lookup_virtual_path(
                     None => (rest, None),
                 };
                 if let Ok(cpid) = pid_part.parse::<i32>() {
+                    if let Some(ref bridge) = vstate.container_proc_bridge {
+                        if cpid > 0 && cpid as u32 != proc_snap.pid {
+                            match sub_opt {
+                                None => {
+                                    if let Ok(list) = bridge.proc_readdir(rest) {
+                                        let mut entries = vec![
+                                            (40_000 + cpid as u64, 4, ".".to_string()),
+                                            (100, 4, "..".to_string()),
+                                        ];
+                                        for (name, ino, is_dir) in list {
+                                            entries.push((
+                                                ino.max(41_000),
+                                                if is_dir { 4 } else { 8 },
+                                                name,
+                                            ));
+                                        }
+                                        return Some(VirtualTarget::Directory(entries));
+                                    }
+                                }
+                                Some("exe" | "cwd" | "root") => {
+                                    if let Ok(target) =
+                                        bridge.proc_readlink(proc_snap.pid as i32, rest)
+                                    {
+                                        return Some(VirtualTarget::Symlink(target));
+                                    }
+                                }
+                                Some(_) => {
+                                    if let Ok(bytes) =
+                                        bridge.proc_read(proc_snap.pid as i32, rest)
+                                    {
+                                        return Some(VirtualTarget::ReadOnlyFile(bytes));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let is_child = proc_snap.known_child_pids.contains(&cpid);
                     let is_parent = cpid > 0 && cpid as u32 == proc_snap.ppid;
                     let is_init = cpid == 1;

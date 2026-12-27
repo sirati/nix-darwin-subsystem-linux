@@ -67,8 +67,8 @@ pub use sync::{AlarmTimer, EventBus, FutexTable, PendingSignal, SignalDelivery, 
 pub use uring::{KernelUringBackend, SharedGuestRingMemory};
 pub use vfs::{ForkFdKind, ForkFdSpec, JailedFs, MountSpec, StdioMode};
 pub use virtfs::{
-    IdMapExtent, ProcSnapshot, ProcWritableKind, SetgroupsState, UserNsState, VirtualCharDevice,
-    VirtualDeviceFactory, VirtualFsState,
+    ContainerProcBridge, IdMapExtent, ProcSnapshot, ProcWritableKind, SetgroupsState, UserNsState,
+    VirtualCharDevice, VirtualDeviceFactory, VirtualFsState,
 };
 pub use vma::{MemoryManager, SharedMemoryManager};
 
@@ -137,6 +137,13 @@ pub struct KernelConfig {
     /// `/dev/ashmem`, `/dev/dri/card0`, `/dev/dri/renderD128`; default `false` so strict
     /// sandboxes keep them absent/denied).
     pub allow_android_devices: bool,
+    /// Opt-in virtual `/dev/dri/card0` & `/dev/dri/renderD128` KMS/PRIME device nodes
+    /// implementing `WC_HL_DRM` / `WC_HL_PRIME` / `WC_HL_MEMFD` sealed token semantics.
+    pub allow_drm_virtual: bool,
+    /// Optional host `WC_HL_PRIME` Unix socket path for registering sealed PRIME tokens.
+    pub wc_hl_prime_socket: Option<PathBuf>,
+    /// Optional `wc-hl-manager` (`HL_CONTAINER_SOCKET`) `/proc/<vpid>` and PID resolution bridge.
+    pub container_proc_bridge: Option<Arc<dyn ContainerProcBridge>>,
 }
 
 impl std::fmt::Debug for KernelConfig {
@@ -229,6 +236,9 @@ impl KernelConfig {
             host_exec_policy: HostExecPolicy::Denied,
             allow_container_bpf_keyring: false,
             allow_android_devices: false,
+            allow_drm_virtual: false,
+            wc_hl_prime_socket: None,
+            container_proc_bridge: None,
         }
     }
 
@@ -270,6 +280,9 @@ impl KernelConfig {
             host_exec_policy: HostExecPolicy::Sandboxed,
             allow_container_bpf_keyring: false,
             allow_android_devices: false,
+            allow_drm_virtual: false,
+            wc_hl_prime_socket: None,
+            container_proc_bridge: None,
         }
     }
 }
@@ -599,6 +612,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             lock_backend.register_pid_mapping(std::process::id() as i32, config.pid as i32);
             fs.set_host_lock_backend(Arc::clone(lock_backend));
         }
+        if let Some(ref bridge) = config.container_proc_bridge {
+            fs.set_container_proc_bridge(Arc::clone(bridge));
+        }
         let android = Arc::new(Mutex::new(
             hypercage_android::AndroidDeviceRegistry::new(),
         ));
@@ -608,6 +624,20 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
                 hypercage_android::DEV_HWBINDER,
                 hypercage_android::DEV_VNDBINDER,
                 hypercage_android::DEV_ASHMEM,
+            ] {
+                fs.register_char_device(
+                    PathBuf::from(dev_path),
+                    Arc::new(AndroidCharDeviceFactory {
+                        path: dev_path.to_string(),
+                        registry: Arc::clone(&android),
+                        pid: config.pid,
+                        euid: config.uid,
+                    }),
+                );
+            }
+        }
+        if config.allow_android_devices || config.allow_drm_virtual {
+            for dev_path in [
                 hypercage_android::DEV_DRI_CARD0,
                 hypercage_android::DEV_DRI_RENDERD128,
             ] {
@@ -1369,17 +1399,30 @@ struct AndroidCharDeviceFactory {
 enum AndroidDeviceHandle {
     Binder(hypercage_android::BinderClient),
     Ashmem(hypercage_android::AshmemRegion),
-    Drm(hypercage_android::DrmNodeSession),
+    Drm(Arc<Mutex<hypercage_android::DrmNodeSession>>),
 }
 
-struct AndroidCharDevice {
+pub(crate) struct AndroidCharDevice {
     name: String,
     handle: AndroidDeviceHandle,
+}
+
+impl AndroidCharDevice {
+    pub(crate) fn drm_session(&self) -> Option<Arc<Mutex<hypercage_android::DrmNodeSession>>> {
+        match &self.handle {
+            AndroidDeviceHandle::Drm(s) => Some(Arc::clone(s)),
+            _ => None,
+        }
+    }
 }
 
 impl VirtualCharDevice for AndroidCharDevice {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn read(&mut self, _buf: &mut [u8]) -> Result<usize, i32> {
@@ -1407,7 +1450,7 @@ impl VirtualCharDevice for AndroidCharDevice {
                 hypercage_android::ASHMEM_PURGE_ALL_CACHES => Ok(region.purge_unpinned() as i64),
                 _ => Err(hypercage_abi::errno::ENOTTY),
             },
-            AndroidDeviceHandle::Drm(session) => session.ioctl_scalar(req),
+            AndroidDeviceHandle::Drm(session) => session.lock().unwrap().ioctl_scalar(req),
         }
     }
 }
@@ -1423,7 +1466,9 @@ impl VirtualDeviceFactory for AndroidCharDeviceFactory {
             ),
             hypercage_android::DEV_ASHMEM => AndroidDeviceHandle::Ashmem(reg.open_ashmem()?),
             hypercage_android::DEV_DRI_CARD0 | hypercage_android::DEV_DRI_RENDERD128 => {
-                AndroidDeviceHandle::Drm(reg.open_drm(&self.path, u64::from(self.pid))?)
+                AndroidDeviceHandle::Drm(Arc::new(Mutex::new(
+                    reg.open_drm(&self.path, u64::from(self.pid))?,
+                )))
             }
             _ => return Err(hypercage_abi::errno::ENOENT),
         };

@@ -20,6 +20,7 @@ pub mod hvf_sys;
 pub mod in_memory;
 pub mod page_tables;
 pub mod vmx;
+pub mod x86_fs_emu;
 
 pub use darwin_user_x86::{DarwinUserX86Vcpu, DarwinUserX86Vm, DARWIN_USER_VA_BASE};
 pub use hypercage_safety;
@@ -732,6 +733,15 @@ pub struct HvfVcpuKicker {
 }
 
 impl HvfVcpuKicker {
+    /// Create a no-op kicker for non-AArch64 backends (such as `DarwinUserX86`).
+    pub fn noop() -> Self {
+        Self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            raw_vcpu: Arc::new(Mutex::new(None)),
+            kick_requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// Request the owning vCPU to exit EL0 so the VMM loop can inspect pending signals.
     pub fn kick(&self) {
         self.kick_requested.store(true, Ordering::Release);

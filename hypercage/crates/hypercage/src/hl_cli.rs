@@ -448,6 +448,15 @@ impl HlRunOptions {
             cfg.allow_io_uring = true;
             cfg.allow_container_bpf_keyring = true;
             cfg.no_net = false;
+            if let Ok(prime_sock) = std::env::var("WC_HL_PRIME") {
+                if !prime_sock.is_empty() {
+                    cfg.allow_drm_virtual = true;
+                    cfg.wc_hl_prime_socket = Some(PathBuf::from(prime_sock));
+                }
+            }
+            if std::env::var_os("WC_HL_DRM").is_some() || self.container_socket.is_some() {
+                cfg.allow_drm_virtual = true;
+            }
         }
         if let Some(ref cwd) = self.guest_cwd {
             cfg.initial_cwd = cwd.clone();

@@ -364,7 +364,14 @@ where
                 vcpu.enter_user_with_regs(&vregs)
                     .map_err(SandboxError::Backend)?;
             }
-            HypervisorExit::Halted => return Ok(0),
+            HypervisorExit::Halted => {
+                if kernel.is_timed_out() {
+                    kernel.signal_process_exit(124);
+                    kernel.handle_thread_exit(vcpu);
+                    return Ok(124);
+                }
+                return Ok(0);
+            }
         }
     }
 }
@@ -1072,7 +1079,536 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 vcpu.enter_user_with_regs(&vregs)
                     .map_err(SandboxError::Backend)?;
             }
-            HypervisorExit::Halted => return Ok(0),
+            HypervisorExit::Halted => {
+                if kernel.is_timed_out() {
+                    kernel.signal_process_exit(124);
+                    kernel.handle_thread_exit(vcpu);
+                    return Ok(124);
+                }
+                return Ok(0);
+            }
+        }
+    }
+}
+
+/// Full `DarwinUserX86` (`x86_64-apple-darwin` non-HVF `SIGSYS` backend) execution
+/// loop supporting multi-threaded `clone(CLONE_THREAD)`, cross-process `fork()` via
+/// `posix_spawn("--fork-child")`, `execve` with shebang + dynamic linker + Mach-O
+/// Seatbelt passthrough, `wait4`/`waitid`/`kill`/`pidfd_open`, and x86_64 signal delivery.
+pub(crate) fn run_darwin_x86_loop_internal<R: PrivilegeRatchet + Send + 'static>(
+    vcpu: &mut DarwinUserX86Vcpu,
+    kernel: &mut GuestKernel<R>,
+    config: Option<&SandboxConfig>,
+    mut vvar_addr: u64,
+    existing_children: Option<Arc<HvfChildrenState>>,
+    existing_runtime: Option<Arc<HvfLocalRuntime>>,
+    parent_ctrl: Option<Arc<ParentCtrlLink>>,
+) -> Result<i32, SandboxError> {
+    let worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let children = existing_children.unwrap_or_else(HvfChildrenState::new);
+    let runtime = existing_runtime.unwrap_or_else(|| {
+        Arc::new(HvfLocalRuntime {
+            pid: kernel.config.pid,
+            uid: kernel.config.uid,
+            pgid: Arc::new(AtomicU32::new(kernel.config.pgid)),
+            signals: Arc::clone(&kernel.signals),
+            event_bus: kernel.fs.event_bus(),
+            futex: Arc::clone(&kernel.futex),
+            kicker: hypercage_hvf::HvfVcpuKicker::noop(),
+        })
+    });
+    children.attach_runtime(Arc::clone(&runtime), parent_ctrl.clone());
+    kernel.process_hooks = Some(Arc::new(HvfProcessHooks {
+        self_pid: kernel.config.pid as i32,
+        local_pgid: Arc::clone(&runtime.pgid),
+        children: Arc::clone(&children),
+        parent_ctrl: parent_ctrl.clone(),
+    }));
+    vcpu.set_deadline(kernel.execution_deadline);
+    let res = run_darwin_x86_vcpu_thread(
+        vcpu,
+        kernel,
+        config,
+        &mut vvar_addr,
+        &worker_handles,
+        &children,
+        &runtime,
+        parent_ctrl.as_ref(),
+        true,
+        false,
+    );
+    let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *worker_handles.lock().unwrap());
+    for h in handles {
+        let _ = h.join();
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
+    vcpu: &mut DarwinUserX86Vcpu,
+    kernel: &mut GuestKernel<R>,
+    config: Option<&SandboxConfig>,
+    vvar_addr: &mut u64,
+    worker_handles: &Arc<Mutex<Vec<JoinHandle<()>>>>,
+    children: &Arc<HvfChildrenState>,
+    runtime: &Arc<HvfLocalRuntime>,
+    parent_ctrl: Option<&Arc<ParentCtrlLink>>,
+    is_main_thread: bool,
+    is_waitable_child: bool,
+) -> Result<i32, SandboxError> {
+    loop {
+        if kernel.is_timed_out() {
+            kernel.signal_process_exit(124);
+            kernel.handle_thread_exit(vcpu);
+            return Ok(124);
+        }
+        if !is_waitable_child && kernel.futex.is_exiting() {
+            kernel.handle_thread_exit(vcpu);
+            return Ok(kernel.exit_group_code.load(Ordering::Acquire).max(0));
+        }
+        match vcpu.run_until_exit().map_err(SandboxError::Backend)? {
+            HypervisorExit::Syscall(vregs) => match kernel.handle_vcpu_syscall(vcpu, &vregs) {
+                SyscallOutcome::Continue(ret) => {
+                    if !is_waitable_child && kernel.futex.is_exiting() {
+                        kernel.handle_thread_exit(vcpu);
+                        return Ok(kernel.exit_group_code.load(Ordering::Acquire).max(0));
+                    }
+                    if let hypercage_abi::hypervisor::VcpuRegs::X86_64(ref xregs) = vregs {
+                        match kernel.try_deliver_pending_signal(vcpu, xregs, ret) {
+                            Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                                vcpu.enter_user_with_regs(
+                                    &hypercage_abi::hypervisor::VcpuRegs::X86_64(handler_regs),
+                                )
+                                .map_err(SandboxError::Backend)?;
+                                continue;
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                if code > 128 {
+                                    kernel.signal_process_exit_signal(code - 128);
+                                } else if !is_waitable_child {
+                                    kernel.signal_process_exit(code);
+                                }
+                                kernel.handle_thread_exit(vcpu);
+                                return Ok(code);
+                            }
+                            _ => {}
+                        }
+                    }
+                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
+                }
+                SyscallOutcome::Exit(code) => {
+                    if !is_waitable_child {
+                        kernel.signal_process_exit(code);
+                    }
+                    kernel.handle_thread_exit(vcpu);
+                    return Ok(code);
+                }
+                SyscallOutcome::ThreadExit(code) => {
+                    kernel.handle_thread_exit(vcpu);
+                    if is_main_thread {
+                        let handles: Vec<JoinHandle<()>> =
+                            std::mem::take(&mut *worker_handles.lock().unwrap());
+                        for h in handles {
+                            let _ = h.join();
+                        }
+                    }
+                    return Ok(code);
+                }
+                SyscallOutcome::SigReturn(xregs) => {
+                    match kernel.try_deliver_pending_signal(vcpu, &xregs, xregs.rax as i64) {
+                        Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                            vcpu.enter_user_with_regs(
+                                &hypercage_abi::hypervisor::VcpuRegs::X86_64(handler_regs),
+                            )
+                            .map_err(SandboxError::Backend)?;
+                        }
+                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                            if code > 128 {
+                                kernel.signal_process_exit_signal(code - 128);
+                            } else if !is_waitable_child {
+                                kernel.signal_process_exit(code);
+                            }
+                            kernel.handle_thread_exit(vcpu);
+                            return Ok(code);
+                        }
+                        _ => {
+                            vcpu.enter_user_with_regs(
+                                &hypercage_abi::hypervisor::VcpuRegs::X86_64(xregs),
+                            )
+                            .map_err(SandboxError::Backend)?;
+                        }
+                    }
+                }
+                SyscallOutcome::CloneThread(req) => {
+                    if req.parent_tid_ptr != 0 {
+                        let _ = vcpu.write_u32(req.parent_tid_ptr, req.child_tid);
+                    }
+                    if req.set_child_tid && req.child_tid_ptr != 0 {
+                        let _ = vcpu.write_u32(req.child_tid_ptr, req.child_tid);
+                    }
+                    let clear_ctid = if req.clear_child_tid {
+                        req.child_tid_ptr
+                    } else {
+                        0
+                    };
+                    let mut child_kernel = kernel.clone_for_thread(
+                        req.child_tid,
+                        clear_ctid,
+                        NoopPrivilegeRatchet::default(),
+                    );
+                    let Ok(vm_handle) = vcpu.clone_vm_handle() else {
+                        vcpu.complete_syscall(hypercage_abi::errno::neg(
+                            hypercage_abi::errno::EAGAIN,
+                        ))
+                        .map_err(SandboxError::Backend)?;
+                        continue;
+                    };
+                    let child_regs = req.child_regs;
+                    let child_tls = req.child_tls;
+                    let parent_fs = vcpu.fs_base();
+                    let child_cfg = config.cloned();
+                    let child_handles = Arc::clone(worker_handles);
+                    let child_children = Arc::clone(children);
+                    let child_runtime = Arc::clone(runtime);
+                    let child_parent_ctrl = parent_ctrl.cloned();
+                    let mut child_vvar = *vvar_addr;
+                    match std::thread::Builder::new()
+                        .name(format!("darwin-x86-vcpu-{}", req.child_tid))
+                        .spawn(move || {
+                            let Ok(mut child_vcpu) = vm_handle.spawn_vcpu() else {
+                                child_kernel.signals.unregister_thread(child_kernel.tid);
+                                return;
+                            };
+                            let _ = child_vcpu.set_fs_base(child_tls.unwrap_or(parent_fs));
+                            child_vcpu.set_deadline(child_kernel.execution_deadline);
+                            if child_vcpu
+                                .enter_user_with_regs(
+                                    &hypercage_abi::hypervisor::VcpuRegs::X86_64(child_regs),
+                                )
+                                .is_ok()
+                            {
+                                if let Err(e) = run_darwin_x86_vcpu_thread(
+                                    &mut child_vcpu,
+                                    &mut child_kernel,
+                                    child_cfg.as_ref(),
+                                    &mut child_vvar,
+                                    &child_handles,
+                                    &child_children,
+                                    &child_runtime,
+                                    child_parent_ctrl.as_ref(),
+                                    false,
+                                    false,
+                                ) {
+                                    eprintln!("[darwin-x86-vcpu] worker thread error: {e}");
+                                    child_kernel.signal_process_exit_signal(11);
+                                    child_kernel.handle_thread_exit(&mut child_vcpu);
+                                }
+                            } else {
+                                child_kernel.handle_thread_exit(&mut child_vcpu);
+                            }
+                        }) {
+                        Ok(handle) => {
+                            worker_handles.lock().unwrap().push(handle);
+                            vcpu.complete_syscall(i64::from(req.child_tid))
+                                .map_err(SandboxError::Backend)?;
+                        }
+                        Err(_) => {
+                            vcpu.complete_syscall(hypercage_abi::errno::neg(
+                                hypercage_abi::errno::EAGAIN,
+                            ))
+                            .map_err(SandboxError::Backend)?;
+                        }
+                    }
+                }
+                SyscallOutcome::Fork(req) => {
+                    match spawn_hvf_fork_child(vcpu, kernel, &req, *vvar_addr, children) {
+                        Ok(gpid) => {
+                            if req.parent_tid_ptr != 0 {
+                                let _ = vcpu.write_u32(req.parent_tid_ptr, gpid as u32);
+                            }
+                            vcpu.complete_syscall(i64::from(gpid))
+                                .map_err(SandboxError::Backend)?;
+                        }
+                        Err(e) => {
+                            vcpu.complete_syscall(hypercage_abi::errno::neg(e))
+                                .map_err(SandboxError::Backend)?;
+                        }
+                    }
+                }
+                SyscallOutcome::Wait4(req) => {
+                    let ret = handle_hvf_wait4(vcpu, kernel, children, req);
+                    if let hypercage_abi::hypervisor::VcpuRegs::X86_64(ref xregs) = vregs {
+                        match kernel.try_deliver_pending_signal(vcpu, xregs, ret) {
+                            Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                                vcpu.enter_user_with_regs(
+                                    &hypercage_abi::hypervisor::VcpuRegs::X86_64(handler_regs),
+                                )
+                                .map_err(SandboxError::Backend)?;
+                                continue;
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                if code > 128 {
+                                    kernel.signal_process_exit_signal(code - 128);
+                                } else if !is_waitable_child {
+                                    kernel.signal_process_exit(code);
+                                }
+                                kernel.handle_thread_exit(vcpu);
+                                return Ok(code);
+                            }
+                            _ => {}
+                        }
+                    }
+                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
+                }
+                SyscallOutcome::WaitId(req) => {
+                    let ret = handle_hvf_waitid(vcpu, kernel, children, req);
+                    if let hypercage_abi::hypervisor::VcpuRegs::X86_64(ref xregs) = vregs {
+                        match kernel.try_deliver_pending_signal(vcpu, xregs, ret) {
+                            Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                                vcpu.enter_user_with_regs(
+                                    &hypercage_abi::hypervisor::VcpuRegs::X86_64(handler_regs),
+                                )
+                                .map_err(SandboxError::Backend)?;
+                                continue;
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                if code > 128 {
+                                    kernel.signal_process_exit_signal(code - 128);
+                                } else if !is_waitable_child {
+                                    kernel.signal_process_exit(code);
+                                }
+                                kernel.handle_thread_exit(vcpu);
+                                return Ok(code);
+                            }
+                            _ => {}
+                        }
+                    }
+                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
+                }
+                SyscallOutcome::Kill(req) => {
+                    let ret = handle_hvf_kill(
+                        kernel,
+                        children,
+                        parent_ctrl,
+                        is_waitable_child,
+                        req,
+                    );
+                    if let hypercage_abi::hypervisor::VcpuRegs::X86_64(ref xregs) = vregs {
+                        match kernel.try_deliver_pending_signal(vcpu, xregs, ret) {
+                            Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                                vcpu.enter_user_with_regs(
+                                    &hypercage_abi::hypervisor::VcpuRegs::X86_64(handler_regs),
+                                )
+                                .map_err(SandboxError::Backend)?;
+                                continue;
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                if code > 128 {
+                                    kernel.signal_process_exit_signal(code - 128);
+                                } else if !is_waitable_child {
+                                    kernel.signal_process_exit(code);
+                                }
+                                kernel.handle_thread_exit(vcpu);
+                                return Ok(code);
+                            }
+                            _ => {}
+                        }
+                    }
+                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
+                }
+                SyscallOutcome::PidFdOpen(req) => {
+                    let ret = match kernel
+                        .known_children
+                        .lock()
+                        .unwrap()
+                        .get(&req.pid)
+                        .cloned()
+                    {
+                        Some(flag) => match kernel.fs.pidfd_open(req.pid, req.flags, flag) {
+                            Ok(fd) => i64::from(fd),
+                            Err(e) => hypercage_abi::errno::neg(e),
+                        },
+                        None if req.pid == kernel.config.pid as i32 => {
+                            let flag = Arc::new(AtomicBool::new(false));
+                            match kernel.fs.pidfd_open(req.pid, req.flags, flag) {
+                                Ok(fd) => i64::from(fd),
+                                Err(e) => hypercage_abi::errno::neg(e),
+                            }
+                        }
+                        None => hypercage_abi::errno::neg(hypercage_abi::errno::ESRCH),
+                    };
+                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
+                }
+                SyscallOutcome::CreateFifo(req) => {
+                    let ret = match hypercage_sys::create_fifo(&req.host_path, req.mode) {
+                        Ok(()) => 0,
+                        Err(e) => hypercage_abi::errno::neg(e),
+                    };
+                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
+                }
+                SyscallOutcome::Execve(req) => {
+                    if req.macho.is_some() {
+                        if let Some(cfg) = config {
+                            let host_cwd = kernel
+                                .fs
+                                .resolve(hypercage_abi::syscall::AT_FDCWD, ".")
+                                .ok()
+                                .map(|(_, hp, _)| hp);
+                            match run_macho_host_passthrough(
+                                cfg,
+                                &req.host_path,
+                                &req.argv,
+                                &req.envp,
+                                req.host_exec_sandboxed,
+                                host_cwd.as_deref(),
+                            ) {
+                                Ok(code) => return Ok(code),
+                                Err(e) => {
+                                    vcpu.complete_syscall(hypercage_abi::errno::neg(e))
+                                        .map_err(SandboxError::Backend)?;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            vcpu.complete_syscall(hypercage_abi::errno::neg(
+                                hypercage_abi::errno::ENOEXEC,
+                            ))
+                            .map_err(SandboxError::Backend)?;
+                            continue;
+                        }
+                    }
+                    let Ok(mut elf_bytes) = (match req.inline_elf {
+                        Some(b) => Ok(b),
+                        None => std::fs::read(&req.host_path),
+                    }) else {
+                        vcpu.complete_syscall(hypercage_abi::errno::neg(
+                            hypercage_abi::errno::ENOENT,
+                        ))
+                        .map_err(SandboxError::Backend)?;
+                        continue;
+                    };
+                    let mut final_argv = req.argv;
+                    let mut final_vpath = req.virtual_path;
+                    if let Some((interp_path, interp_arg)) = crate::parse_shebang(&elf_bytes) {
+                        if let Ok((ivp, ihp, _)) =
+                            kernel.fs.resolve(hypercage_abi::syscall::AT_FDCWD, &interp_path)
+                        {
+                            if let Ok(ibytes) = std::fs::read(&ihp) {
+                                let mut new_argv = vec![interp_path];
+                                if let Some(a) = interp_arg {
+                                    new_argv.push(a);
+                                }
+                                new_argv.push(final_vpath.clone());
+                                if final_argv.len() > 1 {
+                                    new_argv.extend_from_slice(&final_argv[1..]);
+                                }
+                                elf_bytes = ibytes;
+                                final_argv = new_argv;
+                                final_vpath = ivp.to_string_lossy().into_owned();
+                            }
+                        }
+                    }
+                    let _ = vcpu.reset_arena_for_exec();
+                    let _ = vcpu.set_fs_base(0);
+                    let loaded = match load_elf64_for_arch_with_interp(
+                        vcpu,
+                        Arch::X86_64,
+                        &elf_bytes,
+                        &final_argv,
+                        &req.envp,
+                        kernel.config.uid,
+                        kernel.config.gid,
+                        |interp| {
+                            if let Some(c) = config {
+                                read_interp_for_config(c, interp)
+                            } else {
+                                std::fs::read(interp).map_err(|e| LoadError::InterpreterReadFailed {
+                                    path: interp.to_string(),
+                                    detail: e.to_string(),
+                                })
+                            }
+                        },
+                    ) {
+                        Ok(img) => img,
+                        Err(_) => {
+                            vcpu.complete_syscall(hypercage_abi::errno::neg(
+                                hypercage_abi::errno::ENOEXEC,
+                            ))
+                            .map_err(SandboxError::Backend)?;
+                            continue;
+                        }
+                    };
+                    *vvar_addr = loaded.vvar_addr;
+                    let mono_anchor = Instant::now();
+                    if let Ok(vvar) = populate_vcpu_vvar(
+                        vcpu,
+                        loaded.vvar_addr,
+                        kernel.config.pid,
+                        kernel.config.pid,
+                    ) {
+                        kernel.set_monotonic_base_at(
+                            Duration::new(vvar.mono_sec.max(0) as u64, vvar.mono_nsec.max(0) as u32),
+                            mono_anchor,
+                        );
+                    }
+                    kernel
+                        .fs
+                        .set_exec_memfd(req.exec_memfd_seals.map(|s| (s, elf_bytes.clone())));
+                    kernel.apply_execve_image(&loaded, final_vpath, final_argv);
+                    vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
+                        .map_err(SandboxError::Backend)?;
+                }
+                _ => {
+                    vcpu.complete_syscall(hypercage_abi::errno::neg(
+                        hypercage_abi::errno::ENOSYS,
+                    ))
+                    .map_err(SandboxError::Backend)?;
+                }
+            },
+            HypervisorExit::GuestFault {
+                vector,
+                name,
+                pc,
+                fault_addr,
+                error_code,
+            } => {
+                let fault_regs = vcpu.read_last_regs();
+                match kernel.try_deliver_fault_signal(
+                    vcpu,
+                    vector,
+                    fault_addr,
+                    error_code,
+                    &fault_regs,
+                ) {
+                    Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                        vcpu.enter_user_with_regs(
+                            &hypercage_abi::hypervisor::VcpuRegs::X86_64(handler_regs),
+                        )
+                        .map_err(SandboxError::Backend)?;
+                        continue;
+                    }
+                    Ok(Some(SignalDelivery::Terminate(code))) => {
+                        return Ok(code);
+                    }
+                    _ => {}
+                }
+                return Err(SandboxError::Backend(format!(
+                    "unhandled guest fault {name} (vec={vector}) at pc={pc:#x} addr={fault_addr:#x} err={error_code:#x}"
+                )));
+            }
+            HypervisorExit::Interrupted(vregs) => {
+                vcpu.enter_user_with_regs(&vregs)
+                    .map_err(SandboxError::Backend)?;
+            }
+            HypervisorExit::Halted => {
+                if kernel.is_timed_out() {
+                    kernel.signal_process_exit(124);
+                    kernel.handle_thread_exit(vcpu);
+                    return Ok(124);
+                }
+                return Ok(0);
+            }
         }
     }
 }
@@ -1219,7 +1755,102 @@ pub fn run_guest_hvf<R: PrivilegeRatchet + Send + 'static>(
             run_elf_on_vcpu(v, arch, elf_bytes, argv, envp, config, ratchet)
         }
         BackendVcpu::DarwinUserX86(v) => {
-            run_elf_on_vcpu(v, arch, elf_bytes, argv, envp, config, ratchet)
+            let t_setup = Instant::now();
+            let (resolved_bytes, resolved_argv, resolved_exe) =
+                resolve_initial_shebang(elf_bytes, argv, config)?;
+            let actual_elf = resolved_bytes.as_deref().unwrap_or(elf_bytes);
+            let mut kcfg = build_kernel_config(config, &resolved_argv);
+            kcfg.guest_arch = Arch::X86_64;
+            if let Some(exe) = resolved_exe {
+                kcfg.exe_path = exe;
+            }
+            let mut manager_ipc: Option<(hypercage_container::ManagerClient, i32)> = None;
+            if let Some(ref sock_path) = config.container_socket {
+                if let Ok(mut client) = hypercage_container::ManagerClient::connect(sock_path, None)
+                {
+                    let comm = Path::new(&kcfg.exe_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("guest");
+                    if let Ok(vpid) = client.register_process(
+                        std::process::id() as i32,
+                        None,
+                        0,
+                        comm,
+                        &kcfg.exe_path,
+                        &resolved_argv,
+                    ) {
+                        if vpid > 0 {
+                            kcfg.pid = vpid as u32;
+                            kcfg.pgid = vpid as u32;
+                            kcfg.sid = vpid as u32;
+                        }
+                        manager_ipc = Some((client, vpid));
+                    }
+                }
+            }
+            if manager_ipc.is_none() {
+                let host_pid = std::process::id();
+                if host_pid > 1 {
+                    kcfg.pid = host_pid;
+                    kcfg.pgid = host_pid;
+                    kcfg.sid = host_pid;
+                }
+            }
+            let loaded = load_elf64_for_arch_with_interp(
+                v,
+                Arch::X86_64,
+                actual_elf,
+                &resolved_argv,
+                envp,
+                kcfg.uid,
+                kcfg.gid,
+                |interp| read_interp_for_config(config, interp),
+            )?;
+            let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+            for b in &config.rw_binds {
+                let _ = kernel.fs.mount_rw_bind(&b.host_path, &b.guest_path);
+            }
+            kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
+            let mono_anchor = Instant::now();
+            if let Ok(vvar) =
+                populate_vcpu_vvar(v, loaded.vvar_addr, kernel.config.pid, kernel.config.pid)
+            {
+                kernel.set_monotonic_base_at(
+                    Duration::new(vvar.mono_sec.max(0) as u64, vvar.mono_nsec.max(0) as u32),
+                    mono_anchor,
+                );
+            }
+            v.enter_user(loaded.entry_rip, loaded.initial_rsp)
+                .map_err(SandboxError::Backend)?;
+            let setup_duration = t_setup.elapsed();
+            let t_exec = Instant::now();
+            let exit_code = run_darwin_x86_loop_internal(
+                v,
+                &mut kernel,
+                Some(config),
+                loaded.vvar_addr,
+                None,
+                None,
+                None,
+            )?;
+            if let Some((mut client, vpid)) = manager_ipc {
+                let _ = client.process_exit(vpid, (exit_code & 0xFF) << 8);
+            }
+            let exec_duration = t_exec.elapsed();
+            Ok(RunReport {
+                exit_code,
+                setup_duration,
+                exec_duration,
+                stats: kernel.stats,
+                ratchet: kernel.ratchet.snapshot(),
+                captured_stdout: kernel.fs.take_captured_stdout(),
+                captured_stderr: kernel.fs.take_captured_stderr(),
+                vvar_addr: loaded.vvar_addr,
+                vdso_addr: loaded.vdso_addr,
+                transparent_root: config.transparent_root,
+                allow_vulkan_unsafe: config.allow_vulkan_unsafe,
+            })
         }
         BackendVcpu::InMemory(v) => {
             run_elf_on_vcpu(v, arch, elf_bytes, argv, envp, config, ratchet)

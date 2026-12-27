@@ -1053,12 +1053,25 @@ class AtspiClient:
     def _mark_peer_dead(self, bus_name: str, extra_dead: Optional[Set[str]] = None) -> None:
         if bus_name == ATSPI_REGISTRY_BUS:
             return
-        self._peer_timeouts[bus_name] = self._peer_timeouts.get(bus_name, 0) + 1
-        # Quarantine unresponsive peers long enough (25s) that they never re-stall
-        # subsequent ui-smoke app checks inside the same test run.
-        self._dead_peers[bus_name] = time.monotonic() + 25.0
+        count = self._peer_timeouts.get(bus_name, 0) + 1
+        self._peer_timeouts[bus_name] = count
+        # Progressive backoff: short enough (1.0-1.5s) that a peer finishing
+        # startup (like KDE plasmashell QML init) is re-probed promptly once
+        # responsive, while persistently dead peers back off up to 6.0s so
+        # subsequent app checks in the same test run never stall.
+        if count == 1:
+            backoff = max(1.0, min(self.call_timeout, 1.5)) if self.call_timeout > 0.3 else 1.5
+        elif count == 2:
+            backoff = 2.5
+        else:
+            backoff = 6.0
+        self._dead_peers[bus_name] = time.monotonic() + backoff
         if extra_dead is not None:
             extra_dead.add(bus_name)
+
+    def _mark_peer_alive(self, bus_name: str) -> None:
+        self._peer_timeouts.pop(bus_name, None)
+        self._dead_peers.pop(bus_name, None)
 
     def _eff_timeout_info(
         self, deadline: Optional[float], cap: Optional[float] = None
@@ -1818,6 +1831,7 @@ class AtspiClient:
                     app_name = str(
                         self.conn.get_property(app_bus, app_path, ATSPI_ACCESSIBLE_IFACE, "Name", timeout=t)
                     )
+                    self._mark_peer_alive(app_bus)
                     if app_name:
                         self._app_name_cache[app_bus] = app_name
                 except (TimeoutError, socket.timeout):
@@ -1855,6 +1869,14 @@ class AtspiClient:
                     continue
 
             role_id, role_name = self._get_role(bus, path, deadline=deadline)
+
+            # Skip unmapped top-level dialogs/frames (e.g. KDE Plasma's pre-created
+            # hidden popup windows) when the caller requires SHOWING nodes.
+            cached_states: Optional[Set[str]] = None
+            if depth == 1 and "SHOWING" in req_states and role_name in ("frame", "window", "dialog"):
+                cached_states = self.get_states(bus, path, deadline=deadline)
+                if "SHOWING" not in cached_states:
+                    continue
 
             role_ok = role_pat is None or bool(role_pat.search(role_name))
             name_ok = name_pat is None or bool(name_pat.search(name))
@@ -1900,7 +1922,7 @@ class AtspiClient:
                             ifaces = []
                     else:
                         ifaces = []
-                states = self.get_states(bus, path, deadline=deadline)
+                states = cached_states if cached_states is not None else self.get_states(bus, path, deadline=deadline)
                 if not req_states or req_states.issubset(states):
                     extents = (
                         self.get_extents(bus, path, deadline=deadline)
@@ -2178,6 +2200,55 @@ def query_logical_screen_size(client: AtspiClient, de: str) -> Tuple[int, int]:
         except Exception:
             pass
 
+    if de == "kde" and client.session_conn is not None:
+        try:
+            body = client.session_conn.call(
+                "org.kde.KWin",
+                "/KWin",
+                "org.kde.KWin",
+                "supportInformation",
+                timeout=1.0,
+            )
+            info = str(body[0]) if body else ""
+            max_x = 0
+            max_y = 0
+            for m in re.finditer(r"Geometry:\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)x(\d+)", info):
+                gx, gy, gw, gh = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+                if gw > 0 and gh > 0:
+                    max_x = max(max_x, max(0, gx) + gw)
+                    max_y = max(max_y, max(0, gy) + gh)
+            if max_x > 0 and max_y > 0:
+                return (max_x, max_y)
+        except Exception:
+            pass
+
+    if de == "cosmic":
+        randr_bin = shutil.which("cosmic-randr")
+        if randr_bin:
+            try:
+                proc = subprocess.run(
+                    [randr_bin, "list"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    cur_w = cur_h = 0
+                    scale_pct = 100.0
+                    for line in proc.stdout.splitlines():
+                        m_mode = re.search(r"(\d+)x(\d+)\s+@.*\(current\)", line)
+                        if m_mode:
+                            cur_w, cur_h = int(m_mode.group(1)), int(m_mode.group(2))
+                        m_scale = re.search(r"Scale:\s*([0-9]+(?:\.[0-9]+)?)%", line)
+                        if m_scale:
+                            scale_pct = float(m_scale.group(1))
+                    if cur_w > 0 and cur_h > 0 and scale_pct > 0:
+                        return (int(round(cur_w * 100.0 / scale_pct)), int(round(cur_h * 100.0 / scale_pct)))
+            except Exception:
+                pass
+
     for env_key in (f"HL_{de.upper()}_RES", "HL_KDE_RES", "HL_GNOME_RES", "HL_COSMIC_RES"):
         raw = os.environ.get(env_key, "").strip()
         if "x" in raw.lower():
@@ -2189,7 +2260,7 @@ def query_logical_screen_size(client: AtspiClient, de: str) -> Tuple[int, int]:
             except ValueError:
                 pass
     if de == "cosmic":
-        return (1344, 840)
+        return (1312, 820)
     return (1280, 800)
 
 

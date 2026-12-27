@@ -8,14 +8,34 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use hypercage_abi::errno::{EACCES, EBUSY, EINVAL, ENOENT, ENOMEM, ENOTTY};
+use hypercage_abi::errno::{EACCES, EBUSY, EINVAL, EIO, ENOENT, ENOMEM, ENOTTY, EPERM};
 
 /// Maximum canonical PRIME capability token length (matches `wc-hyperlinux/src/prime.rs`).
 pub const MAX_PRIME_TOKEN_LEN: usize = 448;
-const PRIME_TOKEN_MAGIC: [u8; 4] = *b"SVPR";
+/// Exact `sv_drm::token_wire` header magic (`"SVDMABF1"`).
+pub const PRIME_TOKEN_MAGIC: [u8; 8] = *b"SVDMABF1";
+/// `sv_drm::token_wire` version 1 (name only, no sync page).
+pub const PRIME_TOKEN_VERSION_1: u32 = 1;
+/// `sv_drm::token_wire` version 2 (name + `sv-fence-*` record + sync page).
+pub const PRIME_TOKEN_VERSION_2: u32 = 2;
+/// Fixed header prefix size (`magic[8] + ver[4] + hdr_len[4] + size[8] + nonce[16] + name_len[4]`).
+pub const PRIME_TOKEN_FIXED_LEN: usize = 44;
+/// Maximum `name` or `record` length in a canonical PRIME token.
+pub const PRIME_TOKEN_MAX_NAME: usize = 200;
+/// Offset of the `SVSYNC01` sync page inside a version-2 sealed memfd token.
+pub const PRIME_TOKEN_SYNC_OFFSET: usize = 4096;
+/// Magic bytes at [`PRIME_TOKEN_SYNC_OFFSET`] of a version-2 sealed memfd token.
+pub const PRIME_TOKEN_SYNC_MAGIC: [u8; 8] = *b"SVSYNC01";
+/// Required Linux memfd seals (`F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE`)
+/// for an immutable `WC_HL_MEMFD` / `WC_HL_PRIME` capability descriptor.
+pub const REQUIRED_MEMFD_TOKEN_SEALS: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008;
 
 // Standard Linux DRM ioctl command codes (`'d'` = 0x64).
 pub const DRM_IOCTL_VERSION: u64 = 0xc040_6400;
@@ -142,59 +162,218 @@ pub struct DrmPlaneInfo {
     pub formats: Vec<u32>,
 }
 
-/// Immutable PRIME capability token (canonical wire encoding `<= 448` bytes).
+/// Validate a PRIME token `name` matching `sv_drm::token_wire::name_ok`.
+pub fn prime_token_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= PRIME_TOKEN_MAX_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./\\".contains(&b))
+        && !name.contains("..")
+}
+
+/// Validate a PRIME token fence `record` name matching `sv_drm::token_wire::record_name_ok`.
+pub fn prime_token_record_ok(record: &str) -> bool {
+    prime_token_name_ok(record)
+        && record
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|b| b.starts_with("sv-fence-"))
+}
+
+/// Immutable PRIME capability token matching `sv_drm::token_wire::Token` byte-for-byte
+/// (canonical wire encoding `<= 448` bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrimeToken {
     pub size: u64,
     pub nonce: [u8; 16],
     pub name: String,
+    pub record: String,
     pub iosurface_id: u32,
 }
 
 impl PrimeToken {
     pub fn encode(&self) -> Result<Vec<u8>, i32> {
-        let name_bytes = self.name.as_bytes();
-        let total = 4 + 8 + 16 + 4 + 2 + name_bytes.len();
-        if total > MAX_PRIME_TOKEN_LEN || name_bytes.len() > u16::MAX as usize {
+        if self.size == 0 || !prime_token_name_ok(&self.name) {
             return Err(EINVAL);
         }
-        let mut out = Vec::with_capacity(total);
+        let v2 = !self.record.is_empty();
+        if v2 && !prime_token_record_ok(&self.record) {
+            return Err(EINVAL);
+        }
+        let n = self.name.as_bytes();
+        let r = self.record.as_bytes();
+        let hdr_len = PRIME_TOKEN_FIXED_LEN + n.len() + if v2 { 4 + r.len() } else { 0 };
+        if hdr_len > MAX_PRIME_TOKEN_LEN {
+            return Err(EINVAL);
+        }
+        let mut out = Vec::with_capacity(hdr_len);
         out.extend_from_slice(&PRIME_TOKEN_MAGIC);
+        out.extend_from_slice(
+            &(if v2 {
+                PRIME_TOKEN_VERSION_2
+            } else {
+                PRIME_TOKEN_VERSION_1
+            })
+            .to_le_bytes(),
+        );
+        out.extend_from_slice(&(hdr_len as u32).to_le_bytes());
         out.extend_from_slice(&self.size.to_le_bytes());
         out.extend_from_slice(&self.nonce);
-        out.extend_from_slice(&self.iosurface_id.to_le_bytes());
-        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&(n.len() as u32).to_le_bytes());
+        out.extend_from_slice(n);
+        if v2 {
+            out.extend_from_slice(&(r.len() as u32).to_le_bytes());
+            out.extend_from_slice(r);
+        }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, i32> {
-        if bytes.len() < 34 || bytes.len() > MAX_PRIME_TOKEN_LEN {
+        if bytes.len() < PRIME_TOKEN_FIXED_LEN {
             return Err(EINVAL);
         }
-        if bytes[0..4] != PRIME_TOKEN_MAGIC {
+        if bytes[0..8] != PRIME_TOKEN_MAGIC {
             return Err(EINVAL);
         }
-        let size = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
+        let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let version = u32_at(8);
+        if version != PRIME_TOKEN_VERSION_1 && version != PRIME_TOKEN_VERSION_2 {
+            return Err(EINVAL);
+        }
+        let hdr_len = u32_at(12) as usize;
+        if hdr_len > MAX_PRIME_TOKEN_LEN || bytes.len() < hdr_len {
+            return Err(EINVAL);
+        }
+        let size = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        if size == 0 {
+            return Err(EINVAL);
+        }
         let mut nonce = [0u8; 16];
-        nonce.copy_from_slice(&bytes[12..28]);
-        let iosurface_id = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
-        let nlen = u16::from_le_bytes(bytes[32..34].try_into().unwrap()) as usize;
-        if 34 + nlen != bytes.len() {
+        nonce.copy_from_slice(&bytes[24..40]);
+        let name_len = u32_at(40) as usize;
+        let name_end = PRIME_TOKEN_FIXED_LEN.saturating_add(name_len);
+        if name_len > PRIME_TOKEN_MAX_NAME || hdr_len < name_end {
             return Err(EINVAL);
         }
-        let name = std::str::from_utf8(&bytes[34..]).map_err(|_| EINVAL)?.to_string();
+        let name = std::str::from_utf8(&bytes[PRIME_TOKEN_FIXED_LEN..name_end])
+            .map_err(|_| EINVAL)?
+            .to_string();
+        if !prime_token_name_ok(&name) {
+            return Err(EINVAL);
+        }
+        let record = if version == PRIME_TOKEN_VERSION_1 {
+            if hdr_len != name_end {
+                return Err(EINVAL);
+            }
+            String::new()
+        } else {
+            if hdr_len < name_end + 4 {
+                return Err(EINVAL);
+            }
+            let rec_len = u32_at(name_end) as usize;
+            if rec_len > PRIME_TOKEN_MAX_NAME || hdr_len != name_end + 4 + rec_len {
+                return Err(EINVAL);
+            }
+            let rec = std::str::from_utf8(&bytes[name_end + 4..hdr_len])
+                .map_err(|_| EINVAL)?
+                .to_string();
+            if !prime_token_record_ok(&rec) {
+                return Err(EINVAL);
+            }
+            rec
+        };
         let tok = Self {
             size,
             nonce,
             name,
-            iosurface_id,
+            record,
+            iosurface_id: 0,
         };
-        if tok.encode()? != bytes {
+        if tok.encode()? != bytes[..hdr_len] {
             return Err(EINVAL);
         }
         Ok(tok)
     }
+
+    /// Encode this token into a full sealed memfd image (page 0: `SVDMABF1` header;
+    /// page 1 at offset 4096 when version 2: `SVSYNC01` sync page).
+    pub fn build_memfd_image(&self) -> Result<Vec<u8>, i32> {
+        let hdr = self.encode()?;
+        let total = if self.record.is_empty() {
+            PRIME_TOKEN_SYNC_OFFSET
+        } else {
+            PRIME_TOKEN_SYNC_OFFSET * 2
+        };
+        let mut img = vec![0u8; total];
+        img[..hdr.len()].copy_from_slice(&hdr);
+        if !self.record.is_empty() {
+            img[PRIME_TOKEN_SYNC_OFFSET..PRIME_TOKEN_SYNC_OFFSET + 8]
+                .copy_from_slice(&PRIME_TOKEN_SYNC_MAGIC);
+        }
+        Ok(img)
+    }
+}
+
+/// Validate a sealed `WC_HL_MEMFD` / `WC_HL_PRIME` capability descriptor:
+/// rejects unsealed fds (`(seals & REQUIRED_MEMFD_TOKEN_SEALS) != REQUIRED_MEMFD_TOKEN_SEALS`)
+/// with `-EPERM` and decodes the canonical `SVDMABF1` header.
+pub fn validate_sealed_memfd_token(seals: u32, header_bytes: &[u8]) -> Result<PrimeToken, i32> {
+    if (seals & REQUIRED_MEMFD_TOKEN_SEALS) != REQUIRED_MEMFD_TOKEN_SEALS {
+        return Err(EPERM);
+    }
+    PrimeToken::decode(header_bytes)
+}
+
+/// Register a validated sealed PRIME token with the native compositor's `WC_HL_PRIME`
+/// Unix socket matching `crates/wc-hyperlinux/src/prime.rs` byte-for-byte:
+/// sends `[u32 LE len][token_bytes]` zero-padded to 452 bytes (passing `backing_fd`
+/// via `SCM_RIGHTS` on byte 0) and awaits a 1-byte `0x00` ACK.
+pub fn register_prime_with_wc_hl_prime(
+    sock_path: &Path,
+    backing_fd: i32,
+    token_bytes: &[u8],
+) -> Result<UnixStream, i32> {
+    if token_bytes.len() > MAX_PRIME_TOKEN_LEN {
+        return Err(EINVAL);
+    }
+    let tok = PrimeToken::decode(token_bytes)?;
+    if tok.encode()? != token_bytes {
+        return Err(EINVAL);
+    }
+    let mut stream =
+        UnixStream::connect(sock_path).map_err(|e| hypercage_abi::errno::from_io_error(&e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut request = [0u8; 452];
+    request[..4].copy_from_slice(&(token_bytes.len() as u32).to_le_bytes());
+    request[4..4 + token_bytes.len()].copy_from_slice(token_bytes);
+    hypercage_sys::unix_sendmsg_fds(stream.as_raw_fd(), &request[..1], &[backing_fd], 0)?;
+    stream
+        .write_all(&request[1..])
+        .map_err(|e| hypercage_abi::errno::from_io_error(&e))?;
+    let mut ack = [1u8];
+    stream
+        .read_exact(&mut ack)
+        .map_err(|e| hypercage_abi::errno::from_io_error(&e))?;
+    if ack[0] != 0 {
+        return Err(EIO);
+    }
+    Ok(stream)
+}
+
+/// Allocate an anonymous host memfd holding `payload`, register its canonical
+/// `SVDMABF1` token bytes with `WC_HL_PRIME`, and verify the `0x00` ACK.
+pub fn register_prime_payload_with_wc_hl_prime(
+    sock_path: &Path,
+    token_bytes: &[u8],
+    payload: &[u8],
+) -> Result<UnixStream, i32> {
+    let mut host_mem = hypercage_sys::create_memfd("wc-hl-prime-reg").ok_or(ENOMEM)?;
+    host_mem
+        .write_all(payload)
+        .map_err(|e| hypercage_abi::errno::from_io_error(&e))?;
+    register_prime_with_wc_hl_prime(sock_path, host_mem.as_raw_fd(), token_bytes)
 }
 
 /// Dumb scanout buffer metadata (`DRM_IOCTL_MODE_CREATE_DUMB` / `MAP_DUMB`).
@@ -712,11 +891,60 @@ impl DrmNodeSession {
                     size: gem.size,
                     nonce,
                     name: format!("/hc-prime-{}", gem.gem_id),
+                    record: String::new(),
                     iosurface_id,
                 }
             }
         };
         Ok((file, token))
+    }
+
+    /// Build a sealed-memfd token image `(image_bytes, PrimeToken)` for a GEM handle
+    /// (`DRM_IOCTL_PRIME_HANDLE_TO_FD` inside guest kernel VFS).
+    pub fn prime_handle_to_token_image(&self, handle: u32) -> Result<(Vec<u8>, PrimeToken), i32> {
+        let gem_id = *self.handles.get(&handle).ok_or(ENOENT)?;
+        let st = self.shared.lock().unwrap();
+        let gem = st.gems.get(&gem_id).ok_or(ENOENT)?;
+        let token = match &gem.backing {
+            GemBacking::Prime(tok) => tok.clone(),
+            GemBacking::Dumb(d) => {
+                let mut nonce = [0u8; 16];
+                nonce[0..8].copy_from_slice(&gem.gem_id.to_le_bytes());
+                nonce[8..16].copy_from_slice(&d.mmap_offset.to_le_bytes());
+                PrimeToken {
+                    size: gem.size,
+                    nonce,
+                    name: format!("/hc-prime-{}", gem.gem_id),
+                    record: String::new(),
+                    iosurface_id: 0,
+                }
+            }
+        };
+        let img = token.build_memfd_image()?;
+        Ok((img, token))
+    }
+
+    /// Validate a sealed guest memfd token (`F_SEAL_SEAL|SHRINK|GROW|WRITE` + canonical
+    /// `SVDMABF1` header) and import it as a local GEM handle (`DRM_IOCTL_PRIME_FD_TO_HANDLE`).
+    pub fn prime_import_sealed_token(
+        &mut self,
+        seals: u32,
+        header_bytes: &[u8],
+    ) -> Result<(u32, PrimeToken), i32> {
+        let tok = validate_sealed_memfd_token(seals, header_bytes)?;
+        let mut st = self.shared.lock().unwrap();
+        let gem_id = st.next_gem_id;
+        st.next_gem_id += 1;
+        st.gems.insert(
+            gem_id,
+            GemObject {
+                gem_id,
+                size: tok.size,
+                backing: GemBacking::Prime(tok.clone()),
+            },
+        );
+        drop(st);
+        Ok((self.alloc_local_handle(gem_id), tok))
     }
 
     /// `DRM_IOCTL_PRIME_FD_TO_HANDLE`: validate canonical [`PrimeToken`] bytes and

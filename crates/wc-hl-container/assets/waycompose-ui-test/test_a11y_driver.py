@@ -1829,6 +1829,264 @@ class TestAtspiDriverAndSuite(unittest.TestCase):
                 alive = False
             self.assertFalse(alive, f"smoke helper {key} (pid {pid}) was not terminated")
 
+    def test_kde_kwin_support_info_screen_size_and_bottom_panel_over_desktop_frame(self) -> None:
+        """Verify KDE resolves logical 1766x1103 via KWin supportInformation (and Desktop @ QRect),
+        ignores fullscreen Desktop @ QRect + hidden dialogs, and matches bottom panel [0, 1051, 1766, 52]."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "kde6-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "kde6-a11y.sock")
+        showing_word = (1 << 25) | (1 << 30)
+        hidden_word = 0
+        launcher_clicked = [False]
+        wifi_opened = [False]
+
+        nodes: Dict[Tuple[str, str], Dict[str, Any]] = {
+            (":1.5", "/org/a11y/atspi/accessible/root"): {
+                "name": "plasmashell",
+                "role_id": 75,
+                "role_name": "application",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1766, 1103),
+                "children": [
+                    (":1.5", "/desktop"),
+                    (":1.5", "/hidden_kickoff"),
+                    (":1.5", "/panel"),
+                    (":1.5", "/hidden_clipboard"),
+                ],
+            },
+            (":1.5", "/desktop"): {
+                "name": "Desktop @ QRect(0,0 1766x1103) ",
+                "role_id": 23,
+                "role_name": "frame",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1766, 1103),
+                "children": [],
+            },
+            (":1.5", "/hidden_kickoff"): {
+                "name": "",
+                "role_id": 23,
+                "role_name": "frame",
+                "states": [hidden_word, 0],
+                "extents": (0, 0, 649, 501),
+                "children": [(":1.5", "/hidden_wifi_trap")],
+            },
+            (":1.5", "/hidden_wifi_trap"): {
+                "name": "Networks",
+                "role_id": 43,
+                "role_name": "push button",
+                "states": [hidden_word, 0],
+                "extents": (0, 0, 0, 0),
+                "children": [],
+            },
+            (":1.5", "/hidden_clipboard"): {
+                "name": "Clipboard Popup",
+                "role_id": 23,
+                "role_name": "frame",
+                "states": [hidden_word, 0],
+                "extents": (0, 0, 0, 0),
+                "children": [],
+            },
+            (":1.5", "/panel"): {
+                "name": "",
+                "role_id": 23,
+                "role_name": "frame",
+                "states": [showing_word, 0],
+                "extents": (0, 1051, 1766, 52),
+                "children": [(":1.5", "/kickoff_btn"), (":1.5", "/net_btn")],
+            },
+            (":1.5", "/kickoff_btn"): {
+                "name": "Application Launcher",
+                "role_id": 43,
+                "role_name": "push button",
+                "states": [showing_word, 0],
+                "extents": (4, 1055, 44, 44),
+                "actions": [("press", "Press", "")],
+                "children": [],
+            },
+            (":1.5", "/net_btn"): {
+                "name": "Networks",
+                "role_id": 43,
+                "role_name": "push button",
+                "states": [showing_word, 0],
+                "extents": (1620, 1055, 32, 44),
+                "actions": [("press", "Press", "")],
+                "children": [],
+            },
+            (":1.5", "/net_popup"): {
+                "name": "Wi-Fi Networks",
+                "role_id": 30,
+                "role_name": "list",
+                "states": [showing_word, 0],
+                "extents": (1320, 620, 420, 420),
+                "children": [],
+            },
+        }
+
+        def sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            if msg.destination == "org.kde.KWin" and msg.member == "supportInformation":
+                return "s", ("Screens\n=======\nNumber of Screens: 1\n\nScreen 0:\n---------\nName: Virtual-1\nGeometry: 0,0,1766x1103\nScale: 1.45\n",)
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", ([(":1.5", "/org/a11y/atspi/accessible/root")],)
+            node = nodes[(msg.destination or "", msg.path or "")]
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                return "v", (DbusVariant("s", node.get(msg.body[1].lower(), "")),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    ch = list(node.get("children", []))
+                    if msg.path == "/org/a11y/atspi/accessible/root" and wifi_opened[0]:
+                        ch.append((":1.5", "/net_popup"))
+                    return "a(so)", (ch,)
+                if msg.member == "GetRole":
+                    return "u", (node["role_id"],)
+                if msg.member == "GetRoleName":
+                    return "s", (node["role_name"],)
+                if msg.member == "GetState":
+                    return "au", (node["states"],)
+                if msg.member == "GetInterfaces":
+                    ifaces = [ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE]
+                    if node.get("actions"):
+                        ifaces.append(ATSPI_ACTION_IFACE)
+                    return "as", (ifaces,)
+            if msg.interface == ATSPI_COMPONENT_IFACE:
+                if msg.member == "GetExtents":
+                    return "(iiii)", (node["extents"],)
+                if msg.member == "GrabFocus":
+                    return "b", (True,)
+            if msg.interface == ATSPI_ACTION_IFACE:
+                if msg.member == "GetActions":
+                    return "a(sss)", (node.get("actions", []),)
+                if msg.member == "DoAction":
+                    if msg.path == "/kickoff_btn":
+                        launcher_clicked[0] = True
+                    elif msg.path == "/net_btn":
+                        wifi_opened[0] = True
+                    return "b", (True,)
+            raise KeyError(f"{msg.interface}.{msg.member}")
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        probe_bin = self._make_probe_script()
+        with AtspiClient(session_bus_address=f"unix:path={sess_sock}", enable_screen_reader=False) as client:
+            self.assertEqual(query_logical_screen_size(client, "kde"), (1766, 1103))
+            res = run_startup_bench(
+                client,
+                "kde",
+                t0_mono_ns=time.clock_gettime_ns(time.CLOCK_MONOTONIC) - 50_000_000,
+                timeout=3.0,
+                probe_bin=probe_bin,
+                probe_out=os.path.join(tmp.name, "kde6-probe.json"),
+                report_dir=os.path.join(tmp.name, "kde6-fail"),
+                capture_screenshot=False,
+            )
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(res["screen_size"], [1766, 1103])
+        self.assertEqual(res["panel_extents"], [0, 1051, 1766, 52])
+        self.assertTrue(launcher_clicked[0])
+        self.assertTrue(wifi_opened[0])
+
+    def test_transient_stalled_peer_recovers_after_short_backoff(self) -> None:
+        """A peer that times out during startup init (e.g. plasmashell finishing QML load)
+        must be re-probed after short backoff rather than quarantined for 25s."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "rec-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "rec-a11y.sock")
+        showing_word = (1 << 25) | (1 << 30)
+        ready_at = [time.monotonic() + 0.55]
+
+        nodes: Dict[Tuple[str, str], Dict[str, Any]] = {
+            (":1.5", "/app"): {
+                "name": "plasmashell",
+                "role_id": 75,
+                "role_name": "application",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1766, 1103),
+                "children": [(":1.5", "/desktop"), (":1.5", "/panel")],
+            },
+            (":1.5", "/desktop"): {
+                "name": "Desktop @ QRect(0,0 1766x1103) ",
+                "role_id": 23,
+                "role_name": "frame",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1766, 1103),
+                "children": [],
+            },
+            (":1.5", "/panel"): {
+                "name": "",
+                "role_id": 23,
+                "role_name": "frame",
+                "states": [showing_word, 0],
+                "extents": (0, 1051, 1766, 52),
+                "children": [],
+            },
+        }
+
+        def sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Optional[Tuple[str, Tuple[Any, ...]]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", ([(":1.5", "/app")],)
+            if time.monotonic() < ready_at[0]:
+                # Simulate plasmashell busy on main thread during the first probe.
+                return None
+            node = nodes[(msg.destination or "", msg.path or "")]
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                return "v", (DbusVariant("s", node.get(msg.body[1].lower(), "")),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    return "a(so)", (list(node.get("children", [])),)
+                if msg.member == "GetRole":
+                    return "u", (node["role_id"],)
+                if msg.member == "GetRoleName":
+                    return "s", (node["role_name"],)
+                if msg.member == "GetState":
+                    return "au", (node["states"],)
+                if msg.member == "GetInterfaces":
+                    return "as", ([ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE],)
+            if msg.interface == ATSPI_COMPONENT_IFACE and msg.member == "GetExtents":
+                return "(iiii)", (node["extents"],)
+            raise KeyError(f"{msg.interface}.{msg.member}")
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        import suite as suite_mod
+        with AtspiClient(
+            session_bus_address=f"unix:path={sess_sock}",
+            enable_screen_reader=False,
+            timeout=4.0,
+            call_timeout=0.35,
+        ) as client:
+            panel, sz = suite_mod._wait_for_panel_node(
+                client,
+                "kde",
+                suite_mod.DE_PROFILES["kde"],
+                timeout=3.5,
+                screen_size=(1280, 800),
+            )
+        self.assertIsNotNone(panel, "plasmashell panel should be found once peer recovers")
+        assert panel is not None
+        self.assertEqual(panel.extents, (0, 1051, 1766, 52))
+        self.assertEqual(sz, (1766, 1103))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -308,6 +308,108 @@ def _wait_for_best_node(
         time.sleep(min(0.05, max(0.005, rem)))
 
 
+def _select_kde_panel_and_screen_size(
+    candidates: List[A11yNode],
+    screen_size: Optional[Tuple[int, int]],
+) -> Tuple[Optional[A11yNode], Optional[Tuple[int, int]]]:
+    """Identify Plasma's real taskbar/panel frame and refine logical screen size.
+
+    In Plasma 6, plasmashell exposes both a fullscreen desktop wallpaper frame
+    (`Desktop @ QRect(0,0 WxH)`) and the actual bottom/edge panel frame (e.g.
+    `[0, 1051, 1766, 52]` with empty accessible name). Exclude the fullscreen
+    desktop frame and use its QRect/extents to refine `screen_size` when active.
+    """
+    refined = screen_size
+    for n in candidates:
+        if n.extents is not None and n.name.lower().startswith("desktop @"):
+            dx, dy, dw, dh = n.extents
+            if dw > 0 and dh > 0:
+                refined = (max(0, dx) + dw, max(0, dy) + dh)
+                break
+
+    sw, sh = refined if refined is not None else (0, 0)
+    panels: List[A11yNode] = []
+    for n in candidates:
+        if not n.has_nonzero_extents or n.extents is None:
+            continue
+        if n.name.lower().startswith("desktop @"):
+            continue
+        _x, _y, w, h = n.extents
+        # Reject fullscreen backdrop windows (>= 85% of both screen axes).
+        if sw > 0 and sh > 0 and w >= int(sw * 0.85) and h >= int(sh * 0.85):
+            continue
+        is_explicit_bar = n.role_name in ("panel", "tool bar", "menu bar")
+        is_edge_strip = (
+            (sw > 0 and sh > 0 and ((w >= int(sw * 0.4) and h <= max(120, int(sh * 0.25))) or (h >= int(sh * 0.4) and w <= max(120, int(sw * 0.25)))))
+            or (sw == 0 and (h <= 120 or w <= 120))
+        )
+        if is_explicit_bar or is_edge_strip:
+            panels.append(n)
+
+    if not panels:
+        return None, refined
+
+    def _panel_score(n: A11yNode) -> Tuple[int, int, int]:
+        assert n.extents is not None
+        _x, _y, w, h = n.extents
+        return (
+            1 if n.role_name in ("panel", "tool bar") else 0,
+            1 if (h <= 120 or w <= 120) else 0,
+            w,
+        )
+
+    best = max(panels, key=_panel_score)
+    if best.extents is not None and refined is not None:
+        bx, by, bw, bh = best.extents
+        # Ensure screen_size encompasses the showing panel geometry even if
+        # KWin D-Bus was unavailable and Desktop @ QRect was not enumerated.
+        if bx + bw > refined[0] or by + bh > refined[1]:
+            refined = (max(refined[0], bx + bw), max(refined[1], by + bh))
+    return best, refined
+
+
+def _wait_for_panel_node(
+    client: AtspiClient,
+    de: str,
+    profile: Dict[str, Dict[str, str]],
+    *,
+    timeout: float,
+    screen_size: Optional[Tuple[int, int]],
+) -> Tuple[Optional[A11yNode], Optional[Tuple[int, int]]]:
+    panel_spec = profile["panel"]
+    if de != "kde":
+        node = client.wait_for_node(
+            timeout=timeout,
+            app_regex=panel_spec["app"],
+            role_regex=panel_spec["role"],
+            required_states=("SHOWING",),
+            nonzero_extents=True,
+            max_depth=4,
+            max_matches=1,
+        )
+        return node, screen_size
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    cur_screen = screen_size
+    while True:
+        found = client.find_nodes(
+            app_regex=panel_spec["app"],
+            role_regex=panel_spec["role"],
+            required_states=("SHOWING",),
+            nonzero_extents=True,
+            max_depth=4,
+            max_matches=16,
+            deadline=deadline,
+        )
+        panel, cur_screen = _select_kde_panel_and_screen_size(found, cur_screen)
+        if panel is not None:
+            return panel, cur_screen
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None, cur_screen
+        time.sleep(min(0.05, max(0.005, rem)))
+
+
 def _open_wifi_popup(
     client: AtspiClient,
     profile: Dict[str, Dict[str, str]],
@@ -333,6 +435,7 @@ def _open_wifi_popup(
         app_regex=wifi_spec["app"],
         role_regex=wifi_spec["role"],
         name_regex=wifi_spec["name"],
+        required_states=("SHOWING",) if de == "kde" else None,
     )
     action_deadline = time.monotonic() + max(0.2, popup_timeout)
     wifi_tray_info = _trigger_or_report(
@@ -860,18 +963,15 @@ def run_startup_bench(
     trace = TraceRecorder(t0_mono_ns=t0_mono_ns)
     errors: List[str] = []
     suite_deadline = time.monotonic() + max(1.0, timeout)
-    screen_size = query_logical_screen_size(client, de) if injector is not None else None
+    screen_size = query_logical_screen_size(client, de)
 
-    panel_spec = profile["panel"]
-    panel_budget = _step_budget(suite_deadline, min(timeout * 0.45, 5.0 if de == "cosmic" else 8.0))
-    panel = client.wait_for_node(
+    panel_budget = _step_budget(suite_deadline, min(timeout * (0.55 if de == "kde" else 0.45), 5.0 if de == "cosmic" else 9.5))
+    panel, screen_size = _wait_for_panel_node(
+        client,
+        de,
+        profile,
         timeout=panel_budget if de != "cosmic" else min(panel_budget, 2.0),
-        app_regex=panel_spec["app"],
-        role_regex=panel_spec["role"],
-        required_states=("SHOWING",),
-        nonzero_extents=True,
-        max_depth=4,
-        max_matches=1,
+        screen_size=screen_size,
     )
     cosmic_launcher_fallback: Optional[A11yNode] = None
     cosmic_launcher_triggered = False
@@ -899,6 +999,7 @@ def run_startup_bench(
         app_regex=launcher_spec["app"],
         role_regex=launcher_spec["role"],
         name_regex=launcher_spec["name"],
+        required_states=("SHOWING",) if de == "kde" else None,
     )
     t_launcher_start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     if launcher is not None:
@@ -1015,18 +1116,16 @@ def run_ui_smoke(
     checks: Dict[str, Dict[str, Any]] = {}
     errors: List[str] = []
     suite_deadline = time.monotonic() + max(1.0, timeout)
-    screen_size = query_logical_screen_size(client, de) if injector is not None else None
+    screen_size = query_logical_screen_size(client, de)
 
     # 1. Panel
-    panel_spec = profile["panel"]
-    panel = client.wait_for_node(
-        timeout=_step_budget(suite_deadline, min(timeout * 0.35, 2.0 if de == "cosmic" else 3.5)),
-        app_regex=panel_spec["app"],
-        role_regex=panel_spec["role"],
-        required_states=("SHOWING",),
-        nonzero_extents=True,
-        max_depth=4,
-        max_matches=1,
+    panel_cap = 2.0 if de == "cosmic" else (5.5 if de == "kde" else 3.5)
+    panel, screen_size = _wait_for_panel_node(
+        client,
+        de,
+        profile,
+        timeout=_step_budget(suite_deadline, min(timeout * (0.45 if de == "kde" else 0.35), panel_cap)),
+        screen_size=screen_size,
     )
     cosmic_launcher_fallback: Optional[A11yNode] = None
     cosmic_launcher_triggered = False
@@ -1051,6 +1150,7 @@ def run_ui_smoke(
         app_regex=launcher_spec["app"],
         role_regex=launcher_spec["role"],
         name_regex=launcher_spec["name"],
+        required_states=("SHOWING",) if de == "kde" else None,
     )
     if launcher is not None:
         launcher_info = _trigger_or_report(

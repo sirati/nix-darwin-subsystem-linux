@@ -566,6 +566,21 @@ impl ManagerClient {
         })?;
         Ok(Decoder::new(&body).bytes()?.to_vec())
     }
+
+    pub fn proc_readlink(&mut self, caller_vpid: i32, path: &str) -> Result<String, i32> {
+        let (body, _) = self.call(OP_PROC_READLINK, |e| {
+            e.i32(caller_vpid);
+            e.str(path);
+        })?;
+        Decoder::new(&body).str()
+    }
+
+    pub fn proc_readdir(&mut self, path: &str) -> Result<Vec<VfsDirEntry>, i32> {
+        let (body, _) = self.call(OP_PROC_READDIR, |e| {
+            e.str(path);
+        })?;
+        Decoder::new(&body).dir_entries()
+    }
 }
 
 #[cfg(test)]

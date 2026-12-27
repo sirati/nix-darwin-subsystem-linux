@@ -424,9 +424,14 @@ int main(int argc, char **argv) {
     struct sigaction sai = {0};
     sai.sa_handler = on_int;
     MUST("sigaction_int", sigaction(SIGINT, &sai, NULL) == 0);
+    int syncp[2];
+    MUST("pipe_sync_nano", pipe(syncp) == 0);
     pid_t nc = fork();
     MUST("fork_nano", nc >= 0);
     if (nc == 0) {
+        close(syncp[0]);
+        (void)write(syncp[1], "R", 1);
+        close(syncp[1]);
         struct timespec req = { .tv_sec = 5, .tv_nsec = 0 }, rem = {0, 0};
         errno = 0;
         if (nanosleep(&req, &rem) == -1 && errno == EINTR && g_got_int == 1 && rem.tv_sec >= 1) {
@@ -434,7 +439,11 @@ int main(int argc, char **argv) {
         }
         _exit(20);
     }
-    usleep(30000);
+    close(syncp[1]);
+    char ready_byte = 0;
+    MUST("sync_nano_ready", read(syncp[0], &ready_byte, 1) == 1);
+    close(syncp[0]);
+    usleep(50000);
     MUST("kill_nano_int", kill(nc, SIGINT) == 0);
     MUST("wait_nano", waitpid(nc, &st, 0) == nc && WIFEXITED(st) && WEXITSTATUS(st) == 0);
 
