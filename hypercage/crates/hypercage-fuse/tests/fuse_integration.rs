@@ -1701,3 +1701,187 @@ fn test_statfs_full_compat_and_enosys() {
         handle.join().unwrap();
     }
 }
+
+// ===========================================================================
+// 11. Milestone 5H: FUSE_NO_OPEN_SUPPORT read caching + full invalidation
+// ===========================================================================
+
+#[test]
+fn test_no_open_support_read_cache_and_invalidation() {
+    let transport = Arc::new(FuseTransport::new());
+    let daemon = Arc::new(Mutex::new(MemFuseDaemon::new(DaemonOptions {
+        minor: 48,
+        caps: FuseCapabilities(
+            FUSE_NO_OPEN_SUPPORT
+                | FUSE_NO_OPENDIR_SUPPORT
+                | FUSE_AUTO_INVAL_DATA
+                | FUSE_EXPLICIT_INVAL_DATA
+                | FUSE_ABORT_ERROR
+                | FUSE_INIT_EXT,
+        ),
+        entry_ttl_secs: 60,
+        attr_ttl_secs: 60,
+        ..DaemonOptions::default()
+    })));
+    let handle = spawn_classic_daemon(Arc::clone(&transport), Arc::clone(&daemon));
+
+    let vfs = FuseVfs::with_defaults(Arc::clone(&transport));
+    let session = vfs.init().unwrap();
+    assert!(session.no_open_support);
+
+    // Create a file and populate it with 4096 bytes.
+    let (entry, create_fh) = vfs
+        .create(FUSE_ROOT_ID, "cached_no_open.bin", 0o2, 0o644, 0)
+        .unwrap();
+    let payload_a = vec![0xAAu8; 4096];
+    assert_eq!(vfs.write(&create_fh, 0, &payload_a).unwrap(), 4096);
+    vfs.release(create_fh).unwrap();
+
+    // Synthetic open under FUSE_NO_OPEN_SUPPORT enables FOPEN_KEEP_CACHE by default.
+    let fh = vfs.open(entry.nodeid, 0).unwrap();
+    assert!(fh.synthetic_no_open);
+    assert_ne!(fh.open_flags & FOPEN_KEEP_CACHE, 0);
+    assert!(!fh.is_direct_io());
+
+    // First read fetches from daemon; next 500 reads must all hit in-VMM page cache!
+    let reads_before = *daemon
+        .lock()
+        .unwrap()
+        .op_counts
+        .get(&FuseOpcode::Read.as_u32())
+        .unwrap_or(&0);
+    for _ in 0..501 {
+        let data = vfs.read(&fh, 0, 4096).unwrap();
+        assert_eq!(data, payload_a);
+    }
+    let reads_after_cached = *daemon
+        .lock()
+        .unwrap()
+        .op_counts
+        .get(&FuseOpcode::Read.as_u32())
+        .unwrap_or(&0);
+    assert_eq!(
+        reads_after_cached - reads_before,
+        1,
+        "FUSE_NO_OPEN_SUPPORT must cache reads after first FUSE_READ"
+    );
+
+    // 1. O_DIRECT bypasses the in-VMM read cache even under FUSE_NO_OPEN_SUPPORT.
+    let direct_fh = vfs
+        .open(entry.nodeid, hypercage_fuse::vfs::O_DIRECT)
+        .unwrap();
+    assert!(direct_fh.synthetic_no_open);
+    assert!(direct_fh.is_direct_io());
+    let _ = vfs.read(&direct_fh, 0, 4096).unwrap();
+    let reads_after_direct = *daemon
+        .lock()
+        .unwrap()
+        .op_counts
+        .get(&FuseOpcode::Read.as_u32())
+        .unwrap_or(&0);
+    assert_eq!(reads_after_direct - reads_after_cached, 1);
+
+    // 2. Write invalidates the affected cached range so subsequent read sees new bytes.
+    let patch = vec![0xBBu8; 64];
+    assert_eq!(vfs.write(&fh, 0, &patch).unwrap(), 64);
+    let after_write = vfs.read(&fh, 0, 4096).unwrap();
+    assert_eq!(&after_write[..64], &patch[..]);
+    assert_eq!(&after_write[64..], &payload_a[64..]);
+
+    // 3. ftruncate / setattr FATTR_SIZE invalidates cached pages beyond new size.
+    vfs.setattr(
+        entry.nodeid,
+        FuseSetattrIn {
+            valid: FATTR_SIZE,
+            size: 128,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_trunc = vfs.read(&fh, 0, 4096).unwrap();
+    assert_eq!(after_trunc.len(), 128);
+
+    // 4. setattr FATTR_MTIME invalidates cached read pages.
+    let reads_before_mtime = *daemon
+        .lock()
+        .unwrap()
+        .op_counts
+        .get(&FuseOpcode::Read.as_u32())
+        .unwrap_or(&0);
+    vfs.setattr(
+        entry.nodeid,
+        FuseSetattrIn {
+            valid: hypercage_fuse::abi::FATTR_MTIME,
+            mtime: 1_700_000_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _ = vfs.read(&fh, 0, 128).unwrap();
+    let reads_after_mtime = *daemon
+        .lock()
+        .unwrap()
+        .op_counts
+        .get(&FuseOpcode::Read.as_u32())
+        .unwrap_or(&0);
+    assert_eq!(
+        reads_after_mtime - reads_before_mtime,
+        1,
+        "setattr FATTR_MTIME must invalidate cached read pages"
+    );
+
+    // 5. Explicit FUSE_NOTIFY_INVAL_INODE invalidates cached read pages.
+    let reads_before_inval = reads_after_mtime;
+    let mut pkt = Vec::new();
+    FuseOutHeader {
+        len: (FuseOutHeader::SIZE + FuseNotifyInvalInodeOut::SIZE) as u32,
+        error: FuseNotifyCode::InvalInode as i32,
+        unique: 0,
+    }
+    .encode_into(&mut pkt);
+    FuseNotifyInvalInodeOut {
+        ino: entry.nodeid,
+        off: 0,
+        len: 0,
+    }
+    .encode_into(&mut pkt);
+    transport.dev_write(&pkt).unwrap();
+    let _ = vfs.read(&fh, 0, 128).unwrap();
+    let reads_after_inval = *daemon
+        .lock()
+        .unwrap()
+        .op_counts
+        .get(&FuseOpcode::Read.as_u32())
+        .unwrap_or(&0);
+    assert_eq!(
+        reads_after_inval - reads_before_inval,
+        1,
+        "FUSE_NOTIFY_INVAL_INODE must invalidate cached read pages"
+    );
+
+    // 6. Rename + unlink invalidate cached read pages for affected inodes.
+    vfs.rename(
+        FUSE_ROOT_ID,
+        "cached_no_open.bin",
+        FUSE_ROOT_ID,
+        "renamed_no_open.bin",
+        0,
+    )
+    .unwrap();
+    assert!(
+        vfs.cache().read_cached_for_read(entry.nodeid, 0, 128).is_none(),
+        "rename must invalidate cached read pages of moved inode"
+    );
+    let _ = vfs.read(&fh, 0, 128).unwrap();
+    assert!(vfs.cache().read_cached_for_read(entry.nodeid, 0, 128).is_some());
+    vfs.unlink(FUSE_ROOT_ID, "renamed_no_open.bin").unwrap();
+    assert!(
+        vfs.cache().read_cached_for_read(entry.nodeid, 0, 128).is_none(),
+        "unlink must invalidate cached read pages of deleted inode"
+    );
+
+    vfs.release(direct_fh).unwrap();
+    vfs.release(fh).unwrap();
+    vfs.destroy().unwrap();
+    handle.join().unwrap();
+}

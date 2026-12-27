@@ -2066,6 +2066,7 @@ pub mod macos {
         nw_path_uses_interface_type: Option<unsafe extern "C" fn(NwPathRef, c_int) -> bool>,
         nw_release: Option<unsafe extern "C" fn(*mut c_void)>,
         dispatch_queue_create: Option<unsafe extern "C" fn(*const c_char, *const c_void) -> DispatchQueueRef>,
+        dispatch_release: Option<unsafe extern "C" fn(DispatchQueueRef)>,
     }
 
     // SAFETY: Function pointers and immutable framework handles are thread-safe to share.
@@ -2179,6 +2180,11 @@ pub mod macos {
                     },
                     dispatch_queue_create: if !dispatch.is_null() {
                         sym(dispatch, c"dispatch_queue_create")
+                    } else {
+                        None
+                    },
+                    dispatch_release: if !dispatch.is_null() {
+                        sym(dispatch, c"dispatch_release")
                     } else {
                         None
                     },
@@ -2819,27 +2825,33 @@ pub mod macos {
         if this.is_null() {
             return;
         }
-        // Obtain ObserverCtx pointer stored via objc_setAssociatedObject.
-        // We keep a raw pointer to CoreWlanApi inside ObserverCtx; retrieve via dlsym.
-        // SAFETY: The delegate stores its ObserverCtx under DELEGATE_CTX_KEY for its callback lifetime.
-        unsafe {
-            let objc = open_lib(c"/usr/lib/libobjc.A.dylib");
-            if objc.is_null() {
-                return;
+        type GetAssocFn = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+        static GET_ASSOC: std::sync::OnceLock<Option<GetAssocFn>> = std::sync::OnceLock::new();
+        let Some(get_assoc) = *GET_ASSOC.get_or_init(|| {
+            // SAFETY: libobjc is loaded once and stays mapped for process lifetime.
+            unsafe {
+                let objc = open_lib(c"/usr/lib/libobjc.A.dylib");
+                if objc.is_null() {
+                    None
+                } else {
+                    sym(objc, c"objc_getAssociatedObject")
+                }
             }
-            let Some(get_assoc): Option<
-                unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void,
-            > = sym(objc, c"objc_getAssociatedObject")
-            else {
-                return;
-            };
-            let ptr = get_assoc(this, (&raw const DELEGATE_CTX_KEY).cast());
-            if ptr.is_null() {
-                return;
+        }) else {
+            return;
+        };
+        // Drain temporary Objective-C objects created inside CoreWLAN delegate callbacks.
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: The delegate stores its ObserverCtx under DELEGATE_CTX_KEY for its callback lifetime.
+            unsafe {
+                let ptr = get_assoc(this, (&raw const DELEGATE_CTX_KEY).cast());
+                if ptr.is_null() {
+                    return;
+                }
+                let ctx = &*(ptr as *const ObserverCtx);
+                f(ctx);
             }
-            let ctx = &*(ptr as *const ObserverCtx);
-            f(ctx);
-        }
+        });
     }
 
     fn run_ipconfig_getsummary(bsd_iface: &str) -> Option<IpconfigSummary> {
@@ -3283,7 +3295,7 @@ pub mod macos {
             }
 
             // SAFETY: The backend owns the framework table and copies borrowed device properties before returning.
-            let state = unsafe {
+            let state = objc2::rc::autoreleasepool(|_| unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
                     let (connectivity, eth, vpn, wifi_is_primary) =
@@ -3348,7 +3360,7 @@ pub mod macos {
                     st.wifi_is_primary = wifi_is_primary;
                     st
                 }
-            };
+            });
             *self
                 .snapshot_cache
                 .lock()
@@ -3358,20 +3370,22 @@ pub mod macos {
 
         fn request_scan(&self) -> Result<Vec<AccessPointInfo>, WifiError> {
             self.invalidate_caches();
-            Self::run_blocking_scan(
-                &self.api,
-                &self.cached_aps,
-                &self.ipconfig_cache,
-                &self.sp_airport_cache,
-                &self.snapshot_cache,
-            )
-            .map(|st| st.access_points)
+            objc2::rc::autoreleasepool(|_| {
+                Self::run_blocking_scan(
+                    &self.api,
+                    &self.cached_aps,
+                    &self.ipconfig_cache,
+                    &self.sp_airport_cache,
+                    &self.snapshot_cache,
+                )
+                .map(|st| st.access_points)
+            })
         }
 
         fn request_scan_async(&self) -> Result<Option<Vec<AccessPointInfo>>, WifiError> {
             // Fast power check only; never block the D-Bus poll loop on a 4-12s Wi-Fi hardware scan.
             // SAFETY: The shared CoreWLAN interface is queried for powerOn synchronously.
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
                     return Err(WifiError::Unsupported("no default CWInterface".to_string()));
@@ -3379,7 +3393,8 @@ pub mod macos {
                 if !self.api.msg0_bool(iface, c"powerOn") {
                     return Err(WifiError::Disabled);
                 }
-            }
+                Ok(())
+            })?;
             if self.scan_in_flight.swap(true, Ordering::AcqRel) {
                 return Ok(None);
             }
@@ -3423,7 +3438,7 @@ pub mod macos {
                 ));
             }
             // SAFETY: The interface receives a BOOL and writable NSError output with the setPower:error: ABI.
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
                     return Err(WifiError::Unsupported("no default CWInterface".to_string()));
@@ -3455,12 +3470,12 @@ pub mod macos {
                         "CWInterface setPower:error: failed".to_string(),
                     ))
                 }
-            }
+            })
         }
 
         fn associate(&self, ssid: &str, password: Option<&str>) -> Result<WifiState, WifiError> {
             // SAFETY: The chosen CWNetwork and password remain live until the association selector returns.
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
                     return Err(WifiError::Unsupported("no default CWInterface".to_string()));
@@ -3515,12 +3530,12 @@ pub mod macos {
                 }
                 self.invalidate_caches();
                 Ok(self.snapshot())
-            }
+            })
         }
 
         fn disassociate(&self) -> Result<WifiState, WifiError> {
             // SAFETY: The borrowed CWInterface implements the no-argument disassociate selector.
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
                     return Err(WifiError::Unsupported("no default CWInterface".to_string()));
@@ -3528,16 +3543,16 @@ pub mod macos {
                 self.api.msg0_void(iface, c"disassociate");
                 self.invalidate_caches();
                 Ok(self.snapshot())
-            }
+            })
         }
 
         fn saved_profiles(&self) -> Vec<SavedProfile> {
-            self.read_saved_profiles_inner()
+            objc2::rc::autoreleasepool(|_| self.read_saved_profiles_inner())
         }
 
         fn check_connectivity(&self) -> NetworkConnectivity {
             // SAFETY: The interface and framework table remain live through the synchronous store query.
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let iface = self.api.default_interface();
                 let bsd = if iface.is_null() {
                     None
@@ -3546,7 +3561,7 @@ pub mod macos {
                         .ns_string_to_rust(self.api.msg0_ptr(iface, c"interfaceName"))
                 };
                 self.api.query_sc_connectivity(bsd.as_deref()).0
-            }
+            })
         }
 
         fn start_observing(
@@ -3568,7 +3583,7 @@ pub mod macos {
             thread::Builder::new()
                 .name("wc-wifi-observer".to_string())
                 // SAFETY: The observer thread owns the context and registrations until its run loop stops.
-                .spawn(move || unsafe {
+                .spawn(move || objc2::rc::autoreleasepool(|_| unsafe {
                     let iface = api.default_interface();
                     let wifi_bsd_name = if iface.is_null() {
                         None
@@ -3758,6 +3773,9 @@ pub mod macos {
                             let q = q_create(c"org.waycompose.wifi.nwpath".as_ptr(), ptr::null());
                             if !q.is_null() {
                                 set_q(nw_mon, q);
+                                if let Some(rel_q) = api.dispatch_release {
+                                    rel_q(q);
+                                }
                                 start(nw_mon);
                             }
                         }
@@ -3785,7 +3803,7 @@ pub mod macos {
                         (api.cf_release)(store);
                     }
                     drop(Box::from_raw(ctx_ptr));
-                })
+                }))
                 .map_err(|e| WifiError::Backend(format!("spawn wifi observer thread: {e}")))?;
 
             Ok(WifiObserverGuard::new(

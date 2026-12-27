@@ -91,8 +91,8 @@ use hypercage_abi::syscall::{
     SYS_SETGROUPS, SYS_SETHOSTNAME, SYS_SETITIMER, SYS_SETPGID, SYS_SETPRIORITY, SYS_SETREGID,
     SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT,
     SYS_SETUID, SYS_SETXATTR, SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN,
-    SYS_SIGALTSTACK, SYS_SIGNALFD, SYS_SIGNALFD4, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STAT, SYS_STATFS,
-    SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TGKILL, SYS_TIME, SYS_TIMERFD_CREATE,
+    SYS_SIGALTSTACK, SYS_SIGNALFD, SYS_SIGNALFD4, SYS_SOCKET, SYS_SOCKETPAIR, SYS_SPLICE,
+    SYS_STAT, SYS_STATFS, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TEE, SYS_TGKILL, SYS_TIME, SYS_TIMERFD_CREATE,
     SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TIMER_CREATE, SYS_TIMER_DELETE,
     SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME, SYS_TIMES, SYS_TKILL,
     SYS_TRUNCATE, SYS_UMASK, SYS_UMOUNT2, SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UNSHARE,
@@ -351,6 +351,25 @@ fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
             args[4],
             args[5] as u32,
         )),
+        SYS_SPLICE => SyscallOutcome::Continue(sys_splice(
+            kernel,
+            mem,
+            args[0] as i32,
+            args[1],
+            args[2] as i32,
+            args[3],
+            args[4],
+            args[5] as u32,
+        )),
+        SYS_TEE => SyscallOutcome::Continue(
+            match kernel
+                .fs
+                .tee_fds(args[0] as i32, args[1] as i32, args[2] as usize, args[3] as u32)
+            {
+                Ok(n) => n as i64,
+                Err(e) => errno::neg(e),
+            },
+        ),
         SYS_MEMFD_CREATE => {
             SyscallOutcome::Continue(sys_memfd_create(kernel, mem, args[0], args[1] as u32))
         }
@@ -853,13 +872,8 @@ fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
                     pgid as u32
                 };
                 let is_session_leader = kernel.config.pid == kernel.config.sid;
-                let allowed_target = target_pgid == kernel.config.pid
-                    || target_pgid == kernel.config.pgid
-                    || kernel
-                        .known_children
-                        .lock()
-                        .unwrap()
-                        .contains_key(&(target_pgid as i32));
+                let allowed_target =
+                    target_pgid == kernel.config.pid || target_pgid == kernel.config.pgid;
                 if (is_session_leader && target_pgid != kernel.config.pid) || !allowed_target {
                     SyscallOutcome::Continue(errno::neg(EPERM))
                 } else {
@@ -2871,6 +2885,69 @@ fn sys_sendfile<M: GuestMemory, R: PrivilegeRatchet>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn sys_splice<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &mut M,
+    fd_in: i32,
+    off_in_ptr: u64,
+    fd_out: i32,
+    off_out_ptr: u64,
+    len: u64,
+    flags: u32,
+) -> i64 {
+    let in_off = if off_in_ptr != 0 {
+        let Ok(off) = mem.read_u64(off_in_ptr) else {
+            return errno::neg(EFAULT);
+        };
+        if (off as i64) < 0 {
+            return errno::neg(EINVAL);
+        }
+        Some(off)
+    } else {
+        None
+    };
+    let out_off = if off_out_ptr != 0 {
+        let Ok(off) = mem.read_u64(off_out_ptr) else {
+            return errno::neg(EFAULT);
+        };
+        if (off as i64) < 0 {
+            return errno::neg(EINVAL);
+        }
+        Some(off)
+    } else {
+        None
+    };
+    match kernel.fs.splice_fds(
+        fd_in,
+        in_off,
+        fd_out,
+        out_off,
+        len.min(MAX_IO_CHUNK as u64) as usize,
+        flags,
+        kernel.cap_effective,
+    ) {
+        Ok((n, new_in, new_out)) => {
+            if off_in_ptr != 0 {
+                if let Some(v) = new_in {
+                    if mem.write_u64(off_in_ptr, v).is_err() {
+                        return errno::neg(EFAULT);
+                    }
+                }
+            }
+            if off_out_ptr != 0 {
+                if let Some(v) = new_out {
+                    if mem.write_u64(off_out_ptr, v).is_err() {
+                        return errno::neg(EFAULT);
+                    }
+                }
+            }
+            n as i64
+        }
+        Err(e) => errno::neg(e),
+    }
+}
+
 fn sys_copy_file_range<M: GuestMemory, R: PrivilegeRatchet>(
     kernel: &mut GuestKernel<R>,
     mem: &mut M,
@@ -3018,8 +3095,9 @@ fn sys_openat2<M: GuestMemory, R: PrivilegeRatchet>(
     if (mode_u64 & !0o7777u64) != 0 {
         return errno::neg(EINVAL);
     }
-    let Ok(path) = mem.read_cstr(path_addr, MAX_PATH_LEN) else {
-        return errno::neg(EFAULT);
+    let path = match read_path(mem, path_addr) {
+        Ok(p) => p,
+        Err(e) => return errno::neg(e),
     };
     let snap = kernel.proc_snapshot_for_path(dirfd, &path);
     let umask = kernel.umask.load(Ordering::Acquire);
@@ -3161,8 +3239,9 @@ fn sys_fchownat<M: GuestMemory, R: PrivilegeRatchet>(
     gid: u32,
     flags: i32,
 ) -> i64 {
-    let Ok(path) = mem.read_cstr(path_addr, MAX_PATH_LEN) else {
-        return errno::neg(EFAULT);
+    let path = match read_path(mem, path_addr) {
+        Ok(p) => p,
+        Err(e) => return errno::neg(e),
     };
     let snap = kernel.proc_snapshot_for_path(dirfd, &path);
     let nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0;
@@ -3221,8 +3300,9 @@ fn sys_openat<M: GuestMemory, R: PrivilegeRatchet>(
     flags: i32,
     mode: u32,
 ) -> i64 {
-    let Ok(path) = mem.read_cstr(path_addr, MAX_PATH_LEN) else {
-        return errno::neg(EFAULT);
+    let path = match read_path(mem, path_addr) {
+        Ok(p) => p,
+        Err(e) => return errno::neg(e),
     };
     let norm_flags = normalize_open_flags_for_arch(kernel.config.guest_arch, flags);
     let snap = kernel.proc_snapshot_for_path(dirfd, &path);
@@ -3314,8 +3394,9 @@ fn sys_statx<M: GuestMemory, R: PrivilegeRatchet>(
     if path_addr == 0 || statx_addr == 0 {
         return errno::neg(EFAULT);
     }
-    let Ok(path) = mem.read_cstr(path_addr, MAX_PATH_LEN) else {
-        return errno::neg(EFAULT);
+    let path = match read_path(mem, path_addr) {
+        Ok(p) => p,
+        Err(e) => return errno::neg(e),
     };
     let snap = kernel.proc_snapshot_for_path(dirfd, &path);
     let nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0;
@@ -3391,8 +3472,9 @@ fn sys_chdir<M: GuestMemory, R: PrivilegeRatchet>(
     mem: &mut M,
     path_addr: u64,
 ) -> i64 {
-    let Ok(path) = mem.read_cstr(path_addr, MAX_PATH_LEN) else {
-        return errno::neg(EFAULT);
+    let path = match read_path(mem, path_addr) {
+        Ok(p) => p,
+        Err(e) => return errno::neg(e),
     };
     let snap = kernel.proc_snapshot_for_path(AT_FDCWD, &path);
     match kernel.fs.chdir(&path, &snap) {
@@ -3428,8 +3510,9 @@ fn sys_faccessat<M: GuestMemory, R: PrivilegeRatchet>(
     path_addr: u64,
     mode: i32,
 ) -> i64 {
-    let Ok(path) = mem.read_cstr(path_addr, MAX_PATH_LEN) else {
-        return errno::neg(EFAULT);
+    let path = match read_path(mem, path_addr) {
+        Ok(p) => p,
+        Err(e) => return errno::neg(e),
     };
     let snap = kernel.proc_snapshot_for_path(dirfd, &path);
     match kernel.fs.access(dirfd, &path, mode, &snap) {
@@ -3444,8 +3527,9 @@ fn sys_truncate<M: GuestMemory, R: PrivilegeRatchet>(
     path_addr: u64,
     length: u64,
 ) -> i64 {
-    let Ok(path) = mem.read_cstr(path_addr, MAX_PATH_LEN) else {
-        return errno::neg(EFAULT);
+    let path = match read_path(mem, path_addr) {
+        Ok(p) => p,
+        Err(e) => return errno::neg(e),
     };
     match kernel.fs.truncate_path(AT_FDCWD, &path, length) {
         Ok(()) => 0,
@@ -4164,6 +4248,10 @@ fn sys_prlimit64<M: GuestMemory, R: PrivilegeRatchet>(
         let next = LinuxRlimit::from_bytes(&raw);
         if next.rlim_cur > next.rlim_max {
             return errno::neg(EINVAL);
+        }
+        const SYSCTL_NR_OPEN: u64 = 1_048_576;
+        if resource == RLIMIT_NOFILE && next.rlim_max > SYSCTL_NR_OPEN {
+            return errno::neg(EPERM);
         }
         if next.rlim_max > current.rlim_max
             && (kernel.cap_effective & (1u64 << CAP_SYS_RESOURCE)) == 0
@@ -5006,8 +5094,9 @@ fn sys_futex<M: GuestMemory, R: PrivilegeRatchet>(
     if (uaddr & 3) != 0 {
         return errno::neg(EINVAL);
     }
-    // Validate guest page-table mapping of `uaddr` (returns -EFAULT on unmapped / PROT_NONE).
-    if mem.read_u32(uaddr).is_err() {
+    // Validate guest page-table mapping of `uaddr` (returns -EFAULT on unmapped / PROT_NONE
+    // or a host-direct `MAP_SHARED` file page past EOF so host never takes SIGBUS).
+    if kernel.vma.is_shared_file_past_eof(uaddr, 4) || mem.read_u32(uaddr).is_err() {
         return errno::neg(EFAULT);
     }
     let shared = mem.shared_memory();
@@ -5902,8 +5991,9 @@ fn sys_inotify_add_watch<M: GuestMemory, R: PrivilegeRatchet>(
     path_addr: u64,
     mask: u32,
 ) -> i64 {
-    let Ok(path) = mem.read_cstr(path_addr, MAX_PATH_LEN) else {
-        return errno::neg(EFAULT);
+    let path = match read_path(mem, path_addr) {
+        Ok(p) => p,
+        Err(e) => return errno::neg(e),
     };
     let snap = kernel.proc_snapshot_for_path(AT_FDCWD, &path);
     match kernel.fs.inotify_add_watch(fd, &path, mask, &snap) {
@@ -6614,8 +6704,9 @@ fn sys_chroot<M: GuestMemory, R: PrivilegeRatchet>(
     path_addr: u64,
 ) -> i64 {
     let _ = CAP_SYS_CHROOT;
-    let Ok(path) = mem.read_cstr(path_addr, MAX_PATH_LEN) else {
-        return errno::neg(EFAULT);
+    let path = match read_path(mem, path_addr) {
+        Ok(p) => p,
+        Err(e) => return errno::neg(e),
     };
     let rules = match kernel.fs.chroot(&path) {
         Ok(r) => r,
@@ -6641,8 +6732,9 @@ fn sys_mkdirat<M: GuestMemory, R: PrivilegeRatchet>(
     path_addr: u64,
     mode: u32,
 ) -> i64 {
-    let Ok(path) = mem.read_cstr(path_addr, MAX_PATH_LEN) else {
-        return errno::neg(EFAULT);
+    let path = match read_path(mem, path_addr) {
+        Ok(p) => p,
+        Err(e) => return errno::neg(e),
     };
     let umask = kernel.umask.load(Ordering::Acquire);
     match kernel.fs.mkdirat(dirfd, &path, mode, umask) {

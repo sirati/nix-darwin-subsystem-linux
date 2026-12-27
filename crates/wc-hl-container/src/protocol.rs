@@ -373,11 +373,14 @@ pub fn send_frame(sock: i32, payload: &[u8], fds: &[i32]) -> io::Result<()> {
             .map(|&fd| unsafe { BorrowedFd::borrow_raw(fd) })
             .collect();
         let header = (payload.len() as u32).to_le_bytes();
-        if wc_unix_ipc::send_with_fds(socket, &header, &rights)? != header.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "short header send",
-            ));
+        let mut off = 0;
+        while off < header.len() {
+            let chunk_rights = if off == 0 { rights.as_slice() } else { &[] };
+            let n = wc_unix_ipc::send_with_fds(socket, &header[off..], chunk_rights)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            off += n;
         }
         let mut rest = payload;
         while !rest.is_empty() {
@@ -467,6 +470,33 @@ mod tests {
         assert_eq!(bytes, [0, 1]);
         let (payload, rights) = recv_frame(rx.as_raw_fd())?;
         assert!(payload.is_empty() && rights.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn send_frame_handles_backpressure_and_large_payload_with_rights() -> io::Result<()> {
+        let (tx, rx) = UnixStream::pair()?;
+        let (sent_fd, mut peer) = UnixStream::pair()?;
+        let large = vec![0xA5u8; 256 * 1024];
+        let expected = large.clone();
+
+        let tx_fd = tx.as_raw_fd();
+        let sent_raw = sent_fd.as_raw_fd();
+        let sender = std::thread::spawn(move || -> io::Result<()> {
+            let res = send_frame(tx_fd, &large, &[sent_raw]);
+            drop(sent_fd);
+            drop(tx);
+            res
+        });
+
+        let (payload, rights) = recv_frame(rx.as_raw_fd())?;
+        sender.join().unwrap()?;
+        assert_eq!(payload, expected);
+        assert_eq!(rights.len(), 1);
+        UnixStream::from(rights.into_iter().next().unwrap()).write_all(b"Z")?;
+        let mut b = [0u8; 1];
+        peer.read_exact(&mut b)?;
+        assert_eq!(&b, b"Z");
         Ok(())
     }
 }

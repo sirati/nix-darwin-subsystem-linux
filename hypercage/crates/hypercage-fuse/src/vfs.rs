@@ -22,8 +22,8 @@ use crate::abi::{
     FuseInitOut, FuseLseekIn, FuseLseekOut, FuseMkdirIn, FuseOpcode, FuseOpenAtomicIn,
     FuseOpenAtomicOut, FuseOpenIn, FuseOpenOut, FuseReadIn, FuseReleaseIn, FuseRename2In,
     FuseRenameIn, FuseSetattrIn, FuseStatfsOut, FuseSyncfsIn, FuseWriteIn, FuseWriteOut,
-    FATTR_SIZE, FOPEN_DIRECT_IO, FOPEN_IO_URING_ZERO_COPY, FOPEN_KEEP_CACHE, FOPEN_NOFLUSH,
-    FOPEN_PASSTHROUGH,
+    FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FOPEN_DIRECT_IO, FOPEN_IO_URING_ZERO_COPY,
+    FOPEN_KEEP_CACHE, FOPEN_NOFLUSH, FOPEN_PASSTHROUGH,
     FUSE_ABORT_ERROR, FUSE_CACHE_SYMLINKS, FUSE_DO_READDIRPLUS, FUSE_FSYNC_FDATASYNC,
     FUSE_GETATTR_FH, FUSE_HAS_IO_URING_BUFPOOL, FUSE_HAS_SYNCFS, FUSE_KERNEL_MINOR_VERSION,
     FUSE_KERNEL_VERSION, FUSE_NO_OPENDIR_SUPPORT, FUSE_NO_OPEN_SUPPORT, FUSE_OVER_IO_URING,
@@ -40,6 +40,8 @@ use crate::{errno, FuseError, FuseResult};
 pub const O_CREAT: u32 = 0o100;
 /// Linux `O_EXCL` flag (used for `open_atomic` fallback disambiguation when `O_CREAT` is set).
 pub const O_EXCL: u32 = 0o200;
+/// Linux x86_64 `O_DIRECT` flag (bypasses in-VMM read page cache when `FUSE_NO_OPEN_SUPPORT` is active).
+pub const O_DIRECT: u32 = 0o40000;
 
 /// Configuration for a [`FuseVfs`] session.
 #[derive(Debug, Clone)]
@@ -504,10 +506,19 @@ impl FuseVfs {
         if (req.valid & FATTR_SIZE) != 0 && self.cache.has_dirty_data(ino) {
             self.flush_writeback_for_inode(ino, req.fh, session.max_write)?;
         }
+        let prev_attr = self.cache.get_attr(ino).map(|(a, _)| a);
         let reply = self.submit_raw(FuseOpcode::Setattr, ino, req.to_bytes())?;
         let out = FuseAttrOut::decode(&reply)?;
         if (req.valid & FATTR_SIZE) != 0 {
             self.cache.invalidate_inode(ino, req.size as i64, 0);
+        } else if (req.valid & (FATTR_MTIME | FATTR_MTIME_NOW)) != 0
+            || prev_attr.is_some_and(|p| {
+                p.size != out.attr.size
+                    || p.mtime != out.attr.mtime
+                    || p.mtimensec != out.attr.mtimensec
+            })
+        {
+            self.cache.invalidate_read_cache(ino);
         }
         self.cache
             .insert_attr_preserving_gen(ino, out.attr, out.attr_valid, out.attr_valid_nsec);
@@ -566,11 +577,19 @@ impl FuseVfs {
                 .metrics()
                 .no_open_skips
                 .fetch_add(1, Ordering::Relaxed);
+            // Match Linux kernel FUSE semantics (`fs/fuse/file.c`): when `FUSE_NO_OPEN_SUPPORT`
+            // (or per-inode no-open) skips `FUSE_OPEN`, enable read page caching by default via
+            // `FOPEN_KEEP_CACHE` unless direct I/O (`O_DIRECT`) is requested.
+            let synthetic_open_flags = if (flags & O_DIRECT) != 0 {
+                FOPEN_DIRECT_IO
+            } else {
+                FOPEN_KEEP_CACHE
+            };
             return Ok(OpenFileHandle {
                 fh: 0,
                 ino,
                 flags,
-                open_flags: 0,
+                open_flags: synthetic_open_flags,
                 synthetic_no_open: true,
                 passthrough: None,
             });
@@ -598,11 +617,16 @@ impl FuseVfs {
                     .metrics()
                     .no_open_skips
                     .fetch_add(1, Ordering::Relaxed);
+                let synthetic_open_flags = if (flags & O_DIRECT) != 0 {
+                    FOPEN_DIRECT_IO
+                } else {
+                    FOPEN_KEEP_CACHE
+                };
                 Ok(OpenFileHandle {
                     fh: 0,
                     ino,
                     flags,
-                    open_flags: 0,
+                    open_flags: synthetic_open_flags,
                     synthetic_no_open: true,
                     passthrough: None,
                 })
@@ -777,7 +801,7 @@ impl FuseVfs {
         };
         let mut data = self.submit_raw(FuseOpcode::Read, handle.ino, req.to_bytes())?;
         if !handle.is_direct_io() {
-            if (handle.open_flags & FOPEN_KEEP_CACHE) != 0 {
+            if (handle.open_flags & FOPEN_KEEP_CACHE) != 0 || handle.synthetic_no_open {
                 self.cache
                     .store_read_data(handle.ino, offset, size as usize, &data);
             }
@@ -801,7 +825,12 @@ impl FuseVfs {
         // Fast path 1: FUSE_PASSTHROUGH direct backing write (0 daemon round-trips).
         if let Some((_, ref backing)) = handle.passthrough {
             let n = backing.write_at(offset, data)?;
-            self.cache.invalidate_inode(handle.ino, -1, 0);
+            if n > 0 {
+                self.cache
+                    .invalidate_inode(handle.ino, offset as i64, n as i64);
+            } else {
+                self.cache.invalidate_inode(handle.ino, -1, 0);
+            }
             self.transport
                 .metrics()
                 .passthrough_ops
@@ -1221,10 +1250,16 @@ impl FuseVfs {
             send_rename_v1()?;
         }
 
-        self.cache.invalidate_entry(old_parent, old_name, false);
-        self.cache.delete_entry(new_parent, replaced_ino, new_name);
+        let is_exchange = (flags & (1 << 1)) != 0; // Linux RENAME_EXCHANGE
+        self.cache
+            .rename_entry(old_parent, old_name, new_parent, new_name, is_exchange);
+        if replaced_ino != 0 {
+            self.cache.invalidate_inode(replaced_ino, -1, 0);
+            self.cache.invalidate_read_cache(replaced_ino);
+        }
         if moved_ino != 0 {
             self.cache.invalidate_inode(moved_ino, -1, 0);
+            self.cache.invalidate_read_cache(moved_ino);
         }
         self.cache.invalidate_inode(old_parent, -1, 0);
         self.cache.invalidate_inode(new_parent, -1, 0);

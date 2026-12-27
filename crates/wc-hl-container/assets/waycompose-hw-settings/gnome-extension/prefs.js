@@ -252,26 +252,7 @@ export default class WaycomposeHardwarePrefs extends ExtensionPreferences {
             if (syncing)
                 return;
             const mode = decoRow.active ? 'on' : 'off';
-            callSystemHardwareIface(
-            HW_POWER_IFACE,
-            'GetPolicy',
-            null,
-            ([allowed]) => {
-                if (allowed) {
-                    hostPowerLabel.set_label('Enabled (Host Allowed)');
-                    hostPowerRow.set_subtitle('Container shutdown, reboot, and sleep actions forward to macOS');
-                } else {
-                    hostPowerLabel.set_label('Container-Only (Blocked)');
-                    hostPowerRow.set_subtitle('Host shutdown, reboot, and sleep forwarding is disabled');
-                }
-            },
-            () => {
-                hostPowerLabel.set_label('Unavailable');
-                hostPowerRow.set_sensitive(false);
-            },
-        );
-
-        callSessionBridge('SetMacosDecorations', new GLib.Variant('(s)', [mode]));
+            callSessionBridge('SetMacosDecorations', new GLib.Variant('(s)', [mode]));
         });
 
         window.connect('close-request', () => {

@@ -172,18 +172,46 @@ fn resolve_guest_path_in_root(root: &std::path::Path, guest_path: &std::path::Pa
     }
 }
 
+fn resolve_guest_path_in_binds(
+    binds: &[hypercage::HlBindSpec],
+    guest_path: &std::path::Path,
+) -> Option<PathBuf> {
+    let mut best: Option<(usize, PathBuf)> = None;
+    for bind in binds {
+        if let Ok(rel) = guest_path.strip_prefix(&bind.guest_path) {
+            let prefix_len = bind.guest_path.as_os_str().len();
+            let candidate = if rel.as_os_str().is_empty() {
+                bind.host_path.clone()
+            } else {
+                resolve_guest_path_in_root(&bind.host_path, rel)
+                    .unwrap_or_else(|| bind.host_path.join(rel))
+            };
+            if candidate.is_file() && best.as_ref().is_none_or(|(len, _)| prefix_len > *len) {
+                best = Some((prefix_len, candidate));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 fn execute_hl_options(opts: HlRunOptions) -> ExitCode {
     let mut cfg = opts.to_sandbox_config();
     let cmd_path = PathBuf::from(&opts.guest_cmd[0]);
     let host_bin = if !cfg.transparent_root && cmd_path.is_absolute() {
-        resolve_guest_path_in_root(&cfg.root_dir, &cmd_path).unwrap_or_else(|| {
-            let joined = cfg.root_dir.join(cmd_path.strip_prefix("/").unwrap_or(&cmd_path));
-            if joined.is_file() {
-                joined
-            } else {
-                cmd_path.clone()
-            }
-        })
+        resolve_guest_path_in_binds(&opts.binds, &cmd_path)
+            .or_else(|| resolve_guest_path_in_root(&cfg.root_dir, &cmd_path))
+            .unwrap_or_else(|| {
+                cfg.root_dir
+                    .join(cmd_path.strip_prefix("/").unwrap_or(&cmd_path))
+            })
+    } else if cmd_path.is_absolute() {
+        resolve_guest_path_in_binds(&opts.binds, &cmd_path)
+            .or_else(|| {
+                opts.sysroot
+                    .as_deref()
+                    .and_then(|sr| resolve_guest_path_in_root(sr, &cmd_path))
+            })
+            .unwrap_or_else(|| cmd_path.clone())
     } else {
         cmd_path.clone()
     };
@@ -205,7 +233,18 @@ fn execute_hl_options(opts: HlRunOptions) -> ExitCode {
             .unwrap_or_else(|| "/".to_string());
         vec!["PATH=/bin:/usr/bin".to_string(), format!("HOME={home}")]
     };
-    envp.extend(opts.extra_env.clone());
+    for entry in &opts.extra_env {
+        if let Some((key, _)) = entry.split_once('=') {
+            if let Some(pos) = envp
+                .iter()
+                .position(|existing| existing.split_once('=').is_some_and(|(k, _)| k == key))
+            {
+                envp[pos] = entry.clone();
+                continue;
+            }
+        }
+        envp.push(entry.clone());
+    }
 
     // Direct Mach-O host execution passthrough (wrapped in Seatbelt SBPL unless denied).
     if detect_macho(&bin_bytes).is_some() {

@@ -607,6 +607,7 @@ pub enum ProcWritableKind {
     UidMap,
     GidMap,
     Setgroups,
+    IoUringDisabled,
 }
 
 /// Pluggable virtual character device instance (e.g. `/dev/fuse`).
@@ -813,6 +814,7 @@ pub trait ContainerProcBridge: Send + Sync {
 pub struct VirtualFsState {
     pub oom_score_adj: i32,
     pub oom_score_adj_min: i32,
+    pub io_uring_disabled: u8,
     pub user_ns: Arc<Mutex<UserNsState>>,
     pub custom_devices: BTreeMap<PathBuf, Arc<dyn VirtualDeviceFactory>>,
     pub virt_net: Option<VirtNetContext>,
@@ -824,6 +826,7 @@ impl Clone for VirtualFsState {
         Self {
             oom_score_adj: self.oom_score_adj,
             oom_score_adj_min: self.oom_score_adj_min,
+            io_uring_disabled: self.io_uring_disabled,
             user_ns: Arc::clone(&self.user_ns),
             custom_devices: self.custom_devices.clone(),
             virt_net: self.virt_net.clone(),
@@ -873,6 +876,9 @@ impl VirtualFsState {
             ProcWritableKind::UidMap => self.user_ns.lock().unwrap().read_uid_map_bytes(),
             ProcWritableKind::GidMap => self.user_ns.lock().unwrap().read_gid_map_bytes(),
             ProcWritableKind::Setgroups => self.user_ns.lock().unwrap().read_setgroups_bytes(),
+            ProcWritableKind::IoUringDisabled => {
+                format!("{}\n", self.io_uring_disabled).into_bytes()
+            }
         }
     }
 
@@ -887,6 +893,15 @@ impl VirtualFsState {
             ProcWritableKind::UidMap => self.user_ns.lock().unwrap().write_uid_map(data, cap_effective),
             ProcWritableKind::GidMap => self.user_ns.lock().unwrap().write_gid_map(data, cap_effective),
             ProcWritableKind::Setgroups => self.user_ns.lock().unwrap().write_setgroups(data),
+            ProcWritableKind::IoUringDisabled => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u8 = text.parse().map_err(|_| EINVAL)?;
+                if val > 2 {
+                    return Err(EINVAL);
+                }
+                self.io_uring_disabled = val;
+                Ok(data.len())
+            }
         }
     }
 }
@@ -1207,12 +1222,23 @@ pub fn lookup_virtual_path(
             (100, 4, "..".to_string()),
             (120, 4, "kernel".to_string()),
             (133, 4, "fs".to_string()),
+            (146, 4, "vm".to_string()),
         ])),
         "/proc/sys/fs" => Some(VirtualTarget::Directory(vec![
             (133, 4, ".".to_string()),
             (103, 4, "..".to_string()),
             (134, 4, "inotify".to_string()),
+            (143, 8, "pipe-max-size".to_string()),
+            (144, 8, "nr_open".to_string()),
         ])),
+        "/proc/sys/fs/pipe-max-size" => Some(VirtualTarget::ReadOnlyFile(b"1048576\n".to_vec())),
+        "/proc/sys/fs/nr_open" => Some(VirtualTarget::ReadOnlyFile(b"1048576\n".to_vec())),
+        "/proc/sys/vm" => Some(VirtualTarget::Directory(vec![
+            (146, 4, ".".to_string()),
+            (103, 4, "..".to_string()),
+            (147, 8, "min_free_kbytes".to_string()),
+        ])),
+        "/proc/sys/vm/min_free_kbytes" => Some(VirtualTarget::ReadOnlyFile(b"67584\n".to_vec())),
         "/proc/sys/fs/inotify" => Some(VirtualTarget::Directory(vec![
             (134, 4, ".".to_string()),
             (133, 4, "..".to_string()),
@@ -1239,9 +1265,15 @@ pub fn lookup_virtual_path(
             (139, 8, "osrelease".to_string()),
             (140, 8, "version".to_string()),
             (142, 8, "io_uring_disabled".to_string()),
+            (145, 8, "pid_max".to_string()),
+            (148, 8, "core_pattern".to_string()),
         ])),
         "/proc/sys/kernel/tainted" => Some(VirtualTarget::ReadOnlyFile(b"0\n".to_vec())),
-        "/proc/sys/kernel/io_uring_disabled" => Some(VirtualTarget::ReadOnlyFile(b"0\n".to_vec())),
+        "/proc/sys/kernel/pid_max" => Some(VirtualTarget::ReadOnlyFile(b"4194304\n".to_vec())),
+        "/proc/sys/kernel/core_pattern" => Some(VirtualTarget::ReadOnlyFile(b"core\n".to_vec())),
+        "/proc/sys/kernel/io_uring_disabled" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::IoUringDisabled))
+        }
         "/proc/sys/kernel/ostype" => Some(VirtualTarget::ReadOnlyFile(b"Linux\n".to_vec())),
         "/proc/sys/kernel/osrelease" => {
             Some(VirtualTarget::ReadOnlyFile(b"6.18.0-hypercage\n".to_vec()))
@@ -1635,6 +1667,7 @@ pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) 
                 ProcWritableKind::UidMap => 130,
                 ProcWritableKind::GidMap => 131,
                 ProcWritableKind::Setgroups => 132,
+                ProcWritableKind::IoUringDisabled => 142,
             };
             LinuxStat {
                 st_dev: 4,

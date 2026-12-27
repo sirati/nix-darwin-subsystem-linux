@@ -513,6 +513,15 @@ pub trait ProxyPollHooks {
     fn on_pointer_activate(&mut self, cg_window_id: u32, host_pid: i32) {
         let _ = (cg_window_id, host_pid);
     }
+
+    /// Synchronously activate & raise `cg_window_id` before `mouseDown` and
+    /// return `true` iff `cg_window_id` is now the focused staged window on
+    /// the hidden virtual display (so `warp_cursor_if_staged` runs BEFORE the
+    /// first `mouseDown` is posted via `CGEventPostToPid`).
+    fn on_pointer_activate_staged(&mut self, cg_window_id: u32, host_pid: i32) -> bool {
+        self.on_pointer_activate(cg_window_id, host_pid);
+        false
+    }
 }
 
 struct ClosurePollHooks<F, A> {
@@ -1468,8 +1477,18 @@ impl WaylandProxyClient {
         if !allowed {
             return None;
         }
-        let (wx, wy) =
-            input_map::compute_staged_cursor_point(self.virtual_stage, target, sx, sy)?;
+        let surface_size = self
+            .surfaces
+            .get(&cg_window_id)
+            .filter(|s| s.render_mode == RenderMode::ZeroCopyScreenRecord)
+            .map(|s| (s.width, s.height));
+        let (wx, wy) = input_map::compute_staged_cursor_point_for_surface(
+            self.virtual_stage,
+            target,
+            surface_size,
+            sx,
+            sy,
+        )?;
         #[cfg(all(target_os = "macos", not(test)))]
         if !self.stage_cursor_warped
             && !self.sole_wm_mode
@@ -2678,23 +2697,26 @@ impl WaylandProxyClient {
         if !has_native_only_titlebar {
             return Ok(false);
         }
-        let (toplevel_id, resizable, maximized, surf_host_pid) = (
+        let (toplevel_id, resizable, maximized, surf_host_pid, surf_sz) = (
             surf.xdg_toplevel_id,
             surf.resizable,
             surf.maximized,
             surf.host_pid,
+            (surf.render_mode == RenderMode::ZeroCopyScreenRecord && surf.width > 0 && surf.height > 0)
+                .then_some((surf.width, surf.height)),
         );
         let (host_pid, local_x, local_y) = match self.input_targets.get(&cg_id) {
             Some(&target) => {
-                let s = if target.scale.is_finite() && target.scale > 0.0 {
-                    target.scale
-                } else {
-                    1.0
-                };
+                let (qx, qy) = input_map::surface_to_quartz_point_for_surface(
+                    target,
+                    surf_sz,
+                    self.pointer_x,
+                    self.pointer_y,
+                );
                 (
                     target.host_pid,
-                    self.pointer_x / s,
-                    (self.pointer_y - f64::from(target.csd_inset_y.max(0))) / s,
+                    qx - target.quartz_rect.x,
+                    qy - target.quartz_rect.y,
                 )
             }
             None => (surf_host_pid, self.pointer_x, self.pointer_y),
@@ -3271,6 +3293,7 @@ impl WaylandProxyClient {
                         if let Some(surf_id) = prev
                             && let Some(&cg_id) = self.wl_surface_to_cg.get(&surf_id)
                         {
+                            self.mouse_state.clear_window(cg_id);
                             let changed = if let Some(s) = self.surfaces.get_mut(&cg_id) {
                                 s.pressed_button = None;
                                 if s.hovered_button.take().is_some() {
@@ -3387,8 +3410,12 @@ impl WaylandProxyClient {
                                 if state != 0 {
                                     // Synchronously activate & raise the hosted macOS window BEFORE
                                     // posting `mouseDown` via `CGEventPostToPid` so clicks never
-                                    // land on an unfocused macOS window.
-                                    hooks.on_pointer_activate(id, target.host_pid);
+                                    // land on an unfocused macOS window, and immediately mark any
+                                    // staged window focused so `warp_cursor_if_staged` warps the
+                                    // macOS cursor BEFORE the first `mouseDown` is posted.
+                                    if hooks.on_pointer_activate_staged(id, target.host_pid) {
+                                        self.focused_staged_window_id = Some(id);
+                                    }
                                     out.push(ProxyEvent::NativePointerActivated {
                                         cg_window_id: id,
                                     });
@@ -4081,6 +4108,19 @@ pub mod input_map {
         sx: f64,
         sy: f64,
     ) -> Option<(f64, f64)> {
+        compute_staged_cursor_point_for_surface(virtual_stage, target, None, sx, sy)
+    }
+
+    /// Like [`compute_staged_cursor_point`], fitting `(sx, sy)` proportionally
+    /// to `target.quartz_rect` using `surface_size` when known so cursor
+    /// warping matches [`surface_to_quartz_point_for_surface`] 1:1.
+    pub fn compute_staged_cursor_point_for_surface(
+        virtual_stage: Option<crate::macos_ax::VirtualStageBounds>,
+        target: InputTarget,
+        surface_size: Option<(i32, i32)>,
+        sx: f64,
+        sy: f64,
+    ) -> Option<(f64, f64)> {
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
@@ -4109,7 +4149,7 @@ pub mod input_map {
         if cx < stage.x || cx >= stage.x + stage.w || cy < stage.y || cy >= stage.y + stage.h {
             return None;
         }
-        let (raw_x, raw_y) = surface_to_quartz_point(target, sx, sy);
+        let (raw_x, raw_y) = surface_to_quartz_point_for_surface(target, surface_size, sx, sy);
         if !raw_x.is_finite() || !raw_y.is_finite() {
             return None;
         }
@@ -4165,10 +4205,25 @@ pub mod input_map {
         match code {
             1..=58 => Some(ANSI[code as usize]),
             59..=68 => Some([122, 120, 99, 118, 96, 97, 98, 100, 101, 109][code as usize - 59]),
+            71 => Some(89),  // Keypad 7
+            72 => Some(91),  // Keypad 8
+            73 => Some(92),  // Keypad 9
+            74 => Some(78),  // Keypad Minus
+            75 => Some(86),  // Keypad 4
+            76 => Some(87),  // Keypad 5
+            77 => Some(88),  // Keypad 6
+            78 => Some(69),  // Keypad Plus
+            79 => Some(83),  // Keypad 1
+            80 => Some(84),  // Keypad 2
+            81 => Some(85),  // Keypad 3
+            82 => Some(82),  // Keypad 0
+            83 => Some(65),  // Keypad Decimal
+            86 => Some(10),  // ISO Section / 102nd key (< / >)
             87 => Some(103), // F11
             88 => Some(111), // F12
             96 => Some(76),  // Keypad Enter
             97 => Some(62),  // Right Ctrl
+            98 => Some(75),  // Keypad Divide
             100 => Some(61), // Right Alt / Option
             102 => Some(115), // Home
             103 => Some(126), // Up
@@ -4180,6 +4235,7 @@ pub mod input_map {
             109 => Some(121), // PageDown
             110 => Some(114), // Insert / Help
             111 => Some(117), // Forward Delete
+            117 => Some(81),  // Keypad Equals
             125 => Some(55),  // Left Super / Command
             126 => Some(54),  // Right Super / Command
             _ => None,
@@ -6179,5 +6235,178 @@ mod decoration_toggle_tests {
         assert_eq!(proxy.primary_output_logical_size(), Some((1605, 1004)));
         let s = proxy.primary_output_scale().unwrap();
         assert!((s - 1.5).abs() < 0.01, "expected ~1.5x fractional KWin scale, got {s}");
+    }
+
+    #[test]
+    fn first_click_on_unfocused_staged_window_warps_cursor_synchronously() {
+        use crate::geometry::MacRect;
+        use crate::macos_ax::VirtualStageBounds;
+
+        let (mut proxy, comp, state) = spawn_mini_proxy();
+        let stage = VirtualStageBounds {
+            display_id: 9020,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        proxy.set_virtual_stage(Some(stage));
+        proxy
+            .create_window(10, "macos-com.apple.Safari", "Safari", 800, 600)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        proxy.poll_events().unwrap();
+        comp.lock().unwrap().pump().unwrap();
+
+        let (surf_id, ptr_id) = {
+            let st = state.lock().unwrap();
+            (st.wl_surfaces[0], st.pointer_id.expect("wl_pointer bound"))
+        };
+        proxy.set_input_target(
+            10,
+            4200,
+            MacRect::new(1944.0, 24.0, 800.0, 600.0),
+            0,
+            1.0,
+        );
+
+        // Windowed mode, unfocused staged window: hover alone does NOT warp.
+        assert!(!proxy.sole_wm_mode());
+        assert_eq!(proxy.focused_staged_window(), None);
+        {
+            let mut w = WireWriter::new();
+            w.put_u32(1);
+            w.put_u32(surf_id);
+            w.put_fixed(18.0);
+            w.put_fixed(14.0);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_ENTER, &w.into_bytes())
+                .unwrap();
+
+            // First click (e.g. on macOS traffic-light close button at (18, 14)):
+            let mut b = WireWriter::new();
+            b.put_u32(2);
+            b.put_u32(10);
+            b.put_u32(opcodes::WL_POINTER_BUTTON_LEFT);
+            b.put_u32(opcodes::WL_POINTER_BUTTON_STATE_PRESSED);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_BUTTON, &b.into_bytes())
+                .unwrap();
+        }
+
+        struct StagedActivateHook {
+            activated: Vec<(u32, i32)>,
+        }
+        impl ProxyPollHooks for StagedActivateHook {
+            fn on_pointer_activate_staged(&mut self, cg_window_id: u32, host_pid: i32) -> bool {
+                self.activated.push((cg_window_id, host_pid));
+                true
+            }
+        }
+        let mut hook = StagedActivateHook {
+            activated: Vec::new(),
+        };
+        proxy.poll_events_with_hook_handler(&mut hook).unwrap();
+
+        assert_eq!(hook.activated, vec![(10, 4200)]);
+        assert_eq!(proxy.focused_staged_window(), Some(10));
+        assert_eq!(
+            proxy.warp_count(),
+            1,
+            "first click on an unfocused staged window MUST warp cursor synchronously before mouseDown"
+        );
+        assert_eq!(proxy.last_warped_cursor(), Some((1962.0, 38.0)));
+    }
+
+    #[test]
+    fn staged_cursor_point_uses_proportional_surface_size_and_leave_clears_drag() {
+        use crate::geometry::MacRect;
+        use crate::macos_ax::VirtualStageBounds;
+
+        let stage = VirtualStageBounds {
+            display_id: 9021,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        // Staged macOS window is 800x600pt while Wayland logical surface is 1200x900 (1.5x).
+        let target = input_map::InputTarget {
+            host_pid: 4200,
+            quartz_rect: MacRect::new(1944.0, 24.0, 800.0, 600.0),
+            csd_inset_y: 0,
+            scale: 1.0, // stale scale; surface_size overrides proportionally!
+        };
+        let warped = input_map::compute_staged_cursor_point_for_surface(
+            Some(stage),
+            target,
+            Some((1200, 900)),
+            600.0,
+            450.0,
+        );
+        assert_eq!(warped, Some((2344.0, 324.0)));
+
+        // Verify pointer leave clears any active mouse drag so hover never gets stuck dragging.
+        let (mut proxy, comp, state) = spawn_mini_proxy();
+        proxy
+            .create_window(11, "macos-com.apple.TextEdit", "TextEdit", 800, 600)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        proxy.poll_events().unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        let (surf_id, ptr_id) = {
+            let st = state.lock().unwrap();
+            (st.wl_surfaces[0], st.pointer_id.expect("wl_pointer bound"))
+        };
+        proxy.set_input_target(11, 4201, MacRect::new(100.0, 100.0, 800.0, 600.0), 0, 1.0);
+        // Simulate an active drag in MouseStateTracker and then receive WL_POINTER_EVT_LEAVE.
+        let _ = proxy.mouse_state.resolve(
+            11,
+            200.0,
+            200.0,
+            Some((opcodes::WL_POINTER_BUTTON_LEFT, true)),
+            std::time::Instant::now(),
+        );
+        assert_eq!(proxy.mouse_state.dragging_window(), Some(11));
+        {
+            let mut e = WireWriter::new();
+            e.put_u32(1);
+            e.put_u32(surf_id);
+            e.put_fixed(100.0);
+            e.put_fixed(100.0);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_ENTER, &e.into_bytes())
+                .unwrap();
+
+            let mut l = WireWriter::new();
+            l.put_u32(2);
+            l.put_u32(surf_id);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_LEAVE, &l.into_bytes())
+                .unwrap();
+        }
+        proxy.poll_events().unwrap();
+        assert_eq!(
+            proxy.mouse_state.dragging_window(),
+            None,
+            "wl_pointer.leave must clear stuck drag state"
+        );
+    }
+
+    #[test]
+    fn evdev_to_macos_keycode_covers_numpad_and_iso_section() {
+        assert_eq!(input_map::evdev_to_macos_keycode(71), Some(89)); // KP7
+        assert_eq!(input_map::evdev_to_macos_keycode(78), Some(69)); // KP+
+        assert_eq!(input_map::evdev_to_macos_keycode(82), Some(82)); // KP0
+        assert_eq!(input_map::evdev_to_macos_keycode(83), Some(65)); // KP.
+        assert_eq!(input_map::evdev_to_macos_keycode(86), Some(10)); // ISO 102nd
+        assert_eq!(input_map::evdev_to_macos_keycode(98), Some(75)); // KP/
+        assert_eq!(input_map::evdev_to_macos_keycode(117), Some(81)); // KP=
     }
 }

@@ -75,11 +75,19 @@ pub fn is_protected_system_app(bundle_id: &str, name: &str) -> bool {
             | "wc-compositor"
             | "wc-hl-face"
             | "sv-guest"
+            | "sv-hostd"
+            | "sv-gpu-server"
             | "wc-macos-window-bridge"
             | "wc-macos-hw-dbus"
             | "wc-macos-hw-helper"
             | "wc-hl-manager"
             | "wc-broker"
+            | "wc-net-broker"
+            | "wc-touchid-keyring"
+            | "wc-tray-host"
+            | "wc-proxy"
+            | "wc-server"
+            | "wc-arena-host"
             | "wc-ui-agent"
             | "wc-pulseaudio"
             | "wc-pipewire"
@@ -1113,6 +1121,27 @@ impl SessionLogoutCleanup {
         keep_background_bundles: &HashSet<String>,
         force: bool,
     ) -> SessionLogoutOutcome {
+        let empty = HashSet::new();
+        self.logout_session_with_protected_pids(
+            backend,
+            session_id,
+            keep_background_bundles,
+            &empty,
+            force,
+        )
+    }
+
+    /// Execute session logout cleanup for `session_id`, additionally protecting
+    /// every PID in `extra_protected_pids` (such as non-GUI Waycompose session
+    /// infrastructure daemons that do not appear in `NSRunningApplication`).
+    pub fn logout_session_with_protected_pids<M: MacWindowBackend>(
+        &self,
+        backend: &mut M,
+        session_id: &str,
+        keep_background_bundles: &HashSet<String>,
+        extra_protected_pids: &HashSet<i32>,
+        force: bool,
+    ) -> SessionLogoutOutcome {
         let Some(clean_session_id) = sanitize_session_id(Some(session_id)) else {
             return SessionLogoutOutcome::Completed(SessionLogoutReport::default());
         };
@@ -1126,7 +1155,7 @@ impl SessionLogoutCleanup {
         let initial_session_pids: HashSet<i32> = backend
             .find_session_pids(&clean_session_id)
             .into_iter()
-            .filter(|&p| p > 1 && p != self_pid)
+            .filter(|&p| p > 1 && p != self_pid && !extra_protected_pids.contains(&p))
             .collect();
         if initial_session_pids.is_empty() {
             return SessionLogoutOutcome::Completed(SessionLogoutReport::default());
@@ -1134,7 +1163,7 @@ impl SessionLogoutCleanup {
 
         let running_apps = backend.list_running_apps().unwrap_or_default();
         let mut skipped_keep_running_pids: HashSet<i32> = HashSet::new();
-        let mut skipped_protected_pids: HashSet<i32> = HashSet::new();
+        let mut skipped_protected_pids: HashSet<i32> = extra_protected_pids.clone();
         let mut target_apps: Vec<RunningAppInfo> = Vec::new();
         let mut seen_app_pids: HashSet<i32> = HashSet::new();
 

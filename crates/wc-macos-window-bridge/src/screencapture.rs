@@ -673,6 +673,13 @@ impl WindowCaptureBackend for SidecarCaptureBackend {
                                     if fw <= 0 || fh <= 0 || stride < fw.saturating_mul(4) {
                                         continue;
                                     }
+                                    let Some(needed_bytes) = stride
+                                        .checked_mul(fh)
+                                        .and_then(|bytes| bytes.checked_add(offset))
+                                        .filter(|&total| total > 0)
+                                    else {
+                                        continue;
+                                    };
                                     let needs_open = cached_shm
                                         .as_ref()
                                         .is_none_or(|(p, _)| p != shm_path);
@@ -685,6 +692,9 @@ impl WindowCaptureBackend for SidecarCaptureBackend {
                                         }
                                     }
                                     if let Some((_, ref file)) = cached_shm
+                                        && file
+                                            .metadata()
+                                            .is_ok_and(|m| m.len() >= needed_bytes as u64)
                                         && let Ok(dup) = file.try_clone()
                                     {
                                         rx_mailbox.send(Ok(Some(CapturedFrame {
@@ -1007,6 +1017,80 @@ mod capture_tests {
         assert!(backend.event_fd().is_none());
         server.join().unwrap();
         assert!(stop_seen.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_capture_rejects_truncated_and_overflowing_shm_frame_bounds() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use wc_unix_ipc::{PollEntry, poll_fds};
+
+        let dir = std::path::PathBuf::from("/tmp").join(format!(
+            "wc-sc-bounds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("hw-sidecar.sock");
+        let shm_file = dir.join("frame.shm");
+        // Only 64 bytes available (fits 4x4 BGRA = 64 bytes, not 8x8 = 256 bytes).
+        std::fs::write(&shm_file, vec![0x55u8; 64]).unwrap();
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let shm_srv = shm_file.to_string_lossy().into_owned();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            writeln!(
+                stream,
+                "{{\"ok\":true,\"status\":\"active\",\"window_id\":77}}"
+            )
+            .unwrap();
+            // 1. Truncated frame (needs 256 bytes > 64 bytes) -> must be ignored!
+            writeln!(
+                stream,
+                "{{\"event\":\"capture_frame\",\"window_id\":77,\"seq\":1,\"shm_path\":{},\"offset\":0,\"width\":8,\"height\":8,\"stride\":32,\"format\":0}}",
+                crate::kwin_ipc::json_escape(&shm_srv),
+            )
+            .unwrap();
+            // 2. Overflowing offset + stride * height -> must be ignored!
+            writeln!(
+                stream,
+                "{{\"event\":\"capture_frame\",\"window_id\":77,\"seq\":2,\"shm_path\":{},\"offset\":2147483640,\"width\":4,\"height\":4,\"stride\":16,\"format\":0}}",
+                crate::kwin_ipc::json_escape(&shm_srv),
+            )
+            .unwrap();
+            // 3. Valid 4x4 frame (64 bytes <= 64 bytes) -> delivered with seq=3!
+            writeln!(
+                stream,
+                "{{\"event\":\"capture_frame\",\"window_id\":77,\"seq\":3,\"shm_path\":{},\"offset\":0,\"width\":4,\"height\":4,\"stride\":16,\"format\":0}}",
+                crate::kwin_ipc::json_escape(&shm_srv),
+            )
+            .unwrap();
+            stream.flush().unwrap();
+            line.clear();
+            let _ = reader.read_line(&mut line);
+        });
+
+        let mut backend = SidecarCaptureBackend::new(vec![sock.clone()]);
+        assert_eq!(backend.start_capture(77, 4, 4).unwrap(), CaptureStatus::Active);
+        let fd = backend.event_fd().unwrap();
+        // SAFETY: `fd` is owned by `backend` for the duration of this poll.
+        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let mut pfds = [PollEntry::new(borrowed, libc::POLLIN)];
+        assert_eq!(poll_fds(&mut pfds, 2000).unwrap(), 1);
+        backend.drain_wake();
+
+        let frame = backend.poll_frame(77).unwrap().expect("valid frame delivered");
+        assert_eq!(frame.sequence, 3);
+        backend.stop_capture(77).unwrap();
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

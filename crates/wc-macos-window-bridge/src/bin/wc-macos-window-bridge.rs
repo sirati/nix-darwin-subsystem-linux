@@ -716,9 +716,6 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
 
     let watch_pids = args.watch_pids.clone();
     let watch_bundles = args.watch_bundles.clone();
-    for bundle in &args.drm_bundles {
-        let _ = bridge.set_drm_hole_punch_bundle(bundle, true);
-    }
 
     let explicit_origin = args.kwin_origin_explicit;
     let explicit_scale = args.scale_explicit;
@@ -822,8 +819,8 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
             for app_id in bridge.drain_wm_activations() {
                 dbus.send_activate_window(&app_id);
             }
-            for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
-                if dbus.is_ready() {
+            if dbus.is_ready() {
+                for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
                     let serial = dbus.next_serial();
                     let msg = bridge
                         .lifecycle_mut()
@@ -850,8 +847,8 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                     now,
                 );
             }
-            for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
-                if dbus.is_ready() {
+            if dbus.is_ready() {
+                for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
                     let serial = dbus.next_serial();
                     let msg = bridge
                         .lifecycle_mut()
@@ -1035,8 +1032,8 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
         for app_id in bridge.drain_wm_activations() {
             dbus.send_activate_window(&app_id);
         }
-        for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
-            if dbus.is_ready() {
+        if dbus.is_ready() {
+            for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
                 let serial = dbus.next_serial();
                 let msg = bridge
                     .lifecycle_mut()
@@ -1062,8 +1059,8 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                 now,
             );
         }
-        for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
-            if dbus.is_ready() {
+        if dbus.is_ready() {
+            for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
                 let serial = dbus.next_serial();
                 let msg = bridge
                     .lifecycle_mut()

@@ -2246,29 +2246,41 @@ pub mod macos {
         subs.retain(|tx| tx.send(evt.clone()).is_ok());
     }
 
+    fn cached_objc_get_associated_object()
+    -> Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void> {
+        type GetAssocFn = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+        static GET_ASSOC: std::sync::OnceLock<Option<GetAssocFn>> = std::sync::OnceLock::new();
+        *GET_ASSOC.get_or_init(|| {
+            // SAFETY: libobjc is loaded once and stays mapped for process lifetime.
+            unsafe {
+                let objc = open_lib(c"/usr/lib/libobjc.A.dylib");
+                if objc.is_null() {
+                    None
+                } else {
+                    sym(objc, c"objc_getAssociatedObject")
+                }
+            }
+        })
+    }
+
     fn dispatch_bt_inquiry(this: *mut c_void, f: impl FnOnce(&BtInquiryCtx)) {
         if this.is_null() {
             return;
         }
-        // SAFETY: The inquiry delegate stores a live BtInquiryCtx under BT_INQUIRY_CTX_KEY for its run loop lifetime.
-        unsafe {
-            let objc = open_lib(c"/usr/lib/libobjc.A.dylib");
-            if objc.is_null() {
-                return;
+        let Some(get_assoc) = cached_objc_get_associated_object() else {
+            return;
+        };
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: The inquiry delegate stores a live BtInquiryCtx under BT_INQUIRY_CTX_KEY for its run loop lifetime.
+            unsafe {
+                let ptr = get_assoc(this, (&raw const BT_INQUIRY_CTX_KEY).cast());
+                if ptr.is_null() {
+                    return;
+                }
+                let ctx = &*(ptr as *const BtInquiryCtx);
+                f(ctx);
             }
-            let Some(get_assoc): Option<
-                unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void,
-            > = sym(objc, c"objc_getAssociatedObject")
-            else {
-                return;
-            };
-            let ptr = get_assoc(this, (&raw const BT_INQUIRY_CTX_KEY).cast());
-            if ptr.is_null() {
-                return;
-            }
-            let ctx = &*(ptr as *const BtInquiryCtx);
-            f(ctx);
-        }
+        });
     }
 
     extern "C" fn objc_inquiry_device_found_cb(
@@ -2346,25 +2358,20 @@ pub mod macos {
         if this.is_null() {
             return;
         }
-        // SAFETY: The registered observer stores a live BtObserverCtx under BT_OBSERVER_CTX_KEY.
-        unsafe {
-            let objc = open_lib(c"/usr/lib/libobjc.A.dylib");
-            if objc.is_null() {
-                return;
+        let Some(get_assoc) = cached_objc_get_associated_object() else {
+            return;
+        };
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: The registered observer stores a live BtObserverCtx under BT_OBSERVER_CTX_KEY.
+            unsafe {
+                let ptr = get_assoc(this, (&raw const BT_OBSERVER_CTX_KEY).cast());
+                if ptr.is_null() {
+                    return;
+                }
+                let ctx = &*(ptr as *const BtObserverCtx);
+                f(ctx);
             }
-            let Some(get_assoc): Option<
-                unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void,
-            > = sym(objc, c"objc_getAssociatedObject")
-            else {
-                return;
-            };
-            let ptr = get_assoc(this, (&raw const BT_OBSERVER_CTX_KEY).cast());
-            if ptr.is_null() {
-                return;
-            }
-            let ctx = &*(ptr as *const BtObserverCtx);
-            f(ctx);
-        }
+        });
     }
 
     fn run_system_profiler_bluetooth() -> Option<BtSnapshot> {
@@ -2438,13 +2445,13 @@ pub mod macos {
             // Warm up IOBluetooth XPC handshake with bluetoothd by touching defaultController
             // and pumping the CFRunLoop briefly once at startup.
             // SAFETY: The framework table is loaded and valid for the process lifetime.
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let cls = (api.objc_get_class)(c"IOBluetoothHostController".as_ptr());
                 if !cls.is_null() {
                     let _ = api.msg0_ptr(cls, c"defaultController");
                 }
                 api.pump_run_loop(0.15);
-            }
+            });
             let backend = Self {
                 api: Arc::new(api),
                 discovering: Arc::new(AtomicBool::new(false)),
@@ -2650,7 +2657,9 @@ pub mod macos {
         }
 
         fn read_iobt_snapshot(&self) -> BtSnapshot {
-            Self::read_iobt_snapshot_with_api(&self.api, &self.discovering)
+            objc2::rc::autoreleasepool(|_| {
+                Self::read_iobt_snapshot_with_api(&self.api, &self.discovering)
+            })
         }
 
         fn read_adapter(&self) -> BtAdapterInfo {
@@ -2774,7 +2783,7 @@ pub mod macos {
             let spawned = thread::Builder::new()
                 .name("wc-bt-inquiry".to_string())
                 // SAFETY: The inquiry thread owns its ObjC delegate, inquiry object, and context for its lifetime.
-                .spawn(move || unsafe {
+                .spawn(move || objc2::rc::autoreleasepool(|_| unsafe {
                     let rl = (api.cf_run_loop_get_current)();
                     *discovery_rl.lock().unwrap_or_else(|e| e.into_inner()) = rl as usize;
 
@@ -2923,7 +2932,7 @@ pub mod macos {
                         broadcast_bt_event(&subscribers, BtEvent::DiscoveryChanged(false));
                     }
                     drop(Box::from_raw(ctx_ptr));
-                });
+                }));
 
             if let Err(e) = spawned {
                 self.discovering.store(false, Ordering::Release);
@@ -2957,7 +2966,7 @@ pub mod macos {
             let norm = normalize_bt_address(address);
             self.connect_backoff.clear(&norm);
             // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let dev = self.api.device_for_address(&norm);
                 if dev.is_null() {
                     return Err(BtError::DoesNotExist(norm));
@@ -2992,7 +3001,7 @@ pub mod macos {
                 self.api
                     .parse_io_bt_device(dev, &batteries)
                     .ok_or(BtError::DoesNotExist(norm))
-            }
+            })
         }
 
         fn remove_device(&self, address: &str) -> Result<(), BtError> {
@@ -3003,7 +3012,7 @@ pub mod macos {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&norm);
             // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let dev = self.api.device_for_address(&norm);
                 if dev.is_null() {
                     return Err(BtError::DoesNotExist(norm));
@@ -3015,7 +3024,7 @@ pub mod macos {
                 self.mark_profiler_stale();
                 self.spawn_profiler_refresh();
                 Ok(())
-            }
+            })
         }
 
         fn connect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
@@ -3029,7 +3038,7 @@ pub mod macos {
                 return Ok(found);
             }
             // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let dev = self.api.device_for_address(&norm);
                 if dev.is_null() {
                     return Err(BtError::DoesNotExist(norm));
@@ -3078,14 +3087,14 @@ pub mod macos {
                     .ok_or(BtError::DoesNotExist(norm))?;
                 info.connected = true;
                 Ok(info)
-            }
+            })
         }
 
         fn disconnect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
             let norm = normalize_bt_address(address);
             self.connect_backoff.clear(&norm);
             // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let dev = self.api.device_for_address(&norm);
                 if dev.is_null() {
                     return Err(BtError::DoesNotExist(norm));
@@ -3115,7 +3124,7 @@ pub mod macos {
                     .ok_or(BtError::DoesNotExist(norm))?;
                 info.connected = false;
                 Ok(info)
-            }
+            })
         }
 
         fn set_trusted(&self, address: &str, trusted: bool) -> Result<BtDeviceInfo, BtError> {
@@ -3129,15 +3138,17 @@ pub mod macos {
                 found.trusted = trusted;
                 return Ok(found);
             }
-            // SAFETY: The backend owns the loaded IOKit symbols during enumeration.
-            let batteries = unsafe { self.api.read_hid_batteries() };
-            // SAFETY: The device lookup borrows the address only for this call.
-            let dev = unsafe { self.api.device_for_address(&norm) };
-            // SAFETY: The device remains borrowed from the lookup through property collection.
-            let mut info = unsafe { self.api.parse_io_bt_device(dev, &batteries) }
-                .ok_or(BtError::DoesNotExist(norm))?;
-            info.trusted = trusted;
-            Ok(info)
+            objc2::rc::autoreleasepool(|_| {
+                // SAFETY: The backend owns the loaded IOKit symbols during enumeration.
+                let batteries = unsafe { self.api.read_hid_batteries() };
+                // SAFETY: The device lookup borrows the address only for this call.
+                let dev = unsafe { self.api.device_for_address(&norm) };
+                // SAFETY: The device remains borrowed from the lookup through property collection.
+                let mut info = unsafe { self.api.parse_io_bt_device(dev, &batteries) }
+                    .ok_or(BtError::DoesNotExist(norm))?;
+                info.trusted = trusted;
+                Ok(info)
+            })
         }
 
         fn set_alias(&self, address: &str, alias: &str) -> Result<BtDeviceInfo, BtError> {
@@ -3151,15 +3162,17 @@ pub mod macos {
                 found.alias = alias.to_string();
                 return Ok(found);
             }
-            // SAFETY: The backend owns the loaded IOKit symbols during enumeration.
-            let batteries = unsafe { self.api.read_hid_batteries() };
-            // SAFETY: The device lookup borrows the address only for this call.
-            let dev = unsafe { self.api.device_for_address(&norm) };
-            // SAFETY: The device remains borrowed from the lookup through property collection.
-            let mut info = unsafe { self.api.parse_io_bt_device(dev, &batteries) }
-                .ok_or(BtError::DoesNotExist(norm))?;
-            info.alias = alias.to_string();
-            Ok(info)
+            objc2::rc::autoreleasepool(|_| {
+                // SAFETY: The backend owns the loaded IOKit symbols during enumeration.
+                let batteries = unsafe { self.api.read_hid_batteries() };
+                // SAFETY: The device lookup borrows the address only for this call.
+                let dev = unsafe { self.api.device_for_address(&norm) };
+                // SAFETY: The device remains borrowed from the lookup through property collection.
+                let mut info = unsafe { self.api.parse_io_bt_device(dev, &batteries) }
+                    .ok_or(BtError::DoesNotExist(norm))?;
+                info.alias = alias.to_string();
+                Ok(info)
+            })
         }
 
         fn start_observing(
@@ -3189,7 +3202,7 @@ pub mod macos {
             thread::Builder::new()
                 .name("wc-bt-observer".to_string())
                 // SAFETY: The observer thread owns the context and registrations until its run loop stops.
-                .spawn(move || unsafe {
+                .spawn(move || objc2::rc::autoreleasepool(|_| unsafe {
                     let notify_port = (api.io_notification_port_create)(K_IO_MAIN_PORT_DEFAULT);
                     let ctx = Box::new(BtObserverCtx {
                         api: Arc::clone(&api),
@@ -3299,7 +3312,7 @@ pub mod macos {
                     if !notify_port.is_null() {
                         (api.io_notification_port_destroy)(notify_port);
                     }
-                })
+                }))
                 .map_err(|e| BtError::Failed(format!("spawn bluetooth observer thread: {e}")))?;
 
             Ok(BtObserverGuard::new(

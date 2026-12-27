@@ -34,7 +34,7 @@
     "hypercage-x86-pt": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-x86-pt#0.1.0"
   },
   "cargoLockHash": "88d9e2b5ee23f7a6961a26e963ff00c299a6b6aa4933618e62a2c28c56e44d51",
-  "inputsHash": "334c2f27b311607e3f5aa23f19dcb57658fe46fb67454d4f5426540f53d78781",
+  "inputsHash": "073131eff3b3b624007ffce69dfc7d377eb6209c03efdac6a9999bf1ff7dbb00",
   "manifestHashes": {
     "Cargo.toml": "66304f6ef17f30342d5a11940f89809238fc6922f5b917eb475be6960ee7f750",
     "crates/hypercage-abi/Cargo.toml": "8d78dae9aafe2b13e0728ab3183e30d905e6adeebba5201e068838d6045126c7",

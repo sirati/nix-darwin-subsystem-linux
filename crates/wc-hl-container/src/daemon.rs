@@ -79,6 +79,35 @@ fn session_bridge(manager: &Path) -> PathBuf {
     )
 }
 
+/// Choose whether `/usr/bin/open` receives `args` as LaunchServices targets
+/// (`--`) or as process CLI arguments (`--args`).
+///
+/// URIs (`mailto:`, `tel:`, `https:`, `file://`, etc.) and absolute paths
+/// must be passed after `--` so macOS delivers them via `application:openURLs:`,
+/// whereas CLI flags (`--new-window`) and relative/opaque args must use `--args`
+/// so `/usr/bin/open` does not reject them as nonexistent files.
+#[cfg(any(target_os = "macos", test))]
+fn macos_open_args_separator(args: &[String]) -> &'static str {
+    let is_open_target = args.iter().any(|a| {
+        if a.starts_with('/') {
+            return true;
+        }
+        if let Some((scheme, _)) = a.split_once(':')
+            && !scheme.is_empty()
+            && scheme.len() <= 64
+        {
+            let mut chars = scheme.chars();
+            if chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            {
+                return true;
+            }
+        }
+        false
+    });
+    if is_open_target { "--" } else { "--args" }
+}
+
 fn bridge_request(socket: &Path, cmd: &str, key: &str, value: &str) -> io::Result<String> {
     use std::io::{BufRead, BufReader, Read, Write};
     if value.chars().any(char::is_control) || value.len() > 16384 {
@@ -324,7 +353,7 @@ impl DaemonInner {
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit());
             if !args.is_empty() {
-                cmd.arg("--").args(args);
+                cmd.arg(macos_open_args_separator(args)).args(args);
             }
             if !wayland_display.is_empty() {
                 cmd.env("WAYLAND_DISPLAY", wayland_display);
@@ -411,7 +440,7 @@ impl DaemonInner {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if !args.is_empty() {
-            cmd.arg("--").args(args);
+            cmd.arg(macos_open_args_separator(args)).args(args);
         }
         if !wayland_display.is_empty() {
             cmd.env("WAYLAND_DISPLAY", wayland_display);
@@ -2063,5 +2092,33 @@ mod manager_tests {
         drop(reader);
         daemon.stop();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn macos_open_args_separator_routes_uris_and_paths_vs_cli_flags() {
+        assert_eq!(
+            macos_open_args_separator(&["mailto:alice@example.com".to_string()]),
+            "--"
+        );
+        assert_eq!(
+            macos_open_args_separator(&["tel:+15551234567".to_string()]),
+            "--"
+        );
+        assert_eq!(
+            macos_open_args_separator(&["https://example.org/docs".to_string()]),
+            "--"
+        );
+        assert_eq!(
+            macos_open_args_separator(&["/Users/alice/report.pdf".to_string()]),
+            "--"
+        );
+        assert_eq!(
+            macos_open_args_separator(&["--new-window".to_string()]),
+            "--args"
+        );
+        assert_eq!(
+            macos_open_args_separator(&["notes.txt".to_string()]),
+            "--args"
+        );
     }
 }

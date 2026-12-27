@@ -802,6 +802,41 @@ pub(crate) fn compositor_face_bundle_rank(target: &str, bundle_id: &str) -> Opti
     }
 }
 
+/// Resolve the top titlebar inset (in Quartz points) for a host Waycompose
+/// desktop window from its CoreGraphics rect, its display bounds, and optional
+/// Accessibility `raw_window_crop_top` measurement.
+///
+/// - Recognizes fullscreen windows on both standard and notched MacBook displays
+///   (where the fullscreen content starts below the 24-44pt menu-bar/notch band
+///   and extends to the bottom edge of the display) as well as secondary monitors.
+/// - Respects `ax_crop_top == Some(0.0)` for borderless/fullscreen host windows
+///   instead of overriding `0.0` with `DEFAULT_MACOS_TITLEBAR_PT` (28pt).
+pub fn resolve_host_desktop_titlebar_inset(
+    cg_rect: MacRect,
+    display_bounds: MacRect,
+    ax_crop_top: Option<f64>,
+) -> f64 {
+    let display_valid = display_bounds.width.is_finite()
+        && display_bounds.height.is_finite()
+        && display_bounds.width > 0.0
+        && display_bounds.height > 0.0;
+    if display_valid {
+        let near_left = (cg_rect.x - display_bounds.x).abs() <= 2.0;
+        let full_width = cg_rect.width >= display_bounds.width - 2.0;
+        let at_top_or_notch =
+            cg_rect.y >= display_bounds.y - 2.0 && cg_rect.y <= display_bounds.y + 44.0;
+        let reaches_bottom =
+            (cg_rect.y + cg_rect.height) >= (display_bounds.y + display_bounds.height - 2.0);
+        if near_left && full_width && at_top_or_notch && reaches_bottom {
+            return 0.0;
+        }
+    }
+    match ax_crop_top {
+        Some(crop) if crop.is_finite() && crop >= 0.0 => crop,
+        _ => crate::geometry::DEFAULT_MACOS_TITLEBAR_PT,
+    }
+}
+
 /// Maximum height in Quartz points of the native macOS titlebar / unified
 /// toolbar band inspected for draggable-region hit-testing.
 pub const MACOS_TITLEBAR_BAND_MAX_PT: f64 = 64.0;
@@ -5064,9 +5099,6 @@ mod macos_impl {
                 if cg_rect.size.width < 200.0 || cg_rect.size.height < 150.0 {
                     continue;
                 }
-                let is_fullscreen = cg_rect.origin.x.abs() < 1.0
-                    && cg_rect.origin.y.abs() < 1.0
-                    && (cg_rect.size.height - screen_h).abs() < 2.0;
                 let area = cg_rect.size.width * cg_rect.size.height;
                 let replace = match fallback {
                     None => true,
@@ -5075,27 +5107,33 @@ mod macos_impl {
                     }
                 };
                 if replace {
-                    let titlebar = if is_fullscreen {
-                        0.0
+                    let ax_crop = if let Some(sidecar) = &self.sidecar
+                        && let Ok(crop) = sidecar.raw_window_crop_top(wid as u32, pid)
+                    {
+                        Some(crop)
                     } else {
-                        let ax_crop = if let Some(sidecar) = &self.sidecar
-                            && let Ok(crop) = sidecar.raw_window_crop_top(wid as u32, pid)
-                        {
-                            crop
-                        } else {
-                            let mut crop = 0.0;
-                            let _ = self.with_ax_window(pid, wid as u32, |win| {
-                                crop = compute_ax_crop_top_raw(win);
-                                Ok(())
-                            });
-                            crop
-                        };
-                        if ax_crop > 0.0 {
-                            ax_crop
-                        } else {
-                            crate::geometry::DEFAULT_MACOS_TITLEBAR_PT
-                        }
+                        let mut crop = None;
+                        let _ = self.with_ax_window(pid, wid as u32, |win| {
+                            crop = Some(compute_ax_crop_top_raw(win));
+                            Ok(())
+                        });
+                        crop
                     };
+                    let titlebar = resolve_host_desktop_titlebar_inset(
+                        MacRect::new(
+                            cg_rect.origin.x,
+                            cg_rect.origin.y,
+                            cg_rect.size.width,
+                            cg_rect.size.height,
+                        ),
+                        MacRect::new(
+                            display_bounds.origin.x,
+                            display_bounds.origin.y,
+                            display_bounds.size.width,
+                            screen_h,
+                        ),
+                        ax_crop,
+                    );
                     fallback = Some((
                         cg_rect.origin.x,
                         cg_rect.origin.y + titlebar,
@@ -5772,8 +5810,16 @@ mod macos_impl {
             initial_quartz: MacRect,
             display: DisplayGeometry,
         ) -> Self {
+            let is_webkit = bundle_id == WEBKIT_ID;
             let app = NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            // Keep embedded borderless WKWebView windows in Accessory activation
+            // policy so the bridge daemon never creates a Dock icon or macOS
+            // menu bar that can disrupt a fullscreen host compositor window.
+            app.setActivationPolicy(if is_webkit {
+                NSApplicationActivationPolicy::Accessory
+            } else {
+                NSApplicationActivationPolicy::Regular
+            });
 
             let cocoa = display.quartz_to_cocoa(initial_quartz);
             let frame = NSRect::new(
@@ -5783,7 +5829,6 @@ mod macos_impl {
             // Embedded WKWebView runs borderless inside the KDE/GNOME window
             // frame (keeping its own in-view URL bar without a duplicate macOS
             // titlebar). `--test-cocoa-window` keeps a standard titled frame.
-            let is_webkit = bundle_id == WEBKIT_ID;
             let style = if is_webkit {
                 NSWindowStyleMask::Borderless
             } else {
@@ -6828,5 +6873,42 @@ mod sidecar_ax_tests {
         // Center pixel must now be reconstructed from the blue border, NOT the old red interior.
         let center = (3 * stride) + (3 * 4);
         assert_eq!(&buf[center..center + 4], &[200, 100, 40, 255]);
+    }
+
+    #[test]
+    fn resolve_host_desktop_titlebar_inset_handles_notched_fullscreen_and_borderless() {
+        let primary = MacRect::new(0.0, 0.0, 1512.0, 982.0);
+        // 1. Standard fullscreen: 0pt inset.
+        assert_eq!(
+            resolve_host_desktop_titlebar_inset(primary, primary, None),
+            0.0
+        );
+        // 2. Notched MacBook fullscreen (starts at y=37 below notch, reaches bottom 982): 0pt inset!
+        let notched_fs = MacRect::new(0.0, 37.0, 1512.0, 945.0);
+        assert_eq!(
+            resolve_host_desktop_titlebar_inset(notched_fs, primary, None),
+            0.0
+        );
+        // 3. Secondary display fullscreen at x=1512: 0pt inset!
+        let secondary = MacRect::new(1512.0, 0.0, 2560.0, 1440.0);
+        assert_eq!(
+            resolve_host_desktop_titlebar_inset(secondary, secondary, None),
+            0.0
+        );
+        // 4. Borderless windowed host where AX explicitly reports 0.0: preserve 0.0 (do NOT override with 28pt)!
+        let windowed = MacRect::new(100.0, 80.0, 1200.0, 760.0);
+        assert_eq!(
+            resolve_host_desktop_titlebar_inset(windowed, primary, Some(0.0)),
+            0.0
+        );
+        // 5. Titled windowed host with AX crop 28.0 or AX unavailable -> 28.0.
+        assert_eq!(
+            resolve_host_desktop_titlebar_inset(windowed, primary, Some(28.0)),
+            28.0
+        );
+        assert_eq!(
+            resolve_host_desktop_titlebar_inset(windowed, primary, None),
+            crate::geometry::DEFAULT_MACOS_TITLEBAR_PT
+        );
     }
 }

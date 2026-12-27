@@ -942,6 +942,29 @@ impl MemoryManager {
         self.vmas.values().any(|r| r.shared_backing.is_some())
     }
 
+    /// Returns `true` if `[addr, addr + len)` falls inside a host-direct `MAP_SHARED` file
+    /// mapping beyond the backing file's current page-aligned EOF (where a raw host read
+    /// would raise `SIGBUS` instead of returning `-EFAULT`).
+    pub fn is_shared_file_past_eof(&self, addr: u64, len: u64) -> bool {
+        let Some((&start, region)) = self.vmas.range(..=addr).next_back() else {
+            return false;
+        };
+        let vma_end = start.saturating_add(region.len);
+        if addr >= vma_end {
+            return false;
+        }
+        let Some(ref sb) = region.shared_backing else {
+            return false;
+        };
+        if !sb.host_direct_mmap {
+            return false;
+        }
+        let file_size = sb.file.metadata().map(|m| m.len()).unwrap_or(0);
+        let page_aligned_eof = (file_size.saturating_add(4095)) & !4095;
+        let rel_end = addr.saturating_add(len).saturating_sub(start);
+        sb.file_offset.saturating_add(rel_end) > page_aligned_eof
+    }
+
     pub fn flush_all_shared<M: GuestMemory>(&mut self, mem: &M) {
         for (&start, r) in &mut self.vmas {
             if r.shared_backing.is_some() {
@@ -2074,6 +2097,10 @@ impl SharedMemoryManager {
         self.inner.lock().unwrap().has_shared_mappings()
     }
 
+    pub fn is_shared_file_past_eof(&self, addr: u64, len: u64) -> bool {
+        self.inner.lock().unwrap().is_shared_file_past_eof(addr, len)
+    }
+
     pub fn has_writable_shared_memfd(&self, seals: &Arc<Mutex<u32>>) -> bool {
         self.inner.lock().unwrap().has_writable_shared_memfd(seals)
     }
@@ -2197,6 +2224,76 @@ impl SharedMemoryManager {
             .map(|(&s, r)| (s, r.len, r.perms, r.wipe_on_fork))
             .collect();
         (g.brk_start, g.brk_current, g.mmap_top_limit, vmas)
+    }
+
+    /// Export all active `MAP_SHARED` file-backed VMAs along with their raw host FDs
+    /// so cross-process Darwin `fork()` can re-overlay them via `MAP_SHARED` and preserve
+    /// hardware coherence across parent/child processes (e.g. `LTP_IPC_PATH`, Wayland shm,
+    /// SQLite WAL shm).
+    #[allow(clippy::type_complexity)]
+    pub fn export_shared_vmas(
+        &self,
+    ) -> (Vec<(u64, u64, PagePerms, u64, bool, String)>, Vec<i32>) {
+        let g = self.inner.lock().unwrap();
+        let mut specs = Vec::new();
+        let mut raw_fds = Vec::new();
+        for (&start, r) in &g.vmas {
+            if let Some(ref sb) = r.shared_backing {
+                specs.push((
+                    start,
+                    r.len,
+                    r.perms,
+                    sb.file_offset,
+                    sb.writable,
+                    sb.host_path.to_string_lossy().into_owned(),
+                ));
+                raw_fds.push(sb.file.as_raw_fd());
+            }
+        }
+        (specs, raw_fds)
+    }
+
+    /// Re-attach a `MAP_SHARED` file backing onto an existing VMA inside a freshly
+    /// bootstrapped Darwin fork child.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_fork_shared_vma(
+        &self,
+        start: u64,
+        len: u64,
+        perms: PagePerms,
+        file: Arc<File>,
+        host_path: PathBuf,
+        file_offset: u64,
+        writable: bool,
+        host_direct_mmap: bool,
+    ) {
+        let mut g = self.inner.lock().unwrap();
+        let backing = SharedFileBacking {
+            file,
+            host_path,
+            file_offset,
+            mapped_len: len,
+            writable,
+            host_direct_mmap,
+            memfd_seals: None,
+            last_synced: Vec::new(),
+        };
+        if let Some(region) = g.vmas.get_mut(&start) {
+            region.shared_backing = Some(backing);
+        } else {
+            g.vmas.insert(
+                start,
+                VmaRegion {
+                    len,
+                    perms,
+                    label: "fork-shared".to_string(),
+                    shared_backing: Some(backing),
+                    needs_zero: false,
+                    wx_jit_dual: false,
+                    wipe_on_fork: false,
+                },
+            );
+        }
     }
 
     /// Restore `brk_current` (and `brk_mapped_end`) inside a freshly bootstrapped fork child

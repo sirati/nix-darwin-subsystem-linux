@@ -4578,6 +4578,7 @@ impl JailedFsCore {
                     ProcWritableKind::UidMap => 130,
                     ProcWritableKind::GidMap => 131,
                     ProcWritableKind::Setgroups => 132,
+                    ProcWritableKind::IoUringDisabled => 142,
                 };
                 Ok(LinuxStat {
                     st_dev: 4,
@@ -8300,6 +8301,22 @@ impl JailedFs {
                     Some(FdEntry::MemFd {
                         file: Some(file), ..
                     }) => raw_fds.push(file.as_raw_fd()),
+                    Some(FdEntry::PipeRead(r)) => {
+                        r.mark_cross_process();
+                        if let Some(rfd) = r.raw_fd() {
+                            raw_fds.push(rfd);
+                        } else {
+                            return Some(Err(EBADF));
+                        }
+                    }
+                    Some(FdEntry::PipeWrite(w)) => {
+                        w.mark_cross_process();
+                        if let Some(rfd) = w.raw_fd() {
+                            raw_fds.push(rfd);
+                        } else {
+                            return Some(Err(EBADF));
+                        }
+                    }
                     Some(FdEntry::UnixSocket(other)) => {
                         if let Some(rfd) = other.host_client_raw_fd() {
                             raw_fds.push(rfd);

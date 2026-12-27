@@ -435,6 +435,23 @@ class TestDbusEncodingAndClient(unittest.TestCase):
         self.assertEqual(str(ctx.exception), protected_tooltip_text(i18n))
         with self.assertRaises(ProtectedSystemAppError):
             client.quit_app(protected, force=True)
+        for infra_name in (
+            "sv-hostd",
+            "sv-gpu-server",
+            "wc-net-broker",
+            "wc-touchid-keyring",
+            "wc-tray-host",
+            "wc-proxy",
+            "wc-server",
+            "wc-arena-host",
+            "wc-dsl-launch",
+            "wc-macos-session-services",
+            "wc-hl-container-runner",
+        ):
+            infra = RunningApp(pid=43, bundle_id="", name=infra_name)
+            self.assertTrue(infra.is_protected, f"{infra_name} must be protected")
+            with self.assertRaises(ProtectedSystemAppError):
+                client.quit_app(infra, force=True)
         # Must NEVER send any D-Bus call for protected processes!
         self.assertEqual(mock.calls, [])
 

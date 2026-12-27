@@ -198,6 +198,7 @@ mod macos_capture {
                 if state.cancelled.load(Ordering::Acquire) {
                     return;
                 }
+                objc2::rc::autoreleasepool(|_| {
                 // SAFETY: ScreenCaptureKit lends the sample buffer and attachments for this callback.
                 unsafe {
                     let array = CMSampleBufferGetSampleAttachmentsArray(sample, 0);
@@ -257,6 +258,7 @@ mod macos_capture {
                         let _ = tx.send(CaptureStreamEvent::Frame(notice));
                     }
                 }
+                });
             }
         }
     );
@@ -396,9 +398,14 @@ mod macos_capture {
                         ) {
                         vd_filter
                     } else {
-                        let filter: Allocated<AnyObject> =
+                        let filter_alloc: Allocated<AnyObject> =
                             msg_send![objc2::class!(SCContentFilter), alloc];
-                        msg_send![filter, initWithDesktopIndependentWindow: target_window]
+                        let Some(f): Option<Retained<AnyObject>> =
+                            msg_send![filter_alloc, initWithDesktopIndependentWindow: target_window]
+                        else {
+                            return;
+                        };
+                        f
                     };
                     if let Ok(guard) = session.running.lock()
                         && let Some(running) = guard.as_ref()
@@ -555,12 +562,13 @@ mod macos_capture {
 
                 let filter_alloc: Allocated<AnyObject> =
                     msg_send![objc2::class!(SCContentFilter), alloc];
-                let filter: Retained<AnyObject> = msg_send![
+                let filter: Option<Retained<AnyObject>> = msg_send![
                     filter_alloc,
                     initWithDisplay: matched_display,
                     includingApplications: &*included_apps,
                     exceptingWindows: &*excepting_windows
                 ];
+                let filter = filter?;
                 Some((filter, source_rect))
             }
         }
@@ -611,10 +619,13 @@ mod macos_capture {
                         ) {
                         (vd_filter, Some(sr))
                     } else {
-                        let filter: Allocated<AnyObject> =
+                        let filter_alloc: Allocated<AnyObject> =
                             msg_send![objc2::class!(SCContentFilter), alloc];
-                        let filter: Retained<AnyObject> =
-                            msg_send![filter, initWithDesktopIndependentWindow: window];
+                        let Some(filter): Option<Retained<AnyObject>> =
+                            msg_send![filter_alloc, initWithDesktopIndependentWindow: window]
+                        else {
+                            return false;
+                        };
                         (filter, None)
                     };
                     let config: Retained<AnyObject> =
@@ -639,13 +650,16 @@ mod macos_capture {
                         cancelled: AtomicBool::new(false),
                     });
                     let output: Retained<HelperOutput> = msg_send![super(output), init];
-                    let stream: Allocated<AnyObject> = msg_send![objc2::class!(SCStream), alloc];
-                    let stream: Retained<AnyObject> = msg_send![
-                        stream,
+                    let stream_alloc: Allocated<AnyObject> =
+                        msg_send![objc2::class!(SCStream), alloc];
+                    let Some(stream): Option<Retained<AnyObject>> = msg_send![
+                        stream_alloc,
                         initWithFilter: &*filter,
                         configuration: &*config,
                         delegate: &*output
-                    ];
+                    ] else {
+                        return false;
+                    };
                     let mut error: *mut AnyObject = null_mut();
                     let queue =
                         dispatch_queue_create(c"org.waycompose.hw-helper.capture".as_ptr(), null());
@@ -663,6 +677,10 @@ mod macos_capture {
                     if !ok {
                         return false;
                     }
+                    if self.cancelled.load(Ordering::Acquire) {
+                        output.ivars().cancelled.store(true, Ordering::Release);
+                        return false;
+                    }
                     let tx_started = self.tx.lock().ok().map(|g| g.clone());
                     let started = RcBlock::new(move |err: *mut AnyObject| {
                         if !err.is_null()
@@ -675,13 +693,18 @@ mod macos_capture {
                         }
                     });
                     let _: () = msg_send![&*stream, startCaptureWithCompletionHandler: &*started];
+                    // Wrap in `RunningStream` immediately so any cancellation or
+                    // lock failure drops it and invokes `stopCaptureWithCompletionHandler:`.
+                    let running_stream = RunningStream { stream, output };
                     if let Ok(mut running) = self.running.lock() {
                         if self.cancelled.load(Ordering::Acquire) {
+                            drop(running_stream);
                             return false;
                         }
-                        *running = Some(RunningStream { stream, output });
+                        *running = Some(running_stream);
                         return true;
                     }
+                    drop(running_stream);
                     return false;
                 }
             }
@@ -2493,14 +2516,14 @@ mod macos_ax {
             let mut out = Vec::new();
 
             // SAFETY: `NSWorkspace.sharedWorkspace.runningApplications` returns an autoreleased NSArray.
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
                 if ws.is_null() {
-                    return Ok(out);
+                    return;
                 }
                 let apps: *mut AnyObject = msg_send![ws, runningApplications];
                 if apps.is_null() {
-                    return Ok(out);
+                    return;
                 }
                 let count: usize = msg_send![apps, count];
                 for i in 0..count {
@@ -2582,7 +2605,7 @@ mod macos_ax {
                         cpu_time_ns,
                     });
                 }
-            }
+            });
             Ok(out)
         }
 
@@ -2590,8 +2613,11 @@ mod macos_ax {
             if pid <= 0 {
                 return Err(format!("invalid pid {pid}"));
             }
+            if pid == std::process::id() as i32 {
+                return Err(hw_sidecar::PROTECTED_SYSTEM_APP_ERR.to_string());
+            }
             // SAFETY: `NSRunningApplication` class method returns an autoreleased object or null.
-            let ok: bool = unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let app: *mut AnyObject = msg_send![
                     class!(NSRunningApplication),
                     runningApplicationWithProcessIdentifier: pid
@@ -2599,20 +2625,35 @@ mod macos_ax {
                 if app.is_null() {
                     return Err(format!("no running macOS application with pid {pid}"));
                 }
-                if force {
+                let bundle_obj: *mut NSString = msg_send![app, bundleIdentifier];
+                let bundle_id = if bundle_obj.is_null() {
+                    String::new()
+                } else {
+                    (*bundle_obj).to_string()
+                };
+                let name_obj: *mut NSString = msg_send![app, localizedName];
+                let name = if name_obj.is_null() {
+                    String::new()
+                } else {
+                    (*name_obj).to_string()
+                };
+                if hw_sidecar::is_protected_system_app(&bundle_id, &name) {
+                    return Err(hw_sidecar::PROTECTED_SYSTEM_APP_ERR.to_string());
+                }
+                let ok: bool = if force {
                     msg_send![app, forceTerminate]
                 } else {
                     msg_send![app, terminate]
+                };
+                if ok {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "NSRunningApplication {} returned false for pid {pid}",
+                        if force { "forceTerminate" } else { "terminate" }
+                    ))
                 }
-            };
-            if ok {
-                Ok(())
-            } else {
-                Err(format!(
-                    "NSRunningApplication {} returned false for pid {pid}",
-                    if force { "forceTerminate" } else { "terminate" }
-                ))
-            }
+            })
         }
 
         pub fn reopen_app(&self, bundle_id: &str) -> Result<(), String> {
@@ -3671,11 +3712,38 @@ mod macos_camera {
                 }
             })?;
 
+            // Re-check under the lock in case another thread started the same camera
+            // concurrently; if so, attach our consumer to the winning stream and drop
+            // the duplicate session outside the lock so the first client is never disrupted.
+            let mut duplicate_to_drop: Option<ActiveCameraStream> = None;
+            let mut winner_info: Option<CameraSessionInfo> = None;
             if let Ok(mut streams) = self.streams.lock() {
-                streams.insert(resolved_id.clone(), active);
+                if let Some(existing) = streams.get_mut(&resolved_id) {
+                    existing.consumers.insert(session_id.clone());
+                    winner_info = Some(CameraSessionInfo {
+                        session_id: session_id.clone(),
+                        device_id: resolved_id.clone(),
+                        shm_path: existing.shm_path.clone(),
+                        width: existing.width,
+                        height: existing.height,
+                        fps: existing.fps,
+                        pixel_format: existing.pixel_format,
+                        slots: existing.slots,
+                        slot_bytes: existing.slot_bytes,
+                    });
+                    duplicate_to_drop = Some(active);
+                } else {
+                    streams.insert(resolved_id.clone(), active);
+                }
+            } else {
+                duplicate_to_drop = Some(active);
             }
+            drop(duplicate_to_drop);
             if let Ok(mut sess_map) = self.sessions.lock() {
                 sess_map.insert(session_id.clone(), resolved_id.clone());
+            }
+            if let Some(info) = winner_info {
+                return Ok(info);
             }
 
             Ok(CameraSessionInfo {
@@ -3923,7 +3991,19 @@ mod macos_virtual_display {
                         return Some(live);
                     }
                 }
-                *guard = None;
+                let replaced_id = guard.as_ref().map(|d| d.info.display_id);
+                let old = guard.take();
+                objc2::rc::autoreleasepool(|_| {
+                    drop(old);
+                });
+                if let Some(display_id) = replaced_id {
+                    for _ in 0..20 {
+                        if query_display_info(display_id).is_none() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                }
             }
             let created = create_stage_with_size(cfg.width, cfg.height, cfg.scale)?;
             let info = created.info;
@@ -4163,38 +4243,41 @@ mod macos_virtual_display {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create screenshot parent dir failed: {e}"))?;
         }
-        let path_str = path.to_string_lossy();
-        let ns_path = NSString::from_str(&path_str);
-        let url = NSURL::fileURLWithPath(&ns_path);
-        let uti_png = NSString::from_str("public.png");
-        // SAFETY: `url` and `uti_png` are live toll-free bridged CFURL/CFString refs;
-        // `image` is a valid non-null `CGImageRef` owned by the caller.
-        unsafe {
-            let width = CGImageGetWidth(image) as u32;
-            let height = CGImageGetHeight(image) as u32;
-            let dest = CGImageDestinationCreateWithURL(
-                (&*url as *const NSURL).cast(),
-                (&*uti_png as *const NSString).cast(),
-                1,
-                null(),
-            );
-            if dest.is_null() {
-                return Err(format!("CGImageDestinationCreateWithURL failed for {path_str}"));
+        objc2::rc::autoreleasepool(|_| {
+            let path_str = path.to_string_lossy();
+            let ns_path = NSString::from_str(&path_str);
+            let url = NSURL::fileURLWithPath(&ns_path);
+            let uti_png = NSString::from_str("public.png");
+            // SAFETY: `url` and `uti_png` are live toll-free bridged CFURL/CFString refs;
+            // `image` is a valid non-null `CGImageRef` owned by the caller.
+            unsafe {
+                let width = CGImageGetWidth(image) as u32;
+                let height = CGImageGetHeight(image) as u32;
+                let dest = CGImageDestinationCreateWithURL(
+                    (&*url as *const NSURL).cast(),
+                    (&*uti_png as *const NSString).cast(),
+                    1,
+                    null(),
+                );
+                if dest.is_null() {
+                    return Err(format!("CGImageDestinationCreateWithURL failed for {path_str}"));
+                }
+                CGImageDestinationAddImage(dest, image, null());
+                let ok = CGImageDestinationFinalize(dest);
+                CFRelease(dest.cast());
+                if !ok {
+                    return Err(format!("CGImageDestinationFinalize failed for {path_str}"));
+                }
+                Ok((width, height))
             }
-            CGImageDestinationAddImage(dest, image, null());
-            let ok = CGImageDestinationFinalize(dest);
-            CFRelease(dest.cast());
-            if !ok {
-                return Err(format!("CGImageDestinationFinalize failed for {path_str}"));
-            }
-            Ok((width, height))
-        }
+        })
     }
 
     fn capture_display_png_sck(
         display_id: u32,
         path: &Path,
     ) -> Result<VirtualDisplayScreenshotResult, String> {
+        objc2::rc::autoreleasepool(|_| {
         let Some(cls_shot) = AnyClass::get(c"SCScreenshotManager") else {
             return Err("SCScreenshotManager unavailable (requires macOS 14+)".to_string());
         };
@@ -4286,8 +4369,9 @@ mod macos_virtual_display {
                     let retained = CGImageRetain(image);
                     if retained.is_null() {
                         let _ = tx_shot.try_send(Err("CGImageRetain returned null".to_string()));
-                    } else {
-                        let _ = tx_shot.try_send(Ok(retained as usize));
+                    } else if tx_shot.try_send(Ok(retained as usize)).is_err() {
+                        // Receiver timed out or disconnected; release our retain to avoid leaking CGImage.
+                        CGImageRelease(retained);
                     }
                 });
                 let _: () = msg_send![
@@ -4322,6 +4406,7 @@ mod macos_virtual_display {
             width,
             height,
             path: path.to_string_lossy().into_owned(),
+        })
         })
     }
 

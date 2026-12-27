@@ -232,10 +232,31 @@ struct CacheInner {
     attrs: HashMap<u64, CachedAttr>,
     symlinks: HashMap<u64, CachedSymlink>,
     writeback: HashMap<u64, WritebackBuffer>,
-    /// Page cache populated by `FUSE_NOTIFY_STORE` or `FOPEN_KEEP_CACHE` reads.
+    /// Page cache populated by `FUSE_NOTIFY_STORE`, `FOPEN_KEEP_CACHE`, or `FUSE_NO_OPEN_SUPPORT` reads.
     stored_pages: HashMap<u64, WritebackBuffer>,
-    /// Known cached EOF size per inode (set on short `FUSE_READ` when `FOPEN_KEEP_CACHE` is active).
+    /// Known cached EOF size per inode (set on short `FUSE_READ` when read caching is active).
     cached_eof: HashMap<u64, u64>,
+}
+
+impl CacheInner {
+    /// Per Linux FUSE `fuse_change_attributes_common`, invalidate cached read pages if the
+    /// daemon reports a changed `mtime`/`mtimensec` or (when no dirty writeback data explains
+    /// a local size bump) a changed `size`.
+    fn invalidate_read_cache_if_attr_changed(&mut self, ino: u64, new_attr: &FuseAttr) {
+        if let Some(prev) = self.attrs.get(&ino) {
+            let has_dirty = self
+                .writeback
+                .get(&ino)
+                .is_some_and(|wb| !wb.extents.is_empty());
+            let mtime_changed = prev.attr.mtime != new_attr.mtime
+                || prev.attr.mtimensec != new_attr.mtimensec;
+            let size_changed = !has_dirty && prev.attr.size != new_attr.size;
+            if mtime_changed || size_changed {
+                self.stored_pages.remove(&ino);
+                self.cached_eof.remove(&ino);
+            }
+        }
+    }
 }
 
 /// Thread-safe zero-roundtrip FUSE VFS cache.
@@ -299,6 +320,7 @@ impl FuseCache {
         }
 
         if entry.nodeid != 0 {
+            inner.invalidate_read_cache_if_attr_changed(entry.nodeid, &entry.attr);
             let attr_ttl = Self::ttl_to_duration(entry.attr_valid, entry.attr_valid_nsec);
             if !attr_ttl.is_zero() {
                 inner.attrs.insert(
@@ -361,10 +383,11 @@ impl FuseCache {
         attr_valid_nsec: u32,
     ) {
         let ttl = Self::ttl_to_duration(attr_valid, attr_valid_nsec);
+        let mut inner = self.inner.write().unwrap();
+        inner.invalidate_read_cache_if_attr_changed(ino, &attr);
         if ttl.is_zero() {
             return;
         }
-        let mut inner = self.inner.write().unwrap();
         let epoch = inner.epoch;
         let generation = inner.attrs.get(&ino).map(|c| c.generation).unwrap_or(0);
         inner.attrs.insert(
@@ -388,10 +411,11 @@ impl FuseCache {
         attr_valid_nsec: u32,
     ) {
         let ttl = Self::ttl_to_duration(attr_valid, attr_valid_nsec);
+        let mut inner = self.inner.write().unwrap();
+        inner.invalidate_read_cache_if_attr_changed(ino, &attr);
         if ttl.is_zero() {
             return;
         }
-        let mut inner = self.inner.write().unwrap();
         let epoch = inner.epoch;
         inner.attrs.insert(
             ino,
@@ -484,6 +508,7 @@ impl FuseCache {
                     },
                 );
             }
+            inner.invalidate_read_cache_if_attr_changed(e.nodeid, &e.attr);
             let attr_ttl = Self::ttl_to_duration(e.attr_valid, e.attr_valid_nsec);
             if !attr_ttl.is_zero() {
                 inner.attrs.insert(
@@ -696,13 +721,64 @@ impl FuseCache {
     }
 
     /// Delete `(parent, name)` from the dentry cache and invalidate `child` metadata
-    /// (`FUSE_NOTIFY_DELETE`, `unlink`, `rmdir`).
+    /// and cached read pages (`FUSE_NOTIFY_DELETE`, `unlink`, `rmdir`).
     pub fn delete_entry(&self, parent: u64, child: u64, name: &str) {
         let mut inner = self.inner.write().unwrap();
-        inner.dentries.remove(&(parent, name.to_owned()));
-        if child != 0 {
-            inner.attrs.remove(&child);
-            inner.symlinks.remove(&child);
+        let removed_ino = inner
+            .dentries
+            .remove(&(parent, name.to_owned()))
+            .and_then(|d| d.target.map(|(id, _)| id))
+            .unwrap_or(0);
+        let ino = if child != 0 { child } else { removed_ino };
+        if ino != 0 {
+            inner.attrs.remove(&ino);
+            inner.symlinks.remove(&ino);
+            inner.stored_pages.remove(&ino);
+            inner.cached_eof.remove(&ino);
+        }
+    }
+
+    /// Update the dentry cache for a rename (`old_parent/old_name` -> `new_parent/new_name`),
+    /// invalidating cached read pages of both the moved and any replaced inode.
+    pub fn rename_entry(
+        &self,
+        old_parent: u64,
+        old_name: &str,
+        new_parent: u64,
+        new_name: &str,
+        exchange: bool,
+    ) {
+        let mut inner = self.inner.write().unwrap();
+        let old_dentry = inner.dentries.remove(&(old_parent, old_name.to_owned()));
+        let new_dentry = inner.dentries.remove(&(new_parent, new_name.to_owned()));
+
+        if let Some(ref d) = old_dentry {
+            if let Some((moved_ino, _)) = d.target {
+                inner.attrs.remove(&moved_ino);
+                inner.stored_pages.remove(&moved_ino);
+                inner.cached_eof.remove(&moved_ino);
+            }
+        }
+        if let Some(ref d) = new_dentry {
+            if let Some((replaced_ino, _)) = d.target {
+                inner.attrs.remove(&replaced_ino);
+                inner.symlinks.remove(&replaced_ino);
+                inner.stored_pages.remove(&replaced_ino);
+                inner.cached_eof.remove(&replaced_ino);
+            }
+        }
+
+        if exchange {
+            if let Some(d) = old_dentry {
+                inner.dentries.insert((new_parent, new_name.to_owned()), d);
+            }
+            if let Some(d) = new_dentry {
+                inner.dentries.insert((old_parent, old_name.to_owned()), d);
+            }
+        } else if let Some(d) = old_dentry {
+            if d.target.is_some() {
+                inner.dentries.insert((new_parent, new_name.to_owned()), d);
+            }
         }
     }
 
@@ -725,6 +801,8 @@ impl FuseCache {
         for &ino in nodeids {
             inner.attrs.remove(&ino);
             inner.symlinks.remove(&ino);
+            inner.stored_pages.remove(&ino);
+            inner.cached_eof.remove(&ino);
             inner.dentries.retain(|(parent, _), entry| {
                 *parent != ino && entry.target.map(|(id, _)| id) != Some(ino)
             });

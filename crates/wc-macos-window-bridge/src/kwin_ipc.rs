@@ -75,10 +75,13 @@ impl JsonValue {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     let mut p = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_value()?;
     p.skip_ws();
@@ -91,6 +94,7 @@ pub fn parse_json(input: &str) -> Result<JsonValue, String> {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -165,7 +169,28 @@ impl<'a> JsonParser<'a> {
                             let code = u32::from_str_radix(hex, 16)
                                 .map_err(|_| "invalid hex in \\u escape")?;
                             self.pos += 4;
-                            if let Some(ch) = char::from_u32(code) {
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // Decode UTF-16 surrogate pair when followed by a low surrogate.
+                                if self.pos + 6 <= self.bytes.len()
+                                    && self.bytes[self.pos] == b'\\'
+                                    && self.bytes[self.pos + 1] == b'u'
+                                    && let Ok(low_hex) =
+                                        std::str::from_utf8(&self.bytes[self.pos + 2..self.pos + 6])
+                                    && let Ok(low) = u32::from_str_radix(low_hex, 16)
+                                    && (0xDC00..=0xDFFF).contains(&low)
+                                {
+                                    self.pos += 6;
+                                    let combined =
+                                        0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                    if let Some(ch) = char::from_u32(combined) {
+                                        out.push(ch);
+                                    }
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                out.push('\u{FFFD}');
+                            } else if let Some(ch) = char::from_u32(code) {
                                 out.push(ch);
                             }
                         }
@@ -201,57 +226,98 @@ impl<'a> JsonParser<'a> {
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid UTF-8 in number")?;
         let n: f64 = s.parse().map_err(|_| format!("invalid JSON number {s:?}"))?;
+        if !n.is_finite() {
+            return Err(format!("non-finite JSON number {s:?}"));
+        }
         Ok(JsonValue::Number(n))
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".into());
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Array(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            let item = match self.parse_value() {
+                Ok(v) => v,
+                Err(e) => {
+                    self.depth -= 1;
+                    return Err(e);
+                }
+            };
+            items.push(item);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Array(items));
                 }
-                _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
+                _ => {
+                    self.depth -= 1;
+                    return Err(format!("expected ',' or ']' at {}", self.pos));
+                }
             }
         }
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".into());
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Object(map));
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = match self.parse_string() {
+                Ok(k) => k,
+                Err(e) => {
+                    self.depth -= 1;
+                    return Err(e);
+                }
+            };
             self.skip_ws();
             if self.peek() != Some(b':') {
+                self.depth -= 1;
                 return Err(format!("expected ':' at {}", self.pos));
             }
             self.pos += 1;
-            let val = self.parse_value()?;
+            let val = match self.parse_value() {
+                Ok(v) => v,
+                Err(e) => {
+                    self.depth -= 1;
+                    return Err(e);
+                }
+            };
             map.insert(key, val);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Object(map));
                 }
-                _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
+                _ => {
+                    self.depth -= 1;
+                    return Err(format!("expected ',' or '}}' at {}", self.pos));
+                }
             }
         }
     }
@@ -891,9 +957,51 @@ pub fn format_err_reply(msg: &str) -> String {
 
 // --------------------------------------------------- Unix socket server ---
 
+const MAX_IPC_READ_BUF_BYTES: usize = 4 * 1024 * 1024;
+
 struct ConnectedClient {
     stream: UnixStream,
     read_buf: Vec<u8>,
+}
+
+fn write_reply_nonblocking(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
+    use std::os::fd::AsFd;
+    let mut written = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    while written < bytes.len() {
+        match stream.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "IPC client closed while writing reply",
+                ));
+            }
+            Ok(n) => written += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "IPC reply write timed out",
+                    ));
+                };
+                let mut pfd = [wc_unix_ipc::PollEntry::new(stream.as_fd(), libc::POLLOUT)];
+                match wc_unix_ipc::poll_fds(&mut pfd, rem.as_millis().clamp(1, 250) as i32) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "IPC reply write timed out",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(pe) if pe.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(pe) => return Err(pe),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// Non-blocking multi-client Unix domain socket server for JSON-lines IPC.
@@ -965,10 +1073,15 @@ impl KwinIpcServer {
                     }
                     Ok(n) => {
                         self.clients[idx].read_buf.extend_from_slice(&chunk[..n]);
+                        if self.clients[idx].read_buf.len() > MAX_IPC_READ_BUF_BYTES {
+                            drop_client = true;
+                            break;
+                        }
                         if n < chunk.len() {
                             break;
                         }
                     }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => {
                         drop_client = true;
@@ -977,22 +1090,26 @@ impl KwinIpcServer {
                 }
             }
 
-            while let Some(nl) = self.clients[idx].read_buf.iter().position(|&b| b == b'\n') {
-                let raw_line: Vec<u8> = self.clients[idx].read_buf.drain(..=nl).collect();
-                let line = String::from_utf8_lossy(&raw_line);
-                if line.trim().is_empty() {
-                    continue;
+            if !drop_client {
+                while let Some(nl) = self.clients[idx].read_buf.iter().position(|&b| b == b'\n') {
+                    let raw_line: Vec<u8> = self.clients[idx].read_buf.drain(..=nl).collect();
+                    let line = String::from_utf8_lossy(&raw_line);
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let parsed = IpcMessage::parse_line(&line);
+                    let mut reply = handler(parsed);
+                    if !reply.ends_with('\n') {
+                        reply.push('\n');
+                    }
+                    if write_reply_nonblocking(&mut self.clients[idx].stream, reply.as_bytes())
+                        .is_err()
+                    {
+                        drop_client = true;
+                        break;
+                    }
+                    handled += 1;
                 }
-                let parsed = IpcMessage::parse_line(&line);
-                let mut reply = handler(parsed);
-                if !reply.ends_with('\n') {
-                    reply.push('\n');
-                }
-                if self.clients[idx].stream.write_all(reply.as_bytes()).is_err() {
-                    drop_client = true;
-                    break;
-                }
-                handled += 1;
             }
 
             if drop_client {
@@ -1430,5 +1547,29 @@ mod backdrop_ipc_tests {
         let o0 = occs[0].as_object().unwrap();
         assert_eq!(o0.get("w").unwrap().as_f64(), Some(1204.0));
         assert_eq!(o0.get("h").unwrap().as_f64(), Some(36.0));
+    }
+
+    #[test]
+    fn json_parser_rejects_excessive_nesting_non_finite_numbers_and_decodes_surrogates() {
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert!(parse_json(&deep).is_err(), "deeply nested JSON must fail cleanly");
+
+        let deep_obj = format!(
+            "{}1{}",
+            "{\"a\":".repeat(200),
+            "}".repeat(200)
+        );
+        assert!(parse_json(&deep_obj).is_err(), "deeply nested object must fail cleanly");
+
+        assert!(
+            parse_json("1e999").is_err(),
+            "overflowing JSON float must be rejected instead of producing Infinity"
+        );
+
+        let emoji = parse_json(r#""Safari \uD83D\uDE00 Tab""#).unwrap();
+        assert_eq!(emoji.as_str(), Some("Safari 😀 Tab"));
+
+        let lone = parse_json(r#""bad \uD83D end""#).unwrap();
+        assert_eq!(lone.as_str(), Some("bad \u{FFFD} end"));
     }
 }

@@ -13,7 +13,8 @@ use hypercage_abi::structs::{GuestRegs, LinuxSigAction, LinuxSigInfo, LinuxUcont
 use hypercage_abi::syscall::{
     FUTEX_BITSET_MATCH_ANY, FUTEX_TID_MASK, FUTEX_WAITERS, SA_NODEFER, SA_ONSTACK, SA_RESETHAND,
     SA_RESTART, SA_RESTORER, SEGV_ACCERR, SEGV_MAPERR, SIGALRM, SIGBUS, SIGCHLD, SIGFPE, SIGILL,
-    SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SIGWINCH, SIG_DFL, SIG_IGN, SS_DISABLE,
+    SIGCONT, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH,
+    SIG_DFL, SIG_IGN, SS_DISABLE,
 };
 
 /// Lightweight generation-counted broadcast notification bus waking `poll`,
@@ -642,6 +643,8 @@ pub enum SignalDelivery {
     },
     /// Default fatal signal action: terminate process with `128 + signum`.
     Terminate(i32),
+    /// Default job-control stop action (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`).
+    Stop(u32),
 }
 
 /// Process-shared signal disposition table and per-thread pending signal queues.
@@ -816,19 +819,91 @@ impl SignalState {
         mask & !(Self::sig_bit(SIGKILL) | Self::sig_bit(SIGSTOP))
     }
 
-    /// True if `signum` has a non-ignored disposition (either a custom handler or fatal default).
+    /// True if `signum` has a non-ignored disposition (custom handler, stop, or fatal default).
     fn is_actionable(&self, signum: u32) -> bool {
-        if signum == SIGKILL {
+        if signum == SIGKILL || signum == SIGSTOP {
             return true;
         }
         let act = self.get_action(signum);
         if act.sa_handler == SIG_IGN {
             return false;
         }
-        if act.sa_handler == SIG_DFL && matches!(signum, SIGCHLD | SIGURG | SIGWINCH) {
+        if act.sa_handler == SIG_DFL && matches!(signum, SIGCHLD | SIGURG | SIGWINCH | SIGCONT) {
             return false;
         }
         true
+    }
+
+    /// Remove and return one pending instance of `target_sig` for `tid` (if present).
+    pub fn pop_specific(&self, tid: u32, target_sig: u32) -> Option<PendingSignal> {
+        if !self.has_any_pending_fast() {
+            return None;
+        }
+        let found = {
+            let mut map = self.pending_by_tid.lock().unwrap();
+            if let Some(list) = map.get_mut(&tid) {
+                list.iter()
+                    .position(|s| s.signum == target_sig)
+                    .map(|pos| list.remove(pos))
+            } else {
+                None
+            }
+        }
+        .or_else(|| {
+            let mut proc_q = self.pending_process.lock().unwrap();
+            proc_q
+                .iter()
+                .position(|s| s.signum == target_sig)
+                .map(|pos| proc_q.remove(pos))
+        });
+        if found.is_some() {
+            self.refresh_pending_flag();
+        }
+        found
+    }
+
+    /// Check whether `target_sig` is currently pending for `tid` or the process.
+    pub fn has_pending_signal(&self, tid: u32, target_sig: u32) -> bool {
+        if !self.has_any_pending_fast() {
+            return false;
+        }
+        if let Some(list) = self.pending_by_tid.lock().unwrap().get(&tid) {
+            if list.iter().any(|s| s.signum == target_sig) {
+                return true;
+            }
+        }
+        self.pending_process
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.signum == target_sig)
+    }
+
+    /// Block a job-control-stopped thread until `SIGCONT` (returning `Ok(())`) or
+    /// `SIGKILL` / abort (returning `Err(exit_code)`).
+    pub fn wait_for_continue(
+        &self,
+        tid: u32,
+        should_abort: impl Fn() -> bool,
+    ) -> Result<(), i32> {
+        loop {
+            let epoch = self.event_bus.snapshot();
+            if self.pop_specific(tid, SIGKILL).is_some() {
+                return Err(128 + SIGKILL as i32);
+            }
+            if self.has_pending_signal(tid, SIGCONT) {
+                let act = self.get_action(SIGCONT);
+                if act.sa_handler == SIG_DFL || act.sa_handler == SIG_IGN {
+                    let _ = self.pop_specific(tid, SIGCONT);
+                }
+                return Ok(());
+            }
+            if should_abort() {
+                return Err(124);
+            }
+            self.event_bus
+                .wait_until(epoch, Some(Instant::now() + Duration::from_millis(5)));
+        }
     }
 
     /// True if `tid` has any actionable pending signal not blocked by `sigmask`.
@@ -967,13 +1042,19 @@ impl SignalState {
             if sig.signum == SIGKILL {
                 return Ok(Some(SignalDelivery::Terminate(128 + SIGKILL as i32)));
             }
+            if sig.signum == SIGSTOP {
+                return Ok(Some(SignalDelivery::Stop(SIGSTOP)));
+            }
             let act = self.get_action(sig.signum);
             if act.sa_handler == SIG_IGN {
                 continue;
             }
             if act.sa_handler == SIG_DFL {
-                if matches!(sig.signum, SIGCHLD | SIGURG | SIGWINCH) {
+                if matches!(sig.signum, SIGCHLD | SIGURG | SIGWINCH | SIGCONT) {
                     continue;
+                }
+                if matches!(sig.signum, SIGTSTP | SIGTTIN | SIGTTOU) {
+                    return Ok(Some(SignalDelivery::Stop(sig.signum)));
                 }
                 return Ok(Some(SignalDelivery::Terminate(128 + sig.signum as i32)));
             }
@@ -1253,13 +1334,19 @@ impl SignalState {
             if sig.signum == SIGKILL {
                 return Ok(Some(SignalDelivery::Terminate(128 + SIGKILL as i32)));
             }
+            if sig.signum == SIGSTOP {
+                return Ok(Some(SignalDelivery::Stop(SIGSTOP)));
+            }
             let act = self.get_action(sig.signum);
             if act.sa_handler == SIG_IGN {
                 continue;
             }
             if act.sa_handler == SIG_DFL {
-                if matches!(sig.signum, SIGCHLD | SIGURG | SIGWINCH) {
+                if matches!(sig.signum, SIGCHLD | SIGURG | SIGWINCH | SIGCONT) {
                     continue;
+                }
+                if matches!(sig.signum, SIGTSTP | SIGTTIN | SIGTTOU) {
+                    return Ok(Some(SignalDelivery::Stop(sig.signum)));
                 }
                 return Ok(Some(SignalDelivery::Terminate(128 + sig.signum as i32)));
             }

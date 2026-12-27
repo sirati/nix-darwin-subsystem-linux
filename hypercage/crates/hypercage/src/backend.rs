@@ -580,6 +580,7 @@ pub(crate) fn run_hvf_aarch64_loop_internal<R: PrivilegeRatchet + Send + 'static
             event_bus: kernel.fs.event_bus(),
             futex: Arc::clone(&kernel.futex),
             kicker: vcpu.kicker(),
+            lock_backend: kernel.config.host_lock_backend.clone(),
         })
     });
     children.attach_runtime(Arc::clone(&runtime), parent_ctrl.clone());
@@ -657,6 +658,46 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 )
                                 .map_err(SandboxError::Backend)?;
                                 continue;
+                            }
+                            Ok(Some(SignalDelivery::Stop(stop_sig))) => {
+                                if let Some(p) = parent_ctrl {
+                                    p.send_stop(kernel.parent_ns_pid, stop_sig);
+                                }
+                                match kernel.signals.wait_for_continue(kernel.tid, || {
+                                    kernel.is_timed_out() || kernel.futex.is_exiting()
+                                }) {
+                                    Ok(()) => {
+                                        if let Some(p) = parent_ctrl {
+                                            p.send_cont(
+                                                kernel.parent_ns_pid,
+                                                hypercage_abi::syscall::SIGCONT,
+                                            );
+                                        }
+                                        if let Ok(Some(SignalDelivery::InvokeAarch64Handler {
+                                            handler_regs,
+                                            ..
+                                        })) = kernel.try_deliver_pending_signal_aarch64(
+                                            vcpu, aregs, ret,
+                                        ) {
+                                            vcpu.enter_user_with_regs(
+                                                &hypercage_abi::hypervisor::VcpuRegs::Aarch64(
+                                                    handler_regs,
+                                                ),
+                                            )
+                                            .map_err(SandboxError::Backend)?;
+                                            continue;
+                                        }
+                                    }
+                                    Err(code) => {
+                                        if code > 128 {
+                                            kernel.signal_process_exit_signal(code - 128);
+                                        } else if !is_waitable_child {
+                                            kernel.signal_process_exit(code);
+                                        }
+                                        kernel.handle_thread_exit(vcpu);
+                                        return Ok(code);
+                                    }
+                                }
                             }
                             Ok(Some(SignalDelivery::Terminate(code))) => {
                                 if code > 128 {
@@ -1135,6 +1176,7 @@ pub(crate) fn run_darwin_x86_loop_internal<R: PrivilegeRatchet + Send + 'static>
             event_bus: kernel.fs.event_bus(),
             futex: Arc::clone(&kernel.futex),
             kicker: hypercage_hvf::HvfVcpuKicker::noop(),
+            lock_backend: kernel.config.host_lock_backend.clone(),
         })
     });
     children.attach_runtime(Arc::clone(&runtime), parent_ctrl.clone());
@@ -1202,6 +1244,45 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 )
                                 .map_err(SandboxError::Backend)?;
                                 continue;
+                            }
+                            Ok(Some(SignalDelivery::Stop(stop_sig))) => {
+                                if let Some(p) = parent_ctrl {
+                                    p.send_stop(kernel.parent_ns_pid, stop_sig);
+                                }
+                                match kernel.signals.wait_for_continue(kernel.tid, || {
+                                    kernel.is_timed_out() || kernel.futex.is_exiting()
+                                }) {
+                                    Ok(()) => {
+                                        if let Some(p) = parent_ctrl {
+                                            p.send_cont(
+                                                kernel.parent_ns_pid,
+                                                hypercage_abi::syscall::SIGCONT,
+                                            );
+                                        }
+                                        if let Ok(Some(SignalDelivery::InvokeHandler {
+                                            handler_regs,
+                                            ..
+                                        })) = kernel.try_deliver_pending_signal(vcpu, xregs, ret)
+                                        {
+                                            vcpu.enter_user_with_regs(
+                                                &hypercage_abi::hypervisor::VcpuRegs::X86_64(
+                                                    handler_regs,
+                                                ),
+                                            )
+                                            .map_err(SandboxError::Backend)?;
+                                            continue;
+                                        }
+                                    }
+                                    Err(code) => {
+                                        if code > 128 {
+                                            kernel.signal_process_exit_signal(code - 128);
+                                        } else if !is_waitable_child {
+                                            kernel.signal_process_exit(code);
+                                        }
+                                        kernel.handle_thread_exit(vcpu);
+                                        return Ok(code);
+                                    }
+                                }
                             }
                             Ok(Some(SignalDelivery::Terminate(code))) => {
                                 if code > 128 {
@@ -1430,6 +1511,45 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 )
                                 .map_err(SandboxError::Backend)?;
                                 continue;
+                            }
+                            Ok(Some(SignalDelivery::Stop(stop_sig))) => {
+                                if let Some(p) = parent_ctrl {
+                                    p.send_stop(kernel.parent_ns_pid, stop_sig);
+                                }
+                                match kernel.signals.wait_for_continue(kernel.tid, || {
+                                    kernel.is_timed_out() || kernel.futex.is_exiting()
+                                }) {
+                                    Ok(()) => {
+                                        if let Some(p) = parent_ctrl {
+                                            p.send_cont(
+                                                kernel.parent_ns_pid,
+                                                hypercage_abi::syscall::SIGCONT,
+                                            );
+                                        }
+                                        if let Ok(Some(SignalDelivery::InvokeHandler {
+                                            handler_regs,
+                                            ..
+                                        })) = kernel.try_deliver_pending_signal(vcpu, xregs, ret)
+                                        {
+                                            vcpu.enter_user_with_regs(
+                                                &hypercage_abi::hypervisor::VcpuRegs::X86_64(
+                                                    handler_regs,
+                                                ),
+                                            )
+                                            .map_err(SandboxError::Backend)?;
+                                            continue;
+                                        }
+                                    }
+                                    Err(code) => {
+                                        if code > 128 {
+                                            kernel.signal_process_exit_signal(code - 128);
+                                        } else if !is_waitable_child {
+                                            kernel.signal_process_exit(code);
+                                        }
+                                        kernel.handle_thread_exit(vcpu);
+                                        return Ok(code);
+                                    }
+                                }
                             }
                             Ok(Some(SignalDelivery::Terminate(code))) => {
                                 if code > 128 {

@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hypercage_kernel::{HostExecPolicy, MountSpec};
+use hypercage_kernel::{HostExecPolicy, MountSpec, VirtNetContext};
 
 use crate::SandboxConfig;
 
@@ -198,6 +198,7 @@ pub fn parse_hl_args(
 ) -> Result<HlInvocation, String> {
     let mut opts = HlRunOptions::default();
     let mut fork_child_fd: Option<i32> = None;
+    let mut explicit_fs_mode = false;
 
     // Inherit standard C `hl` environment variables (CLI flags override).
     if let Some(root) = env_lookup("HL_ROOT") {
@@ -289,14 +290,20 @@ pub fn parse_hl_args(
             "--sysroot" => {
                 let v = take_val(&mut i, "--sysroot")?;
                 opts.sysroot = Some(PathBuf::from(v));
+                if !explicit_fs_mode {
+                    opts.fs_mode = HlFsMode::Rooted;
+                }
             }
             "--root" | "--rootfs" => {
                 let v = take_val(&mut i, "--root")?;
                 opts.root_dir = Some(PathBuf::from(v));
-                opts.fs_mode = HlFsMode::Rooted;
+                if !explicit_fs_mode {
+                    opts.fs_mode = HlFsMode::Rooted;
+                }
             }
             "--fs-mode" => {
                 let v = take_val(&mut i, "--fs-mode")?;
+                explicit_fs_mode = true;
                 opts.fs_mode = match v.as_str() {
                     "legacy" => HlFsMode::Legacy,
                     "rooted" => HlFsMode::Rooted,
@@ -448,6 +455,7 @@ impl HlRunOptions {
             cfg.allow_io_uring = true;
             cfg.allow_container_bpf_keyring = true;
             cfg.no_net = false;
+            cfg.virt_net = Some(VirtNetContext::default_isolated());
             if let Ok(prime_sock) = std::env::var("WC_HL_PRIME") {
                 if !prime_sock.is_empty() {
                     cfg.allow_drm_virtual = true;
@@ -468,11 +476,12 @@ impl HlRunOptions {
         cfg.guest_uid = self.uid;
         cfg.guest_gid = self.gid;
         cfg.container_socket = self.container_socket.clone();
-        cfg.host_exec_policy = if self.no_host_exec || self.isolated {
-            HostExecPolicy::Denied
-        } else {
-            HostExecPolicy::Sandboxed
-        };
+        cfg.host_exec_policy =
+            if self.no_host_exec || self.isolated || self.fs_mode == HlFsMode::Rooted {
+                HostExecPolicy::Denied
+            } else {
+                HostExecPolicy::Sandboxed
+            };
         cfg
     }
 }
@@ -483,8 +492,8 @@ pub fn hl_usage() -> &'static str {
   hypercage hl [OPTIONS] [--] <command> [args...]
 
 HyperLinux drop-in options:
-  --sysroot <dir>             Sysroot directory overlay or rooted base
-  --fs-mode <legacy|rooted>   Filesystem isolation mode (default: legacy)
+  --sysroot <dir>             Sysroot directory (implies --fs-mode rooted unless --fs-mode is set)
+  --fs-mode <legacy|rooted>   Filesystem isolation mode (default: rooted with --sysroot/--root, else legacy)
   --bind <host:guest[:ro]>    Bind mount (also accepts <guest=host>)
   --root <dir>                Jail sandbox / to <dir> (implies --fs-mode rooted)
   --fork-child <fd>           Internal Darwin posix_spawn fork-child bootstrap FD
@@ -585,5 +594,53 @@ mod tests {
         assert_eq!(opts.container_socket, Some(PathBuf::from("/tmp/mgr.sock")));
         assert_eq!(opts.uid, Some(0));
         assert_eq!(opts.gid, Some(0));
+    }
+
+    #[test]
+    fn hl_sysroot_defaults_to_rooted_and_denies_host_exec_unless_legacy_explicit() {
+        // 1. `--sysroot <dir>` without `--fs-mode` defaults to rooted + denied host exec
+        //    so `/bin/sh` resolves inside `<dir>` instead of macOS host `/bin/sh`.
+        let args: Vec<String> = ["--sysroot", "/nix/rootfs", "/bin/sh", "-c", "uname -s"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let HlInvocation::Run(opts) = parse_hl_args(&args, |_| None).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(opts.sysroot, Some(PathBuf::from("/nix/rootfs")));
+        assert_eq!(opts.fs_mode, HlFsMode::Rooted);
+        let cfg = opts.to_sandbox_config();
+        assert!(!cfg.transparent_root);
+        assert_eq!(cfg.root_dir, PathBuf::from("/nix/rootfs"));
+        assert_eq!(cfg.host_exec_policy, HostExecPolicy::Denied);
+
+        // 2. Explicit `--fs-mode legacy` overrides `--sysroot` default regardless of flag order.
+        for raw in [
+            vec!["--sysroot", "/nix/rootfs", "--fs-mode", "legacy", "/bin/sh"],
+            vec!["--fs-mode=legacy", "--sysroot=/nix/rootfs", "/bin/sh"],
+        ] {
+            let a: Vec<String> = raw.into_iter().map(String::from).collect();
+            let HlInvocation::Run(legacy_opts) = parse_hl_args(&a, |_| None).unwrap() else {
+                panic!("expected Run");
+            };
+            assert_eq!(legacy_opts.fs_mode, HlFsMode::Legacy);
+            let lcfg = legacy_opts.to_sandbox_config();
+            assert!(lcfg.transparent_root);
+            assert_eq!(lcfg.host_exec_policy, HostExecPolicy::Sandboxed);
+            assert!(lcfg
+                .ro_binds
+                .iter()
+                .any(|m| m.host_path == PathBuf::from("/nix/rootfs") && m.guest_path == PathBuf::from("/")));
+        }
+
+        // 3. Bare `hl /bin/sh` without `--sysroot` or `--root` keeps legacy transparent mode.
+        let bare: Vec<String> = ["/bin/sh"].iter().map(|s| s.to_string()).collect();
+        let HlInvocation::Run(bare_opts) = parse_hl_args(&bare, |_| None).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(bare_opts.fs_mode, HlFsMode::Legacy);
+        let bcfg = bare_opts.to_sandbox_config();
+        assert!(bcfg.transparent_root);
+        assert_eq!(bcfg.host_exec_policy, HostExecPolicy::Sandboxed);
     }
 }

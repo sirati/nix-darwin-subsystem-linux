@@ -2621,4 +2621,103 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn newly_launched_staged_window_reemits_wm_activation_on_initial_configure_and_first_click_warps() {
+        use crate::macos_ax::VirtualStageBounds;
+
+        let (proxy, comp, state) = spawn_mock_proxy(true, true);
+        let stage = VirtualStageBounds {
+            display_id: 9040,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        let mut mac = MockMacWindowBackend::new();
+        mac.virtual_stage = Some(stage);
+        mac.set_frontmost_pid(Some(9700));
+        mac.insert_window(NativeWindowInfo {
+            cg_window_id: 940,
+            host_pid: 9700,
+            bundle_id: "com.apple.Safari".into(),
+            title: "Safari".into(),
+            quartz_rect: MacRect::new(100.0, 100.0, 900.0, 650.0),
+            on_screen: true,
+            ..NativeWindowInfo::default()
+        });
+        let mut cap = MockCaptureBackend::new();
+        cap.permission = Some(true);
+
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 1.0, 900.0),
+            WindowReconciler::default(),
+            Some(proxy),
+            mac,
+            cap,
+        );
+        bridge.set_desktop_target("kwin");
+        let t0 = Instant::now();
+
+        let _ = bridge.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"watch_bundle","bundle_id":"com.apple.Safari"}"#),
+            t0,
+        );
+        // Immediate activation emitted before map; drain it.
+        assert_eq!(bridge.drain_wm_activations(), vec!["macos-com.apple.Safari"]);
+
+        // Compositor completes initial xdg_surface.configure with activated=false:
+        // bridge MUST re-emit WM activation once the proxy window is mapped!
+        comp.lock().unwrap().pump_once().unwrap();
+        bridge.step(t0 + Duration::from_millis(20)).unwrap();
+        comp.lock().unwrap().pump_once().unwrap();
+        assert_eq!(
+            bridge.drain_wm_activations(),
+            vec!["macos-com.apple.Safari"],
+            "initial configure with activated=false must re-emit WM activation once mapped"
+        );
+
+        // Subsequent configure does NOT spam activation again.
+        let (surf_id, xdg_id, tl_id, ptr_id) = {
+            let st = state.lock().unwrap();
+            (
+                st.wl_surface_ids[0],
+                st.xdg_surface_ids[0],
+                st.xdg_toplevel_ids[0],
+                st.pointer_ids[0],
+            )
+        };
+        comp.lock()
+            .unwrap()
+            .send_toplevel_configure(tl_id, xdg_id, 900, 650, false)
+            .unwrap();
+        bridge.step(t0 + Duration::from_millis(40)).unwrap();
+        assert!(bridge.drain_wm_activations().is_empty());
+
+        // First click on the unfocused staged window through WindowBridge::step() MUST
+        // both activate Safari AND warp the virtual-stage cursor on that very first click!
+        bridge.mac_backend_mut().set_frontmost_pid(Some(5555));
+        assert_eq!(bridge.proxy().unwrap().warp_count(), 0);
+        {
+            let c = comp.lock().unwrap();
+            c.send_pointer_enter(ptr_id, 1, surf_id, 20.0, 16.0)
+                .unwrap();
+            c.send_pointer_button(
+                ptr_id,
+                2,
+                100,
+                opcodes::WL_POINTER_BUTTON_LEFT,
+                opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+            )
+            .unwrap();
+        }
+        bridge.step(t0 + Duration::from_millis(60)).unwrap();
+        assert_eq!(
+            bridge.proxy().unwrap().warp_count(),
+            1,
+            "first click through WindowBridge::step() must warp cursor synchronously before mouseDown"
+        );
+        assert_eq!(bridge.proxy().unwrap().focused_staged_window(), Some(940));
+    }
 }

@@ -1319,6 +1319,9 @@ fn sh_single_quote(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 2);
     out.push('\'');
     for ch in input.chars() {
+        if ch == '\0' {
+            continue;
+        }
         if ch == '\'' {
             out.push_str("'\\''");
         } else {
@@ -1344,14 +1347,15 @@ pub fn format_face_shim(app: &LinuxDesktopApp, face_bin: &str) -> String {
          export WC_FACE_DESKTOP_ID={desktop_id}\n\
          export WC_FACE_DOCK_ACTIONS_FILE=\"$BUNDLE_DIR/{dock_rel}\"\n\
          export WC_FACE_DESKTOP_ACTIONS={actions_json}\n\
-         FACE_BIN=\"${{{env_bin}:-{default_bin}}}\"\n\
+         DEFAULT_FACE_BIN={default_bin}\n\
+         FACE_BIN=\"${{{env_bin}:-$DEFAULT_FACE_BIN}}\"\n\
          exec \"$FACE_BIN\" --face-app-id \"$WC_FACE_APP_ID\" --dock-actions \"$WC_FACE_DOCK_ACTIONS_FILE\" \"$@\"\n",
         app_id = sh_single_quote(&app.app_id),
         desktop_id = sh_single_quote(&app.desktop_id),
         dock_rel = DOCK_ACTIONS_REL_PATH,
         actions_json = sh_single_quote(&compact_json),
+        default_bin = sh_single_quote(face_bin),
         env_bin = ENV_FACE_BIN,
-        default_bin = face_bin.replace('"', "\\\""),
     )
 }
 
@@ -1948,7 +1952,8 @@ Hidden=true
         assert!(shim_text.starts_with("#!/bin/sh\n"));
         assert!(shim_text.contains("export WC_MAC_ROLE=face"));
         assert!(shim_text.contains("export WC_FACE_APP_ID='firefox-esr'"));
-        assert!(shim_text.contains("WC_HL_FACE_BIN:-/opt/waycompose/sv-guest"));
+        assert!(shim_text.contains("DEFAULT_FACE_BIN='/opt/waycompose/sv-guest'"));
+        assert!(shim_text.contains("FACE_BIN=\"${WC_HL_FACE_BIN:-$DEFAULT_FACE_BIN}\""));
         let mode = fs::metadata(&shim_path).unwrap().permissions().mode();
         assert_ne!(mode & 0o111, 0, "shim must be executable");
 
@@ -2171,7 +2176,8 @@ X-Waycompose-MacOS-App=true
         assert!(shim_text.starts_with("#!/bin/sh\n"));
         assert!(shim_text.contains("export WC_MAC_ROLE=face"));
         assert!(shim_text.contains("export WC_FACE_APP_ID='firefox-esr'"));
-        assert!(shim_text.contains("WC_HL_FACE_BIN:-/usr/local/bin/sv-guest"));
+        assert!(shim_text.contains("DEFAULT_FACE_BIN='/usr/local/bin/sv-guest'"));
+        assert!(shim_text.contains("FACE_BIN=\"${WC_HL_FACE_BIN:-$DEFAULT_FACE_BIN}\""));
         assert!(
             shim_text
                 .lines()
@@ -2340,6 +2346,51 @@ X-Waycompose-MacOS-App=true
             derive_host_launcher_from_exec(Some("env FOO=1 /usr/bin/my-app %f")).as_deref(),
             Some("/usr/bin/my-app")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn face_shim_safely_quotes_shell_metacharacters_in_face_bin() {
+        let app = LinuxDesktopApp {
+            desktop_id: "org.example.app".to_string(),
+            name: "Example".to_string(),
+            app_id: "org.example.app".to_string(),
+            icon: None,
+            exec: None,
+            mime_types: Vec::new(),
+            actions: Vec::new(),
+            source_path: PathBuf::from("/usr/share/applications/org.example.app.desktop"),
+        };
+        let adversarial = "/opt/bin/$(touch /tmp/pwn)`id`}\"\\' $HOME\n#injected";
+        let shim = format_face_shim(&app, adversarial);
+
+        // Must be syntactically valid POSIX sh.
+        let root = tmp_dir("shim-quote");
+        let shim_path = root.join("shim.sh");
+        fs::write(&shim_path, &shim).unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-n")
+            .arg(&shim_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "generated shim failed /bin/sh -n:\n{shim}");
+
+        // Evaluating only the DEFAULT_FACE_BIN / FACE_BIN assignment (without exec)
+        // must yield the exact literal adversarial path with zero command substitution.
+        let probe = shim.replace(
+            "exec \"$FACE_BIN\"",
+            "printf '%s' \"$FACE_BIN\" ; exit 0 #",
+        );
+        let probe_path = root.join("probe.sh");
+        fs::write(&probe_path, &probe).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg(&probe_path)
+            .env_remove(ENV_FACE_BIN)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "probe failed: {:?}", out);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), adversarial);
 
         let _ = fs::remove_dir_all(&root);
     }

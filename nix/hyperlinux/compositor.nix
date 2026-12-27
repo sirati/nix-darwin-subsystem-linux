@@ -99,14 +99,18 @@ in pkgs.writeTextFile {
           for i in "''${!bargs[@]}"; do plutil -insert "ProgramArguments.$i" -string "''${bargs[$i]}" "$bplist"; done
           plutil -insert RunAtLoad -bool YES "$bplist"
           plutil -insert KeepAlive -bool YES "$bplist"
+          plutil -insert ThrottleInterval -integer 0 "$bplist"
           plutil -insert StandardOutPath -string "$runtime/broker.log" "$bplist"
           plutil -insert StandardErrorPath -string "$runtime/broker.log" "$bplist"
           chmod 600 "$bplist"
-          launchctl bootstrap "$domain" "$bplist" || launchctl print "$domain/$broker_label" >/dev/null
+          if ! launchctl bootstrap "$domain" "$bplist"; then
+            launchctl print "$domain/$broker_label" >/dev/null
+            launchctl kickstart "$domain/$broker_label"
+          fi
         else
           rm -f "$broker_sock"
+          launchctl kickstart -k "$domain/$broker_label"
         fi
-        launchctl kickstart -k "$domain/$broker_label"
         for ((i=0; i<100; i++)); do
           probe_unix_sockets "$broker_sock" && break
           sleep .1
@@ -164,17 +168,21 @@ in pkgs.writeTextFile {
       plutil -insert HardResourceLimits.NumberOfFiles -integer 8192 "$plist"
       plutil -insert RunAtLoad -bool YES "$plist"
       plutil -insert KeepAlive -bool YES "$plist"
+      plutil -insert ThrottleInterval -integer 0 "$plist"
       plutil -insert StandardOutPath -string "$runtime/compositor.log" "$plist"
       plutil -insert StandardErrorPath -string "$runtime/compositor.log" "$plist"
       chmod 600 "$plist"
-      launchctl bootstrap "$domain" "$plist" || launchctl print "$domain/$label" >/dev/null
+      if ! launchctl bootstrap "$domain" "$plist"; then
+        launchctl print "$domain/$label" >/dev/null
+        launchctl kickstart "$domain/$label"
+      fi
     else
       # Unlink stale unconnectable sockets before restarting the registered job
       # so no caller observes dead socket inodes during compositor startup.
       rm -f "$runtime/$wayland" "$runtime/$wayland.lock" "$runtime/$wayland.prime" \
             "$runtime/$gpu" "$runtime/$gpu.bell" "$runtime/$gpu.relay"
+      launchctl kickstart -k "$domain/$label"
     fi
-    launchctl kickstart -k "$domain/$label"
     for ((i=0; i<300; i++)); do
       compositor_sockets_live && exit 0
       sleep .1

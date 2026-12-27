@@ -71,6 +71,113 @@ const PENDING_POWER_TTL: Duration = Duration::from_secs(10);
 /// Short TTL cache for sidecar Wi-Fi and Bluetooth snapshots so bursts of D-Bus
 /// `Properties.Get`/`GetAll` enumeration coalesce into a single IPC round-trip.
 const SIDECAR_SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(2);
+/// Hard cap on a single JSON-lines frame read over the sidecar Unix socket.
+const MAX_SIDECAR_LINE_BYTES: usize = 1024 * 1024;
+
+/// Error returned when a caller tries to quit a protected Waycompose process.
+pub const PROTECTED_SYSTEM_APP_ERR: &str =
+    "This is your window manager, display, and graphics stack. You cannot quit it.";
+
+/// Returns `true` if `(bundle_id, name)` belongs to Waycompose itself or a
+/// session-critical infrastructure daemon that must never be terminated via
+/// `ax_quit_app` or the Task Manager.
+pub fn is_protected_system_app(bundle_id: &str, name: &str) -> bool {
+    let norm_bundle = bundle_id.trim().to_ascii_lowercase();
+    if norm_bundle == "org.waycompose" || norm_bundle.starts_with("org.waycompose.") {
+        return true;
+    }
+    let norm_name = name.trim().to_ascii_lowercase();
+    let base_name = norm_name.strip_suffix(".app").unwrap_or(&norm_name);
+    matches!(
+        base_name,
+        "waycompose"
+            | "waycomposehardwarehelper"
+            | "wc-compositor"
+            | "wc-hl-face"
+            | "sv-guest"
+            | "sv-hostd"
+            | "sv-gpu-server"
+            | "wc-macos-window-bridge"
+            | "wc-macos-hw-dbus"
+            | "wc-macos-hw-helper"
+            | "wc-hl-manager"
+            | "wc-hl-container-runner"
+            | "wc-dsl-launch"
+            | "wc-macos-session-services"
+            | "wc-broker"
+            | "wc-net-broker"
+            | "wc-touchid-keyring"
+            | "wc-tray-host"
+            | "wc-proxy"
+            | "wc-server"
+            | "wc-arena-host"
+            | "wc-ui-agent"
+            | "wc-pulseaudio"
+            | "wc-pipewire"
+            | "wc-hl-compositor"
+    )
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    out.clear();
+    let mut raw = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if raw.len().saturating_add(take) > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "sidecar JSON line exceeds maximum length",
+                ));
+            }
+            raw.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let avail_len = available.len();
+        if raw.len().saturating_add(avail_len) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sidecar JSON line exceeds maximum length",
+            ));
+        }
+        raw.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+    let n = raw.len();
+    let text = String::from_utf8(raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8 on sidecar line"))?;
+    *out = text;
+    Ok(n)
+}
+
+fn configure_sidecar_stream(stream: &UnixStream, write_timeout: Option<Duration>) {
+    let _ = stream.set_write_timeout(write_timeout);
+    #[cfg(target_os = "macos")]
+    // SAFETY: `stream` is an open socket fd and `one` is a valid c_int.
+    unsafe {
+        let one: libc::c_int = 1;
+        let _ = libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const one).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
 
 // -------------------------------------------------- JSON encoding helpers ---
 
@@ -2778,9 +2885,11 @@ fn handle_sidecar_connection<P: SidecarProvider>(
     if verify_peer_same_uid(&stream).is_err() {
         return;
     }
+    configure_sidecar_stream(&stream, Some(RPC_TIMEOUT));
     let Ok(write_stream) = stream.try_clone() else {
         return;
     };
+    configure_sidecar_stream(&write_stream, Some(RPC_TIMEOUT));
     let writer = Arc::new(Mutex::new(write_stream));
     let mut reader = BufReader::new(stream);
     let mut loc_sub_id: Option<u64> = None;
@@ -2790,9 +2899,13 @@ fn handle_sidecar_connection<P: SidecarProvider>(
 
     let mut line = String::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
+        match read_bounded_line(&mut reader, &mut line, MAX_SIDECAR_LINE_BYTES) {
+            Ok(0) => break,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let _ = write_json_line(&writer, &encode_err_json(&e.to_string()));
+                break;
+            }
+            Err(_) => break,
             Ok(_) => {}
         }
         let trimmed = line.trim();
@@ -3246,6 +3359,10 @@ fn handle_sidecar_connection<P: SidecarProvider>(
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false);
                 let resp = match pid {
+                    Some(pid) if pid <= 0 => encode_err_json(&format!("invalid pid {pid}")),
+                    Some(pid) if pid == std::process::id() as i32 => {
+                        encode_err_json(PROTECTED_SYSTEM_APP_ERR)
+                    }
                     Some(pid) => match provider.ax_quit_app(pid, force) {
                         Ok(()) => "{\"ok\":true}".to_string(),
                         Err(e) => encode_err_json(&e),
@@ -4127,7 +4244,7 @@ pub fn is_sidecar_socket_responsive(socket_path: &Path) -> bool {
     }
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    match reader.read_line(&mut line) {
+    match read_bounded_line(&mut reader, &mut line, MAX_SIDECAR_LINE_BYTES) {
         Ok(n) if n > 0 => mini_json::parse(line.trim())
             .and_then(|v| v.get("ok").and_then(JsonValue::as_bool))
             == Some(true),
@@ -4258,7 +4375,7 @@ where
                     stream.flush()?;
                     let mut reader = BufReader::new(stream.try_clone()?);
                     let mut ack = String::new();
-                    let n = reader.read_line(&mut ack)?;
+                    let n = read_bounded_line(&mut reader, &mut ack, MAX_SIDECAR_LINE_BYTES)?;
                     if n == 0
                         || mini_json::parse(ack.trim())
                             .and_then(|v| v.get("ok").and_then(JsonValue::as_bool))
@@ -4280,12 +4397,17 @@ where
                         if let Ok(closer) = stream.try_clone() {
                             *watch_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(closer);
                         }
+                        // Close stop() TOCTOU race: if stop() ran before `watch_bg` was
+                        // published, exit immediately instead of blocking forever in read.
+                        if stop_bg.load(Ordering::Acquire) {
+                            *watch_bg.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            break;
+                        }
                         // Block at 0% idle CPU until the helper closes the connection or exits.
                         let mut reader = BufReader::new(stream);
                         let mut line = String::new();
                         loop {
-                            line.clear();
-                            match reader.read_line(&mut line) {
+                            match read_bounded_line(&mut reader, &mut line, MAX_SIDECAR_LINE_BYTES) {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => {
                                     if stop_bg.load(Ordering::Acquire) {
@@ -4422,8 +4544,8 @@ impl HwSidecarClient {
         match UnixStream::connect(&self.socket_path) {
             Ok(stream) => {
                 verify_peer_same_uid(&stream)?;
+                configure_sidecar_stream(&stream, timeout);
                 stream.set_read_timeout(timeout)?;
-                stream.set_write_timeout(timeout)?;
                 *self
                     .last_failed_connect
                     .lock()
@@ -4451,7 +4573,7 @@ impl HwSidecarClient {
 
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        let n = read_bounded_line(&mut reader, &mut line, MAX_SIDECAR_LINE_BYTES)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -4550,7 +4672,7 @@ impl HwSidecarClient {
 
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        let n = read_bounded_line(&mut reader, &mut line, MAX_SIDECAR_LINE_BYTES)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -4592,7 +4714,7 @@ impl HwSidecarClient {
         let read_stream = stream.try_clone()?;
         let mut reader = BufReader::new(read_stream);
         let mut ack_line = String::new();
-        let n = reader.read_line(&mut ack_line)?;
+        let n = read_bounded_line(&mut reader, &mut ack_line, MAX_SIDECAR_LINE_BYTES)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -4650,8 +4772,7 @@ impl HwSidecarClient {
             .spawn(move || {
                 let mut line = String::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
+                    match read_bounded_line(&mut reader, &mut line, MAX_SIDECAR_LINE_BYTES) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
                             if let Some(val) = mini_json::parse(line.trim())
@@ -4686,7 +4807,7 @@ impl HwSidecarClient {
         let read_stream = stream.try_clone()?;
         let mut reader = BufReader::new(read_stream);
         let mut ack_line = String::new();
-        let n = reader.read_line(&mut ack_line)?;
+        let n = read_bounded_line(&mut reader, &mut ack_line, MAX_SIDECAR_LINE_BYTES)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -4713,8 +4834,7 @@ impl HwSidecarClient {
             .spawn(move || {
                 let mut line = String::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
+                    match read_bounded_line(&mut reader, &mut line, MAX_SIDECAR_LINE_BYTES) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
                             if let Some(val) = mini_json::parse(line.trim())
@@ -4970,7 +5090,7 @@ impl HwSidecarClient {
         let read_stream = stream.try_clone()?;
         let mut reader = BufReader::new(read_stream);
         let mut ack_line = String::new();
-        let n = reader.read_line(&mut ack_line)?;
+        let n = read_bounded_line(&mut reader, &mut ack_line, MAX_SIDECAR_LINE_BYTES)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -5219,7 +5339,7 @@ impl HwSidecarClient {
         let read_stream = stream.try_clone()?;
         let mut reader = BufReader::new(read_stream);
         let mut ack_line = String::new();
-        let n = reader.read_line(&mut ack_line)?;
+        let n = read_bounded_line(&mut reader, &mut ack_line, MAX_SIDECAR_LINE_BYTES)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -5246,8 +5366,7 @@ impl HwSidecarClient {
             .spawn(move || {
                 let mut line = String::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
+                    match read_bounded_line(&mut reader, &mut line, MAX_SIDECAR_LINE_BYTES) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
                             if let Some(val) = mini_json::parse(line.trim())
@@ -8473,6 +8592,112 @@ mod tests {
         assert!(connected2.connected);
         assert_eq!(connect_calls.load(Ordering::SeqCst), 0);
         assert_eq!(bt_calls.load(Ordering::SeqCst), 1);
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn protected_system_app_and_self_pid_quit_guard() {
+        assert!(is_protected_system_app("org.waycompose", "Anything"));
+        assert!(is_protected_system_app(
+            "org.waycompose.hardware-helper",
+            "WaycomposeHardwareHelper"
+        ));
+        assert!(is_protected_system_app("", "sv-hostd"));
+        assert!(is_protected_system_app("", "sv-gpu-server"));
+        assert!(is_protected_system_app("", "wc-net-broker"));
+        assert!(is_protected_system_app("", "wc-dsl-launch"));
+        assert!(is_protected_system_app("", "wc-macos-session-services"));
+        assert!(is_protected_system_app("", "Waycompose.app"));
+        assert!(!is_protected_system_app("com.apple.Safari", "Safari"));
+
+        let sock_path = temp_sock_path("quit-self-guard");
+        let provider = Arc::new(TestProvider {
+            loc: Arc::new(MockLocationBackend::with_sample_fix()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, provider).unwrap();
+        let client = HwSidecarClient::new(sock_path.clone());
+
+        let self_pid = std::process::id() as i32;
+        let err = client.ax_quit_app(self_pid, true).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot quit"),
+            "expected self-protection error, got: {err}"
+        );
+        let bad_err = client.ax_quit_app(0, false).unwrap_err();
+        assert!(bad_err.to_string().contains("invalid pid"));
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn oversized_sidecar_line_is_rejected_without_oom() {
+        let mut cursor = io::Cursor::new(vec![b'a'; 128]);
+        let mut out = String::new();
+        let err = read_bounded_line(&mut cursor, &mut out, 64).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let sock_path = temp_sock_path("oversized-line");
+        let provider = Arc::new(TestProvider {
+            loc: Arc::new(MockLocationBackend::with_sample_fix()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, provider).unwrap();
+
+        let mut raw = UnixStream::connect(&sock_path).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        raw.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let huge = vec![b'x'; MAX_SIDECAR_LINE_BYTES + 64];
+        let _ = raw.write_all(&huge);
+        let _ = raw.write_all(b"\n");
+        let mut reply = String::new();
+        let mut reader = BufReader::new(raw);
+        let n = read_bounded_line(&mut reader, &mut reply, 4096).unwrap_or(0);
+        if n > 0 {
+            assert!(reply.contains("\"ok\":false"), "unexpected reply: {reply}");
+        }
+
+        // Server must still serve healthy clients afterwards.
+        let client = HwSidecarClient::new(sock_path.clone());
+        let pong = client.ping().unwrap();
+        assert_eq!(pong.bundle_id, HW_HELPER_BUNDLE_ID);
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn helper_supervisor_stops_promptly_under_repeated_start_stop() {
+        let sock_path = temp_sock_path("sup-stop-race");
+        let provider = Arc::new(TestProvider {
+            loc: Arc::new(MockLocationBackend::with_sample_fix()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, provider).unwrap();
+        let client = Arc::new(HwSidecarClient::new(sock_path.clone()));
+
+        for _ in 0..8 {
+            let mut guard = start_helper_supervisor(
+                Arc::clone(&client),
+                Duration::from_millis(50),
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+                |_| false,
+            )
+            .unwrap();
+            let started = Instant::now();
+            guard.stop();
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "supervisor stop() deadlocked or stalled"
+            );
+        }
 
         shutdown.shutdown();
         join.join().unwrap().unwrap();

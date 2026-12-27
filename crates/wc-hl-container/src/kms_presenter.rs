@@ -334,16 +334,23 @@ impl<'a> WlReader<'a> {
     }
 }
 
+/// Maximum time [`WaylandConn::send`] waits for a backpressured Wayland peer
+/// socket before failing instead of hanging frame presentation or shutdown.
+const WAYLAND_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Read/write timeout on the host PRIME registration Unix socket.
+const PRIME_REG_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Low-level Wayland Unix socket transport supporting non-blocking buffered
-/// reads with `SCM_RIGHTS` fd capture and blocking writes with `SCM_RIGHTS`.
+/// reads with `SCM_RIGHTS` fd capture and bounded blocking writes with `SCM_RIGHTS`.
 struct WaylandConn {
     stream: UnixStream,
+    stop: Arc<AtomicBool>,
     rx_buf: Vec<u8>,
     rx_fds: VecDeque<OwnedFd>,
 }
 
 impl WaylandConn {
-    fn new(stream: UnixStream) -> io::Result<Self> {
+    fn new(stream: UnixStream, stop: Arc<AtomicBool>) -> io::Result<Self> {
         set_nonblock_cloexec(&stream)?;
         #[cfg(target_os = "macos")]
         // SAFETY: The socket is live and each option points to a c_int of the supplied size.
@@ -359,6 +366,7 @@ impl WaylandConn {
         }
         Ok(Self {
             stream,
+            stop,
             rx_buf: Vec::with_capacity(4096),
             rx_fds: VecDeque::new(),
         })
@@ -366,7 +374,14 @@ impl WaylandConn {
 
     fn send(&mut self, mut bytes: &[u8], mut fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         let socket = self.stream.as_fd();
+        let deadline = Instant::now() + WAYLAND_SEND_TIMEOUT;
         while !bytes.is_empty() {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "KMS presenter stopped during Wayland send",
+                ));
+            }
             match wc_unix_ipc::send_with_fds(socket, bytes, fds) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
@@ -374,8 +389,27 @@ impl WaylandConn {
                     fds = &[];
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Wayland socket send timed out (peer stalled)",
+                        ));
+                    }
+                    let wait_ms = (deadline - now)
+                        .min(Duration::from_millis(25))
+                        .as_millis()
+                        .max(1) as i32;
                     let mut writable = [wc_unix_ipc::PollEntry::new(socket, libc::POLLOUT)];
-                    wc_unix_ipc::poll_fds(&mut writable, 100)?;
+                    wc_unix_ipc::poll_fds(&mut writable, wait_ms)?;
+                    if (writable[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                        && (writable[0].revents & libc::POLLOUT) == 0
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "Wayland peer closed during send",
+                        ));
+                    }
                 }
                 Err(err) => return Err(err),
             }
@@ -401,20 +435,34 @@ impl WaylandConn {
         }
     }
 
-    fn next_message(&mut self) -> Option<(u32, u16, Vec<u8>)> {
+    fn next_message(&mut self) -> io::Result<Option<(u32, u16, Vec<u8>)>> {
         if self.rx_buf.len() < 8 {
-            return None;
+            return Ok(None);
         }
-        let obj = u32::from_ne_bytes(self.rx_buf[0..4].try_into().ok()?);
-        let word = u32::from_ne_bytes(self.rx_buf[4..8].try_into().ok()?);
+        let obj = u32::from_ne_bytes(
+            self.rx_buf[0..4]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        );
+        let word = u32::from_ne_bytes(
+            self.rx_buf[4..8]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        );
         let opcode = (word & 0xffff) as u16;
         let size = (word >> 16) as usize;
-        if size < 8 || self.rx_buf.len() < size {
-            return None;
+        if size < 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt Wayland message header: size={size} < 8 (obj={obj}, op={opcode})"),
+            ));
+        }
+        if self.rx_buf.len() < size {
+            return Ok(None);
         }
         let body = self.rx_buf[8..size].to_vec();
         self.rx_buf.drain(..size);
-        Some((obj, opcode, body))
+        Ok(Some((obj, opcode, body)))
     }
 }
 
@@ -1001,7 +1049,7 @@ impl PresenterState {
     }
 
     fn process_wayland_events(&mut self) -> io::Result<()> {
-        while let Some((obj, opcode, body)) = self.conn.next_message() {
+        while let Some((obj, opcode, body)) = self.conn.next_message()? {
             self.dispatch_event(obj, opcode, &body)?;
             if self.closed {
                 break;
@@ -2492,7 +2540,23 @@ impl PresenterState {
                 {
                     if self.prime_reg_stream.is_none() {
                         match UnixStream::connect(prime_path) {
-                            Ok(stream) => self.prime_reg_stream = Some(stream),
+                            Ok(stream) => {
+                                let _ = stream.set_read_timeout(Some(PRIME_REG_IO_TIMEOUT));
+                                let _ = stream.set_write_timeout(Some(PRIME_REG_IO_TIMEOUT));
+                                #[cfg(target_os = "macos")]
+                                // SAFETY: `stream` is an open socket fd and `one` is a valid c_int.
+                                unsafe {
+                                    let one: libc::c_int = 1;
+                                    let _ = libc::setsockopt(
+                                        stream.as_raw_fd(),
+                                        libc::SOL_SOCKET,
+                                        libc::SO_NOSIGPIPE,
+                                        (&raw const one).cast(),
+                                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                                    );
+                                }
+                                self.prime_reg_stream = Some(stream);
+                            }
                             Err(e) => {
                                 if !self.logged_prime_reg_err {
                                     self.logged_prime_reg_err = true;
@@ -3264,7 +3328,9 @@ impl KmsPresenter {
         uevent: Arc<Mutex<UeventBroker>>,
         display_backend: Option<Arc<dyn HostDisplayBackend>>,
     ) -> io::Result<Self> {
-        let conn = WaylandConn::new(stream)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let conn = WaylandConn::new(stream, Arc::clone(&stop))?;
         let (commit_rfd, commit_wfd) = create_nonblock_pipe()?;
         let (stop_rfd, stop_wfd) = create_nonblock_pipe()?;
 
@@ -3290,8 +3356,6 @@ impl KmsPresenter {
             None
         };
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
         let drm_bg = Arc::clone(&drm);
 
         let mut state = PresenterState::new(
@@ -3556,7 +3620,7 @@ mod tests {
             let mut live_objs = HashMap::new();
             live_objs.insert(WL_DISPLAY, WlObjKind::Display);
             Self {
-                conn: WaylandConn::new(stream).unwrap(),
+                conn: WaylandConn::new(stream, Arc::new(AtomicBool::new(false))).unwrap(),
                 next_expected_id: FIRST_CLIENT_ID,
                 live_objs,
                 freed_ids: HashSet::new(),
@@ -3744,7 +3808,7 @@ mod tests {
         fn recv_msg(&mut self, timeout: Duration) -> (u32, u16, Vec<u8>, Vec<OwnedFd>) {
             let deadline = Instant::now() + timeout;
             loop {
-                if let Some((obj, op, body)) = self.conn.next_message() {
+                if let Some((obj, op, body)) = self.conn.next_message().unwrap() {
                     let kind = self.live_objs.get(&obj).copied();
                     let expects_fd = matches!(
                         (kind, op),
@@ -7861,5 +7925,50 @@ mod tests {
         );
 
         presenter.stop();
+    }
+
+    #[test]
+    fn wayland_conn_send_aborts_promptly_on_stop_when_peer_stalled() {
+        let (client_stream, _stalled_peer) = UnixStream::pair().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut conn = WaylandConn::new(client_stream, Arc::clone(&stop)).unwrap();
+        let payload = vec![0x42u8; 64 * 1024];
+
+        let stop_bg = Arc::clone(&stop);
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            stop_bg.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let mut err = None;
+        for _ in 0..256 {
+            if let Err(e) = conn.send(&payload, &[]) {
+                err = Some(e);
+                break;
+            }
+        }
+        stopper.join().unwrap();
+        let err = err.expect("send to stalled unread peer must fail once stop is signaled");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "WaylandConn::send hung for {:?} after stop flag was set",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn malformed_wayland_message_size_under_8_returns_invalid_data() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut conn = WaylandConn::new(client_stream, Arc::new(AtomicBool::new(false))).unwrap();
+        let mut corrupt = [0u8; 8];
+        corrupt[0..4].copy_from_slice(&1u32.to_ne_bytes()); // obj 1
+        corrupt[4..8].copy_from_slice(&((4u32 << 16) | 1u32).to_ne_bytes()); // size = 4 (< 8)
+        let mut srv = server_stream;
+        std::io::Write::write_all(&mut srv, &corrupt).unwrap();
+        assert!(conn.read_available().unwrap());
+        let err = conn.next_message().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
