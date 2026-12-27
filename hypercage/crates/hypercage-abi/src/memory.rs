@@ -198,6 +198,13 @@ pub trait GuestMemory {
     /// Total writable guest RAM size in bytes (starts at guest physical address 0).
     fn ram_size(&self) -> u64;
 
+    /// Returns `true` when this backend supports sparse 48-bit high virtual addresses
+    /// (`>= 0x10_0000_0000`, e.g. Go `0x00c0_0000_0000` heap arenas or multi-GiB
+    /// `PROT_NONE` JIT/Wasm reservations) backed on demand by a physical frame pool.
+    fn supports_sparse_va(&self) -> bool {
+        false
+    }
+
     /// Optional thread-safe shared view of guest RAM for background `io_uring` `SQPOLL`
     /// and async worker threads.
     fn shared_memory(&self) -> Option<Arc<dyn SharedGuestMemory>> {

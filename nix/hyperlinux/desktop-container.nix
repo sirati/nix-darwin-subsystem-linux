@@ -276,19 +276,148 @@ let
       printf '%s' "$*"
     }
 
-    PLASMA_DATA_DIRS="$(join_colon ''${data_dirs[@]+"''${data_dirs[@]}"})"
-    PLASMA_CONFIG_DIRS="$(join_colon ''${config_dirs[@]+"''${config_dirs[@]}"})"
-    PLASMA_PLUGIN_PATHS="$(join_colon ''${plugin_paths[@]+"''${plugin_paths[@]}"})"
-    PLASMA_QML_PATHS="$(join_colon ''${qml_paths[@]+"''${qml_paths[@]}"})"
-    PLASMA_ICON_DIRS="$(join_colon ''${icon_dirs[@]+"''${icon_dirs[@]}"})"
+    RAW_DATA_DIRS="$(join_colon ''${data_dirs[@]+"''${data_dirs[@]}"})"
+    RAW_CONFIG_DIRS="$(join_colon ''${config_dirs[@]+"''${config_dirs[@]}"})"
+    RAW_PLUGIN_PATHS="$(join_colon ''${plugin_paths[@]+"''${plugin_paths[@]}"})"
+    RAW_QML_PATHS="$(join_colon ''${qml_paths[@]+"''${qml_paths[@]}"})"
 
-    {
-      printf 'PLASMA_DATA_DIRS=%q\n' "$PLASMA_DATA_DIRS"
-      printf 'PLASMA_CONFIG_DIRS=%q\n' "$PLASMA_CONFIG_DIRS"
-      printf 'PLASMA_PLUGIN_PATHS=%q\n' "$PLASMA_PLUGIN_PATHS"
-      printf 'PLASMA_QML_PATHS=%q\n' "$PLASMA_QML_PATHS"
-      printf 'PLASMA_ICON_DIRS=%q\n' "$PLASMA_ICON_DIRS"
-    } > "$out/env.sh"
+    # 3. Collapse the 80+ Nix store directories into unified symlink trees
+    # (matching NixOS /run/current-system/sw) while keeping the 7 KPackage roots
+    # (share/plasma, share/kpackage) as direct store paths so KF6 KPackage
+    # canonical-path checks never see symlinks escaping a package root.
+    # This cuts QStandardPaths/KSvg/KSycoca/QtQml/KPluginMetaData statx storms
+    # by 8x-60x across every process in the KDE session.
+    OUT="$out" \
+    RAW_DATA_DIRS="$RAW_DATA_DIRS" \
+    RAW_CONFIG_DIRS="$RAW_CONFIG_DIRS" \
+    RAW_PLUGIN_PATHS="$RAW_PLUGIN_PATHS" \
+    RAW_QML_PATHS="$RAW_QML_PATHS" \
+    UPDATE_MIME_DB="${pkgs.shared-mime-info}/bin/update-mime-database" \
+    ${pkgs.python3}/bin/python3 - <<'PYEOF'
+    import collections
+    import os
+    import shlex
+    import subprocess
+
+    out = os.environ["OUT"]
+    raw_data = [p for p in os.environ["RAW_DATA_DIRS"].split(":") if p]
+    raw_cfg = [p for p in os.environ["RAW_CONFIG_DIRS"].split(":") if p]
+    raw_plug = [p for p in os.environ["RAW_PLUGIN_PATHS"].split(":") if p]
+    raw_qml = [p for p in os.environ["RAW_QML_PATHS"].split(":") if p]
+
+    # Guard against macOS case-insensitive APFS collisions inside any merged tree.
+    def merge_tree(src_dirs, dst_root, *, skip_top=(), dir_symlink_subtrees=None, mime_packages_only=False):
+        os.makedirs(dst_root, exist_ok=True)
+        seen_ci = {}
+
+        def link_leaf(src_path, rel_path):
+            dst_path = os.path.join(dst_root, rel_path)
+            if os.path.lexists(dst_path):
+                return
+            low = rel_path.lower()
+            if low in seen_ci and seen_ci[low] != rel_path:
+                raise RuntimeError(f"APFS case collision in {dst_root}: {seen_ci[low]} vs {rel_path}")
+            seen_ci[low] = rel_path
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            os.symlink(src_path, dst_path)
+
+        for src_dir in src_dirs:
+            if not os.path.isdir(src_dir):
+                continue
+            for top in sorted(os.listdir(src_dir)):
+                if top in skip_top:
+                    continue
+                top_src = os.path.join(src_dir, top)
+                if mime_packages_only and top == "mime":
+                    pkg_dir = os.path.join(top_src, "packages")
+                    if os.path.isdir(pkg_dir):
+                        for fn in sorted(os.listdir(pkg_dir)):
+                            fp = os.path.join(pkg_dir, fn)
+                            if os.path.isfile(fp):
+                                link_leaf(fp, os.path.join("mime", "packages", fn))
+                    continue
+                if dir_symlink_subtrees and top in dir_symlink_subtrees and os.path.isdir(top_src):
+                    unique_children = dir_symlink_subtrees[top]
+                    for child in sorted(os.listdir(top_src)):
+                        child_src = os.path.join(top_src, child)
+                        if child in unique_children:
+                            link_leaf(child_src, os.path.join(top, child))
+                        elif os.path.isdir(child_src):
+                            for r, _, fs in os.walk(child_src):
+                                for fn in sorted(fs):
+                                    fp = os.path.join(r, fn)
+                                    link_leaf(fp, os.path.relpath(fp, src_dir))
+                        else:
+                            link_leaf(child_src, os.path.join(top, child))
+                    continue
+                if os.path.isdir(top_src) and not os.path.islink(top_src):
+                    for r, _, fs in os.walk(top_src):
+                        for fn in sorted(fs):
+                            fp = os.path.join(r, fn)
+                            link_leaf(fp, os.path.relpath(fp, src_dir))
+                else:
+                    link_leaf(top_src, top)
+
+    kpkg_data = [
+        d for d in raw_data
+        if os.path.isdir(os.path.join(d, "plasma")) or os.path.isdir(os.path.join(d, "kpackage"))
+    ]
+    kpkg_set = set(kpkg_data)
+    gset_data = [d for d in raw_data if "/share/gsettings-schemas/" in d and d not in kpkg_set]
+    gset_set = set(gset_data)
+    merge_data = [d for d in raw_data if d not in kpkg_set and d not in gset_set]
+
+    # Single-package icon themes (breeze, breeze-dark, Breeze_Light, breeze_cursors, oxygen)
+    # get one directory symlink instead of ~40k individual icon symlinks.
+    icon_theme_counts = collections.Counter()
+    for d in merge_data:
+        ic = os.path.join(d, "icons")
+        if os.path.isdir(ic):
+            for theme in os.listdir(ic):
+                icon_theme_counts[theme] += 1
+    unique_icon_themes = {t for t, n in icon_theme_counts.items() if n == 1}
+
+    merged_share = os.path.join(out, "share")
+    merge_tree(
+        merge_data,
+        merged_share,
+        skip_top=(
+            "doc", "man", "info", "emacs", "locale", "qlogging-categories6",
+            "aclocal", "bash-completion", "zsh", "fish", "gdb", "cmake",
+            "systemtap", "pkgconfig", "gettext", "gettext-1.0", "dbus-1",
+        ),
+        dir_symlink_subtrees={"icons": unique_icon_themes},
+        mime_packages_only=True,
+    )
+    mime_dir = os.path.join(merged_share, "mime")
+    if os.path.isdir(os.path.join(mime_dir, "packages")):
+        subprocess.run([os.environ["UPDATE_MIME_DB"], mime_dir], check=True)
+
+    merged_plugins = os.path.join(out, "lib", "qt-6", "plugins")
+    merge_tree(raw_plug, merged_plugins)
+
+    merged_qml = os.path.join(out, "lib", "qt-6", "qml")
+    merge_tree(raw_qml, merged_qml)
+
+    merged_cfg = os.path.join(out, "etc", "xdg")
+    merge_tree(raw_cfg, merged_cfg)
+
+    final_data = [*kpkg_data, merged_share, *gset_data]
+    final_icons = []
+    if os.path.isdir(os.path.join(merged_share, "icons")):
+        final_icons.append(os.path.join(merged_share, "icons"))
+    for d in kpkg_data:
+        ic = os.path.join(d, "icons")
+        if os.path.isdir(ic):
+            final_icons.append(ic)
+
+    with open(os.path.join(out, "env.sh"), "w", encoding="utf-8") as fp:
+        fp.write(f"PLASMA_DATA_DIRS={shlex.quote(':'.join(final_data))}\n")
+        fp.write(f"PLASMA_CONFIG_DIRS={shlex.quote(merged_cfg)}\n")
+        fp.write(f"PLASMA_PLUGIN_PATHS={shlex.quote(merged_plugins)}\n")
+        fp.write(f"PLASMA_QML_PATHS={shlex.quote(merged_qml)}\n")
+        fp.write(f"PLASMA_ICON_DIRS={shlex.quote(':'.join(final_icons))}\n")
+    PYEOF
   '';
 
   plasmaBinPath = lib.makeBinPath plasmaDesktopPackages;

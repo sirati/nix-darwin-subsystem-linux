@@ -291,6 +291,10 @@ pub struct ForkRequest {
 pub struct ExecveRequest {
     pub virtual_path: String,
     pub host_path: PathBuf,
+    /// Pre-read ELF bytes when executing an unlinked `memfd` or `/proc/self/fd/<N>`.
+    pub inline_elf: Option<Vec<u8>>,
+    /// Seal mask when executing from a `memfd` (so `/proc/self/exe` reports `F_GET_SEALS`).
+    pub exec_memfd_seals: Option<u32>,
     pub argv: Vec<String>,
     pub envp: Vec<String>,
     /// Present when the target executable is a host Mach-O binary approved by `host_exec_policy`.
@@ -521,6 +525,8 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub android: Arc<Mutex<hypercage_android::AndroidDeviceRegistry>>,
     /// Per-namespace Netfilter (`IPT_SO_*` / `IP6T_SO_*`) table state.
     pub netfilter: Arc<Mutex<hypercage_net::NetfilterState>>,
+    /// Optional syscall tracing (`HYPERCAGE_TRACE_SYSCALLS=1`, checked once at init).
+    pub trace_syscalls: bool,
     rng_state: u64,
 }
 
@@ -695,6 +701,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             proc_pid_maps: Arc::new(Mutex::new(hypercage_container::ProcPidNamespaceMap::new())),
             android,
             netfilter: Arc::new(Mutex::new(hypercage_net::NetfilterState::new())),
+            trace_syscalls: std::env::var_os("HYPERCAGE_TRACE_SYSCALLS").is_some(),
             rng_state: seed ^ 0xA076_1D64_78BD_642F,
         })
     }
@@ -774,6 +781,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             proc_pid_maps: Arc::clone(&self.proc_pid_maps),
             android: Arc::clone(&self.android),
             netfilter: Arc::clone(&self.netfilter),
+            trace_syscalls: self.trace_syscalls,
             rng_state: self.rng_state ^ u64::from(child_tid).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         }
     }

@@ -622,6 +622,11 @@ impl SharedGuestMemory for SharedHvfMacosRam {
     }
 }
 
+/// Minimum virtual address for sparse 48-bit high-VA reservations (64 GiB),
+/// allowing Go (`0x00c0_0000_0000`) and Firefox/SpiderMonkey multi-GiB `PROT_NONE`
+/// reservations to commit physical frames on demand without exhausting low identity RAM.
+pub const SPARSE_VA_MIN: u64 = 0x0000_0010_0000_0000;
+
 struct HvfVvarState {
     vvar: VvarData,
     anchor: Instant,
@@ -630,6 +635,10 @@ struct HvfVvarState {
 struct HvfVmShared {
     granule: Granule,
     ram_size: u64,
+    /// Upper bound of the low identity-mapped zone `[USER_MIN_ADDR .. low_ram_limit)`.
+    /// Pages in `[low_ram_limit .. ram_size)` form the on-demand physical frame pool
+    /// backing sparse 48-bit virtual addresses `>= SPARSE_VA_MIN`.
+    low_ram_limit: u64,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ram: Arc<SharedHvfMacosRam>,
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -650,6 +659,9 @@ struct HvfPtState {
     pt: Aarch64PageTableManager,
     mapped_user_ranges: BTreeMap<u64, u64>,
     shared_file_ranges: Vec<(u64, u64)>,
+    sparse_va_to_pa: BTreeMap<u64, u64>,
+    sparse_next_pa: u64,
+    sparse_free_frames: Vec<u64>,
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     supervisor_ram: Vec<u8>,
 }
@@ -773,22 +785,44 @@ impl HvfVm {
 
             // Mandatory SPTM Stage-2 admission guard via `mach_vm_region_recurse`
             // BEFORE calling `hv_vm_map` (prevents macOS 26/27 `sptm_map_page` panics).
-            if let Ok(region) = hypercage_sys::query_vm_region(ram_ptr as u64, config.ram_size) {
-                let req = Stage2MapRequest {
-                    ipa: 0,
-                    len: config.ram_size,
-                    granule: ExternalIpaAllocator::APPLE_STAGE2_GRANULE,
-                    perms: CheckedPerms::USER_RW,
-                    is_private_file_cow: false,
-                };
-                if let Stage2Verdict::Deny(reason) =
-                    hypercage_sys::validate_stage2_region(&req, &region)
-                {
-                    // SAFETY: `ram_ptr` was allocated above and is not mapped into HVF.
-                    unsafe {
-                        munmap(ram_ptr, config.ram_size as usize);
+            // Large anonymous `mmap` ranges (>= 256 MiB) can span multiple contiguous
+            // Mach VM entries on macOS, so validate every sub-region covering `[ram_ptr, end)`.
+            {
+                let mut offset: u64 = 0;
+                while offset < config.ram_size {
+                    let cur_addr = (ram_ptr as u64).wrapping_add(offset);
+                    let remaining = config.ram_size - offset;
+                    let Ok(region) = hypercage_sys::query_vm_region(cur_addr, remaining) else {
+                        break;
+                    };
+                    let region_end = region.base.saturating_add(region.size);
+                    if region.base > cur_addr || region_end <= cur_addr {
+                        // SAFETY: `ram_ptr` was allocated above and is not mapped into HVF.
+                        unsafe {
+                            munmap(ram_ptr, config.ram_size as usize);
+                        }
+                        return Err(HvfError::SptmAdmissionDenied(
+                            hypercage_safety::Stage2Refusal::RegionDoesNotCoverRequest,
+                        ));
                     }
-                    return Err(HvfError::SptmAdmissionDenied(reason));
+                    let chunk = remaining.min(region_end - cur_addr);
+                    let req = Stage2MapRequest {
+                        ipa: offset,
+                        len: chunk,
+                        granule: ExternalIpaAllocator::APPLE_STAGE2_GRANULE,
+                        perms: CheckedPerms::USER_RW,
+                        is_private_file_cow: false,
+                    };
+                    if let Stage2Verdict::Deny(reason) =
+                        hypercage_sys::validate_stage2_region(&req, &region)
+                    {
+                        // SAFETY: `ram_ptr` was allocated above and is not mapped into HVF.
+                        unsafe {
+                            munmap(ram_ptr, config.ram_size as usize);
+                        }
+                        return Err(HvfError::SptmAdmissionDenied(reason));
+                    }
+                    offset += chunk;
                 }
             }
 
@@ -834,10 +868,16 @@ impl HvfVm {
             ram_slice[vbar_off..vbar_off + vbar.len()].copy_from_slice(&vbar);
             let pt = Aarch64PageTableManager::init(ram_slice, config.granule)?;
 
+            let low_ram_limit = if config.ram_size >= 64 * 1024 * 1024 {
+                (config.ram_size / 2) & !(ps - 1)
+            } else {
+                config.ram_size
+            };
             Ok(Self {
                 shared: Arc::new(HvfVmShared {
                     granule: config.granule,
                     ram_size: config.ram_size,
+                    low_ram_limit,
                     ram: Arc::new(SharedHvfMacosRam::from_raw(
                         ram_ptr,
                         config.ram_size as usize,
@@ -846,6 +886,9 @@ impl HvfVm {
                         pt,
                         mapped_user_ranges: BTreeMap::new(),
                         shared_file_ranges: Vec::new(),
+                        sparse_va_to_pa: BTreeMap::new(),
+                        sparse_next_pa: low_ram_limit,
+                        sparse_free_frames: Vec::new(),
                     }),
                     pt_gen: AtomicU64::new(0),
                     vvar: Mutex::new(None),
@@ -883,15 +926,24 @@ impl HvfVm {
         let vbar_off = VBAR_GPA as usize;
         supervisor_ram[vbar_off..vbar_off + vbar.len()].copy_from_slice(&vbar);
         let pt = Aarch64PageTableManager::init(&mut supervisor_ram, config.granule)?;
+        let low_ram_limit = if config.ram_size >= 64 * 1024 * 1024 {
+            (config.ram_size / 2) & !(ps - 1)
+        } else {
+            config.ram_size
+        };
         Ok(Self {
             shared: Arc::new(HvfVmShared {
                 granule: config.granule,
                 ram_size: config.ram_size,
+                low_ram_limit,
                 ram: Arc::new(SharedHvfRam::new(config.ram_size as usize)),
                     pt_state: Mutex::new(HvfPtState {
                         pt,
                         mapped_user_ranges: BTreeMap::new(),
                         shared_file_ranges: Vec::new(),
+                        sparse_va_to_pa: BTreeMap::new(),
+                        sparse_next_pa: low_ram_limit,
+                        sparse_free_frames: Vec::new(),
                         supervisor_ram,
                     }),
                     pt_gen: AtomicU64::new(0),
@@ -1049,6 +1101,12 @@ impl HvfVcpu {
         // hardware the base counter is sampled via `CNTVCT_EL0`, else 0 for monotonic anchor.
         let (base_cnt, freq_khz) = Self::sample_arm_counter();
         let (tsc_mult, tsc_shift) = VvarData::mult_shift_from_khz(freq_khz);
+        let (host_mono_sec, host_mono_nsec) = hypercage_sys::host_clock_monotonic();
+        let (mono_sec, mono_nsec) = if host_mono_sec > 0 || host_mono_nsec > 0 {
+            (host_mono_sec, host_mono_nsec)
+        } else {
+            (1, 0)
+        };
         let vvar = VvarData {
             seq: 2,
             pid,
@@ -1059,8 +1117,8 @@ impl HvfVcpu {
             tsc_mult,
             flags: if base_cnt > 0 { VVAR_FLAG_TSC_VALID } else { 0 },
             base_tsc: base_cnt,
-            mono_sec: 0,
-            mono_nsec: 0,
+            mono_sec,
+            mono_nsec,
             real_sec: real.as_secs() as i64,
             real_nsec: i64::from(real.subsec_nanos()),
         };
@@ -1123,12 +1181,26 @@ impl HvfVcpu {
                         }
                     }
                 }
+                let sparse_entries: Vec<(u64, u64)> =
+                    std::mem::take(&mut st.sparse_va_to_pa).into_iter().collect();
+                for (va, pa) in sparse_entries {
+                    st.pt.unmap_page(sup, va)?;
+                    // SAFETY: `[pa, pa + ps)` is within guest RAM sparse pool.
+                    unsafe {
+                        core::ptr::write_bytes(self.shared.ram.ptr.add(pa as usize), 0, ps as usize);
+                    }
+                }
+                st.sparse_free_frames.clear();
+                st.sparse_next_pa = self.shared.low_ram_limit;
             }
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             {
                 let HvfPtState {
                     pt,
                     supervisor_ram,
+                    sparse_va_to_pa,
+                    sparse_free_frames,
+                    sparse_next_pa,
                     ..
                 } = &mut *st;
                 let zeros = vec![0u8; ps as usize];
@@ -1141,6 +1213,12 @@ impl HvfVcpu {
                         cur += ps;
                     }
                 }
+                for (va, pa) in std::mem::take(sparse_va_to_pa) {
+                    pt.unmap_page(supervisor_ram, va)?;
+                    let _ = self.shared.ram.write_bytes(pa, &zeros);
+                }
+                sparse_free_frames.clear();
+                *sparse_next_pa = self.shared.low_ram_limit;
             }
         }
         *self.shared.vvar.lock().unwrap() = None;
@@ -1247,7 +1325,11 @@ impl HvfVcpu {
 
 impl GuestMemory for HvfVcpu {
     fn ram_size(&self) -> u64 {
-        self.shared.ram_size
+        self.shared.low_ram_limit
+    }
+
+    fn supports_sparse_va(&self) -> bool {
+        self.shared.ram_size > self.shared.low_ram_limit
     }
 
     fn shared_memory(&self) -> Option<Arc<dyn SharedGuestMemory>> {
@@ -1255,11 +1337,81 @@ impl GuestMemory for HvfVcpu {
     }
 
     fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
-        self.shared.ram.read_bytes(addr, buf)
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = addr.checked_add(buf.len() as u64).ok_or(MemoryError::OutOfBounds {
+            addr,
+            len: buf.len(),
+        })?;
+        if end <= self.shared.low_ram_limit {
+            return self.shared.ram.read_bytes(addr, buf);
+        }
+        if addr < SPARSE_VA_MIN {
+            return Err(MemoryError::OutOfBounds {
+                addr,
+                len: buf.len(),
+            });
+        }
+        let ps = self.shared.granule.page_size();
+        let st = self.shared.pt_state.lock().unwrap();
+        let mut off = 0usize;
+        while off < buf.len() {
+            let cur_va = addr + off as u64;
+            let page_va = cur_va & !(ps - 1);
+            let page_off = (cur_va - page_va) as usize;
+            let chunk = ((ps as usize) - page_off).min(buf.len() - off);
+            let Some(&pa) = st.sparse_va_to_pa.get(&page_va) else {
+                return Err(MemoryError::OutOfBounds {
+                    addr: cur_va,
+                    len: chunk,
+                });
+            };
+            self.shared
+                .ram
+                .read_bytes(pa + page_off as u64, &mut buf[off..off + chunk])?;
+            off += chunk;
+        }
+        Ok(())
     }
 
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
-        self.shared.ram.write_bytes(addr, data)
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = addr.checked_add(data.len() as u64).ok_or(MemoryError::OutOfBounds {
+            addr,
+            len: data.len(),
+        })?;
+        if end <= self.shared.low_ram_limit {
+            return self.shared.ram.write_bytes(addr, data);
+        }
+        if addr < SPARSE_VA_MIN {
+            return Err(MemoryError::OutOfBounds {
+                addr,
+                len: data.len(),
+            });
+        }
+        let ps = self.shared.granule.page_size();
+        let st = self.shared.pt_state.lock().unwrap();
+        let mut off = 0usize;
+        while off < data.len() {
+            let cur_va = addr + off as u64;
+            let page_va = cur_va & !(ps - 1);
+            let page_off = (cur_va - page_va) as usize;
+            let chunk = ((ps as usize) - page_off).min(data.len() - off);
+            let Some(&pa) = st.sparse_va_to_pa.get(&page_va) else {
+                return Err(MemoryError::OutOfBounds {
+                    addr: cur_va,
+                    len: chunk,
+                });
+            };
+            self.shared
+                .ram
+                .write_bytes(pa + page_off as u64, &data[off..off + chunk])?;
+            off += chunk;
+        }
+        Ok(())
     }
 
     fn map_pages(&mut self, addr: u64, len: u64, perms: PagePerms) -> Result<(), MemoryError> {
@@ -1271,39 +1423,95 @@ impl GuestMemory for HvfVcpu {
             addr,
             len: len as usize,
         })?;
-        if addr < USER_MIN_ADDR || end > self.shared.ram_size {
+        let is_low = addr >= USER_MIN_ADDR && end <= self.shared.low_ram_limit;
+        let is_sparse = self.supports_sparse_va()
+            && addr >= SPARSE_VA_MIN
+            && end <= self.shared.granule.max_va();
+        if !is_low && !is_sparse {
             return Err(MemoryError::OutOfBounds {
                 addr,
                 len: len as usize,
             });
         }
         let mut st = self.shared.pt_state.lock().unwrap();
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            // SAFETY: `pt_state` mutex serializes all writes to supervisor RAM `[0, USER_MIN_ADDR)`.
-            let sup = unsafe {
-                core::slice::from_raw_parts_mut(self.shared.ram.ptr, USER_MIN_ADDR as usize)
-            };
+        let ram_total = self.shared.ram_size;
+        if is_low {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                // SAFETY: `pt_state` mutex serializes all writes to supervisor RAM `[0, USER_MIN_ADDR)`.
+                let sup = unsafe {
+                    core::slice::from_raw_parts_mut(self.shared.ram.ptr, USER_MIN_ADDR as usize)
+                };
+                let mut cur = addr;
+                while cur < end {
+                    st.pt.map_page(sup, cur, cur, perms)?;
+                    cur += ps;
+                }
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                let HvfPtState {
+                    pt,
+                    supervisor_ram,
+                    ..
+                } = &mut *st;
+                let mut cur = addr;
+                while cur < end {
+                    pt.map_page(supervisor_ram, cur, cur, perms)?;
+                    cur += ps;
+                }
+            }
+            st.record_mapped(addr, end);
+        } else {
             let mut cur = addr;
+            let zeros = [0u8; 4096];
             while cur < end {
-                st.pt.map_page(sup, cur, cur, perms)?;
+                let pa = if let Some(&existing) = st.sparse_va_to_pa.get(&cur) {
+                    existing
+                } else {
+                    let frame = if let Some(recycled) = st.sparse_free_frames.pop() {
+                        recycled
+                    } else if st.sparse_next_pa.saturating_add(ps) <= ram_total {
+                        let p = st.sparse_next_pa;
+                        st.sparse_next_pa += ps;
+                        p
+                    } else {
+                        return Err(MemoryError::OutOfBounds {
+                            addr: cur,
+                            len: ps as usize,
+                        });
+                    };
+                    let mut zoff = 0u64;
+                    while zoff < ps {
+                        let _ = self.shared.ram.write_bytes(frame + zoff, &zeros);
+                        zoff += zeros.len() as u64;
+                    }
+                    st.sparse_va_to_pa.insert(cur, frame);
+                    frame
+                };
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    // SAFETY: `pt_state` mutex serializes supervisor RAM `[0, USER_MIN_ADDR)`.
+                    let sup = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            self.shared.ram.ptr,
+                            USER_MIN_ADDR as usize,
+                        )
+                    };
+                    st.pt.map_page(sup, cur, pa, perms)?;
+                }
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                {
+                    let HvfPtState {
+                        pt,
+                        supervisor_ram,
+                        ..
+                    } = &mut *st;
+                    pt.map_page(supervisor_ram, cur, pa, perms)?;
+                }
                 cur += ps;
             }
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        {
-            let HvfPtState {
-                pt,
-                supervisor_ram,
-                ..
-            } = &mut *st;
-            let mut cur = addr;
-            while cur < end {
-                pt.map_page(supervisor_ram, cur, cur, perms)?;
-                cur += ps;
-            }
-        }
-        st.record_mapped(addr, end);
         self.shared.pt_gen.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -1317,44 +1525,84 @@ impl GuestMemory for HvfVcpu {
             addr,
             len: len as usize,
         })?;
-        if addr < USER_MIN_ADDR || end > self.shared.ram_size {
+        let is_low = addr >= USER_MIN_ADDR && end <= self.shared.low_ram_limit;
+        let is_sparse = self.supports_sparse_va()
+            && addr >= SPARSE_VA_MIN
+            && end <= self.shared.granule.max_va();
+        if !is_low && !is_sparse {
             return Err(MemoryError::OutOfBounds {
                 addr,
                 len: len as usize,
             });
         }
         let mut st = self.shared.pt_state.lock().unwrap();
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            // SAFETY: `pt_state` mutex serializes all writes to supervisor RAM `[0, USER_MIN_ADDR)`.
-            let sup = unsafe {
-                core::slice::from_raw_parts_mut(self.shared.ram.ptr, USER_MIN_ADDR as usize)
-            };
-            let mut cur = addr;
-            while cur < end {
-                st.pt.unmap_page(sup, cur)?;
-                cur += ps;
+        if is_low {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                // SAFETY: `pt_state` mutex serializes all writes to supervisor RAM `[0, USER_MIN_ADDR)`.
+                let sup = unsafe {
+                    core::slice::from_raw_parts_mut(self.shared.ram.ptr, USER_MIN_ADDR as usize)
+                };
+                let mut cur = addr;
+                while cur < end {
+                    st.pt.unmap_page(sup, cur)?;
+                    cur += ps;
+                }
+                let cuts = st.take_overlapping_shared(addr, end);
+                for (cs, ce) in cuts {
+                    let _ = self.shared.ram.restore_anon_overlay(cs, ce - cs, ps);
+                }
             }
-            let cuts = st.take_overlapping_shared(addr, end);
-            for (cs, ce) in cuts {
-                let _ = self.shared.ram.restore_anon_overlay(cs, ce - cs, ps);
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                let HvfPtState {
+                    pt,
+                    supervisor_ram,
+                    ..
+                } = &mut *st;
+                let mut cur = addr;
+                while cur < end {
+                    pt.unmap_page(supervisor_ram, cur)?;
+                    cur += ps;
+                }
+                let _ = st.take_overlapping_shared(addr, end);
+            }
+            self.shared.pt_gen.fetch_add(1, Ordering::Release);
+        } else {
+            // O(log N) for unbacked PROT_NONE sparse reservations: only touch actually backed pages.
+            let backed: Vec<(u64, u64)> = st
+                .sparse_va_to_pa
+                .range(addr..end)
+                .map(|(&va, &pa)| (va, pa))
+                .collect();
+            if !backed.is_empty() {
+                for (va, pa) in backed {
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    {
+                        // SAFETY: `pt_state` mutex serializes supervisor RAM `[0, USER_MIN_ADDR)`.
+                        let sup = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                self.shared.ram.ptr,
+                                USER_MIN_ADDR as usize,
+                            )
+                        };
+                        st.pt.unmap_page(sup, va)?;
+                    }
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                    {
+                        let HvfPtState {
+                            pt,
+                            supervisor_ram,
+                            ..
+                        } = &mut *st;
+                        pt.unmap_page(supervisor_ram, va)?;
+                    }
+                    st.sparse_va_to_pa.remove(&va);
+                    st.sparse_free_frames.push(pa);
+                }
+                self.shared.pt_gen.fetch_add(1, Ordering::Release);
             }
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        {
-            let HvfPtState {
-                pt,
-                supervisor_ram,
-                ..
-            } = &mut *st;
-            let mut cur = addr;
-            while cur < end {
-                pt.unmap_page(supervisor_ram, cur)?;
-                cur += ps;
-            }
-            let _ = st.take_overlapping_shared(addr, end);
-        }
-        self.shared.pt_gen.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -1641,6 +1889,38 @@ impl HypervisorVcpu for HvfVcpu {
                                     }
                                 }
                                 return Ok(HypervisorExit::Syscall(VcpuRegs::Aarch64(regs)));
+                            }
+                            // Emulate Linux EL0 CPUID `MRS Rt, ID_AA64*_EL1` / `MIDR_EL1`
+                            // (op0=3, op1=0, crn=0, dir=1) used by Go (`podman`), OpenSSL,
+                            // BoringSSL, and Rust `is_aarch64_feature_detected!`.
+                            if decoded_el1.ec == EC_SYS64 && (decoded_el1.iss & 1) == 1 {
+                                let op0 = (decoded_el1.iss >> 20) & 3;
+                                let op2 = (decoded_el1.iss >> 17) & 7;
+                                let op1 = (decoded_el1.iss >> 14) & 7;
+                                let crn = (decoded_el1.iss >> 10) & 0xF;
+                                let rt = ((decoded_el1.iss >> 5) & 0x1F) as usize;
+                                let crm = (decoded_el1.iss >> 1) & 0xF;
+                                if op0 == 3 && op1 == 0 && crn == 0 {
+                                    let val: u64 = match (crm, op2) {
+                                        (0, 0) => 0x610F_0000,           // MIDR_EL1 (Apple)
+                                        (4, 0) => 0x0000_0000_0001_0000, // ID_AA64PFR0_EL1 (FP+ASIMD)
+                                        (6, 0) => 0x0001_1001_1111_2120, // ID_AA64ISAR0_EL1 (AES/SHA1/SHA2/CRC32/ATOMICS/RDM/SHA3/DP)
+                                        (6, 1) => 0x0000_0000_0000_0011, // ID_AA64ISAR1_EL1 (DPB/JSCVT)
+                                        _ => 0,
+                                    };
+                                    // SAFETY: Writes emulated CPUID result to `Rt` and advances `ELR_EL1` past `MRS` before `eret`.
+                                    unsafe {
+                                        if let Some(reg) = HvReg::gpr(rt) {
+                                            let _ = hv_vcpu_set_reg(self.raw_vcpu, reg, val);
+                                        }
+                                        let _ = crate::hvf_sys::hv_vcpu_set_sys_reg(
+                                            self.raw_vcpu,
+                                            HvSysReg::ElrEl1,
+                                            elr_el1.wrapping_add(4),
+                                        );
+                                    }
+                                    continue;
+                                }
                             }
                             return Ok(HypervisorExit::GuestFault {
                                 vector: decoded_el1.ec,
@@ -2430,5 +2710,45 @@ mod tests {
         ipa_alloc.free(ipa_b, 4096);
         let merged = ipa_alloc.alloc(32768).unwrap();
         assert_eq!(merged, ipa_a);
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[test]
+    fn test_hvf_sparse_48bit_va_demand_commit_and_recycle() {
+        let vm = HvfVm::new_in_memory(HvfConfig {
+            ram_size: 64 * 1024 * 1024,
+            ..HvfConfig::default()
+        })
+        .unwrap();
+        let mut vcpu = vm.spawn_in_memory_vcpu();
+        assert!(vcpu.supports_sparse_va());
+        assert_eq!(vcpu.ram_size(), 32 * 1024 * 1024);
+
+        // High 48-bit sparse address (Go runtime arena hint 0x00c0_0000_0000).
+        let base = 0x0000_00c0_0000_0000u64;
+        // Unmapping an unbacked 4 GiB PROT_NONE reservation is an instant O(log N) no-op.
+        vcpu.unmap_pages(base, 4 * 1024 * 1024 * 1024).unwrap();
+
+        // Commit two 4 KiB slices inside the sparse 48-bit range and verify R/W isolation.
+        vcpu.map_pages(base, 4096, PagePerms::USER_RW).unwrap();
+        vcpu.map_pages(base + 0x8000_0000, 4096, PagePerms::USER_RW)
+            .unwrap();
+        vcpu.write_u64(base + 16, 0x1122_3344_5566_7788).unwrap();
+        vcpu.write_u64(base + 0x8000_0000 + 32, 0xDEAD_BEEF_CAFE_BABE)
+            .unwrap();
+        assert_eq!(vcpu.read_u64(base + 16).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(
+            vcpu.read_u64(base + 0x8000_0000 + 32).unwrap(),
+            0xDEAD_BEEF_CAFE_BABE
+        );
+
+        // Unmap the entire 4 GiB span -> returns the 2 physical frames to `sparse_free_frames`.
+        vcpu.unmap_pages(base, 4 * 1024 * 1024 * 1024).unwrap();
+        assert!(vcpu.read_u64(base + 16).is_err());
+
+        // Re-commit must reuse a recycled, freshly zeroed frame (no stale data leak!).
+        vcpu.map_pages(base + 0x1_0000, 4096, PagePerms::USER_RW)
+            .unwrap();
+        assert_eq!(vcpu.read_u64(base + 0x1_0000 + 16).unwrap(), 0);
     }
 }

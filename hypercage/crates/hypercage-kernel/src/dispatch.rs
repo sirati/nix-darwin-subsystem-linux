@@ -127,6 +127,48 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
     mem: &mut M,
     regs: &GuestRegs,
 ) -> SyscallOutcome {
+    if !kernel.trace_syscalls {
+        return dispatch_syscall_inner(kernel, mem, regs);
+    }
+    let nr = regs.syscall_nr();
+    let args = regs.syscall_args();
+    let name = hypercage_abi::syscall::syscall_name(nr);
+    let path_hint = match nr {
+        SYS_OPENAT | SYS_NEWFSTATAT | SYS_STATX | SYS_FACCESSAT | SYS_FACCESSAT2
+        | SYS_EXECVEAT | SYS_READLINKAT | SYS_MKDIRAT | SYS_UNLINKAT => {
+            mem.read_cstr(args[1], 160).ok()
+        }
+        SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_ACCESS | SYS_EXECVE | SYS_MEMFD_CREATE
+        | SYS_CHDIR => mem.read_cstr(args[0], 160).ok(),
+        _ => None,
+    };
+    let outcome = dispatch_syscall_inner(kernel, mem, regs);
+    let pid = kernel.config.pid;
+    match (&outcome, path_hint) {
+        (SyscallOutcome::Continue(ret), Some(p)) => {
+            eprintln!("[trace pid={pid}] {name}({:#x}, {p:?}, {:#x}, {:#x}) = {ret}", args[0], args[2], args[3]);
+        }
+        (SyscallOutcome::Continue(ret), None) => {
+            eprintln!("[trace pid={pid}] {name}({:#x}, {:#x}, {:#x}, {:#x}) = {ret}", args[0], args[1], args[2], args[3]);
+        }
+        (SyscallOutcome::Execve(req), _) => {
+            eprintln!("[trace pid={pid}] {name}(vpath={:?}, inline={}) -> EXECVE", req.virtual_path, req.inline_elf.is_some());
+        }
+        (SyscallOutcome::Exit(code), _) => {
+            eprintln!("[trace pid={pid}] {name} -> EXIT({code})");
+        }
+        _ => {
+            eprintln!("[trace pid={pid}] {name}({:#x}, {:#x}) -> OTHER", args[0], args[1]);
+        }
+    }
+    outcome
+}
+
+fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &mut M,
+    regs: &GuestRegs,
+) -> SyscallOutcome {
     let nr = regs.syscall_nr();
     let args = regs.syscall_args();
     kernel.stats.record_syscall(nr);
@@ -1032,14 +1074,24 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
         }
         SYS_CLOCK_GETRES => {
             let clk_id = args[0] as i32;
+            const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+            const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+            const CLOCK_REALTIME_ALARM: i32 = 8;
+            const CLOCK_BOOTTIME_ALARM: i32 = 9;
+            const CLOCK_TAI: i32 = 11;
             let valid = matches!(
                 clk_id,
                 CLOCK_REALTIME
                     | CLOCK_MONOTONIC
+                    | CLOCK_PROCESS_CPUTIME_ID
+                    | CLOCK_THREAD_CPUTIME_ID
                     | CLOCK_MONOTONIC_RAW
                     | CLOCK_REALTIME_COARSE
                     | CLOCK_MONOTONIC_COARSE
                     | CLOCK_BOOTTIME
+                    | CLOCK_REALTIME_ALARM
+                    | CLOCK_BOOTTIME_ALARM
+                    | CLOCK_TAI
             );
             if !valid {
                 SyscallOutcome::Continue(errno::neg(EINVAL))
@@ -2160,6 +2212,31 @@ fn sys_execve<M: GuestMemory, R: PrivilegeRatchet>(
         Ok(v) => v,
         Err(e) => return SyscallOutcome::Continue(errno::neg(e)),
     };
+    // Support `execve("/proc/self/fd/<N>")` and `execve("/proc/<pid>/fd/<N>")` (used by `crun`/`runc` memfd re-exec).
+    let proc_fd_prefix_self = raw_path.strip_prefix("/proc/self/fd/");
+    let proc_fd_prefix_pid = raw_path
+        .strip_prefix(&format!("/proc/{}/fd/", kernel.config.pid));
+    if let Some(fd_str) = proc_fd_prefix_self.or(proc_fd_prefix_pid) {
+        if let Ok(fd_num) = fd_str.parse::<i32>() {
+            if let Ok(bytes) = kernel.fs.read_fd_bytes(fd_num) {
+                let hp = kernel
+                    .fs
+                    .fd_host_path(fd_num)
+                    .unwrap_or_else(|| PathBuf::from(&raw_path));
+                let seals = kernel.fs.fd_memfd_seals(fd_num);
+                return SyscallOutcome::Execve(ExecveRequest {
+                    virtual_path: raw_path,
+                    host_path: hp,
+                    inline_elf: Some(bytes),
+                    exec_memfd_seals: seals,
+                    argv,
+                    envp,
+                    macho: None,
+                    host_exec_sandboxed: false,
+                });
+            }
+        }
+    }
     let (vpath, host_path, _) = match kernel.fs.resolve(AT_FDCWD, &raw_path) {
         Ok(r) => r,
         Err(e) => return SyscallOutcome::Continue(errno::neg(e)),
@@ -2184,6 +2261,8 @@ fn sys_execve<M: GuestMemory, R: PrivilegeRatchet>(
     SyscallOutcome::Execve(ExecveRequest {
         virtual_path: vpath.to_string_lossy().into_owned(),
         host_path,
+        inline_elf: None,
+        exec_memfd_seals: None,
         argv,
         envp,
         macho,
@@ -2214,17 +2293,14 @@ fn sys_execveat<M: GuestMemory, R: PrivilegeRatchet>(
         Ok(v) => v,
         Err(e) => return SyscallOutcome::Continue(errno::neg(e)),
     };
-    let (vpath, host_path) = if raw_path.is_empty() {
+    let (vpath, host_path, inline_elf, exec_memfd_seals) = if raw_path.is_empty() {
         if (flags & AT_EMPTY_PATH) == 0 {
             return SyscallOutcome::Continue(errno::neg(hypercage_abi::errno::ENOENT));
         }
-        let Some(hp) = kernel.fs.fd_host_path(dirfd) else {
-            return SyscallOutcome::Continue(errno::neg(if kernel.fs.is_valid_fd(dirfd) {
-                EACCES
-            } else {
-                EBADF
-            }));
-        };
+        let hp = kernel
+            .fs
+            .fd_host_path(dirfd)
+            .unwrap_or_else(|| PathBuf::from(format!("/proc/self/fd/{dirfd}")));
         let vp = kernel
             .fs
             .list_open_fds()
@@ -2232,7 +2308,15 @@ fn sys_execveat<M: GuestMemory, R: PrivilegeRatchet>(
             .find(|(f, _)| *f == dirfd)
             .map(|(_, p)| p)
             .unwrap_or_else(|| hp.to_string_lossy().into_owned());
-        (PathBuf::from(vp), hp)
+        let seals = kernel.fs.fd_memfd_seals(dirfd);
+        if hp.is_file() && seals.is_none() {
+            (PathBuf::from(vp), hp, None, None)
+        } else {
+            match kernel.fs.read_fd_bytes(dirfd) {
+                Ok(bytes) => (PathBuf::from(vp), hp, Some(bytes), seals),
+                Err(e) => return SyscallOutcome::Continue(errno::neg(e)),
+            }
+        }
     } else {
         if dirfd != AT_FDCWD && !raw_path.starts_with('/') {
             if let Some(dir_hp) = kernel.fs.fd_host_path(dirfd) {
@@ -2253,25 +2337,29 @@ fn sys_execveat<M: GuestMemory, R: PrivilegeRatchet>(
                 }
             }
         }
-        (vp, hp)
+        (vp, hp, None, None)
     };
-    if !host_path.is_file() {
+    if inline_elf.is_none() && !host_path.is_file() {
         return SyscallOutcome::Continue(errno::neg(if host_path.is_dir() {
             EACCES
         } else {
             hypercage_abi::errno::ENOENT
         }));
     }
-    let (macho, host_exec_sandboxed) = if let Some(kind) = crate::macho::is_macho_file(&host_path) {
-        match kernel
-            .config
-            .host_exec_policy
-            .evaluate(kernel.guest_no_new_privs, kernel.guest_seccomp_mode != 0)
-        {
-            crate::macho::HostExecDecision::Allow { sandboxed } => (Some(kind), sandboxed),
-            crate::macho::HostExecDecision::Deny(_) => {
-                return SyscallOutcome::Continue(errno::neg(EPERM));
+    let (macho, host_exec_sandboxed) = if inline_elf.is_none() {
+        if let Some(kind) = crate::macho::is_macho_file(&host_path) {
+            match kernel
+                .config
+                .host_exec_policy
+                .evaluate(kernel.guest_no_new_privs, kernel.guest_seccomp_mode != 0)
+            {
+                crate::macho::HostExecDecision::Allow { sandboxed } => (Some(kind), sandboxed),
+                crate::macho::HostExecDecision::Deny(_) => {
+                    return SyscallOutcome::Continue(errno::neg(EPERM));
+                }
             }
+        } else {
+            (None, false)
         }
     } else {
         (None, false)
@@ -2279,6 +2367,8 @@ fn sys_execveat<M: GuestMemory, R: PrivilegeRatchet>(
     SyscallOutcome::Execve(ExecveRequest {
         virtual_path: vpath.to_string_lossy().into_owned(),
         host_path,
+        inline_elf,
+        exec_memfd_seals,
         argv,
         envp,
         macho,
@@ -3662,8 +3752,13 @@ fn sys_clock_gettime<M: GuestMemory, R: PrivilegeRatchet>(
     let ts = if let Some((tv_sec, tv_nsec)) = mem.read_vvar_clock(clk_id) {
         LinuxTimespec { tv_sec, tv_nsec }
     } else {
+        const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        const CLOCK_REALTIME_ALARM: i32 = 8;
+        const CLOCK_BOOTTIME_ALARM: i32 = 9;
+        const CLOCK_TAI: i32 = 11;
         match clk_id {
-            CLOCK_REALTIME | CLOCK_REALTIME_COARSE => {
+            CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM => {
                 let dur = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default();
@@ -3672,8 +3767,28 @@ fn sys_clock_gettime<M: GuestMemory, R: PrivilegeRatchet>(
                     tv_nsec: i64::from(dur.subsec_nanos()),
                 }
             }
-            CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
+            CLOCK_TAI => {
+                let dur = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                LinuxTimespec {
+                    tv_sec: dur.as_secs() as i64 + 37,
+                    tv_nsec: i64::from(dur.subsec_nanos()),
+                }
+            }
+            CLOCK_MONOTONIC
+            | CLOCK_MONOTONIC_RAW
+            | CLOCK_MONOTONIC_COARSE
+            | CLOCK_BOOTTIME
+            | CLOCK_BOOTTIME_ALARM => {
                 let dur = kernel.monotonic_now();
+                LinuxTimespec {
+                    tv_sec: dur.as_secs() as i64,
+                    tv_nsec: i64::from(dur.subsec_nanos()),
+                }
+            }
+            CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
+                let dur = kernel.start_instant.elapsed();
                 LinuxTimespec {
                     tv_sec: dur.as_secs() as i64,
                     tv_nsec: i64::from(dur.subsec_nanos()),
@@ -3803,8 +3918,12 @@ fn sys_clock_nanosleep<M: GuestMemory, R: PrivilegeRatchet>(
             return 0;
         }
         let gen = bus.snapshot();
-        let slice = (deadline - now).min(Duration::from_millis(25));
-        bus.wait_until(gen, Some(now + slice));
+        let rem = deadline - now;
+        if rem <= Duration::from_millis(25) {
+            bus.wait_until_precise(gen, deadline);
+        } else {
+            bus.wait_until(gen, Some(now + Duration::from_millis(25)));
+        }
     }
 }
 
@@ -5038,14 +5157,23 @@ fn sys_select<M: GuestMemory, R: PrivilegeRatchet>(
                 return 0;
             }
         }
-        let poll_cap = Instant::now() + Duration::from_millis(2);
-        let wait_dl = match (deadline, earliest_timer) {
-            (Some(a), Some(b)) => Some(a.min(b).min(poll_cap)),
-            (Some(a), None) => Some(a.min(poll_cap)),
-            (None, Some(b)) => Some(b.min(poll_cap)),
-            (None, None) => Some(poll_cap),
+        let now = Instant::now();
+        let poll_cap = now + Duration::from_millis(8);
+        let target_dl = match (deadline, earliest_timer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         };
-        bus.wait_until(gen, wait_dl);
+        if let Some(dl) = target_dl {
+            if dl <= poll_cap {
+                bus.wait_until_precise(gen, dl);
+            } else {
+                bus.wait_until(gen, Some(poll_cap));
+            }
+        } else {
+            bus.wait_until(gen, Some(poll_cap));
+        }
     }
 }
 
@@ -5184,14 +5312,23 @@ fn sys_poll_inner<M: GuestMemory, R: PrivilegeRatchet>(
                 return 0;
             }
         }
-        let poll_cap = Instant::now() + Duration::from_millis(2);
-        let wait_dl = match (deadline, earliest_timer) {
-            (Some(a), Some(b)) => Some(a.min(b).min(poll_cap)),
-            (Some(a), None) => Some(a.min(poll_cap)),
-            (None, Some(b)) => Some(b.min(poll_cap)),
-            (None, None) => Some(poll_cap),
+        let now = Instant::now();
+        let poll_cap = now + Duration::from_millis(8);
+        let target_dl = match (deadline, earliest_timer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         };
-        bus.wait_until(gen, wait_dl);
+        if let Some(dl) = target_dl {
+            if dl <= poll_cap {
+                bus.wait_until_precise(gen, dl);
+            } else {
+                bus.wait_until(gen, Some(poll_cap));
+            }
+        } else {
+            bus.wait_until(gen, Some(poll_cap));
+        }
     }
 }
 
@@ -5370,14 +5507,23 @@ fn epoll_pwait_with_deadline<M: GuestMemory, R: PrivilegeRatchet>(
                 return 0;
             }
         }
-        let poll_cap = Instant::now() + Duration::from_millis(2);
-        let wait_dl = match (deadline, earliest_timer) {
-            (Some(a), Some(b)) => Some(a.min(b).min(poll_cap)),
-            (Some(a), None) => Some(a.min(poll_cap)),
-            (None, Some(b)) => Some(b.min(poll_cap)),
-            (None, None) => Some(poll_cap),
+        let now = Instant::now();
+        let poll_cap = now + Duration::from_millis(8);
+        let target_dl = match (deadline, earliest_timer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         };
-        bus.wait_until(gen, wait_dl);
+        if let Some(dl) = target_dl {
+            if dl <= poll_cap {
+                bus.wait_until_precise(gen, dl);
+            } else {
+                bus.wait_until(gen, Some(poll_cap));
+            }
+        } else {
+            bus.wait_until(gen, Some(poll_cap));
+        }
     }
 }
 
@@ -5453,8 +5599,8 @@ fn sys_socketpair<M: GuestMemory, R: PrivilegeRatchet>(
         };
     }
     let is_dgram = match base_ty {
-        SOCK_STREAM | SOCK_SEQPACKET => false,
-        SOCK_DGRAM => true,
+        SOCK_STREAM => false,
+        SOCK_DGRAM | SOCK_SEQPACKET => true,
         _ => return errno::neg(EINVAL),
     };
     if protocol != 0 {
@@ -6718,6 +6864,33 @@ fn sys_sendto<M: GuestMemory, R: PrivilegeRatchet>(
     let mut tmp = vec![0u8; n];
     if n > 0 && mem.read_bytes(buf_addr, &mut tmp).is_err() {
         return errno::neg(EFAULT);
+    }
+    if kernel.fs.is_unix_socket(sockfd) && dest_addr_ptr != 0 && addrlen >= 2 {
+        let alen = (addrlen as usize).min(110);
+        let mut raw = vec![0u8; alen];
+        if mem.read_bytes(dest_addr_ptr, &mut raw).is_err() {
+            return errno::neg(EFAULT);
+        }
+        let family = u16::from_le_bytes([raw[0], raw[1]]);
+        if family != AF_UNIX {
+            return errno::neg(EAFNOSUPPORT);
+        }
+        let path_bytes = &raw[2..];
+        let nul_pos = path_bytes.iter().position(|&b| b == 0).unwrap_or(path_bytes.len());
+        let conn_res = if nul_pos == 0 {
+            if path_bytes.len() <= 1 {
+                Err(EINVAL)
+            } else {
+                kernel.fs.unix_socket_connect_abstract(sockfd, &path_bytes[1..])
+            }
+        } else if let Ok(raw_path) = std::str::from_utf8(&path_bytes[..nul_pos]) {
+            kernel.fs.unix_socket_connect_host(sockfd, raw_path)
+        } else {
+            Err(EINVAL)
+        };
+        if let Err(e) = conn_res {
+            return errno::neg(e);
+        }
     }
     if let Some(res) = kernel
         .fs

@@ -47,7 +47,7 @@ impl EventBus {
         f()
     }
 
-    /// Block until the epoch advances past `since` or `deadline` expires.
+    /// Block until the epoch advances past `since` or `deadline` expires (zero-CPU sleep).
     pub fn wait_until(&self, since: u64, deadline: Option<Instant>) {
         let mut gen = self.state.lock().unwrap();
         while *gen == since {
@@ -65,6 +65,46 @@ impl EventBus {
                 }
                 None => {
                     gen = self.cvar.wait(gen).unwrap();
+                }
+            }
+        }
+    }
+
+    /// High-precision wait until the epoch advances past `since` or `deadline` expires.
+    ///
+    /// On hosts with coarse timer coalescing (such as macOS XNU `pthread_cond_timedwait`),
+    /// sleeping directly to a short deadline can overshoot by 1–5 ms. We sleep via the
+    /// condvar up to a 2 ms guard band before `deadline` (0% CPU for long waits) and
+    /// finish the final sub-2ms window lock-free with `spin_loop` / `yield_now` so
+    /// `nanosleep`, `poll`, `epoll_wait`, and `select` wake within a few microseconds.
+    pub fn wait_until_precise(&self, since: u64, deadline: Instant) {
+        const SPIN_GUARD: Duration = Duration::from_millis(3);
+        let mut gen = self.state.lock().unwrap();
+        while *gen == since {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let rem = deadline - now;
+            if rem > SPIN_GUARD {
+                let (g, _res) = self.cvar.wait_timeout(gen, rem - SPIN_GUARD).unwrap();
+                gen = g;
+            } else {
+                drop(gen);
+                let mut spins: u32 = 0;
+                loop {
+                    let cur = Instant::now();
+                    if cur >= deadline || self.snapshot() != since {
+                        return;
+                    }
+                    spins = spins.wrapping_add(1);
+                    if (spins & 63) == 0
+                        && deadline.saturating_duration_since(cur) > Duration::from_micros(200)
+                    {
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
                 }
             }
         }

@@ -955,6 +955,9 @@ pub(crate) struct JailedFsCore {
     xattrs: BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>,
     host_lock_backend: Option<Arc<dyn HostFileLockBackend>>,
     vm_lock_owner_id: u64,
+    /// When the current binary was executed from a sealed `memfd` (`crun`/`runc` self-clone),
+    /// remember its seal mask and bytes so `open("/proc/self/exe")` returns a sealed `MemFd`.
+    exec_memfd: Option<(u32, Arc<Mutex<Vec<u8>>>)>,
 }
 
 impl Drop for JailedFsCore {
@@ -1118,6 +1121,7 @@ impl JailedFsCore {
             xattrs: BTreeMap::new(),
             host_lock_backend: None,
             vm_lock_owner_id: InProcessPosixLockTable::next_owner_id(),
+            exec_memfd: None,
         })
     }
 
@@ -1417,6 +1421,15 @@ impl JailedFsCore {
             if let Some(snap) = proc_snap {
                 if let Some(vt) = lookup_virtual_path(&cur, snap, &self.virt) {
                     if let VirtualTarget::Symlink(t) = vt {
+                        let is_exec_memfd_exe = is_last
+                            && self.exec_memfd.is_some()
+                            && (cur == Path::new("/proc/self/exe")
+                                || cur == Path::new(&format!("/proc/{}/exe", snap.pid)));
+                        if is_exec_memfd_exe {
+                            // Keep `/proc/self/exe` intact so `open_virtual_target` hands back
+                            // the sealed read-only `MemFd` (used by `crun`/`runc` `is_self_cloned()`).
+                            continue;
+                        }
                         if !is_last || (!nofollow_leaf && cur != Path::new("/proc/self")) {
                             // `/proc/self` target is `<pid>` relative to `/proc`;
                             // `/proc/self/root`, `/proc/self/cwd`, `/proc/self/exe` are absolute.
@@ -1668,6 +1681,70 @@ impl JailedFsCore {
             | FdEntry::Directory { host_path, .. }
             | FdEntry::PathOnly { host_path, .. } => Some(host_path.clone()),
             _ => None,
+        }
+    }
+
+    /// Read the complete contents of an open regular/memfd/tmpfs file descriptor
+    /// from offset 0 without altering its file position (used by `execveat(AT_EMPTY_PATH)`
+    /// and `execve("/proc/self/fd/<N>")` for `crun`/`runc` memfd self-reexec).
+    pub fn read_fd_bytes(&self, fd: i32) -> Result<Vec<u8>, i32> {
+        const MAX_INLINE_ELF: usize = 128 * 1024 * 1024;
+        let slot = self.fds.get(&fd).ok_or(EBADF)?;
+        match &slot.entry {
+            FdEntry::RegularFile { file, .. } => {
+                let len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+                if len > MAX_INLINE_ELF {
+                    return Err(hypercage_abi::errno::ENOMEM);
+                }
+                let mut buf = vec![0u8; len];
+                let mut off = 0usize;
+                while off < len {
+                    let n = file
+                        .read_at(&mut buf[off..], off as u64)
+                        .map_err(|e| errno::from_io_error(&e))?;
+                    if n == 0 {
+                        buf.truncate(off);
+                        break;
+                    }
+                    off += n;
+                }
+                Ok(buf)
+            }
+            FdEntry::TmpfsFile { data, .. } => {
+                let g = data.lock().unwrap();
+                if g.len() > MAX_INLINE_ELF {
+                    return Err(hypercage_abi::errno::ENOMEM);
+                }
+                Ok(g.clone())
+            }
+            FdEntry::MemFd { file, data, .. } => {
+                if let Some(f) = file {
+                    let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+                    if len > MAX_INLINE_ELF {
+                        return Err(hypercage_abi::errno::ENOMEM);
+                    }
+                    let mut buf = vec![0u8; len];
+                    let mut off = 0usize;
+                    while off < len {
+                        let n = f
+                            .read_at(&mut buf[off..], off as u64)
+                            .map_err(|e| errno::from_io_error(&e))?;
+                        if n == 0 {
+                            buf.truncate(off);
+                            break;
+                        }
+                        off += n;
+                    }
+                    Ok(buf)
+                } else {
+                    let g = data.lock().unwrap();
+                    if g.len() > MAX_INLINE_ELF {
+                        return Err(hypercage_abi::errno::ENOMEM);
+                    }
+                    Ok(g.clone())
+                }
+            }
+            _ => Err(EACCES),
         }
     }
 
@@ -2254,27 +2331,39 @@ impl JailedFsCore {
                     .open(&host_path)
                     .map_err(|e| errno::from_io_error(&e))?;
             }
+            #[cfg(target_os = "macos")]
+            const HOST_O_NONBLOCK: i32 = 0x0004;
+            #[cfg(not(target_os = "macos"))]
+            const HOST_O_NONBLOCK: i32 = O_NONBLOCK;
             let mut ro_opts = OpenOptions::new();
             ro_opts.read(true);
             if (flags & O_NONBLOCK) != 0 {
-                ro_opts.custom_flags(O_NONBLOCK);
+                ro_opts.custom_flags(HOST_O_NONBLOCK);
             }
             ro_opts.open(&host_path).map_err(|e| errno::from_io_error(&e))?
         } else {
+            #[cfg(target_os = "macos")]
+            const HOST_O_NONBLOCK: i32 = 0x0004;
+            #[cfg(not(target_os = "macos"))]
+            const HOST_O_NONBLOCK: i32 = O_NONBLOCK;
+            #[cfg(target_os = "macos")]
+            const HOST_O_TRUNC: i32 = 0x0400;
+            #[cfg(not(target_os = "macos"))]
+            const HOST_O_TRUNC: i32 = O_TRUNC;
             let mut opts = OpenOptions::new();
             opts.read(acc == O_RDONLY || acc == O_RDWR);
             opts.write(wants_write);
             let wants_append = (flags & O_APPEND) != 0;
             let mut custom = 0i32;
             if (flags & O_NONBLOCK) != 0 {
-                custom |= O_NONBLOCK;
+                custom |= HOST_O_NONBLOCK;
             }
             if wants_append {
                 opts.append(true);
                 if wants_trunc {
                     // Rust stdlib `OpenOptions` rejects `.append(true).truncate(true)` with
-                    // `InvalidInput`; pass Linux `O_TRUNC` via `custom_flags` instead.
-                    custom |= O_TRUNC;
+                    // `InvalidInput`; pass host `O_TRUNC` via `custom_flags` instead.
+                    custom |= HOST_O_TRUNC;
                 }
             } else {
                 opts.truncate(wants_trunc);
@@ -2551,9 +2640,51 @@ impl JailedFsCore {
                     let target_path = format!("/proc/{sym}");
                     return self.openat(AT_FDCWD, &target_path, flags, proc_snap);
                 }
+                if vpath == Path::new("/proc/self/exe")
+                    || vpath == Path::new(&format!("/proc/{}/exe", proc_snap.pid))
+                {
+                    if let Some((seals, ref data)) = self.exec_memfd {
+                        if wants_write {
+                            return Err(hypercage_abi::errno::ETXTBSY);
+                        }
+                        return self.alloc_fd(
+                            FdEntry::MemFd {
+                                name: "crun_cloned_binary".to_string(),
+                                file: None,
+                                data: Arc::clone(data),
+                                offset: 0,
+                                seals: Arc::new(Mutex::new(seals)),
+                            },
+                            (flags & !O_ACCMODE) | O_RDONLY,
+                        );
+                    }
+                }
                 self.openat(AT_FDCWD, &sym, flags, proc_snap)
             }
             VirtualTarget::FdLink { fd, .. } => {
+                // Reopening a `MemFd` via `/proc/self/fd/<n>` creates a fresh file description
+                // at offset 0 with the requested access mode (used by `crun`/`runc` before `fexecve`).
+                if let Some(FdEntry::MemFd {
+                    name,
+                    file,
+                    data,
+                    seals,
+                    ..
+                }) = self.fds.get(&fd).map(|s| &s.entry)
+                {
+                    let cur_seals = *seals.lock().unwrap();
+                    if wants_write && (cur_seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 {
+                        return Err(EPERM);
+                    }
+                    let entry = FdEntry::MemFd {
+                        name: name.clone(),
+                        file: file.as_ref().map(Arc::clone),
+                        data: Arc::clone(data),
+                        offset: 0,
+                        seals: Arc::clone(seals),
+                    };
+                    return self.alloc_fd(entry, flags);
+                }
                 // On Linux, opening `/proc/self/fd/<n>` for an `O_PATH` (or regular/directory)
                 // descriptor opens a NEW file description with the requested access mode & flags
                 // rather than keeping `O_PATH` (which would fail subsequent `read`/`write` with `EBADF`).
@@ -3271,11 +3402,13 @@ impl JailedFsCore {
             F_ADD_SEALS => {
                 let slot = self.fds.get(&fd).ok_or(EBADF)?;
                 let add = arg as u32;
+                const F_SEAL_EXEC: u32 = 0x0020;
                 let valid = F_SEAL_SEAL
                     | F_SEAL_SHRINK
                     | F_SEAL_GROW
                     | F_SEAL_WRITE
-                    | F_SEAL_FUTURE_WRITE;
+                    | F_SEAL_FUTURE_WRITE
+                    | F_SEAL_EXEC;
                 if (add & !valid) != 0 {
                     return Err(EINVAL);
                 }
@@ -5944,11 +6077,24 @@ impl JailedFsCore {
                 Some(FdEntry::RegularFile { host_path, .. })
                 | Some(FdEntry::PathOnly { host_path, .. }) => host_path.clone(),
                 Some(FdEntry::Directory { .. }) => return Err(EPERM),
+                Some(FdEntry::VirtualReadOnly { .. })
+                | Some(FdEntry::VirtualProcWritable { .. })
+                | Some(FdEntry::VirtualDirectory { .. }) => return Err(EXDEV),
                 Some(_) => return Err(ENOENT),
                 None => return Err(EBADF),
             }
         } else {
             let old_vpath = self.normalize_at(olddirfd, old_raw)?;
+            let is_pseudo = |p: &Path| {
+                let s = p.to_string_lossy();
+                s == "/proc"
+                    || s.starts_with("/proc/")
+                    || s == "/sys"
+                    || s.starts_with("/sys/")
+            };
+            if is_pseudo(&old_vpath) || is_pseudo(&new_vpath) {
+                return Err(EXDEV);
+            }
             let (_old_vp, hp, _) = self.resolve_vpath(&old_vpath, !follow)?;
             hp
         };
@@ -7434,6 +7580,23 @@ impl JailedFs {
 
     pub fn fd_host_path(&self, fd: i32) -> Option<PathBuf> {
         self.inner.lock().unwrap().fd_host_path(fd)
+    }
+
+    pub fn read_fd_bytes(&self, fd: i32) -> Result<Vec<u8>, i32> {
+        self.inner.lock().unwrap().read_fd_bytes(fd)
+    }
+
+    pub fn fd_memfd_seals(&self, fd: i32) -> Option<u32> {
+        let g = self.inner.lock().unwrap();
+        match &g.fds.get(&fd)?.entry {
+            FdEntry::MemFd { seals, .. } => Some(*seals.lock().unwrap()),
+            _ => None,
+        }
+    }
+
+    pub fn set_exec_memfd(&self, info: Option<(u32, Vec<u8>)>) {
+        let mut g = self.inner.lock().unwrap();
+        g.exec_memfd = info.map(|(s, b)| (s, Arc::new(Mutex::new(b))));
     }
 
     pub fn landlock_domain_count(&self) -> usize {

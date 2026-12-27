@@ -1805,12 +1805,18 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             host_exec_policy: kernel.config.host_exec_policy,
                             ..SandboxConfig::new(kernel.config.root_dir.clone())
                         };
+                        let host_cwd = kernel
+                            .fs
+                            .resolve(hypercage_abi::syscall::AT_FDCWD, ".")
+                            .ok()
+                            .map(|(_, hp, _)| hp);
                         match backend::run_macho_host_passthrough(
                             &sb_cfg,
                             &req.host_path,
                             &req.argv,
                             &req.envp,
                             req.host_exec_sandboxed,
+                            host_cwd.as_deref(),
                         ) {
                             Ok(code) => {
                                 if let Some(writer) = parent_status_writer.take() {
@@ -1838,13 +1844,17 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                     let mut elf_bytes_opt = None;
                     let mut exec_err: Option<i32> = None;
 
+                    let mut inline_first = req.inline_elf;
                     for depth in 0..=4 {
-                        let bytes = match std::fs::read(&cur_host_path) {
-                            Ok(b) => b,
-                            Err(_) => {
-                                exec_err = Some(ENOENT);
-                                break;
-                            }
+                        let bytes = match inline_first.take() {
+                            Some(b) => b,
+                            None => match std::fs::read(&cur_host_path) {
+                                Ok(b) => b,
+                                Err(_) => {
+                                    exec_err = Some(ENOENT);
+                                    break;
+                                }
+                            },
                         };
                         if let Some((interp_path, opt_arg)) = parse_shebang(&bytes) {
                             if depth == 4 {

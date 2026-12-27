@@ -160,6 +160,7 @@ fn execute_hl_options(opts: HlRunOptions) -> ExitCode {
                     &opts.guest_cmd,
                     &envp,
                     sandboxed,
+                    Some(cfg.initial_cwd.as_path()),
                 ) {
                     Ok(code) => ExitCode::from((code & 0xFF) as u8),
                     Err(e) => {
@@ -184,6 +185,17 @@ fn execute_hl_options(opts: HlRunOptions) -> ExitCode {
                     report.stats.total_syscalls,
                     report.stats.total_denied(),
                 );
+                if !report.stats.denied_syscalls.is_empty() {
+                    let list: Vec<String> = report
+                        .stats
+                        .denied_syscalls
+                        .iter()
+                        .map(|(nr, cnt)| {
+                            format!("{}({nr})={cnt}", hypercage_abi::syscall::syscall_name(*nr))
+                        })
+                        .collect();
+                    eprintln!("[hl-rust] denied_syscalls: {}", list.join(", "));
+                }
             }
             ExitCode::from((report.exit_code & 0xFF) as u8)
         }

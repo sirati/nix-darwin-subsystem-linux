@@ -579,6 +579,9 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
     let mut pages: Vec<(u64, u8, Vec<u8>)> = Vec::new();
     let mut page_buf = [0u8; PAGE_SIZE as usize];
     for &(start, len, perms, wipe_on_fork) in &vmas {
+        if !perms.read && !perms.write && !perms.exec {
+            continue;
+        }
         let mut va = start;
         let end = start.saturating_add(len);
         let pbyte = perms_to_u8(perms);
@@ -602,7 +605,7 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
         sid: kernel.config.sid,
         uid: kernel.config.uid,
         gid: kernel.config.gid,
-        ram_size: mem.ram_size(),
+        ram_size: kernel.config.ram_size,
         brk_start,
         brk_current,
         mmap_top,
@@ -644,7 +647,7 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
     let hdr = ForkBootstrapHeader {
         child_guest_pid: req.child_guest_pid,
         parent_guest_pid: kernel.config.pid as i32,
-        ram_size: mem.ram_size(),
+        ram_size: kernel.config.ram_size,
         entry_pc: child_regs.pc,
         initial_sp: child_regs.sp,
         fd_count: transfer_fds.len() as u32,
@@ -846,8 +849,10 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
     // Map all VMA ranges first with exact W^X permissions, then copy saved non-zero pages.
     let mut init_maps = Vec::with_capacity(snap.vmas.len());
     for &(start, len, perms, _) in &snap.vmas {
-        vcpu.map_pages(start, len, perms)
-            .map_err(|e| SandboxError::Backend(format!("fork-child map_pages: {e}")))?;
+        if perms.read || perms.write || perms.exec {
+            vcpu.map_pages(start, len, perms)
+                .map_err(|e| SandboxError::Backend(format!("fork-child map_pages: {e}")))?;
+        }
         init_maps.push(InitialMapping {
             start,
             len,

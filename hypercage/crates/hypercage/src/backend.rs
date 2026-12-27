@@ -239,12 +239,18 @@ where
                 SyscallOutcome::Execve(req) => {
                     if req.macho.is_some() {
                         if let Some(cfg) = config {
+                            let host_cwd = kernel
+                                .fs
+                                .resolve(hypercage_abi::syscall::AT_FDCWD, ".")
+                                .ok()
+                                .map(|(_, hp, _)| hp);
                             match run_macho_host_passthrough(
                                 cfg,
                                 &req.host_path,
                                 &req.argv,
                                 &req.envp,
                                 req.host_exec_sandboxed,
+                                host_cwd.as_deref(),
                             ) {
                                 Ok(code) => return Ok(code),
                                 Err(e) => {
@@ -261,7 +267,10 @@ where
                             continue;
                         }
                     }
-                    let Ok(elf_bytes) = std::fs::read(&req.host_path) else {
+                    let Ok(elf_bytes) = (match req.inline_elf {
+                        Some(b) => Ok(b),
+                        None => std::fs::read(&req.host_path),
+                    }) else {
                         vcpu.complete_syscall(hypercage_abi::errno::neg(
                             hypercage_abi::errno::ENOENT,
                         ))
@@ -301,6 +310,9 @@ where
                         loaded.vvar_addr,
                         kernel.config.pid,
                         kernel.config.pid,
+                    );
+                    kernel.fs.set_exec_memfd(
+                        req.exec_memfd_seals.map(|s| (s, elf_bytes.clone())),
                     );
                     kernel.apply_execve_image(&loaded, req.virtual_path, req.argv);
                     vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
@@ -713,12 +725,18 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 SyscallOutcome::Execve(req) => {
                     if req.macho.is_some() {
                         if let Some(cfg) = config {
+                            let host_cwd = kernel
+                                .fs
+                                .resolve(hypercage_abi::syscall::AT_FDCWD, ".")
+                                .ok()
+                                .map(|(_, hp, _)| hp);
                             match run_macho_host_passthrough(
                                 cfg,
                                 &req.host_path,
                                 &req.argv,
                                 &req.envp,
                                 req.host_exec_sandboxed,
+                                host_cwd.as_deref(),
                             ) {
                                 Ok(code) => return Ok(code),
                                 Err(e) => {
@@ -735,7 +753,10 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                             continue;
                         }
                     }
-                    let Ok(elf_bytes) = std::fs::read(&req.host_path) else {
+                    let Ok(elf_bytes) = (match req.inline_elf {
+                        Some(b) => Ok(b),
+                        None => std::fs::read(&req.host_path),
+                    }) else {
                         vcpu.complete_syscall(hypercage_abi::errno::neg(
                             hypercage_abi::errno::ENOENT,
                         ))
@@ -776,6 +797,9 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                         loaded.vvar_addr,
                         kernel.config.pid,
                         kernel.config.pid,
+                    );
+                    kernel.fs.set_exec_memfd(
+                        req.exec_memfd_seals.map(|s| (s, elf_bytes.clone())),
                     );
                     kernel.apply_execve_image(&loaded, req.virtual_path, req.argv);
                     vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
@@ -877,6 +901,14 @@ pub fn run_guest_hvf<R: PrivilegeRatchet + Send + 'static>(
                         }
                         manager_ipc = Some((client, vpid));
                     }
+                }
+            }
+            if manager_ipc.is_none() {
+                let host_pid = std::process::id();
+                if host_pid > 1 {
+                    kcfg.pid = host_pid;
+                    kcfg.pgid = host_pid;
+                    kcfg.sid = host_pid;
                 }
             }
             let loaded = load_elf64_for_arch_with_interp(
@@ -1022,6 +1054,7 @@ pub fn run_macho_host_passthrough(
     argv: &[String],
     envp: &[String],
     sandboxed: bool,
+    host_cwd: Option<&Path>,
 ) -> Result<i32, i32> {
     let (_pol, profile) = build_seatbelt_policy_for_sandbox(config, host_path)?;
     #[cfg(target_os = "macos")]
@@ -1033,6 +1066,9 @@ pub fn run_macho_host_passthrough(
         } else {
             Command::new(host_path)
         };
+        if let Some(cwd) = host_cwd {
+            cmd.current_dir(cwd);
+        }
         if argv.len() > 1 {
             cmd.args(&argv[1..]);
         }
@@ -1049,7 +1085,7 @@ pub fn run_macho_host_passthrough(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (profile, argv, envp, sandboxed);
+        let _ = (profile, argv, envp, sandboxed, host_cwd);
         Err(hypercage_abi::errno::ENOEXEC)
     }
 }

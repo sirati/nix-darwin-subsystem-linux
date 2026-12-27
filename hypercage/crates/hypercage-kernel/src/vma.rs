@@ -21,6 +21,8 @@ use crate::loader::InitialMapping;
 
 const PAGE_SIZE: u64 = 4096;
 const STACK_GUARD_GAP: u64 = 64 * 1024;
+const SPARSE_VA_MIN: u64 = 0x0000_0010_0000_0000;
+const SPARSE_VA_TOP: u64 = 0x0000_4000_0000_0000;
 
 fn page_up(v: u64) -> Option<u64> {
     hypercage_safety::GuestAddr::new(v, 0, u64::MAX)
@@ -353,6 +355,30 @@ impl MemoryManager {
         }
     }
 
+    fn find_sparse_gap_top_down(&self, aligned_len: u64) -> Option<u64> {
+        let mut ceiling = SPARSE_VA_TOP;
+        for (&start, r) in self.vmas.range(SPARSE_VA_MIN..SPARSE_VA_TOP).rev() {
+            let end = start.saturating_add(r.len);
+            if end <= ceiling && ceiling.saturating_sub(end) >= aligned_len {
+                let cand = ceiling - aligned_len;
+                if cand >= SPARSE_VA_MIN {
+                    return Some(cand);
+                }
+            }
+            if start < ceiling {
+                ceiling = start;
+            }
+            if ceiling < SPARSE_VA_MIN.saturating_add(aligned_len) {
+                return None;
+            }
+        }
+        if ceiling >= SPARSE_VA_MIN.saturating_add(aligned_len) {
+            Some(ceiling - aligned_len)
+        } else {
+            None
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn mmap<M: GuestMemory>(
         &mut self,
@@ -536,6 +562,9 @@ impl MemoryManager {
 
         let is_fixed = (flags & MAP_FIXED) != 0;
         let is_fixed_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
+        let is_lazy_prot_none =
+            !perms.read && !perms.write && !perms.exec && initial_data.is_none();
+        let sparse_ok = mem.supports_sparse_va() && shared_backing.is_none();
 
         let target = if is_fixed || is_fixed_noreplace {
             if (addr_hint & 0xFFF) != 0 {
@@ -545,6 +574,20 @@ impl MemoryManager {
                 return errno::neg(EEXIST);
             }
             addr_hint
+        } else if sparse_ok
+            && addr_hint >= SPARSE_VA_MIN
+            && (addr_hint & 0xFFF) == 0
+            && addr_hint
+                .checked_add(aligned_len)
+                .is_some_and(|e| e <= SPARSE_VA_TOP)
+            && !self.overlaps_any(addr_hint, aligned_len)
+        {
+            addr_hint
+        } else if sparse_ok && is_lazy_prot_none && aligned_len >= 4 * 1024 * 1024 {
+            match self.find_sparse_gap_top_down(aligned_len) {
+                Some(c) => c,
+                None => return errno::neg(ENOMEM),
+            }
         } else if addr_hint != 0
             && (addr_hint & 0xFFF) == 0
             && addr_hint >= self.brk_mapped_end.saturating_add(PAGE_SIZE)
@@ -552,11 +595,15 @@ impl MemoryManager {
             && !self.overlaps_any(addr_hint, aligned_len)
         {
             addr_hint
-        } else {
-            let Some(candidate) = self.find_free_gap_top_down(aligned_len) else {
-                return errno::neg(ENOMEM);
-            };
+        } else if let Some(candidate) = self.find_free_gap_top_down(aligned_len) {
             candidate
+        } else if sparse_ok {
+            match self.find_sparse_gap_top_down(aligned_len) {
+                Some(c) => c,
+                None => return errno::neg(ENOMEM),
+            }
+        } else {
+            return errno::neg(ENOMEM);
         };
 
         if is_fixed {
@@ -570,8 +617,6 @@ impl MemoryManager {
             return errno::neg(ENOMEM);
         }
 
-        let is_lazy_prot_none =
-            !perms.read && !perms.write && !perms.exec && initial_data.is_none();
         if is_lazy_prot_none || (wx_jit_dual && initial_data.is_none()) {
             // Reserve virtual address space lazily without faulting physical RAM or
             // allocating page tables until pages are committed via `mprotect` or `#PF`.

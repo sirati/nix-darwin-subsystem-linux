@@ -1895,6 +1895,9 @@ where
         cmd.env_remove(key);
     }
     cmd.env_remove("WC_DSL_CONFIG");
+    cmd.env_remove("QML_IMPORT_PATH");
+    cmd.env_remove("QML2_IMPORT_PATH");
+    cmd.env_remove("QT_QML_IMPORT_PATH");
 
     cmd.env("HOME", &req.id.home)
         .env("USER", &req.id.user)
@@ -1909,9 +1912,8 @@ where
         .env("XDG_DATA_DIRS", xdg_data_dirs)
         .env("XDG_CONFIG_DIRS", xdg_config_dirs)
         .env("QT_PLUGIN_PATH", &req.cfg.plasma_plugin_paths)
-        .env("QML_IMPORT_PATH", &req.cfg.plasma_qml_paths)
-        .env("QML2_IMPORT_PATH", &req.cfg.plasma_qml_paths)
         .env("NIXPKGS_QT6_QML_IMPORT_PATH", &req.cfg.plasma_qml_paths)
+        .env("QML_FORCE_DISK_CACHE", "1")
         .env("XCURSOR_PATH", xcursor_path)
         .env("XCURSOR_THEME", xcursor_theme)
         .env("XCURSOR_SIZE", xcursor_size)
@@ -2207,6 +2209,9 @@ where
         cmd.env_remove(key);
     }
     cmd.env_remove("WC_DSL_CONFIG");
+    cmd.env_remove("QML_IMPORT_PATH");
+    cmd.env_remove("QML2_IMPORT_PATH");
+    cmd.env_remove("QT_QML_IMPORT_PATH");
 
     cmd.env("USER", &req.id.user)
         .env("LOGNAME", &req.id.user)
@@ -2223,9 +2228,8 @@ where
         .env("XDG_DATA_DIRS", xdg_data_dirs)
         .env("XDG_CONFIG_DIRS", xdg_config_dirs)
         .env("QT_PLUGIN_PATH", &req.cfg.plasma_plugin_paths)
-        .env("QML_IMPORT_PATH", &req.cfg.plasma_qml_paths)
-        .env("QML2_IMPORT_PATH", &req.cfg.plasma_qml_paths)
         .env("NIXPKGS_QT6_QML_IMPORT_PATH", &req.cfg.plasma_qml_paths)
+        .env("QML_FORCE_DISK_CACHE", "1")
         .env("XCURSOR_PATH", xcursor_path)
         .env(
             "XCURSOR_THEME",
@@ -4557,7 +4561,7 @@ resolver #1
                USER LOGNAME SHELL HL_BINFMT_MIRROR_ROOT HL_ELF_TRAMPOLINE HL_HOST_PATH \
                XDG_RUNTIME_DIR TMPDIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME \
                XDG_DATA_DIRS XDG_CONFIG_DIRS QT_PLUGIN_PATH QML_IMPORT_PATH QML2_IMPORT_PATH \
-               NIXPKGS_QT6_QML_IMPORT_PATH XCURSOR_PATH XCURSOR_THEME XCURSOR_SIZE \
+               NIXPKGS_QT6_QML_IMPORT_PATH QML_FORCE_DISK_CACHE XCURSOR_PATH XCURSOR_THEME XCURSOR_SIZE \
                XDG_SEAT XDG_VTNR XDG_SESSION_ID XDG_SESSION_CLASS XDG_SESSION_TYPE \
                XDG_SESSION_DESKTOP XDG_CURRENT_DESKTOP XDG_MENU_PREFIX \
                KDE_FULL_SESSION KDE_SESSION_VERSION KDE_SESSION_UID QT_WAYLAND_RECONNECT \
@@ -4761,9 +4765,10 @@ resolver #1
         );
         assert_eq!(env_out["XDG_CONFIG_DIRS"], "/nix/store/p1/etc/xdg:/etc/xdg");
         assert_eq!(env_out["QT_PLUGIN_PATH"], "/nix/store/p1/lib/qt-6/plugins");
-        assert_eq!(env_out["QML_IMPORT_PATH"], "/nix/store/p1/lib/qt-6/qml");
-        assert_eq!(env_out["QML2_IMPORT_PATH"], "/nix/store/p1/lib/qt-6/qml");
+        assert_eq!(env_out["QML_IMPORT_PATH"], "__UNSET__");
+        assert_eq!(env_out["QML2_IMPORT_PATH"], "__UNSET__");
         assert_eq!(env_out["NIXPKGS_QT6_QML_IMPORT_PATH"], "/nix/store/p1/lib/qt-6/qml");
+        assert_eq!(env_out["QML_FORCE_DISK_CACHE"], "1");
         assert_eq!(
             env_out["XCURSOR_PATH"],
             "/home/user/.local/share/icons:/nix/store/p1/share/icons:/usr/share/icons"

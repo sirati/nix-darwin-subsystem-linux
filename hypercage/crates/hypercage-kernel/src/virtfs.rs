@@ -807,6 +807,12 @@ pub fn lookup_virtual_path(
             entries.sort_by(|a, b| a.2.cmp(&b.2));
             Some(VirtualTarget::Directory(entries))
         }
+        "/boot/config-6.18.0-hypercage" | "/boot/config-6.8.0-hypercage" => {
+            Some(VirtualTarget::ReadOnlyFile(
+                b"# HyperCage kernel config\nCONFIG_EVENTFD=y\nCONFIG_EPOLL=y\nCONFIG_TIMERFD=y\nCONFIG_SIGNALFD=y\nCONFIG_INOTIFY_USER=y\nCONFIG_FUTEX=y\nCONFIG_POSIX_TIMERS=y\nCONFIG_IO_URING=y\nCONFIG_USER_NS=y\nCONFIG_PID_NS=y\nCONFIG_NET_NS=y\nCONFIG_IPC_NS=y\nCONFIG_UTS_NS=y\nCONFIG_CGROUPS=y\nCONFIG_SECCOMP=y\nCONFIG_BPF_SYSCALL=y\nCONFIG_OVERLAY_FS=y\nCONFIG_TMPFS=y\nCONFIG_SHMEM=y\nCONFIG_KEYS=y\nCONFIG_MEMFD_CREATE=y\n"
+                    .to_vec(),
+            ))
+        }
         "/proc/meminfo" => Some(VirtualTarget::ReadOnlyFile(
             render_meminfo(proc_snap).into_bytes(),
         )),

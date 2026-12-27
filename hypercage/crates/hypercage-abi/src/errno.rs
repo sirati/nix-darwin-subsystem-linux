@@ -68,10 +68,63 @@ pub const fn neg(err: i32) -> i64 {
     -(err as i64)
 }
 
+/// Translate a host OS errno number to the corresponding Linux errno number.
+#[inline]
+pub const fn host_errno_to_linux(code: i32) -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        match code {
+            11 => EDEADLK,
+            35 => EAGAIN,
+            36 => 115, // EINPROGRESS
+            37 => 114, // EALREADY
+            38 => ENOTSOCK,
+            39 => EDESTADDRREQ,
+            40 => EMSGSIZE,
+            41 => 91,  // EPROTOTYPE
+            42 => ENOPROTOOPT,
+            43 => EPROTONOSUPPORT,
+            44 => 94,  // ESOCKTNOSUPPORT
+            45 | 102 => EOPNOTSUPP,
+            46 => 96,  // EPFNOSUPPORT
+            47 => EAFNOSUPPORT,
+            48 => EADDRINUSE,
+            49 => EADDRNOTAVAIL,
+            50 => ENETDOWN,
+            51 => ENETUNREACH,
+            52 => 102, // ENETRESET
+            53 => ECONNABORTED,
+            54 => ECONNRESET,
+            55 => 105, // ENOBUFS
+            56 => EISCONN,
+            57 => ENOTCONN,
+            58 => ESHUTDOWN,
+            60 => ETIMEDOUT,
+            61 => ECONNREFUSED,
+            62 => ELOOP,
+            63 => ENAMETOOLONG,
+            64 => 112, // EHOSTDOWN
+            65 => 113, // EHOSTUNREACH
+            66 => ENOTEMPTY,
+            70 => ESTALE,
+            78 => ENOSYS,
+            84 => EOVERFLOW,
+            89 => ECANCELED,
+            93 => ENODATA,
+            100 => EPROTO,
+            other => other,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        code
+    }
+}
+
 /// Map a `std::io::Error` into a positive Linux errno.
 pub fn from_io_error(err: &std::io::Error) -> i32 {
     if let Some(code) = err.raw_os_error() {
-        return code;
+        return host_errno_to_linux(code);
     }
     match err.kind() {
         std::io::ErrorKind::NotFound => ENOENT,
