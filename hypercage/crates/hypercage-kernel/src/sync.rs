@@ -1207,7 +1207,7 @@ impl SignalState {
         restore_sigmask: u64,
         interrupted_regs: &Aarch64Regs,
         default_restorer: u64,
-        restartable_aarch64_nr: Option<u64>,
+        restartable_aarch64: Option<(u64, u64)>,
         altstack: (u64, u64, u32),
     ) -> Result<Option<SignalDelivery>, i32> {
         const AARCH64_MCONTEXT_OFF: usize = 176;
@@ -1235,13 +1235,14 @@ impl SignalState {
             }
 
             let mut saved = *interrupted_regs;
-            if let Some(orig_nr) = restartable_aarch64_nr {
+            if let Some((orig_nr, orig_x0)) = restartable_aarch64 {
                 if (act.sa_flags & SA_RESTART) != 0
                     && interrupted_regs.x[0] == (errno::neg(EINTR) as u64)
                     && interrupted_regs.pc >= 4
                 {
                     saved.pc = interrupted_regs.pc - 4;
                     saved.x[8] = orig_nr;
+                    saved.x[0] = orig_x0;
                 }
             }
 

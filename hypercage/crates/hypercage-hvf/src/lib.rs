@@ -14,12 +14,14 @@
 //! and syscall ABI translator compile and run unit tests natively without linking
 //! Apple's `Hypervisor.framework`.
 
+pub mod darwin_user_x86;
 pub mod exception;
 pub mod hvf_sys;
 pub mod in_memory;
 pub mod page_tables;
 pub mod vmx;
 
+pub use darwin_user_x86::{DarwinUserX86Vcpu, DarwinUserX86Vm, DARWIN_USER_VA_BASE};
 pub use hypercage_safety;
 pub use hypercage_x86_pt;
 pub use in_memory::{InMemoryVcpu, InMemoryVm};
@@ -27,7 +29,7 @@ pub use vmx::{HvfX86Vcpu, HvfX86Vm};
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -720,6 +722,34 @@ pub struct HvfVm {
     shared: Arc<HvfVmShared>,
 }
 
+/// Thread-safe handle to asynchronously interrupt a running `HvfVcpu` (e.g., to
+/// deliver an incoming cross-process Linux signal while the guest is in EL0).
+#[derive(Clone, Default)]
+pub struct HvfVcpuKicker {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    raw_vcpu: Arc<Mutex<Option<hvf_sys::HvVcpuId>>>,
+    kick_requested: Arc<AtomicBool>,
+}
+
+impl HvfVcpuKicker {
+    /// Request the owning vCPU to exit EL0 so the VMM loop can inspect pending signals.
+    pub fn kick(&self) {
+        self.kick_requested.store(true, Ordering::Release);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            if let Ok(g) = self.raw_vcpu.lock() {
+                if let Some(id) = *g {
+                    // SAFETY: `self.raw_vcpu` mutex is held while `HvfVcpu::drop` clears it
+                    // before calling `hv_vcpu_destroy`, so `id` is guaranteed live here.
+                    unsafe {
+                        let _ = hvf_sys::hv_vcpus_exit(&id, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Single hardware HVF vCPU thread executing unmodified AArch64 Linux binaries in EL0.
 pub struct HvfVcpu {
     vcpu_id: u32,
@@ -730,6 +760,7 @@ pub struct HvfVcpu {
     tpidr_el0: u64,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     last_pt_gen: u64,
+    kicker: HvfVcpuKicker,
     shared: Arc<HvfVmShared>,
 }
 
@@ -741,6 +772,10 @@ unsafe impl Send for HvfVcpu {}
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Drop for HvfVcpu {
     fn drop(&mut self) {
+        // Clear kicker slot first so no concurrent `hv_vcpus_exit` can race `hv_vcpu_destroy`.
+        if let Ok(mut g) = self.kicker.raw_vcpu.lock() {
+            *g = None;
+        }
         // SAFETY: `self.raw_vcpu` is uniquely owned by this `HvfVcpu` and destroyed before `HvfVmShared`.
         unsafe {
             let _ = hvf_sys::hv_vcpu_destroy(self.raw_vcpu);
@@ -961,6 +996,7 @@ impl HvfVm {
             HvfVcpu {
                 vcpu_id,
                 tpidr_el0: 0,
+                kicker: HvfVcpuKicker::default(),
                 shared: Arc::clone(&self.shared),
             }
         }
@@ -1022,6 +1058,10 @@ impl HvfVm {
                 exit_ptr,
                 tpidr_el0: 0,
                 last_pt_gen: 0,
+                kicker: HvfVcpuKicker {
+                    raw_vcpu: Arc::new(Mutex::new(Some(raw_vcpu))),
+                    kick_requested: Arc::new(AtomicBool::new(false)),
+                },
                 shared: Arc::clone(&self.shared),
             })
         }
@@ -1047,6 +1087,11 @@ impl HypervisorBackend for HvfVm {
 }
 
 impl HvfVcpu {
+    /// Clone a thread-safe kicker handle to wake this vCPU out of `hv_vcpu_run()`.
+    pub fn kicker(&self) -> HvfVcpuKicker {
+        self.kicker.clone()
+    }
+
     /// Read live EL0 `Aarch64Regs` after a synchronous hardware fault so the
     /// VMM can deliver `SIGSEGV`/`SIGILL`/`SIGBUS`/`SIGTRAP` to a guest handler.
     pub fn read_fault_regs(&self, fallback_pc: u64) -> Option<hypercage_abi::hypervisor::Aarch64Regs> {
@@ -1850,7 +1895,56 @@ impl HypervisorVcpu for HvfVcpu {
                 // SAFETY: `self.exit_ptr` is populated by `hv_vcpu_run`.
                 let exit = unsafe { *self.exit_ptr };
                 match exit.reason {
-                    HvExitReason::Canceled | HvExitReason::VtimerActivated => continue,
+                    HvExitReason::VtimerActivated => continue,
+                    HvExitReason::Canceled => {
+                        if self.kicker.kick_requested.swap(false, Ordering::AcqRel) {
+                            let mut cpsr = 0u64;
+                            // SAFETY: Reading CPSR on paused HVF vCPU to verify EL0t before interrupting.
+                            unsafe {
+                                let _ = hv_vcpu_get_reg(self.raw_vcpu, HvReg::Cpsr, &mut cpsr);
+                            }
+                            if (cpsr & 0x1F) == 0 {
+                                let mut pc = 0u64;
+                                let mut sp_el0 = 0u64;
+                                let mut tpidr = self.tpidr_el0;
+                                // SAFETY: Reading paused EL0 architectural registers for signal delivery.
+                                unsafe {
+                                    let _ = hv_vcpu_get_reg(self.raw_vcpu, HvReg::Pc, &mut pc);
+                                    let _ = hv_vcpu_get_sys_reg(
+                                        self.raw_vcpu,
+                                        HvSysReg::SpEl0,
+                                        &mut sp_el0,
+                                    );
+                                    let _ = hv_vcpu_get_sys_reg(
+                                        self.raw_vcpu,
+                                        HvSysReg::TpidrEl0,
+                                        &mut tpidr,
+                                    );
+                                }
+                                let mut regs = Aarch64Regs {
+                                    x: [0; 31],
+                                    sp: sp_el0,
+                                    pc,
+                                    pstate: cpsr,
+                                    tpidr_el0: tpidr,
+                                };
+                                for i in 0..31 {
+                                    // SAFETY: Reading GPR X0..X30 on paused HVF vCPU.
+                                    unsafe {
+                                        let _ = hv_vcpu_get_reg(
+                                            self.raw_vcpu,
+                                            HvReg::gpr(i).unwrap(),
+                                            &mut regs.x[i],
+                                        );
+                                    }
+                                }
+                                return Ok(HypervisorExit::Interrupted(VcpuRegs::Aarch64(regs)));
+                            }
+                            // Guest was mid-EL1-trampoline; re-arm kick for the next exit.
+                            self.kicker.kick_requested.store(true, Ordering::Release);
+                        }
+                        continue;
+                    }
                     HvExitReason::Exception => {
                         let esr_el2 = DecodedEsr::decode(exit.exception.syndrome);
                         if esr_el2.hvc_imm() == Some(HVC_IMM_SYSCALL) {

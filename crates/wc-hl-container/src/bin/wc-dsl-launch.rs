@@ -2133,17 +2133,21 @@ where
 
     let pulse_src = req.session.join("pulse");
     let has_pulse = pulse_src.is_dir();
+    let host_pulse_sentinel = kde_runtime.join(".wc-host-pulse");
     if has_pulse {
         let pulse_dst = kde_runtime.join("pulse");
         if !pulse_dst.is_dir() {
             fs::create_dir_all(&pulse_dst)
                 .map_err(|e| format!("failed to create KDE pulse mountpoint: {e}"))?;
         }
+        let _ = fs::write(&host_pulse_sentinel, b"1\n");
         binds.push(join_bind(
             &pulse_src,
             &format!("{guest_runtime}/pulse"),
             false,
         ));
+    } else {
+        let _ = fs::remove_file(&host_pulse_sentinel);
     }
 
     let host_pipewire = req.session.join("pipewire-0");
@@ -2586,17 +2590,21 @@ where
 
     let pulse_src = req.session.join("pulse");
     let has_pulse = pulse_src.is_dir();
+    let host_pulse_sentinel = gnome_runtime.join(".wc-host-pulse");
     if has_pulse {
         let pulse_dst = gnome_runtime.join("pulse");
         if !pulse_dst.is_dir() {
             fs::create_dir_all(&pulse_dst)
                 .map_err(|e| format!("failed to create GNOME pulse mountpoint: {e}"))?;
         }
+        let _ = fs::write(&host_pulse_sentinel, b"1\n");
         binds.push(join_bind(
             &pulse_src,
             &format!("{guest_runtime}/pulse"),
             false,
         ));
+    } else {
+        let _ = fs::remove_file(&host_pulse_sentinel);
     }
 
     let host_pipewire = req.session.join("pipewire-0");
@@ -2999,17 +3007,21 @@ where
 
     let pulse_src = req.session.join("pulse");
     let has_pulse = pulse_src.is_dir();
+    let host_pulse_sentinel = cosmic_runtime.join(".wc-host-pulse");
     if has_pulse {
         let pulse_dst = cosmic_runtime.join("pulse");
         if !pulse_dst.is_dir() {
             fs::create_dir_all(&pulse_dst)
                 .map_err(|e| format!("failed to create COSMIC pulse mountpoint: {e}"))?;
         }
+        let _ = fs::write(&host_pulse_sentinel, b"1\n");
         binds.push(join_bind(
             &pulse_src,
             &format!("{guest_runtime}/pulse"),
             false,
         ));
+    } else {
+        let _ = fs::remove_file(&host_pulse_sentinel);
     }
 
     let host_pipewire = req.session.join("pipewire-0");
@@ -5541,7 +5553,18 @@ resolver #1
             "{kde_out_pw}"
         );
         assert!(session.join("kde/runtime/.wc-host-pipewire").is_file());
+        assert!(!session.join("kde/runtime/.wc-host-pulse").exists());
         assert!(session.join("kde/runtime/dictation-api").is_dir());
+
+        // Host pulse dir -> bind-mounted + .wc-host-pulse sentinel; removing it clears the sentinel.
+        fs::create_dir_all(session.join("pulse")).unwrap();
+        let mut kde_cmd_pulse = prepare_kde_container_command(&kde_req, |_| None).unwrap();
+        let _ = kde_cmd_pulse.output().unwrap();
+        assert!(session.join("kde/runtime/.wc-host-pulse").is_file());
+        fs::remove_dir_all(session.join("pulse")).unwrap();
+        let mut kde_cmd_nopulse = prepare_kde_container_command(&kde_req, |_| None).unwrap();
+        let _ = kde_cmd_nopulse.output().unwrap();
+        assert!(!session.join("kde/runtime/.wc-host-pulse").exists());
 
         // 4. GNOME container: host pipewire-0 socket -> bind-mounted + sentinel.
         let gnome_cfg =

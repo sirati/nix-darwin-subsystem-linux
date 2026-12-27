@@ -77,7 +77,7 @@ impl Default for HlRunOptions {
             audio_backend: None,
             gdb_port: None,
             gdb_stop_on_entry: false,
-            ram_mb: 64,
+            ram_mb: 512,
             show_stats: false,
             extra_env: Vec::new(),
             guest_cmd: Vec::new(),
@@ -486,7 +486,7 @@ HyperLinux drop-in options:
   --guest-cwd <path>          Initial guest working directory
   -t, --timeout <secs>        Wall-clock timeout in seconds
   --isolated                  Enable strict sandbox + --no-host-exec
-  --ram-mb <N>                Guest RAM size in MiB (default: 64)
+  --ram-mb <N>                Guest RAM size in MiB (default: 512)
   --stats                     Print telemetry to stderr
   -v, --verbose               Verbose diagnostics
   -V, --version               Print version

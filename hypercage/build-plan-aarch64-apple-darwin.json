@@ -35,7 +35,7 @@
   },
   "target": "aarch64-apple-darwin",
   "cargoLockHash": "88d9e2b5ee23f7a6961a26e963ff00c299a6b6aa4933618e62a2c28c56e44d51",
-  "inputsHash": "60db30e1639f9c8f3975e0878a0be3713c5bf7ff3704f088dc0a42db9b459203",
+  "inputsHash": "f17de019191314b0bcc3da317c05f9f597a3414ee98d38d9dcce3976fd3758d3",
   "manifestHashes": {
     "Cargo.toml": "66304f6ef17f30342d5a11940f89809238fc6922f5b917eb475be6960ee7f750",
     "crates/hypercage-abi/Cargo.toml": "8d78dae9aafe2b13e0728ab3183e30d905e6adeebba5201e068838d6045126c7",

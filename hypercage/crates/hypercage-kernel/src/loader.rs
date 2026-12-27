@@ -255,21 +255,31 @@ where
     F: FnMut(&str) -> Result<Vec<u8>, LoadError>,
 {
     let elf = ParsedElf::parse_for_machine(image, Some(arch.elf_machine()))?;
-    let load_bias = if elf.is_pie() { DEFAULT_PIE_BASE } else { 0 };
+    let va_base = mem.user_va_base();
+    let load_bias = if elf.is_pie() {
+        va_base
+            .checked_add(DEFAULT_PIE_BASE)
+            .ok_or(LoadError::AddressOverflow)?
+    } else {
+        0
+    };
 
     let ram_size = mem.ram_size();
+    let ram_top = va_base
+        .checked_add(ram_size)
+        .ok_or(LoadError::AddressOverflow)?;
     // Reserve top 4 pages:
-    //   [ram_size - 1*PAGE .. ram_size)          : top guard page (unmapped)
-    //   [ram_size - 2*PAGE .. ram_size - 1*PAGE) : vdso (USER_RX)
-    //   [ram_size - 3*PAGE .. ram_size - 2*PAGE) : vvar (USER_RO)
-    //   [ram_size - 4*PAGE .. ram_size - 3*PAGE) : guard page above stack (unmapped)
-    let vdso_addr = ram_size
+    //   [ram_top - 1*PAGE .. ram_top)          : top guard page (unmapped)
+    //   [ram_top - 2*PAGE .. ram_top - 1*PAGE) : vdso (USER_RX)
+    //   [ram_top - 3*PAGE .. ram_top - 2*PAGE) : vvar (USER_RO)
+    //   [ram_top - 4*PAGE .. ram_top - 3*PAGE) : guard page above stack (unmapped)
+    let vdso_addr = ram_top
         .checked_sub(2 * PAGE_SIZE)
         .ok_or(LoadError::StackCollision)?;
-    let vvar_addr = ram_size
+    let vvar_addr = ram_top
         .checked_sub(3 * PAGE_SIZE)
         .ok_or(LoadError::StackCollision)?;
-    let stack_top = ram_size
+    let stack_top = ram_top
         .checked_sub(4 * PAGE_SIZE)
         .ok_or(LoadError::StackCollision)?;
     let user_stack_size: u64 = if ram_size >= 64 * 1024 * 1024 {

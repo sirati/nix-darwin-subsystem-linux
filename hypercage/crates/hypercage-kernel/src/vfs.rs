@@ -66,7 +66,7 @@ use crate::fuse_dev::{
     fuse_attr_to_linux_stat, parse_fuse_mount_fd, split_fuse_parent, FuseCharDevice,
 };
 use crate::ipc::{
-    create_pipe_pair, create_unix_socketpair, EpollInstance, EventFd, InotifyInstance, PidFd,
+    create_pipe_pair, create_unix_socketpair_typed, EpollInstance, EventFd, InotifyInstance, PidFd,
     PipeReader, PipeWriter, SignalFd, TimerFd, UnixSocketEnd,
 };
 use crate::net::VirtNetContext;
@@ -2673,8 +2673,14 @@ impl JailedFsCore {
                 }) = self.fds.get(&fd).map(|s| &s.entry)
                 {
                     let cur_seals = *seals.lock().unwrap();
-                    if wants_write && (cur_seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 {
-                        return Err(EPERM);
+                    if (flags & O_TRUNC) != 0 {
+                        if (cur_seals & F_SEAL_SHRINK) != 0 {
+                            return Err(EPERM);
+                        }
+                        if let Some(ref f) = file {
+                            let _ = f.set_len(0);
+                        }
+                        data.lock().unwrap().clear();
                     }
                     let entry = FdEntry::MemFd {
                         name: name.clone(),
@@ -5326,6 +5332,13 @@ impl JailedFsCore {
         }
     }
 
+    pub fn unix_socket_is_seqpacket(&self, fd: i32) -> bool {
+        matches!(
+            self.fds.get(&fd).map(|s| &s.entry),
+            Some(FdEntry::UnixSocket(u)) if u.is_seqpacket()
+        )
+    }
+
     /// Narrow the virtual root to `subpath` inside the current jail, rebasing
     /// `cwd` and active mounts inside the new root, and return the canonical host
     /// path rules for co-permission dropping.
@@ -7065,9 +7078,10 @@ impl JailedFsCore {
         self.alloc_fd(FdEntry::SignalFd(sfd), fd_flags)
     }
 
-    pub fn unix_socketpair(
+    pub fn unix_socketpair_typed(
         &mut self,
         is_dgram: bool,
+        is_seqpacket: bool,
         nonblocking: bool,
         cloexec: bool,
     ) -> Result<(i32, i32), i32> {
@@ -7078,7 +7092,7 @@ impl JailedFsCore {
         if cloexec {
             flags |= O_CLOEXEC;
         }
-        let (a, b) = create_unix_socketpair(is_dgram, Arc::clone(&self.event_bus));
+        let (a, b) = create_unix_socketpair_typed(is_dgram, is_seqpacket, Arc::clone(&self.event_bus));
         let fd0 = self.alloc_fd(FdEntry::UnixSocket(a), flags)?;
         let fd1 = match self.alloc_fd(FdEntry::UnixSocket(b), flags) {
             Ok(fd) => fd,
@@ -8422,6 +8436,10 @@ impl JailedFs {
         self.inner.lock().unwrap().unix_socket_is_dgram(fd)
     }
 
+    pub fn unix_socket_is_seqpacket(&self, fd: i32) -> bool {
+        self.inner.lock().unwrap().unix_socket_is_seqpacket(fd)
+    }
+
     pub fn set_cloexec(&mut self, fd: i32, cloexec: bool) -> Result<(), i32> {
         self.inner.lock().unwrap().set_cloexec(fd, cloexec)
     }
@@ -8569,10 +8587,20 @@ impl JailedFs {
         nonblocking: bool,
         cloexec: bool,
     ) -> Result<(i32, i32), i32> {
+        self.unix_socketpair_typed(is_dgram, false, nonblocking, cloexec)
+    }
+
+    pub fn unix_socketpair_typed(
+        &mut self,
+        is_dgram: bool,
+        is_seqpacket: bool,
+        nonblocking: bool,
+        cloexec: bool,
+    ) -> Result<(i32, i32), i32> {
         self.inner
             .lock()
             .unwrap()
-            .unix_socketpair(is_dgram, nonblocking, cloexec)
+            .unix_socketpair_typed(is_dgram, is_seqpacket, nonblocking, cloexec)
     }
 
     pub fn unix_socket_send(&self, fd: i32, data: &[u8], dontwait: bool) -> Option<Result<usize, i32>> {

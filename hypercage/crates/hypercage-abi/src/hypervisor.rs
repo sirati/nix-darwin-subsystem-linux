@@ -199,6 +199,8 @@ pub enum HypervisorExit {
         fault_addr: u64,
         error_code: u64,
     },
+    /// vCPU was asynchronously interrupted (e.g. `hv_vcpus_exit` for cross-process signal delivery).
+    Interrupted(VcpuRegs),
     /// Guest halted or shut down cleanly.
     Halted,
 }

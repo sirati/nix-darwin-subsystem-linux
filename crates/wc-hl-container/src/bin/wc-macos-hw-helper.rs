@@ -3937,7 +3937,21 @@ mod macos_virtual_display {
 
         pub fn release(&self) {
             let dropped = self.active.lock().ok().and_then(|mut g| g.take());
-            drop(dropped);
+            let released_id = dropped.as_ref().map(|d| d.info.display_id);
+            objc2::rc::autoreleasepool(|_| {
+                drop(dropped);
+            });
+            // Wait briefly for WindowServer to finish tearing down the virtual
+            // display asynchronously so callers immediately observe a clean
+            // display list after `virtual_display_release` returns.
+            if let Some(display_id) = released_id {
+                for _ in 0..40 {
+                    if query_display_info(display_id).is_none() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
         }
 
         pub fn screenshot(

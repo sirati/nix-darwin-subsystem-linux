@@ -518,11 +518,139 @@ let
     "${guestApps.hicolor-icon-theme}/share/icons"
   ];
 
-  cosmicDataDirs = lib.concatStringsSep ":" (
-    [ "/home/user/.local/share" "/usr/share/waycompose" ]
-    ++ map (p: "${p}/share") (lib.filter (p: p != guestApps.xdg-desktop-portal) cosmicPackages)
-    ++ [ cosmicSchemaDirs "/usr/share" ]
-  );
+  cosmicRawShareDirs = map (p: "${p}/share") (lib.filter (p: p != guestApps.xdg-desktop-portal) cosmicPackages);
+
+  cosmicRawTypelibDirs = [
+    "${guestApps.glib.out}/lib/girepository-1.0"
+    "${guestApps.gobject-introspection}/lib/girepository-1.0"
+    "${guestApps.gtk4}/lib/girepository-1.0"
+    "${guestApps.pango.out}/lib/girepository-1.0"
+    "${guestApps.gdk-pixbuf}/lib/girepository-1.0"
+    "${guestApps.graphene}/lib/girepository-1.0"
+    "${guestApps.harfbuzz}/lib/girepository-1.0"
+    "${guestApps.at-spi2-core}/lib/girepository-1.0"
+  ];
+
+  # Collapse 50+ COSMIC share/ dirs and 8 girepository-1.0 dirs into single
+  # unified symlink trees (with prebuilt mime.cache and strict APFS case-collision
+  # checks) so COSMIC/iced/GTK startup does not statx() 50+ directories per lookup.
+  cosmicEnv = pkgs.runCommand "waycompose-hl-cosmic-env" { } ''
+    OUT="$out" \
+    RAW_SHARE="${lib.concatStringsSep ":" cosmicRawShareDirs}" \
+    RAW_TYPELIB="${lib.concatStringsSep ":" cosmicRawTypelibDirs}" \
+    UPDATE_MIME_DB="${pkgs.shared-mime-info}/bin/update-mime-database" \
+    ${pkgs.python3}/bin/python3 - <<'PYEOF'
+    import collections
+    import os
+    import subprocess
+
+    out = os.environ["OUT"]
+    raw_share = [p for p in os.environ["RAW_SHARE"].split(":") if p]
+    raw_typelib = [p for p in os.environ["RAW_TYPELIB"].split(":") if p]
+
+    def merge_tree(src_dirs, dst_root, *, skip_top=(), dir_symlink_subtrees=None, mime_packages_only=False):
+        os.makedirs(dst_root, exist_ok=True)
+        seen_ci = {}
+
+        def link_leaf(src_path, rel_path):
+            dst_path = os.path.join(dst_root, rel_path)
+            if os.path.lexists(dst_path):
+                return
+            low = rel_path.lower()
+            if low in seen_ci and seen_ci[low] != rel_path:
+                raise RuntimeError(f"APFS case collision in {dst_root}: {seen_ci[low]} vs {rel_path}")
+            seen_ci[low] = rel_path
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            os.symlink(src_path, dst_path)
+
+        for src_dir in src_dirs:
+            if not os.path.isdir(src_dir):
+                continue
+            for top in sorted(os.listdir(src_dir)):
+                if top in skip_top:
+                    continue
+                top_src = os.path.join(src_dir, top)
+                if mime_packages_only and top == "mime":
+                    pkg_dir = os.path.join(top_src, "packages")
+                    if os.path.isdir(pkg_dir):
+                        for fn in sorted(os.listdir(pkg_dir)):
+                            fp = os.path.join(pkg_dir, fn)
+                            if os.path.isfile(fp):
+                                link_leaf(fp, os.path.join("mime", "packages", fn))
+                    continue
+                if dir_symlink_subtrees and top in dir_symlink_subtrees and os.path.isdir(top_src):
+                    unique_children = dir_symlink_subtrees[top]
+                    for child in sorted(os.listdir(top_src)):
+                        child_src = os.path.join(top_src, child)
+                        if child in unique_children:
+                            link_leaf(child_src, os.path.join(top, child))
+                        elif os.path.isdir(child_src):
+                            for r, _, fs in os.walk(child_src):
+                                for fn in sorted(fs):
+                                    fp = os.path.join(r, fn)
+                                    link_leaf(fp, os.path.relpath(fp, src_dir))
+                        else:
+                            link_leaf(child_src, os.path.join(top, child))
+                    continue
+                if os.path.isdir(top_src) and not os.path.islink(top_src):
+                    for r, _, fs in os.walk(top_src):
+                        for fn in sorted(fs):
+                            fp = os.path.join(r, fn)
+                            link_leaf(fp, os.path.relpath(fp, src_dir))
+                else:
+                    link_leaf(top_src, top)
+
+    icon_theme_counts = collections.Counter()
+    for d in raw_share:
+        ic = os.path.join(d, "icons")
+        if os.path.isdir(ic):
+            for theme in os.listdir(ic):
+                icon_theme_counts[theme] += 1
+    unique_icon_themes = {t for t, n in icon_theme_counts.items() if n == 1}
+
+    merged_share = os.path.join(out, "share")
+    merge_tree(
+        raw_share,
+        merged_share,
+        skip_top=(
+            "doc", "man", "info", "emacs", "locale", "aclocal", "bash-completion",
+            "zsh", "fish", "gdb", "cmake", "systemtap", "pkgconfig", "gettext",
+            "gettext-1.0", "dbus-1", "glib-2.0", "gsettings-schemas",
+        ),
+        dir_symlink_subtrees={"icons": unique_icon_themes},
+        mime_packages_only=True,
+    )
+    mime_dir = os.path.join(merged_share, "mime")
+    if os.path.isdir(os.path.join(mime_dir, "packages")):
+        subprocess.run([os.environ["UPDATE_MIME_DB"], mime_dir], check=True)
+
+    merged_typelib = os.path.join(out, "lib", "girepository-1.0")
+    os.makedirs(merged_typelib, exist_ok=True)
+    seen_tl = {}
+    for d in raw_typelib:
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            if not fn.endswith(".typelib"):
+                continue
+            dst = os.path.join(merged_typelib, fn)
+            if os.path.lexists(dst):
+                continue
+            low = fn.lower()
+            if low in seen_tl and seen_tl[low] != fn:
+                raise RuntimeError(f"APFS case collision in {merged_typelib}: {seen_tl[low]} vs {fn}")
+            seen_tl[low] = fn
+            os.symlink(os.path.join(d, fn), dst)
+    PYEOF
+  '';
+
+  cosmicDataDirs = lib.concatStringsSep ":" [
+    "/home/user/.local/share"
+    "/usr/share/waycompose"
+    "${cosmicEnv}/share"
+    cosmicSchemaDirs
+    "/usr/share"
+  ];
 
   # Intentionally omit cosmic-initial-setup/etc/xdg so no first-boot wizard blocks sessions.
   cosmicConfigDirs = lib.concatStringsSep ":" [
@@ -538,16 +666,7 @@ let
     "${guestApps.gvfs}/lib/gio/modules"
   ];
 
-  cosmicTypelibPath = lib.concatStringsSep ":" [
-    "${guestApps.glib.out}/lib/girepository-1.0"
-    "${guestApps.gobject-introspection}/lib/girepository-1.0"
-    "${guestApps.gtk4}/lib/girepository-1.0"
-    "${guestApps.pango.out}/lib/girepository-1.0"
-    "${guestApps.gdk-pixbuf}/lib/girepository-1.0"
-    "${guestApps.graphene}/lib/girepository-1.0"
-    "${guestApps.harfbuzz}/lib/girepository-1.0"
-    "${guestApps.at-spi2-core}/lib/girepository-1.0"
-  ];
+  cosmicTypelibPath = "${cosmicEnv}/lib/girepository-1.0";
 
   cosmicSysroot = pkgs.runCommand "waycompose-hl-cosmic-sysroot" { } ''
     mkdir -p "$out/lib" "$out/bin" "$out/usr/bin" "$out/usr/share/X11" "$out/usr/share/terminfo" \
@@ -1878,9 +1997,11 @@ let
     nobody:!:20000::::::
     EOF
 
-    # Wire ALL upstream systemd --user base targets/slices from systemd itself.
+    # Wire ALL upstream systemd --user base targets/slices from systemd itself,
+    # preserving *.wants/*.requires symlinks (cp -rL turns wants symlinks into
+    # regular files that systemd ignores).
     if [ -d "${guestApps.systemd}/example/systemd/user" ]; then
-      cp -rL --no-preserve=mode "${guestApps.systemd}/example/systemd/user/." "$out/usr/lib/systemd/user/"
+      cp -rfP --no-preserve=mode "${guestApps.systemd}/example/systemd/user/." "$out/usr/lib/systemd/user/"
     fi
 
     # Wire ALL upstream COSMIC / PipeWire / WirePlumber / portal / dconf / gvfs /
@@ -1889,7 +2010,7 @@ let
     for pkg in ${lib.concatMapStringsSep " " (p: "\"${p}\"") systemdUserUnitPackages}; do
       for subdir in lib/systemd/user share/systemd/user; do
         if [ -d "$pkg/$subdir" ]; then
-          cp -rL --no-preserve=mode "$pkg/$subdir/." "$out/usr/lib/systemd/user/"
+          cp -rfP --no-preserve=mode "$pkg/$subdir/." "$out/usr/lib/systemd/user/"
         fi
       done
     done
@@ -2045,10 +2166,12 @@ let
     done
 
     # Prevent pipewire-pulse from ever binding over host macOS PulseAudio at %t/pulse/native.
+    # Use a dedicated sentinel rather than !%t/pulse/native so pipewire-pulse.socket
+    # does not block socket activation of pipewire-pulse.service when host pulse is absent.
     for unit in pipewire-pulse.socket pipewire-pulse.service; do
       cat > "$out/etc/systemd/user/$unit.d/10-host-pulse-guard.conf" <<'EOF'
     [Unit]
-    ConditionPathExists=!%t/pulse/native
+    ConditionPathExists=!%t/.wc-host-pulse
     EOF
     done
 
@@ -2712,6 +2835,7 @@ let
             "$cosmic_runtime/wayland-0" "$cosmic_runtime/wayland-0.lock" \
             "$cosmic_runtime/wayland-1" "$cosmic_runtime/wayland-1.lock" \
             "$cosmic_runtime/.wc-host-pipewire" \
+            "$cosmic_runtime/.wc-host-pulse" \
             "$cosmic_runtime/pipewire-0" "$cosmic_runtime/pipewire-0.lock" \
             "$cosmic_runtime/pipewire-0-manager" "$cosmic_runtime/pipewire-0-manager.lock"
 
@@ -2856,9 +2980,11 @@ let
       export USER="$user" LOGNAME="$user"
       export GST_PLUGIN_SYSTEM_PATH_1_0="${cosmicGstPluginPath}"
       if [[ -d "$session/pulse" ]]; then
+        printf '1\n' > "$cosmic_runtime/.wc-host-pulse"
         export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
         export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
       else
+        rm -f "$cosmic_runtime/.wc-host-pulse"
         unset PULSE_SERVER PULSE_COOKIE
       fi
       if [[ -S "$session/pipewire-0" ]]; then
@@ -3153,6 +3279,7 @@ let
           }
         fi
         if [[ -d "$session/pulse" ]]; then
+          printf '1\n' > "$cosmic_runtime/.wc-host-pulse"
           export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
           export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
           systemd_env_args+=(

@@ -370,9 +370,11 @@ pub fn posix_spawn_fork_child(
             darwin_mach::POSIX_SPAWN_CLOEXEC_DEFAULT,
         );
         let _ = darwin_mach::posix_spawn_file_actions_addinherit_np(&mut actions, child_sock_fd);
-        let _ = darwin_mach::posix_spawn_file_actions_addinherit_np(&mut actions, 0);
-        let _ = darwin_mach::posix_spawn_file_actions_addinherit_np(&mut actions, 1);
-        let _ = darwin_mach::posix_spawn_file_actions_addinherit_np(&mut actions, 2);
+        for stdio_fd in [0, 1, 2] {
+            if darwin_mach::fcntl(stdio_fd, darwin_mach::F_GETFD) >= 0 {
+                let _ = darwin_mach::posix_spawn_file_actions_addinherit_np(&mut actions, stdio_fd);
+            }
+        }
     }
 
     let mut pid: i32 = 0;
@@ -395,7 +397,7 @@ pub fn posix_spawn_fork_child(
     if rc == 0 {
         Ok(pid)
     } else {
-        Err(rc)
+        Err(crate::process::darwin_errno_to_linux(rc))
     }
 }
 
@@ -416,6 +418,7 @@ mod darwin_mach {
     pub const VM_REGION_SUBMAP_INFO_COUNT_64: u32 = 19;
     pub const CLONE_NOOWNERCOPY: u32 = 0x0002;
     pub const POSIX_SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000;
+    pub const F_GETFD: i32 = 1;
 
     #[repr(C)]
     #[derive(Default)]
@@ -482,12 +485,14 @@ mod darwin_mach {
             envp: *const *mut c_char,
         ) -> i32;
         pub fn _NSGetEnviron() -> *mut *mut *mut c_char;
+        pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         fn __error() -> *mut i32;
     }
 
     pub fn last_errno() -> i32 {
         // SAFETY: `__error` returns Darwin's thread-local `errno` pointer.
-        unsafe { *__error() }
+        let raw = unsafe { *__error() };
+        crate::process::darwin_errno_to_linux(raw)
     }
 }
 

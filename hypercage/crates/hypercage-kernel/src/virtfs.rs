@@ -269,7 +269,20 @@ impl UserNsState {
 
     pub fn setuid(&mut self, uid: u32) -> Result<(), i32> {
         if !self.active {
-            return if uid == self.ruid { Ok(()) } else { Err(EPERM) };
+            if self.euid == 0 {
+                self.ruid = uid;
+                self.euid = uid;
+                self.suid = uid;
+                self.fsuid = uid;
+                return Ok(());
+            }
+            return if uid == self.ruid || uid == self.euid || uid == self.suid {
+                self.euid = uid;
+                self.fsuid = uid;
+                Ok(())
+            } else {
+                Err(EPERM)
+            };
         }
         if !self.is_uid_mapped(uid) {
             return Err(EINVAL);
@@ -291,7 +304,20 @@ impl UserNsState {
 
     pub fn setgid(&mut self, gid: u32) -> Result<(), i32> {
         if !self.active {
-            return if gid == self.rgid { Ok(()) } else { Err(EPERM) };
+            if self.euid == 0 {
+                self.rgid = gid;
+                self.egid = gid;
+                self.sgid = gid;
+                self.fsgid = gid;
+                return Ok(());
+            }
+            return if gid == self.rgid || gid == self.egid || gid == self.sgid {
+                self.egid = gid;
+                self.fsgid = gid;
+                Ok(())
+            } else {
+                Err(EPERM)
+            };
         }
         if !self.is_gid_mapped(gid) {
             return Err(EINVAL);
@@ -313,9 +339,33 @@ impl UserNsState {
 
     pub fn setreuid(&mut self, ruid: u32, euid: u32) -> Result<(), i32> {
         if !self.active {
-            let r_ok = ruid == u32::MAX || ruid == self.ruid;
-            let e_ok = euid == u32::MAX || euid == self.euid;
-            return if r_ok && e_ok { Ok(()) } else { Err(EPERM) };
+            if self.euid == 0 {
+                let old_ruid = self.ruid;
+                if ruid != u32::MAX {
+                    self.ruid = ruid;
+                }
+                if euid != u32::MAX {
+                    self.euid = euid;
+                    self.fsuid = euid;
+                }
+                if ruid != u32::MAX || (euid != u32::MAX && euid != old_ruid) {
+                    self.suid = self.euid;
+                }
+                return Ok(());
+            }
+            let r_ok = ruid == u32::MAX || ruid == self.ruid || ruid == self.euid;
+            let e_ok = euid == u32::MAX || euid == self.ruid || euid == self.euid || euid == self.suid;
+            if r_ok && e_ok {
+                if ruid != u32::MAX {
+                    self.ruid = ruid;
+                }
+                if euid != u32::MAX {
+                    self.euid = euid;
+                    self.fsuid = euid;
+                }
+                return Ok(());
+            }
+            return Err(EPERM);
         }
         if (ruid != u32::MAX && !self.is_uid_mapped(ruid))
             || (euid != u32::MAX && !self.is_uid_mapped(euid))
@@ -347,9 +397,33 @@ impl UserNsState {
 
     pub fn setregid(&mut self, rgid: u32, egid: u32) -> Result<(), i32> {
         if !self.active {
-            let r_ok = rgid == u32::MAX || rgid == self.rgid;
-            let e_ok = egid == u32::MAX || egid == self.egid;
-            return if r_ok && e_ok { Ok(()) } else { Err(EPERM) };
+            if self.euid == 0 {
+                let old_rgid = self.rgid;
+                if rgid != u32::MAX {
+                    self.rgid = rgid;
+                }
+                if egid != u32::MAX {
+                    self.egid = egid;
+                    self.fsgid = egid;
+                }
+                if rgid != u32::MAX || (egid != u32::MAX && egid != old_rgid) {
+                    self.sgid = self.egid;
+                }
+                return Ok(());
+            }
+            let r_ok = rgid == u32::MAX || rgid == self.rgid || rgid == self.egid;
+            let e_ok = egid == u32::MAX || egid == self.rgid || egid == self.egid || egid == self.sgid;
+            if r_ok && e_ok {
+                if rgid != u32::MAX {
+                    self.rgid = rgid;
+                }
+                if egid != u32::MAX {
+                    self.egid = egid;
+                    self.fsgid = egid;
+                }
+                return Ok(());
+            }
+            return Err(EPERM);
         }
         if (rgid != u32::MAX && !self.is_gid_mapped(rgid))
             || (egid != u32::MAX && !self.is_gid_mapped(egid))
@@ -381,10 +455,36 @@ impl UserNsState {
 
     pub fn setresuid(&mut self, ruid: u32, euid: u32, suid: u32) -> Result<(), i32> {
         if !self.active {
-            let ok = (ruid == u32::MAX || ruid == self.ruid)
-                && (euid == u32::MAX || euid == self.euid)
-                && (suid == u32::MAX || suid == self.suid);
-            return if ok { Ok(()) } else { Err(EPERM) };
+            if self.euid == 0 {
+                if ruid != u32::MAX {
+                    self.ruid = ruid;
+                }
+                if euid != u32::MAX {
+                    self.euid = euid;
+                    self.fsuid = euid;
+                }
+                if suid != u32::MAX {
+                    self.suid = suid;
+                }
+                return Ok(());
+            }
+            let ok = (ruid == u32::MAX || ruid == self.ruid || ruid == self.euid || ruid == self.suid)
+                && (euid == u32::MAX || euid == self.ruid || euid == self.euid || euid == self.suid)
+                && (suid == u32::MAX || suid == self.ruid || suid == self.euid || suid == self.suid);
+            if ok {
+                if ruid != u32::MAX {
+                    self.ruid = ruid;
+                }
+                if euid != u32::MAX {
+                    self.euid = euid;
+                    self.fsuid = euid;
+                }
+                if suid != u32::MAX {
+                    self.suid = suid;
+                }
+                return Ok(());
+            }
+            return Err(EPERM);
         }
         for &id in &[ruid, euid, suid] {
             if id != u32::MAX && !self.is_uid_mapped(id) {
@@ -413,10 +513,36 @@ impl UserNsState {
 
     pub fn setresgid(&mut self, rgid: u32, egid: u32, sgid: u32) -> Result<(), i32> {
         if !self.active {
-            let ok = (rgid == u32::MAX || rgid == self.rgid)
-                && (egid == u32::MAX || egid == self.egid)
-                && (sgid == u32::MAX || sgid == self.sgid);
-            return if ok { Ok(()) } else { Err(EPERM) };
+            if self.euid == 0 {
+                if rgid != u32::MAX {
+                    self.rgid = rgid;
+                }
+                if egid != u32::MAX {
+                    self.egid = egid;
+                    self.fsgid = egid;
+                }
+                if sgid != u32::MAX {
+                    self.sgid = sgid;
+                }
+                return Ok(());
+            }
+            let ok = (rgid == u32::MAX || rgid == self.rgid || rgid == self.egid || rgid == self.sgid)
+                && (egid == u32::MAX || egid == self.rgid || egid == self.egid || egid == self.sgid)
+                && (sgid == u32::MAX || sgid == self.rgid || sgid == self.egid || sgid == self.sgid);
+            if ok {
+                if rgid != u32::MAX {
+                    self.rgid = rgid;
+                }
+                if egid != u32::MAX {
+                    self.egid = egid;
+                    self.fsgid = egid;
+                }
+                if sgid != u32::MAX {
+                    self.sgid = sgid;
+                }
+                return Ok(());
+            }
+            return Err(EPERM);
         }
         for &id in &[rgid, egid, sgid] {
             if id != u32::MAX && !self.is_gid_mapped(id) {
@@ -544,6 +670,7 @@ pub struct ProcSnapshot {
     pub timer_slack_ns: u64,
     pub total_ram_kb: u64,
     pub uptime_secs: u64,
+    pub utime_ticks: u64,
     pub pgid: u32,
     pub sid: u32,
     pub known_child_pids: Vec<i32>,
@@ -596,6 +723,7 @@ impl Default for ProcSnapshot {
             timer_slack_ns: 50_000,
             total_ram_kb: 65536,
             uptime_secs: 1,
+            utime_ticks: 1,
             pgid: 1000,
             sid: 1000,
             known_child_pids: Vec::new(),
@@ -945,6 +1073,7 @@ pub fn lookup_virtual_path(
                 proc_snap.pgid,
                 proc_snap.sid,
                 proc_snap.vm_size_kb,
+                proc_snap.utime_ticks,
             )
             .into_bytes(),
         )),
@@ -1161,6 +1290,7 @@ pub fn lookup_virtual_path(
                                         proc_snap.pgid,
                                         proc_snap.sid,
                                         proc_snap.vm_size_kb,
+                                        proc_snap.utime_ticks,
                                     )
                                     .into_bytes(),
                                 ));
@@ -1227,6 +1357,7 @@ pub fn lookup_virtual_path(
                                         pgid_of,
                                         sid_of,
                                         proc_snap.vm_size_kb,
+                                        1,
                                     )
                                     .into_bytes(),
                                 ));
@@ -1406,11 +1537,13 @@ fn render_proc_stat(
     pgid: u32,
     sid: u32,
     vm_size_kb: u64,
+    utime_ticks: u64,
 ) -> String {
     let vsize_bytes = vm_size_kb.saturating_mul(1024);
     let rss_pages = vm_size_kb / 4;
+    let utime = utime_ticks.max(1);
     format!(
-        "{pid} ({comm}) {state} {ppid} {pgid} {sid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 {vsize_bytes} {rss_pages} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
+        "{pid} ({comm}) {state} {ppid} {pgid} {sid} 0 -1 4194304 0 0 0 0 {utime} 1 0 0 20 0 1 0 1 {vsize_bytes} {rss_pages} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
     )
 }
 

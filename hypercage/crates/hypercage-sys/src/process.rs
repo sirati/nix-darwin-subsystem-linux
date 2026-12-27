@@ -186,8 +186,8 @@ extern "C" {
     fn clock_gettime(clk_id: i32, tp: *mut RawTimespec) -> i32;
     fn fork() -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
-    fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn read(fd: i32, buf: *mut core::ffi::c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
     fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
     fn waitpid(pid: i32, wstatus: *mut i32, options: i32) -> i32;
     fn sendmsg(sockfd: i32, msg: *const MsgHdr, flags: i32) -> isize;
@@ -225,7 +225,7 @@ extern "C" {
 }
 
 #[cfg(target_os = "macos")]
-fn darwin_errno_to_linux(e: i32) -> i32 {
+pub(crate) fn darwin_errno_to_linux(e: i32) -> i32 {
     match e {
         11 => 35,  // Darwin EDEADLK -> Linux EDEADLK
         35 => 11,  // Darwin EAGAIN/EWOULDBLOCK -> Linux EAGAIN
@@ -426,7 +426,13 @@ impl ChildStatusReader {
     pub fn try_read_parent_signal(&self) -> Option<(u32, i32, i32, Option<u64>)> {
         let mut pkt = [0u8; 24];
         // SAFETY: `self.parent_sig_read_fd` is a valid nonblocking pipe read end and `pkt` is 24 bytes.
-        let n = unsafe { read(self.parent_sig_read_fd.as_raw_fd(), pkt.as_mut_ptr(), pkt.len()) };
+        let n = unsafe {
+            read(
+                self.parent_sig_read_fd.as_raw_fd(),
+                pkt.as_mut_ptr().cast(),
+                pkt.len(),
+            )
+        };
         if n != 24 {
             return None;
         }
@@ -448,7 +454,13 @@ impl ChildStatusReader {
     pub fn send_signal(&self, signum: u32) -> Result<(), i32> {
         let pkt = signum.to_le_bytes();
         // SAFETY: `self.sig_write_fd` is a valid nonblocking pipe write end and `pkt` is 4 bytes.
-        let n = unsafe { write(self.sig_write_fd.as_raw_fd(), pkt.as_ptr(), pkt.len()) };
+        let n = unsafe {
+            write(
+                self.sig_write_fd.as_raw_fd(),
+                pkt.as_ptr().cast(),
+                pkt.len(),
+            )
+        };
         if n == 4 {
             Ok(())
         } else if n < 0 {
@@ -523,7 +535,7 @@ impl ParentSignalSender {
         pkt[12..16].copy_from_slice(&(u32::from(si_value.is_some())).to_le_bytes());
         pkt[16..24].copy_from_slice(&si_value.unwrap_or(0).to_le_bytes());
         // SAFETY: `self.fd` is a valid nonblocking pipe write end and `pkt` is 24 bytes.
-        let n = unsafe { write(self.fd.as_raw_fd(), pkt.as_ptr(), pkt.len()) };
+        let n = unsafe { write(self.fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
         if n == 24 {
             Ok(())
         } else if n < 0 {
@@ -577,7 +589,7 @@ impl ChildSignalReceiver {
                 let n = unsafe {
                     read(
                         self.fd.as_raw_fd(),
-                        pkt.as_mut_ptr().add(got),
+                        pkt.as_mut_ptr().add(got).cast(),
                         pkt.len() - got,
                     )
                 };
@@ -623,7 +635,7 @@ impl ChildStatusWriter {
             let n = unsafe {
                 write(
                     self.fd.as_raw_fd(),
-                    pkt.as_ptr().add(written),
+                    pkt.as_ptr().add(written).cast(),
                     pkt.len() - written,
                 )
             };
@@ -641,7 +653,7 @@ fn read_status_packet(fd: i32) -> Result<(i32, i32), i32> {
     let mut got = 0usize;
     while got < pkt.len() {
         // SAFETY: `fd` is a valid pipe read end and `pkt[got..]` is writable.
-        let n = unsafe { read(fd, pkt.as_mut_ptr().add(got), pkt.len() - got) };
+        let n = unsafe { read(fd, pkt.as_mut_ptr().add(got).cast(), pkt.len() - got) };
         if n < 0 {
             let err = last_errno();
             if err == EINTR {

@@ -2538,9 +2538,12 @@ impl WaylandProxyClient {
             let mimes = cb.pending_offers.remove(&offer_id).unwrap_or_default();
             // Skip our own selection echo so we don't call `receive()` on our
             // own source and stall synchronously waiting for ourselves to reply.
+            // Compositors (e.g. KWin XWayland clipboard bridge) may attach
+            // legacy X11 aliases (`UTF8_STRING`, `STRING`) alongside our two
+            // offered MIME types, so check subset containment rather than exact
+            // length equality.
             if cb.active_source_id.is_some()
                 && cb.awaiting_own_selection_echo
-                && mimes.len() == 2
                 && mimes.iter().any(|m| m == "text/plain;charset=utf-8")
                 && mimes.iter().any(|m| m == "text/plain")
             {
@@ -2569,24 +2572,45 @@ impl WaylandProxyClient {
         self.conn
             .data_control_offer_receive(offer_id, &mime, write_fd.as_raw_fd())?;
         drop(write_fd);
-        // Wait briefly (up to 100ms) for the Wayland clipboard owner to write into the pipe.
+        // Wait up to 500ms for a busy Wayland clipboard owner (e.g. plasmashell
+        // Klipper during startup) to start writing, then drain until EOF with a
+        // 200ms per-chunk idle timeout so we don't prematurely close the pipe
+        // and trigger `QWaylandDataSource: peer closed pipe`.
         let mut collected = Vec::new();
         let mut entries = [wc_unix_ipc::PollEntry::new(read_fd.as_fd(), libc::POLLIN)];
         let mut buf = [0u8; 4096];
-        for _ in 0..8 {
-            if wc_unix_ipc::poll_fds(&mut entries, 20).unwrap_or(0) == 0 {
-                break;
-            }
-            let Ok(n) = (&read_fd).read(&mut buf) else {
-                break;
-            };
-            if n > 0 {
-                collected.extend_from_slice(&buf[..n]);
-                if collected.len() >= 1024 * 1024 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            let now = std::time::Instant::now();
+            let timeout_ms = if collected.is_empty() {
+                let Some(rem) = deadline.checked_duration_since(now) else {
                     break;
-                }
+                };
+                rem.as_millis().clamp(1, 500) as i32
             } else {
-                break;
+                200
+            };
+            match wc_unix_ipc::poll_fds(&mut entries, timeout_ms) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+            match (&read_fd).read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    collected.extend_from_slice(&buf[..n]);
+                    if collected.len() >= 1024 * 1024 {
+                        break;
+                    }
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    continue;
+                }
+                Err(_) => break,
             }
         }
         let _ = self.conn.data_control_offer_destroy(offer_id);
@@ -3484,7 +3508,51 @@ impl WaylandProxyClient {
                                     .as_ref()
                                     .and_then(|c| c.offered_utf8.as_deref())
                             {
-                                let _ = std::fs::File::from(fd).write_all(text.as_bytes());
+                                // Peers (e.g. Qt QWaylandDataOffer) may create the
+                                // receive pipe with `O_NONBLOCK`; write with a
+                                // bounded `POLLOUT` loop so large payloads never
+                                // truncate on `WouldBlock` and dead readers never
+                                // hang the bridge.
+                                let _ = wc_unix_ipc::set_nonblocking(fd.as_fd(), true);
+                                let mut file = std::fs::File::from(fd);
+                                let bytes = text.as_bytes();
+                                let mut written = 0usize;
+                                let deadline = std::time::Instant::now()
+                                    + std::time::Duration::from_millis(500);
+                                while written < bytes.len() {
+                                    match file.write(&bytes[written..]) {
+                                        Ok(0) => break,
+                                        Ok(n) => written += n,
+                                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                                            continue;
+                                        }
+                                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                            let Some(rem) =
+                                                deadline.checked_duration_since(std::time::Instant::now())
+                                            else {
+                                                break;
+                                            };
+                                            let mut pfd = [wc_unix_ipc::PollEntry::new(
+                                                file.as_fd(),
+                                                libc::POLLOUT,
+                                            )];
+                                            match wc_unix_ipc::poll_fds(
+                                                &mut pfd,
+                                                rem.as_millis().clamp(1, 500) as i32,
+                                            ) {
+                                                Ok(0) => break,
+                                                Ok(_) => {}
+                                                Err(pe)
+                                                    if pe.kind() == io::ErrorKind::Interrupted =>
+                                                {
+                                                    continue;
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
                             }
                         }
                         opcodes::DATA_CONTROL_SOURCE_EVT_CANCELLED => {

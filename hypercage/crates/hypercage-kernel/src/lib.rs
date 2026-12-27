@@ -348,10 +348,15 @@ pub struct CreateFifoRequest {
     pub mode: u32,
 }
 
-/// Request returned by `GuestKernel` when the guest invokes `clone(CLONE_VM | CLONE_THREAD)`.
+/// Request returned by `GuestKernel` when the guest invokes `clone(CLONE_VM | CLONE_THREAD)`
+/// or `clone(CLONE_VM | ...)` with an explicit child stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneThreadRequest {
     pub child_tid: u32,
+    /// Non-`None` when `CLONE_VM` was requested *without* `CLONE_THREAD` (e.g. `clone02`):
+    /// the spawned vCPU thread shares VM/FS/FILES/SIGHAND with the parent, has its own
+    /// child PID, and reports its exit status to the parent's `wait4`/`waitid`.
+    pub waitable_child_pid: Option<i32>,
     pub child_regs: GuestRegs,
     pub child_aarch64_regs: Option<Aarch64Regs>,
     pub child_tls: Option<u64>,
@@ -359,6 +364,19 @@ pub struct CloneThreadRequest {
     pub child_tid_ptr: u64,
     pub set_child_tid: bool,
     pub clear_child_tid: bool,
+}
+
+/// Optional VMM-side hooks for cross-process coordination on hosts where forked children
+/// run as separate OS processes (such as macOS Darwin `posix_spawn("--fork-child")`).
+pub trait ProcessControlHooks: Send + Sync {
+    /// Notify the VMM that `target_pid` changed its process group to `new_pgid`.
+    fn on_setpgid(&self, _target_pid: i32, _new_pgid: u32) {}
+
+    /// Relay a cross-process shared (`!FUTEX_PRIVATE_FLAG`) `FUTEX_WAKE` to peer
+    /// processes (parent/children), returning the number of remote waiters woken.
+    fn on_shared_futex_wake(&self, _uaddr: u64, _count: u32, _bitset: u32) -> u32 {
+        0
+    }
 }
 
 /// Result of dispatching a single Ring-3 guest syscall.
@@ -525,6 +543,8 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub android: Arc<Mutex<hypercage_android::AndroidDeviceRegistry>>,
     /// Per-namespace Netfilter (`IPT_SO_*` / `IP6T_SO_*`) table state.
     pub netfilter: Arc<Mutex<hypercage_net::NetfilterState>>,
+    /// Optional VMM hooks for cross-process `setpgid`/`setsid` and shared `futex_wake`.
+    pub process_hooks: Option<Arc<dyn ProcessControlHooks>>,
     /// Optional syscall tracing (`HYPERCAGE_TRACE_SYSCALLS=1`, checked once at init).
     pub trace_syscalls: bool,
     rng_state: u64,
@@ -701,6 +721,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             proc_pid_maps: Arc::new(Mutex::new(hypercage_container::ProcPidNamespaceMap::new())),
             android,
             netfilter: Arc::new(Mutex::new(hypercage_net::NetfilterState::new())),
+            process_hooks: None,
             trace_syscalls: std::env::var_os("HYPERCAGE_TRACE_SYSCALLS").is_some(),
             rng_state: seed ^ 0xA076_1D64_78BD_642F,
         })
@@ -781,9 +802,28 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             proc_pid_maps: Arc::clone(&self.proc_pid_maps),
             android: Arc::clone(&self.android),
             netfilter: Arc::clone(&self.netfilter),
+            process_hooks: self.process_hooks.clone(),
             trace_syscalls: self.trace_syscalls,
             rng_state: self.rng_state ^ u64::from(child_tid).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         }
+    }
+
+    /// Create an in-VM waitable child for `clone(CLONE_VM | ...)` without `CLONE_THREAD`.
+    /// Shares VM memory, FD table, cwd, futex table, and signal handlers with the parent,
+    /// while owning a distinct child PID (`ppid = parent.pid`) and isolated `exit_group` state
+    /// so the child calling `exit_group(status)` terminates only the child vCPU thread.
+    pub fn clone_for_waitable_vm_child<R2: PrivilegeRatchet>(
+        &self,
+        child_pid: i32,
+        clear_child_tid: u64,
+        ratchet: R2,
+    ) -> GuestKernel<R2> {
+        let mut child = self.clone_for_thread(child_pid as u32, clear_child_tid, ratchet);
+        child.config.ppid = self.config.pid;
+        child.config.pid = child_pid as u32;
+        child.exit_group_code = Arc::new(AtomicI32::new(-1));
+        child.exit_group_signal = Arc::new(AtomicI32::new(0));
+        child
     }
 
     pub fn is_timed_out(&self) -> bool {
@@ -798,6 +838,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             let addr = self.clear_child_tid;
             if let Some(shared) = mem.shared_memory() {
                 let _ = shared.atomic_store_u32(addr, 0, Ordering::Release);
+                let _ = shared.host_shared_futex_wake(addr, 1, FUTEX_BITSET_MATCH_ANY);
             } else {
                 let _ = mem.write_u32(addr, 0);
             }
@@ -887,13 +928,14 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         }
         let raw_nr = syscall_regs.x[8];
         let canon = hypercage_abi::syscall::aarch64_to_x86_64(raw_nr);
+        let orig_x0 = syscall_regs.x[0];
         let restartable = match canon {
             Some(
                 SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_WAIT4 | SYS_WAITID
                 | SYS_ACCEPT | SYS_ACCEPT4 | SYS_RECVFROM | SYS_RECVMSG | SYS_SENDTO
                 | SYS_SENDMSG | SYS_FLOCK,
-            ) => Some(raw_nr),
-            Some(SYS_FUTEX) if syscall_regs.x[3] == 0 => Some(raw_nr),
+            ) => Some((raw_nr, orig_x0)),
+            Some(SYS_FUTEX) if syscall_regs.x[3] == 0 => Some((raw_nr, orig_x0)),
             _ => None,
         };
         let mut interrupted = *syscall_regs;
@@ -1140,6 +1182,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             timer_slack_ns: self.timer_slack_ns.load(Ordering::Acquire),
             total_ram_kb: (self.config.ram_size / 1024).max(65536),
             uptime_secs: self.start_instant.elapsed().as_secs().max(1),
+            utime_ticks: ((self.start_instant.elapsed().as_millis() / 10) as u64).max(1),
             pgid: self.config.pgid,
             sid: self.config.sid,
             known_child_pids,

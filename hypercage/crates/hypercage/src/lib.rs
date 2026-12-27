@@ -978,18 +978,18 @@ fn handle_kill_outcome<R: PrivilegeRatchet>(
     parent_sig_tx: Option<&Arc<ParentSignalSender>>,
     req: KillRequest,
 ) -> i64 {
-    if req.pid == 1 {
+    if req.pid == 1 && kernel.config.pid != 1 {
         return errno::neg(EPERM);
     }
     if req.pid > 0 {
         if req.pid == kernel.config.ppid as i32 {
             if let Some(tx) = parent_sig_tx {
-                return match tx.send_signal(
-                    req.signum,
-                    req.si_code,
-                    kernel.config.pid as i32,
-                    req.si_value,
-                ) {
+                let sender_pid = if kernel.parent_ns_pid > 0 {
+                    kernel.parent_ns_pid
+                } else {
+                    kernel.config.pid as i32
+                };
+                return match tx.send_signal(req.signum, req.si_code, sender_pid, req.si_value) {
                     Ok(()) => 0,
                     Err(e) => errno::neg(e),
                 };
@@ -1006,12 +1006,12 @@ fn handle_kill_outcome<R: PrivilegeRatchet>(
         if target_pgid == kernel.config.pgid {
             delivered = true;
             if let Some(tx) = parent_sig_tx {
-                let _ = tx.send_signal(
-                    req.signum,
-                    req.si_code,
-                    kernel.config.pid as i32,
-                    req.si_value,
-                );
+                let sender_pid = if kernel.parent_ns_pid > 0 {
+                    kernel.parent_ns_pid
+                } else {
+                    kernel.config.pid as i32
+                };
+                let _ = tx.send_signal(req.signum, req.si_code, sender_pid, req.si_value);
             }
         }
         if shared_children.send_signal_to_pgid(target_pgid, req.signum) == 0 {
@@ -1252,16 +1252,56 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                     }
                     SyscallOutcome::Wait4(req) => {
                         let ret = handle_wait4_outcome(&mut vcpu, &kernel, &shared_children, req);
-                        if vcpu.complete_syscall(ret).is_err() {
-                            kernel.handle_thread_exit(&mut vcpu);
-                            return;
+                        match kernel.try_deliver_pending_signal(&mut vcpu, &regs, ret) {
+                            Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                                if vcpu.enter_ring3_with_regs(&handler_regs).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                let sig = code - 128;
+                                if sig > 0 && sig <= 64 {
+                                    kernel.signal_process_exit_signal(sig);
+                                } else {
+                                    kernel.signal_process_exit(code);
+                                }
+                                kernel.handle_thread_exit(&mut vcpu);
+                                return;
+                            }
+                            _ => {
+                                if vcpu.complete_syscall(ret).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
                         }
                     }
                     SyscallOutcome::WaitId(req) => {
                         let ret = handle_waitid_outcome(&mut vcpu, &kernel, &shared_children, req);
-                        if vcpu.complete_syscall(ret).is_err() {
-                            kernel.handle_thread_exit(&mut vcpu);
-                            return;
+                        match kernel.try_deliver_pending_signal(&mut vcpu, &regs, ret) {
+                            Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                                if vcpu.enter_ring3_with_regs(&handler_regs).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                let sig = code - 128;
+                                if sig > 0 && sig <= 64 {
+                                    kernel.signal_process_exit_signal(sig);
+                                } else {
+                                    kernel.signal_process_exit(code);
+                                }
+                                kernel.handle_thread_exit(&mut vcpu);
+                                return;
+                            }
+                            _ => {
+                                if vcpu.complete_syscall(ret).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
                         }
                     }
                     SyscallOutcome::Kill(req) => {
@@ -1271,9 +1311,29 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                             parent_sig_tx.as_ref(),
                             req,
                         );
-                        if vcpu.complete_syscall(ret).is_err() {
-                            kernel.handle_thread_exit(&mut vcpu);
-                            return;
+                        match kernel.try_deliver_pending_signal(&mut vcpu, &regs, ret) {
+                            Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                                if vcpu.enter_ring3_with_regs(&handler_regs).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                let sig = code - 128;
+                                if sig > 0 && sig <= 64 {
+                                    kernel.signal_process_exit_signal(sig);
+                                } else {
+                                    kernel.signal_process_exit(code);
+                                }
+                                kernel.handle_thread_exit(&mut vcpu);
+                                return;
+                            }
+                            _ => {
+                                if vcpu.complete_syscall(ret).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
                         }
                     }
                     SyscallOutcome::PidFdOpen(req) => {
@@ -1951,11 +2011,47 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                 }
                 SyscallOutcome::Wait4(req) => {
                     let ret = handle_wait4_outcome(vm, kernel, &shared_children, req);
-                    vm.complete_syscall(ret)?;
+                    match kernel.try_deliver_pending_signal(vm, &regs, ret) {
+                        Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                            vm.enter_ring3_with_regs(&handler_regs)?;
+                        }
+                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                            let sig = code - 128;
+                            return Ok(finish_exit(
+                                code,
+                                (sig > 0 && sig <= 64).then_some(sig),
+                                vm,
+                                kernel,
+                                &mut parent_status_writer,
+                                &mut sig_rx_handle,
+                                &shared_children,
+                                &worker_handles,
+                            ));
+                        }
+                        _ => vm.complete_syscall(ret)?,
+                    }
                 }
                 SyscallOutcome::WaitId(req) => {
                     let ret = handle_waitid_outcome(vm, kernel, &shared_children, req);
-                    vm.complete_syscall(ret)?;
+                    match kernel.try_deliver_pending_signal(vm, &regs, ret) {
+                        Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                            vm.enter_ring3_with_regs(&handler_regs)?;
+                        }
+                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                            let sig = code - 128;
+                            return Ok(finish_exit(
+                                code,
+                                (sig > 0 && sig <= 64).then_some(sig),
+                                vm,
+                                kernel,
+                                &mut parent_status_writer,
+                                &mut sig_rx_handle,
+                                &shared_children,
+                                &worker_handles,
+                            ));
+                        }
+                        _ => vm.complete_syscall(ret)?,
+                    }
                 }
                 SyscallOutcome::Kill(req) => {
                     let ret = handle_kill_outcome(
@@ -1964,7 +2060,25 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         parent_sig_tx.as_ref(),
                         req,
                     );
-                    vm.complete_syscall(ret)?;
+                    match kernel.try_deliver_pending_signal(vm, &regs, ret) {
+                        Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                            vm.enter_ring3_with_regs(&handler_regs)?;
+                        }
+                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                            let sig = code - 128;
+                            return Ok(finish_exit(
+                                code,
+                                (sig > 0 && sig <= 64).then_some(sig),
+                                vm,
+                                kernel,
+                                &mut parent_status_writer,
+                                &mut sig_rx_handle,
+                                &shared_children,
+                                &worker_handles,
+                            ));
+                        }
+                        _ => vm.complete_syscall(ret)?,
+                    }
                 }
                 SyscallOutcome::PidFdOpen(req) => {
                     let ret = handle_pidfd_open_outcome(kernel, &shared_children, req);
@@ -2143,6 +2257,30 @@ pub fn run_elf_live(
     if let Some(exe) = resolved_exe {
         kcfg.exe_path = exe;
     }
+    let mut manager_ipc: Option<(hypercage_container::ManagerClient, i32)> = None;
+    if let Some(ref sock_path) = config.container_socket {
+        if let Ok(mut client) = hypercage_container::ManagerClient::connect(sock_path, None) {
+            let comm = std::path::Path::new(&kcfg.exe_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("guest");
+            if let Ok(vpid) = client.register_process(
+                std::process::id() as i32,
+                None,
+                0,
+                comm,
+                &kcfg.exe_path,
+                &resolved_argv,
+            ) {
+                if vpid > 0 {
+                    kcfg.pid = vpid as u32;
+                    kcfg.pgid = vpid as u32;
+                    kcfg.sid = vpid as u32;
+                }
+                manager_ipc = Some((client, vpid));
+            }
+        }
+    }
     sync_initial_host_caps(&mut kcfg);
     let loaded = load_elf64_with_interp(
         &mut vm,
@@ -2154,6 +2292,9 @@ pub fn run_elf_live(
         |interp| read_interp_for_config(config, interp),
     )?;
     let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+    for b in &config.rw_binds {
+        let _ = kernel.fs.mount_rw_bind(&b.host_path, &b.guest_path);
+    }
     kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
     let mono_anchor = Instant::now();
     let vvar = vm.populate_vvar(loaded.vvar_addr, kernel.config.pid, kernel.config.pid)?;
@@ -2190,6 +2331,9 @@ pub fn run_elf_live(
 
     let t_exec = Instant::now();
     let exit_code = execute_vm_loop(&mut vm, &mut kernel, loaded.vvar_addr)?;
+    if let Some((mut client, vpid)) = manager_ipc {
+        let _ = client.process_exit(vpid, (exit_code & 0xFF) << 8);
+    }
     let exec_duration = t_exec.elapsed();
     if config.leak_vm_for_fast_exit {
         std::mem::forget(vm);

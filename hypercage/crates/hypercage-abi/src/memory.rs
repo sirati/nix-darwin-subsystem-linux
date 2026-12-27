@@ -195,8 +195,15 @@ pub trait SharedGuestMemory: Send + Sync {
 /// Safe interface through which `#![forbid(unsafe_code)]` `hypercage-kernel`
 /// accesses guest RAM and updates hardware page-table permissions.
 pub trait GuestMemory {
-    /// Total writable guest RAM size in bytes (starts at guest physical address 0).
+    /// Total writable guest RAM size in bytes (starts at `user_va_base()`).
     fn ram_size(&self) -> u64;
+
+    /// Base guest virtual address of the linear guest RAM arena (`0` for KVM,
+    /// Apple Silicon HVF, Intel VMX, and `InMemoryVm`; non-zero e.g. `0x2_0000_0000`
+    /// for non-HVF `x86_64-apple-darwin` `SIGSYS` user-mode execution above `__PAGEZERO`).
+    fn user_va_base(&self) -> u64 {
+        0
+    }
 
     /// Returns `true` when this backend supports sparse 48-bit high virtual addresses
     /// (`>= 0x10_0000_0000`, e.g. Go `0x00c0_0000_0000` heap arenas or multi-GiB

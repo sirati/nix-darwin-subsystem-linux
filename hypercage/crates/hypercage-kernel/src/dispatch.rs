@@ -851,17 +851,38 @@ fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
                 } else {
                     pgid as u32
                 };
-                if target_pgid != kernel.config.pid && target_pgid != kernel.config.pgid {
+                let is_session_leader = kernel.config.pid == kernel.config.sid;
+                let allowed_target = target_pgid == kernel.config.pid
+                    || target_pgid == kernel.config.pgid
+                    || kernel
+                        .known_children
+                        .lock()
+                        .unwrap()
+                        .contains_key(&(target_pgid as i32));
+                if (is_session_leader && target_pgid != kernel.config.pid) || !allowed_target {
                     SyscallOutcome::Continue(errno::neg(EPERM))
                 } else {
                     kernel.config.pgid = target_pgid;
+                    if let Some(ref hooks) = kernel.process_hooks {
+                        hooks.on_setpgid(kernel.config.pid as i32, target_pgid);
+                    }
                     SyscallOutcome::Continue(0)
                 }
             } else if kernel.known_children.lock().unwrap().contains_key(&pid) {
                 let target_pgid = if pgid == 0 { pid as u32 } else { pgid as u32 };
-                if target_pgid != pid as u32 && target_pgid != kernel.config.pgid {
+                let allowed_target = target_pgid == pid as u32
+                    || target_pgid == kernel.config.pgid
+                    || kernel
+                        .known_children
+                        .lock()
+                        .unwrap()
+                        .contains_key(&(target_pgid as i32));
+                if !allowed_target {
                     SyscallOutcome::Continue(errno::neg(EPERM))
                 } else {
+                    if let Some(ref hooks) = kernel.process_hooks {
+                        hooks.on_setpgid(pid, target_pgid);
+                    }
                     SyscallOutcome::Continue(0)
                 }
             } else {
@@ -879,6 +900,9 @@ fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
         SYS_SETSID => {
             kernel.config.sid = kernel.config.pid;
             kernel.config.pgid = kernel.config.pid;
+            if let Some(ref hooks) = kernel.process_hooks {
+                hooks.on_setpgid(kernel.config.pid as i32, kernel.config.pgid);
+            }
             SyscallOutcome::Continue(i64::from(kernel.config.sid))
         }
         SYS_GETUID => SyscallOutcome::Continue(i64::from(kernel.user_ns.lock().unwrap().ruid)),
@@ -2090,6 +2114,42 @@ fn sys_clone_or_fork<R: PrivilegeRatchet>(
         }
         return SyscallOutcome::CloneThread(CloneThreadRequest {
             child_tid,
+            waitable_child_pid: None,
+            child_regs,
+            child_aarch64_regs: None,
+            child_tls: if (clone_flags & CLONE_SETTLS) != 0 {
+                Some(newtls)
+            } else {
+                None
+            },
+            parent_tid_ptr: if (clone_flags & CLONE_PARENT_SETTID) != 0 {
+                ptid_ptr
+            } else {
+                0
+            },
+            child_tid_ptr: ctid_ptr,
+            set_child_tid: (clone_flags & CLONE_CHILD_SETTID) != 0,
+            clear_child_tid: (clone_flags & CLONE_CHILD_CLEARTID) != 0,
+        });
+    }
+    // Only route `clone(CLONE_VM | CLONE_SIGHAND)` (without `CLONE_VFORK`, e.g. `clone02`)
+    // to an in-VM waitable vCPU thread; glibc `posix_spawn` uses `CLONE_VM | CLONE_VFORK`
+    // and immediately calls `execve()`, which must execute in an isolated forked child VM.
+    const CLONE_SIGHAND: u64 = 0x0000_0800;
+    const CLONE_VFORK: u64 = 0x0000_4000;
+    if (clone_flags & CLONE_VM) != 0
+        && (clone_flags & CLONE_SIGHAND) != 0
+        && (clone_flags & CLONE_VFORK) == 0
+        && child_stack != 0
+        && kernel.config.guest_arch == hypercage_abi::hypervisor::Arch::Aarch64
+    {
+        let child_pid = kernel.next_child_pid.fetch_add(1, Ordering::SeqCst);
+        let mut child_regs = *regs;
+        child_regs.rax = 0;
+        child_regs.rsp = child_stack;
+        return SyscallOutcome::CloneThread(CloneThreadRequest {
+            child_tid: child_pid as u32,
+            waitable_child_pid: Some(child_pid),
             child_regs,
             child_aarch64_regs: None,
             child_tls: if (clone_flags & CLONE_SETTLS) != 0 {
@@ -4753,7 +4813,14 @@ fn sys_futex<M: GuestMemory, R: PrivilegeRatchet>(
                     }
                 }
             }
-            kernel.futex.wake(uaddr, val, bitset)
+            let local = kernel.futex.wake(uaddr, val, bitset);
+            if !is_private && local >= 0 && (local as u32) < val {
+                if let Some(ref hooks) = kernel.process_hooks {
+                    let remote = hooks.on_shared_futex_wake(uaddr, val - local as u32, bitset);
+                    return local + i64::from(remote);
+                }
+            }
+            local
         }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
             if (val as i32) < 0 || (val2_or_timeout as i32) < 0 || (uaddr2 & 3) != 0 {
@@ -5598,9 +5665,10 @@ fn sys_socketpair<M: GuestMemory, R: PrivilegeRatchet>(
             _ => errno::neg(EINVAL),
         };
     }
-    let is_dgram = match base_ty {
-        SOCK_STREAM => false,
-        SOCK_DGRAM | SOCK_SEQPACKET => true,
+    let (is_dgram, is_seqpacket) = match base_ty {
+        SOCK_STREAM => (false, false),
+        SOCK_DGRAM => (true, false),
+        SOCK_SEQPACKET => (false, true),
         _ => return errno::neg(EINVAL),
     };
     if protocol != 0 {
@@ -5611,7 +5679,10 @@ fn sys_socketpair<M: GuestMemory, R: PrivilegeRatchet>(
     }
     let nonblocking = (ty & SOCK_NONBLOCK) != 0;
     let cloexec = (ty & SOCK_CLOEXEC) != 0;
-    let (fd0, fd1) = match kernel.fs.unix_socketpair(is_dgram, nonblocking, cloexec) {
+    let (fd0, fd1) = match kernel
+        .fs
+        .unix_socketpair_typed(is_dgram, is_seqpacket, nonblocking, cloexec)
+    {
         Ok(pair) => pair,
         Err(e) => return errno::neg(e),
     };
@@ -8151,10 +8222,14 @@ fn lookup_socket_meta<R: PrivilegeRatchet>(
     fd: i32,
 ) -> Result<(u32, u32), i32> {
     if let Some(is_dgram) = kernel.fs.unix_socket_is_dgram(fd) {
-        return Ok((
-            u32::from(AF_UNIX),
-            if is_dgram { SOCK_DGRAM } else { SOCK_STREAM } as u32,
-        ));
+        let ty = if kernel.fs.unix_socket_is_seqpacket(fd) {
+            SOCK_SEQPACKET
+        } else if is_dgram {
+            SOCK_DGRAM
+        } else {
+            SOCK_STREAM
+        };
+        return Ok((u32::from(AF_UNIX), ty as u32));
     }
     if let (Some(net), Some((sock_id, _))) =
         (kernel.fs.virt_net(), kernel.fs.virt_socket_info(fd))

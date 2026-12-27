@@ -1815,6 +1815,36 @@ mod tests {
     }
 
     #[test]
+    fn ext_data_control_clipboard_handles_delayed_owner_without_premature_epipe() {
+        let (mut proxy, comp, state) = spawn_mock_proxy_with(true, false, true, true);
+        let host_cb = MockHostClipboard::new();
+        proxy.set_clipboard_backend(Box::new(host_cb.clone()));
+
+        let dev_id = state.lock().unwrap().data_control_device_ids[0];
+        comp.lock()
+            .unwrap()
+            .send_data_control_offer(dev_id, 9002, "text/plain;charset=utf-8")
+            .unwrap();
+        // Simulate a busy clipboard owner (e.g. plasmashell Klipper at startup)
+        // taking 80ms (> old 20ms timeout) before responding to offer.receive.
+        let comp_bg = Arc::clone(&comp);
+        let jh = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            for _ in 0..20 {
+                let _ = comp_bg.lock().unwrap().pump_once();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        proxy.poll_events().unwrap();
+        jh.join().unwrap();
+
+        assert_eq!(
+            host_cb.current_text().as_deref(),
+            Some("copied-from-linux-wayland")
+        );
+    }
+
+    #[test]
     fn drm_safari_input_coordinate_conversion_modifiers_drag_and_scroll() {
         use crate::wayland_proxy::input_map::{
             CG_EVENT_LEFT_MOUSE_DOWN, CG_EVENT_LEFT_MOUSE_DRAGGED, CG_EVENT_LEFT_MOUSE_UP,

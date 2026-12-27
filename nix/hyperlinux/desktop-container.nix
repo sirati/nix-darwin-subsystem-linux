@@ -2096,9 +2096,11 @@ let
     DefaultEnvironment="TESSDATA_PREFIX=${tesseractEng}/share/tessdata"
     EOF
 
-    # Wire ALL upstream systemd --user base targets/slices from systemd itself.
+    # Wire ALL upstream systemd --user base targets/slices from systemd itself,
+    # preserving *.wants/*.requires symlinks (cp -rL turns wants symlinks into
+    # regular files that systemd ignores).
     if [ -d "${guestApps.systemd}/example/systemd/user" ]; then
-      cp -rL --no-preserve=mode "${guestApps.systemd}/example/systemd/user/." "$out/usr/lib/systemd/user/"
+      cp -rfP --no-preserve=mode "${guestApps.systemd}/example/systemd/user/." "$out/usr/lib/systemd/user/"
     fi
 
     # Wire ALL upstream KDE Plasma 6 / PipeWire / xdg-desktop-portal / AT-SPI2
@@ -2106,7 +2108,7 @@ let
     for pkg in ${lib.concatMapStringsSep " " (p: "\"${p}\"") kdeSystemdUserUnitPackages}; do
       for subdir in lib/systemd/user share/systemd/user; do
         if [ -d "$pkg/$subdir" ]; then
-          cp -rL --no-preserve=mode "$pkg/$subdir/." "$out/usr/lib/systemd/user/"
+          cp -rfP --no-preserve=mode "$pkg/$subdir/." "$out/usr/lib/systemd/user/"
         fi
       done
     done
@@ -2233,10 +2235,12 @@ let
     done
 
     # Prevent pipewire-pulse from binding over host macOS PulseAudio at %t/pulse/native.
+    # Use a dedicated sentinel rather than !%t/pulse/native so pipewire-pulse.socket
+    # does not block socket activation of pipewire-pulse.service when host pulse is absent.
     for unit in pipewire-pulse.socket pipewire-pulse.service; do
       cat > "$out/etc/systemd/user/$unit.d/10-host-pulse-guard.conf" <<'EOF'
     [Unit]
-    ConditionPathExists=!%t/pulse/native
+    ConditionPathExists=!%t/.wc-host-pulse
     EOF
     done
 
@@ -3068,6 +3072,7 @@ let
             "$kde_runtime/wayland-0" "$kde_runtime/wayland-0.lock" \
             "$kde_runtime/kwin-0" "$kde_runtime/kwin-0.lock" \
             "$kde_runtime/.wc-host-pipewire" \
+            "$kde_runtime/.wc-host-pulse" \
             "$kde_runtime"/hl-*.log \
             "$kde_runtime/pipewire-0" "$kde_runtime/pipewire-0.lock" \
             "$kde_runtime/pipewire-0-manager" "$kde_runtime/pipewire-0-manager.lock" \
@@ -3224,9 +3229,11 @@ let
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
       export DICTATION_API_HOME="/run/user/$uid/dictation-api"
       if [[ -d "$session/pulse" ]]; then
+        printf '1\n' > "$kde_runtime/.wc-host-pulse"
         export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
         export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
       else
+        rm -f "$kde_runtime/.wc-host-pulse"
         unset PULSE_SERVER PULSE_COOKIE
       fi
       if [[ -S "$session/pipewire-0" ]]; then
@@ -3483,6 +3490,7 @@ let
         wait "$session_svc_pid" || true
         session_svc_pid=
         if [[ -d "$session/pulse" ]]; then
+          printf '1\n' > "$kde_runtime/.wc-host-pulse"
           export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
           export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
           systemd_env_args+=(

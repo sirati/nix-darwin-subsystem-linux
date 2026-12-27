@@ -1259,6 +1259,7 @@ impl UnixChannel {
 
 struct OsUnixStreamEnd {
     stream: UnixStream,
+    is_seqpacket: bool,
     peek_buf: Mutex<VecDeque<u8>>,
     eof: AtomicBool,
     rd_closed: AtomicBool,
@@ -1379,9 +1380,17 @@ pub struct UnixSocketEnd {
 }
 
 pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocketEnd, UnixSocketEnd) {
+    create_unix_socketpair_typed(is_dgram, false, bus)
+}
+
+pub fn create_unix_socketpair_typed(
+    is_dgram: bool,
+    is_seqpacket: bool,
+    bus: Arc<EventBus>,
+) -> (UnixSocketEnd, UnixSocketEnd) {
     let a_to_b_rights: RightsQueue = Arc::new(Mutex::new(VecDeque::new()));
     let b_to_a_rights: RightsQueue = Arc::new(Mutex::new(VecDeque::new()));
-    if is_dgram {
+    if is_dgram && !is_seqpacket {
         if let Ok((a, b)) = UnixDatagram::pair() {
             if a.set_nonblocking(true).is_ok() && b.set_nonblocking(true).is_ok() {
                 let end_a = UnixSocketEnd {
@@ -1416,6 +1425,7 @@ pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocket
             let end_a = UnixSocketEnd {
                 kind: UnixSocketKind::OsStream(Arc::new(OsUnixStreamEnd {
                     stream: a,
+                    is_seqpacket,
                     peek_buf: Mutex::new(VecDeque::new()),
                     eof: AtomicBool::new(false),
                     rd_closed: AtomicBool::new(false),
@@ -1429,6 +1439,7 @@ pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocket
             let end_b = UnixSocketEnd {
                 kind: UnixSocketKind::OsStream(Arc::new(OsUnixStreamEnd {
                     stream: b,
+                    is_seqpacket,
                     peek_buf: Mutex::new(VecDeque::new()),
                     eof: AtomicBool::new(false),
                     rd_closed: AtomicBool::new(false),
@@ -1782,6 +1793,10 @@ impl UnixSocketEnd {
         }
     }
 
+    pub fn is_seqpacket(&self) -> bool {
+        matches!(&self.kind, UnixSocketKind::OsStream(s) if s.is_seqpacket)
+    }
+
     pub fn try_clone(&self) -> Self {
         let kind = match &self.kind {
             UnixSocketKind::OsStream(s) => UnixSocketKind::OsStream(Arc::clone(s)),
@@ -1875,6 +1890,66 @@ impl UnixSocketEnd {
                 }
             }
             UnixSocketKind::OsStream(s) => {
+                if s.is_seqpacket {
+                    let mut spins = 0u32;
+                    loop {
+                        {
+                            let mut q = s.peek_buf.lock().unwrap();
+                            if q.len() >= 4 {
+                                let msg_len = u32::from_le_bytes([q[0], q[1], q[2], q[3]]) as usize;
+                                if q.len() >= 4 + msg_len {
+                                    let n = out.len().min(msg_len);
+                                    let was_trunc = msg_len > out.len();
+                                    for (i, dst) in out[..n].iter_mut().enumerate() {
+                                        *dst = q[4 + i];
+                                    }
+                                    if !peek {
+                                        q.drain(..4 + msg_len);
+                                        drop(q);
+                                        s.bus.notify();
+                                    }
+                                    let ret_n = if trunc { msg_len } else { n };
+                                    return Ok((ret_n, was_trunc));
+                                }
+                            }
+                        }
+                        if s.eof.load(Ordering::Acquire) || s.rd_closed.load(Ordering::Acquire) {
+                            return Ok((0, false));
+                        }
+                        let gen = s.bus.snapshot();
+                        let mut tmp = [0u8; 4096];
+                        match (&s.stream).read(&mut tmp) {
+                            Ok(0) => {
+                                s.eof.store(true, Ordering::Release);
+                                s.bus.notify();
+                                return Ok((0, false));
+                            }
+                            Ok(n) => {
+                                s.peek_buf.lock().unwrap().extend(&tmp[..n]);
+                                s.seq.fetch_add(1, Ordering::Release);
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                if nonblocking {
+                                    return Err(EAGAIN);
+                                }
+                                if should_interrupt() {
+                                    return Err(EINTR);
+                                }
+                                if spins < 16 {
+                                    spins += 1;
+                                    std::thread::yield_now();
+                                } else {
+                                    s.bus.wait_until(
+                                        gen,
+                                        Some(Instant::now() + Duration::from_millis(1)),
+                                    );
+                                }
+                            }
+                            Err(e) => return Err(errno::from_io_error(&e)),
+                        }
+                    }
+                }
                 if out.is_empty() {
                     return Ok((0, false));
                 }
@@ -2130,6 +2205,54 @@ impl UnixSocketEnd {
             UnixSocketKind::OsStream(s) => {
                 if s.wr_closed.load(Ordering::Acquire) {
                     return Err(EPIPE);
+                }
+                if s.is_seqpacket {
+                    let Ok(len_u32) = u32::try_from(data.len()) else {
+                        return Err(EINVAL);
+                    };
+                    let mut frame = Vec::with_capacity(4 + data.len());
+                    frame.extend_from_slice(&len_u32.to_le_bytes());
+                    frame.extend_from_slice(data);
+                    let mut written = 0usize;
+                    let mut spins = 0u32;
+                    while written < frame.len() {
+                        let gen = s.bus.snapshot();
+                        match (&s.stream).write(&frame[written..]) {
+                            Ok(0) => return Err(EPIPE),
+                            Ok(n) => {
+                                written += n;
+                                s.bus.notify();
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                                ) =>
+                            {
+                                return Err(EPIPE);
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                if nonblocking && written == 0 {
+                                    return Err(EAGAIN);
+                                }
+                                if should_interrupt() && written == 0 {
+                                    return Err(EINTR);
+                                }
+                                if spins < 16 {
+                                    spins += 1;
+                                    std::thread::yield_now();
+                                } else {
+                                    s.bus.wait_until(
+                                        gen,
+                                        Some(Instant::now() + Duration::from_millis(1)),
+                                    );
+                                }
+                            }
+                            Err(e) => return Err(errno::from_io_error(&e)),
+                        }
+                    }
+                    return Ok(data.len());
                 }
                 if data.is_empty() {
                     return Ok(0);

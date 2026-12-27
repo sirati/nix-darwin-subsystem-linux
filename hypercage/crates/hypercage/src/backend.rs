@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,7 +20,10 @@ use hypercage_abi::syscall::{
 };
 use hypercage_abi::vdso::VvarData;
 use hypercage_host_security::{SeatbeltPolicy, SeatbeltProfile};
-use hypercage_hvf::{HvfConfig, HvfVcpu, HvfVm, HvfX86Vcpu, HvfX86Vm, InMemoryVcpu, InMemoryVm};
+use hypercage_hvf::{
+    DarwinUserX86Vcpu, DarwinUserX86Vm, HvfConfig, HvfError, HvfVcpu, HvfVm, HvfX86Vcpu, HvfX86Vm,
+    InMemoryVcpu, InMemoryVm,
+};
 use hypercage_kernel::{
     load_elf64_for_arch_with_interp, GuestKernel, LoadError, SignalDelivery, SyscallOutcome,
 };
@@ -32,6 +36,7 @@ use hypercage_sys::{validate_stage2_region, ChildStatusWriter};
 
 use crate::hvf_fork::{
     handle_hvf_kill, handle_hvf_wait4, handle_hvf_waitid, spawn_hvf_fork_child, HvfChildrenState,
+    HvfLocalRuntime, HvfProcessHooks, ParentCtrlLink,
 };
 use crate::{
     build_kernel_config, read_interp_for_config, resolve_initial_shebang, RunReport, SandboxConfig,
@@ -47,6 +52,9 @@ pub enum VmBackendKind {
     HvfAarch64,
     /// macOS Intel `Hypervisor.framework` `hv_vmx_*` x86_64 backend.
     HvfX86Vmx,
+    /// Non-HVF `x86_64-apple-darwin` native execution backend using XNU `SIGSYS` syscall trapping
+    /// (automatic fallback when `sysctl kern.hv_support == 0`, e.g. AMD-hosted macOS Sonoma VMs).
+    DarwinUserX86,
     /// Cross-platform pure-safe in-memory backend (works on Linux and inside Darwin `macvm`).
     InMemory(Arch),
 }
@@ -79,6 +87,7 @@ pub enum VmBackend {
     Kvm(KvmVm),
     HvfAarch64(HvfVm),
     HvfX86Vmx(HvfX86Vm),
+    DarwinUserX86(DarwinUserX86Vm),
     InMemory(InMemoryVm),
 }
 
@@ -87,6 +96,7 @@ pub enum BackendVcpu {
     Kvm(KvmVcpu),
     HvfAarch64(HvfVcpu),
     HvfX86Vmx(HvfX86Vcpu),
+    DarwinUserX86(DarwinUserX86Vcpu),
     InMemory(InMemoryVcpu),
 }
 
@@ -109,8 +119,17 @@ impl VmBackend {
                 })
                 .map_err(|e| SandboxError::Backend(e.to_string()))?,
             )),
-            VmBackendKind::HvfX86Vmx => Ok(Self::HvfX86Vmx(
-                HvfX86Vm::new(ram_size).map_err(|e| SandboxError::Backend(e.to_string()))?,
+            VmBackendKind::HvfX86Vmx => match HvfX86Vm::new(ram_size) {
+                Ok(vm) => Ok(Self::HvfX86Vmx(vm)),
+                Err(HvfError::HypervisorUnavailable(_)) => Ok(Self::DarwinUserX86(
+                    DarwinUserX86Vm::new(ram_size)
+                        .map_err(|e| SandboxError::Backend(e.to_string()))?,
+                )),
+                Err(e) => Err(SandboxError::Backend(e.to_string())),
+            },
+            VmBackendKind::DarwinUserX86 => Ok(Self::DarwinUserX86(
+                DarwinUserX86Vm::new(ram_size)
+                    .map_err(|e| SandboxError::Backend(e.to_string()))?,
             )),
             VmBackendKind::InMemory(arch) => Ok(Self::InMemory(
                 InMemoryVm::new(arch, ram_size)
@@ -124,6 +143,7 @@ impl VmBackend {
             Self::Kvm(vm) => HypervisorBackend::arch(vm),
             Self::HvfAarch64(vm) => HypervisorBackend::arch(vm),
             Self::HvfX86Vmx(vm) => HypervisorBackend::arch(vm),
+            Self::DarwinUserX86(vm) => HypervisorBackend::arch(vm),
             Self::InMemory(vm) => HypervisorBackend::arch(vm),
         }
     }
@@ -141,6 +161,10 @@ impl VmBackend {
             Self::HvfX86Vmx(vm) => vm
                 .create_vcpu()
                 .map(BackendVcpu::HvfX86Vmx)
+                .map_err(SandboxError::Backend),
+            Self::DarwinUserX86(vm) => vm
+                .create_vcpu()
+                .map(BackendVcpu::DarwinUserX86)
                 .map_err(SandboxError::Backend),
             Self::InMemory(vm) => vm
                 .create_vcpu()
@@ -336,6 +360,10 @@ where
                     "unhandled guest fault {name} (vec={vector}) at pc={pc:#x} addr={fault_addr:#x} err={error_code:#x}"
                 )));
             }
+            HypervisorExit::Interrupted(vregs) => {
+                vcpu.enter_user_with_regs(&vregs)
+                    .map_err(SandboxError::Backend)?;
+            }
             HypervisorExit::Halted => return Ok(0),
         }
     }
@@ -366,8 +394,10 @@ pub(crate) fn populate_vcpu_vvar<V: HypervisorVcpu>(
         real_nsec: i64::from(real.subsec_nanos()),
     };
     if vvar_addr != 0 {
+        let _ = vcpu.map_pages(vvar_addr, 4096, hypercage_abi::memory::PagePerms::USER_RW);
         vcpu.write_bytes(vvar_addr, &vvar.to_page())
             .map_err(|e| SandboxError::Backend(format!("vvar write failed: {e}")))?;
+        let _ = vcpu.map_pages(vvar_addr, 4096, hypercage_abi::memory::PagePerms::USER_RO);
     }
     Ok(vvar)
 }
@@ -426,6 +456,30 @@ where
     if let Some(exe) = resolved_exe {
         kcfg.exe_path = exe;
     }
+    let mut manager_ipc: Option<(hypercage_container::ManagerClient, i32)> = None;
+    if let Some(ref sock_path) = config.container_socket {
+        if let Ok(mut client) = hypercage_container::ManagerClient::connect(sock_path, None) {
+            let comm = Path::new(&kcfg.exe_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("guest");
+            if let Ok(vpid) = client.register_process(
+                std::process::id() as i32,
+                None,
+                0,
+                comm,
+                &kcfg.exe_path,
+                &resolved_argv,
+            ) {
+                if vpid > 0 {
+                    kcfg.pid = vpid as u32;
+                    kcfg.pgid = vpid as u32;
+                    kcfg.sid = vpid as u32;
+                }
+                manager_ipc = Some((client, vpid));
+            }
+        }
+    }
     let loaded = load_elf64_for_arch_with_interp(
         vcpu,
         arch,
@@ -437,6 +491,9 @@ where
         |interp| read_interp_for_config(config, interp),
     )?;
     let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+    for b in &config.rw_binds {
+        let _ = kernel.fs.mount_rw_bind(&b.host_path, &b.guest_path);
+    }
     kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
     let mono_anchor = Instant::now();
     if let Ok(vvar) = populate_vcpu_vvar(vcpu, loaded.vvar_addr, kernel.config.pid, kernel.config.pid) {
@@ -466,6 +523,9 @@ where
     let setup_duration = t_setup.elapsed();
     let t_exec = Instant::now();
     let exit_code = run_vcpu_loop_with_config(vcpu, &mut kernel, Some(config))?;
+    if let Some((mut client, vpid)) = manager_ipc {
+        let _ = client.process_exit(vpid, (exit_code & 0xFF) << 8);
+    }
     let exec_duration = t_exec.elapsed();
     Ok(RunReport {
         exit_code,
@@ -492,9 +552,30 @@ pub(crate) fn run_hvf_aarch64_loop_internal<R: PrivilegeRatchet + Send + 'static
     kernel: &mut GuestKernel<R>,
     config: Option<&SandboxConfig>,
     mut vvar_addr: u64,
+    existing_children: Option<Arc<HvfChildrenState>>,
+    existing_runtime: Option<Arc<HvfLocalRuntime>>,
+    parent_ctrl: Option<Arc<ParentCtrlLink>>,
 ) -> Result<i32, SandboxError> {
     let worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
-    let children = HvfChildrenState::new();
+    let children = existing_children.unwrap_or_else(HvfChildrenState::new);
+    let runtime = existing_runtime.unwrap_or_else(|| {
+        Arc::new(HvfLocalRuntime {
+            pid: kernel.config.pid,
+            uid: kernel.config.uid,
+            pgid: Arc::new(AtomicU32::new(kernel.config.pgid)),
+            signals: Arc::clone(&kernel.signals),
+            event_bus: kernel.fs.event_bus(),
+            futex: Arc::clone(&kernel.futex),
+            kicker: vcpu.kicker(),
+        })
+    });
+    children.attach_runtime(Arc::clone(&runtime), parent_ctrl.clone());
+    kernel.process_hooks = Some(Arc::new(HvfProcessHooks {
+        self_pid: kernel.config.pid as i32,
+        local_pgid: Arc::clone(&runtime.pgid),
+        children: Arc::clone(&children),
+        parent_ctrl: parent_ctrl.clone(),
+    }));
     let cfg_owned = config.cloned();
     let res = run_hvf_aarch64_vcpu_thread(
         vcpu,
@@ -503,7 +584,10 @@ pub(crate) fn run_hvf_aarch64_loop_internal<R: PrivilegeRatchet + Send + 'static
         &mut vvar_addr,
         &worker_handles,
         &children,
+        &runtime,
+        parent_ctrl.as_ref(),
         true,
+        false,
     );
     // Signal peer threads to stop and join them cleanly before VM drops.
     let exit_code = match &res {
@@ -518,6 +602,7 @@ pub(crate) fn run_hvf_aarch64_loop_internal<R: PrivilegeRatchet + Send + 'static
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
     vcpu: &mut HvfVcpu,
     kernel: &mut GuestKernel<R>,
@@ -525,14 +610,23 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
     vvar_addr: &mut u64,
     worker_handles: &Arc<Mutex<Vec<JoinHandle<()>>>>,
     children: &Arc<HvfChildrenState>,
+    runtime: &Arc<HvfLocalRuntime>,
+    parent_ctrl: Option<&Arc<ParentCtrlLink>>,
     is_main_thread: bool,
+    is_waitable_child: bool,
 ) -> Result<i32, SandboxError> {
     loop {
+        if is_main_thread {
+            let remote_pgid = runtime.pgid.load(Ordering::Acquire);
+            if remote_pgid != kernel.config.pgid {
+                kernel.config.pgid = remote_pgid;
+            }
+        }
         if kernel.is_timed_out() {
             kernel.handle_thread_exit(vcpu);
             return Ok(124);
         }
-        if !is_main_thread && kernel.futex.is_exiting() {
+        if !is_main_thread && !is_waitable_child && kernel.futex.is_exiting() {
             kernel.handle_thread_exit(vcpu);
             return Ok(0);
         }
@@ -552,7 +646,11 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 continue;
                             }
                             Ok(Some(SignalDelivery::Terminate(code))) => {
-                                kernel.signal_process_exit(code);
+                                if code > 128 {
+                                    kernel.signal_process_exit_signal(code - 128);
+                                } else if !is_waitable_child {
+                                    kernel.signal_process_exit(code);
+                                }
                                 kernel.handle_thread_exit(vcpu);
                                 return Ok(code);
                             }
@@ -562,7 +660,9 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
                 }
                 SyscallOutcome::Exit(code) => {
-                    kernel.signal_process_exit(code);
+                    if !is_waitable_child {
+                        kernel.signal_process_exit(code);
+                    }
                     kernel.handle_thread_exit(vcpu);
                     return Ok(code);
                 }
@@ -583,7 +683,11 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                             .map_err(SandboxError::Backend)?;
                         }
                         Ok(Some(SignalDelivery::Terminate(code))) => {
-                            kernel.signal_process_exit(code);
+                            if code > 128 {
+                                kernel.signal_process_exit_signal(code - 128);
+                            } else if !is_waitable_child {
+                                kernel.signal_process_exit(code);
+                            }
                             kernel.handle_thread_exit(vcpu);
                             return Ok(code);
                         }
@@ -621,38 +725,72 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     } else {
                         0
                     };
-                    let mut child_kernel = kernel.clone_for_thread(
-                        req.child_tid,
-                        clear_ctid,
-                        NoopPrivilegeRatchet::default(),
-                    );
+                    let waitable_pid = req.waitable_child_pid;
+                    let mut child_kernel = if let Some(gpid) = waitable_pid {
+                        let exited_flag = Arc::new(AtomicBool::new(false));
+                        kernel.known_children.lock().unwrap().insert(gpid, exited_flag);
+                        children.push_inproc_child(gpid, kernel.config.pgid);
+                        kernel.clone_for_waitable_vm_child(
+                            gpid,
+                            clear_ctid,
+                            NoopPrivilegeRatchet::default(),
+                        )
+                    } else {
+                        kernel.clone_for_thread(
+                            req.child_tid,
+                            clear_ctid,
+                            NoopPrivilegeRatchet::default(),
+                        )
+                    };
                     let vm_handle = vcpu.clone_vm_handle();
                     let child_cfg = config.cloned();
                     let child_handles = Arc::clone(worker_handles);
                     let child_children = Arc::clone(children);
+                    let child_runtime = Arc::clone(runtime);
+                    let child_parent_ctrl = parent_ctrl.cloned();
                     let mut child_vvar = *vvar_addr;
                     match std::thread::Builder::new()
                         .name(format!("hl-vcpu-{}", req.child_tid))
                         .spawn(move || {
                             let Ok(mut child_vcpu) = vm_handle.spawn_vcpu() else {
                                 child_kernel.signals.unregister_thread(child_kernel.tid);
+                                if let Some(gpid) = waitable_pid {
+                                    child_children.finish_inproc_child(gpid, 1 << 8);
+                                }
                                 return;
                             };
-                            if child_vcpu
+                            let child_res = if child_vcpu
                                 .enter_user_with_regs(
                                     &hypercage_abi::hypervisor::VcpuRegs::Aarch64(child_aregs),
                                 )
                                 .is_ok()
                             {
-                                let _ = run_hvf_aarch64_vcpu_thread(
+                                run_hvf_aarch64_vcpu_thread(
                                     &mut child_vcpu,
                                     &mut child_kernel,
                                     child_cfg.as_ref(),
                                     &mut child_vvar,
                                     &child_handles,
                                     &child_children,
+                                    &child_runtime,
+                                    child_parent_ctrl.as_ref(),
                                     false,
-                                );
+                                    waitable_pid.is_some(),
+                                )
+                            } else {
+                                Ok(1)
+                            };
+                            if let Some(gpid) = waitable_pid {
+                                let code = child_res.unwrap_or(1);
+                                let term_sig = child_kernel
+                                    .exit_group_signal
+                                    .load(Ordering::Acquire);
+                                let wstatus = if term_sig > 0 {
+                                    term_sig & 0x7F
+                                } else {
+                                    (code & 0xFF) << 8
+                                };
+                                child_children.finish_inproc_child(gpid, wstatus);
                             }
                         }) {
                         Ok(handle) => {
@@ -661,6 +799,9 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 .map_err(SandboxError::Backend)?;
                         }
                         Err(_) => {
+                            if let Some(gpid) = waitable_pid {
+                                children.finish_inproc_child(gpid, 1 << 8);
+                            }
                             vcpu.complete_syscall(hypercage_abi::errno::neg(
                                 hypercage_abi::errno::EAGAIN,
                             ))
@@ -685,14 +826,6 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 }
                 SyscallOutcome::Wait4(req) => {
                     let ret = handle_hvf_wait4(vcpu, kernel, children, req);
-                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
-                }
-                SyscallOutcome::WaitId(req) => {
-                    let ret = handle_hvf_waitid(vcpu, kernel, children, req);
-                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
-                }
-                SyscallOutcome::Kill(req) => {
-                    let ret = handle_hvf_kill(kernel, children, req);
                     if let hypercage_abi::hypervisor::VcpuRegs::Aarch64(ref aregs) = vregs {
                         match kernel.try_deliver_pending_signal_aarch64(vcpu, aregs, ret) {
                             Ok(Some(SignalDelivery::InvokeAarch64Handler {
@@ -706,7 +839,73 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 continue;
                             }
                             Ok(Some(SignalDelivery::Terminate(code))) => {
-                                kernel.signal_process_exit(code);
+                                if code > 128 {
+                                    kernel.signal_process_exit_signal(code - 128);
+                                } else if !is_waitable_child {
+                                    kernel.signal_process_exit(code);
+                                }
+                                kernel.handle_thread_exit(vcpu);
+                                return Ok(code);
+                            }
+                            _ => {}
+                        }
+                    }
+                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
+                }
+                SyscallOutcome::WaitId(req) => {
+                    let ret = handle_hvf_waitid(vcpu, kernel, children, req);
+                    if let hypercage_abi::hypervisor::VcpuRegs::Aarch64(ref aregs) = vregs {
+                        match kernel.try_deliver_pending_signal_aarch64(vcpu, aregs, ret) {
+                            Ok(Some(SignalDelivery::InvokeAarch64Handler {
+                                handler_regs,
+                                ..
+                            })) => {
+                                vcpu.enter_user_with_regs(
+                                    &hypercage_abi::hypervisor::VcpuRegs::Aarch64(handler_regs),
+                                )
+                                .map_err(SandboxError::Backend)?;
+                                continue;
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                if code > 128 {
+                                    kernel.signal_process_exit_signal(code - 128);
+                                } else if !is_waitable_child {
+                                    kernel.signal_process_exit(code);
+                                }
+                                kernel.handle_thread_exit(vcpu);
+                                return Ok(code);
+                            }
+                            _ => {}
+                        }
+                    }
+                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
+                }
+                SyscallOutcome::Kill(req) => {
+                    let ret = handle_hvf_kill(
+                        kernel,
+                        children,
+                        parent_ctrl,
+                        is_waitable_child,
+                        req,
+                    );
+                    if let hypercage_abi::hypervisor::VcpuRegs::Aarch64(ref aregs) = vregs {
+                        match kernel.try_deliver_pending_signal_aarch64(vcpu, aregs, ret) {
+                            Ok(Some(SignalDelivery::InvokeAarch64Handler {
+                                handler_regs,
+                                ..
+                            })) => {
+                                vcpu.enter_user_with_regs(
+                                    &hypercage_abi::hypervisor::VcpuRegs::Aarch64(handler_regs),
+                                )
+                                .map_err(SandboxError::Backend)?;
+                                continue;
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                if code > 128 {
+                                    kernel.signal_process_exit_signal(code - 128);
+                                } else if !is_waitable_child {
+                                    kernel.signal_process_exit(code);
+                                }
                                 kernel.handle_thread_exit(vcpu);
                                 return Ok(code);
                             }
@@ -844,6 +1043,35 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     "unhandled guest fault {name} (vec={vector}) at pc={pc:#x} addr={fault_addr:#x} err={error_code:#x}"
                 )));
             }
+            HypervisorExit::Interrupted(vregs) => {
+                if let hypercage_abi::hypervisor::VcpuRegs::Aarch64(ref aregs) = vregs {
+                    match kernel.try_deliver_pending_signal_aarch64(
+                        vcpu,
+                        aregs,
+                        aregs.x[0] as i64,
+                    ) {
+                        Ok(Some(SignalDelivery::InvokeAarch64Handler { handler_regs, .. })) => {
+                            vcpu.enter_user_with_regs(
+                                &hypercage_abi::hypervisor::VcpuRegs::Aarch64(handler_regs),
+                            )
+                            .map_err(SandboxError::Backend)?;
+                            continue;
+                        }
+                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                            if code > 128 {
+                                kernel.signal_process_exit_signal(code - 128);
+                            } else if !is_waitable_child {
+                                kernel.signal_process_exit(code);
+                            }
+                            kernel.handle_thread_exit(vcpu);
+                            return Ok(code);
+                        }
+                        _ => {}
+                    }
+                }
+                vcpu.enter_user_with_regs(&vregs)
+                    .map_err(SandboxError::Backend)?;
+            }
             HypervisorExit::Halted => return Ok(0),
         }
     }
@@ -861,7 +1089,12 @@ pub fn run_guest_hvf<R: PrivilegeRatchet + Send + 'static>(
     config: &SandboxConfig,
     ratchet: R,
 ) -> Result<RunReport, SandboxError> {
-    let backend_kind = VmBackendKind::host_default();
+    let backend_kind = match std::env::var("HYPERCAGE_BACKEND").as_deref() {
+        Ok("darwin-sigsys") => VmBackendKind::DarwinUserX86,
+        Ok("in-memory-x86") => VmBackendKind::InMemory(Arch::X86_64),
+        Ok("in-memory-aarch64") => VmBackendKind::InMemory(Arch::Aarch64),
+        _ => VmBackendKind::host_default(),
+    };
     let backend = VmBackend::new(backend_kind, config.ram_size, None)?;
     let arch = backend.arch();
     let mut vcpu = backend.create_vcpu()?;
@@ -955,8 +1188,15 @@ pub fn run_guest_hvf<R: PrivilegeRatchet + Send + 'static>(
                 .map_err(SandboxError::Backend)?;
             let setup_duration = t_setup.elapsed();
             let t_exec = Instant::now();
-            let exit_code =
-                run_hvf_aarch64_loop_internal(v, &mut kernel, Some(config), loaded.vvar_addr)?;
+            let exit_code = run_hvf_aarch64_loop_internal(
+                v,
+                &mut kernel,
+                Some(config),
+                loaded.vvar_addr,
+                None,
+                None,
+                None,
+            )?;
             if let Some((mut client, vpid)) = manager_ipc {
                 let _ = client.process_exit(vpid, (exit_code & 0xFF) << 8);
             }
@@ -976,6 +1216,9 @@ pub fn run_guest_hvf<R: PrivilegeRatchet + Send + 'static>(
             })
         }
         BackendVcpu::HvfX86Vmx(v) => {
+            run_elf_on_vcpu(v, arch, elf_bytes, argv, envp, config, ratchet)
+        }
+        BackendVcpu::DarwinUserX86(v) => {
             run_elf_on_vcpu(v, arch, elf_bytes, argv, envp, config, ratchet)
         }
         BackendVcpu::InMemory(v) => {
