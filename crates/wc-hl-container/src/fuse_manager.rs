@@ -9,7 +9,7 @@
 //! transparently routes VFS operations under the mountpoint through this shared
 //! `Arc<FuseBroker>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -17,24 +17,255 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::fuse::{
-    DirEntry, FUSE_RPC_BACKING_CLOSE, FUSE_RPC_BACKING_CREATE, FUSE_RPC_BACKING_OPEN,
+    BackingFile, DirEntry, FUSE_RPC_BACKING_CLOSE, FUSE_RPC_BACKING_CREATE, FUSE_RPC_BACKING_OPEN,
     FUSE_RPC_DEV_READ, FUSE_RPC_DEV_WRITE, FUSE_RPC_LIST_MOUNTS, FUSE_RPC_METRICS, FUSE_RPC_MOUNT,
     FUSE_RPC_SESSION_CLONE, FUSE_RPC_SESSION_CLOSE, FUSE_RPC_SESSION_OPEN, FUSE_RPC_SYNC_INIT,
     FUSE_RPC_UMOUNT, FUSE_RPC_URING_CMD, FUSE_RPC_URING_COMMIT_ONLY, FUSE_RPC_VFS_CLOSE,
-    FUSE_RPC_VFS_FSTAT, FUSE_RPC_VFS_FSYNC, FUSE_RPC_VFS_LSEEK, FUSE_RPC_VFS_MKDIR,
-    FUSE_RPC_VFS_OPEN, FUSE_RPC_VFS_READ, FUSE_RPC_VFS_READDIR, FUSE_RPC_VFS_READLINK,
-    FUSE_RPC_VFS_RENAME, FUSE_RPC_VFS_RESOLVE, FUSE_RPC_VFS_SETATTR, FUSE_RPC_VFS_STAT,
-    FUSE_RPC_VFS_STATFS, FUSE_RPC_VFS_SYMLINK, FUSE_RPC_VFS_TRUNCATE, FUSE_RPC_VFS_UNLINK,
-    FUSE_RPC_VFS_WRITE, FuseAttr, FuseBroker, FuseError, FuseTransport, FuseVfs, FuseVfsConfig,
-    NegotiatedSession, OpenDirHandle, OpenFileHandle, PassthroughTable, RoundTripSnapshot,
-    StdBackingFile, abi, fuse_socket_path,
+    FUSE_RPC_VFS_FSTAT, FUSE_RPC_VFS_FSYNC, FUSE_RPC_VFS_GETXATTR, FUSE_RPC_VFS_LISTXATTR,
+    FUSE_RPC_VFS_LSEEK, FUSE_RPC_VFS_MKDIR, FUSE_RPC_VFS_OPEN, FUSE_RPC_VFS_READ,
+    FUSE_RPC_VFS_READDIR, FUSE_RPC_VFS_READLINK, FUSE_RPC_VFS_RENAME, FUSE_RPC_VFS_RESOLVE,
+    FUSE_RPC_VFS_SETATTR, FUSE_RPC_VFS_STAT, FUSE_RPC_VFS_STATFS, FUSE_RPC_VFS_SYMLINK,
+    FUSE_RPC_VFS_TRUNCATE, FUSE_RPC_VFS_UNLINK, FUSE_RPC_VFS_WRITE, FuseAttr, FuseBroker,
+    FuseEntryOut, FuseError, FuseResult, FuseTransport, FuseVfs, FuseVfsConfig, LookupOutcome,
+    NegotiatedSession, OpenDirHandle, OpenFileHandle, PassthroughTable, RoundTripSnapshot, abi,
+    compose_symlink_path, fuse_socket_path, passthrough,
 };
 use crate::protocol::{self, Decoder, Encoder};
+
+/// Explicit Linux ABI errno values (positive magnitudes; FUSE RPC wire errors are negated).
+///
+/// Never return `-libc::E*` directly on the FUSE RPC wire: on macOS/Darwin, errno values
+/// diverge from Linux (e.g. Darwin `ELOOP` is 62 which Linux interprets as `ETIME`,
+/// `ENOSYS` is 78 vs 38, `ENOTCONN` is 57 vs 107, `EOVERFLOW` is 84 vs 75).
+#[allow(dead_code)]
+mod linux_errno {
+    pub use crate::fuse::errno::*;
+
+    pub const EFAULT: i32 = 14;
+    pub const EFBIG: i32 = 27;
+    pub const EMLINK: i32 = 31;
+    pub const EPIPE: i32 = 32;
+    pub const EDEADLK: i32 = 35;
+    pub const ENOLCK: i32 = 37;
+    pub const EILSEQ: i32 = 84;
+    pub const ECONNRESET: i32 = 104;
+    pub const ECONNREFUSED: i32 = 111;
+    pub const EDQUOT: i32 = 122;
+    pub const ECANCELED: i32 = 125;
+}
+
+/// Translate a host OS errno (positive magnitude) into the corresponding Linux ABI errno.
+fn host_errno_to_linux(host_errno: i32) -> i32 {
+    match host_errno {
+        libc::EPERM => linux_errno::EPERM,
+        libc::ENOENT => linux_errno::ENOENT,
+        libc::ESRCH => linux_errno::ESRCH,
+        libc::EINTR => linux_errno::EINTR,
+        libc::EIO => linux_errno::EIO,
+        libc::ENXIO => linux_errno::ENXIO,
+        libc::EBADF => linux_errno::EBADF,
+        libc::EAGAIN => linux_errno::EAGAIN,
+        libc::ENOMEM => linux_errno::ENOMEM,
+        libc::EACCES => linux_errno::EACCES,
+        libc::EFAULT => linux_errno::EFAULT,
+        libc::EBUSY => linux_errno::EBUSY,
+        libc::EEXIST => linux_errno::EEXIST,
+        libc::EXDEV => linux_errno::EXDEV,
+        libc::ENODEV => linux_errno::ENODEV,
+        libc::ENOTDIR => linux_errno::ENOTDIR,
+        libc::EISDIR => linux_errno::EISDIR,
+        libc::EINVAL => linux_errno::EINVAL,
+        libc::ENFILE => linux_errno::ENFILE,
+        libc::EMFILE => linux_errno::EMFILE,
+        libc::EFBIG => linux_errno::EFBIG,
+        libc::ENOSPC => linux_errno::ENOSPC,
+        libc::ESPIPE => linux_errno::ESPIPE,
+        libc::EROFS => linux_errno::EROFS,
+        libc::EMLINK => linux_errno::EMLINK,
+        libc::EPIPE => linux_errno::EPIPE,
+        libc::ERANGE => linux_errno::ERANGE,
+        libc::EDEADLK => linux_errno::EDEADLK,
+        libc::ENAMETOOLONG => linux_errno::ENAMETOOLONG,
+        libc::ENOLCK => linux_errno::ENOLCK,
+        libc::ENOSYS => linux_errno::ENOSYS,
+        libc::ENOTEMPTY => linux_errno::ENOTEMPTY,
+        libc::ELOOP => linux_errno::ELOOP,
+        libc::ENODATA => linux_errno::ENODATA,
+        libc::EPROTO => linux_errno::EPROTO,
+        libc::EOVERFLOW => linux_errno::EOVERFLOW,
+        libc::EILSEQ => linux_errno::EILSEQ,
+        libc::EOPNOTSUPP => linux_errno::EOPNOTSUPP,
+        #[cfg(target_os = "macos")]
+        libc::ENOTSUP => linux_errno::EOPNOTSUPP,
+        libc::ECONNABORTED => linux_errno::ECONNABORTED,
+        libc::ECONNRESET => linux_errno::ECONNRESET,
+        libc::ENOTCONN => linux_errno::ENOTCONN,
+        libc::ETIMEDOUT => linux_errno::ETIMEDOUT,
+        libc::ECONNREFUSED => linux_errno::ECONNREFUSED,
+        libc::ESTALE => linux_errno::ESTALE,
+        libc::EDQUOT => linux_errno::EDQUOT,
+        libc::ECANCELED => linux_errno::ECANCELED,
+        #[cfg(target_os = "macos")]
+        libc::ENOATTR => linux_errno::ENODATA,
+        #[cfg(target_os = "linux")]
+        other if other > 0 => other,
+        _ => linux_errno::EIO,
+    }
+}
+
+fn io_error_to_linux_errno(err: &io::Error) -> i32 {
+    if let Some(raw) = err.raw_os_error() {
+        return host_errno_to_linux(raw);
+    }
+    match err.kind() {
+        io::ErrorKind::NotFound => linux_errno::ENOENT,
+        io::ErrorKind::PermissionDenied => linux_errno::EACCES,
+        io::ErrorKind::AlreadyExists => linux_errno::EEXIST,
+        io::ErrorKind::InvalidInput => linux_errno::EINVAL,
+        io::ErrorKind::TimedOut => linux_errno::ETIMEDOUT,
+        io::ErrorKind::WouldBlock => linux_errno::EAGAIN,
+        io::ErrorKind::Interrupted => linux_errno::EINTR,
+        io::ErrorKind::NotConnected => linux_errno::ENOTCONN,
+        io::ErrorKind::ConnectionAborted => linux_errno::ECONNABORTED,
+        io::ErrorKind::ConnectionReset => linux_errno::ECONNRESET,
+        io::ErrorKind::ConnectionRefused => linux_errno::ECONNREFUSED,
+        io::ErrorKind::BrokenPipe => linux_errno::EPIPE,
+        _ => linux_errno::EIO,
+    }
+}
+
+fn io_error_to_linux_wire(err: &io::Error) -> i32 {
+    -io_error_to_linux_errno(err)
+}
+
+fn io_error_to_fuse_error(err: &io::Error) -> FuseError {
+    FuseError::Errno(io_error_to_linux_errno(err))
+}
+
+/// Convert a [`FuseError`] into a negated Linux ABI errno for the FUSE RPC wire.
+///
+/// `FuseError::Io` may carry a raw host OS errno (e.g. Darwin errno on macOS), so
+/// translate it through [`host_errno_to_linux`] before putting it on the wire.
+fn fuse_error_to_wire(err: FuseError) -> i32 {
+    match err {
+        FuseError::Io { errno, .. } => -host_errno_to_linux(errno),
+        other => other.to_wire_error(),
+    }
+}
+
+/// Host `File` backing implementation for `FUSE_PASSTHROUGH` using positioned
+/// `pread(2)`/`pwrite(2)` (`FileExt::read_at` / `FileExt::write_at`) so independent
+/// open handles sharing one `backing_id` never depend on or mutate the shared kernel
+/// file offset.
+struct PositionedBackingFile {
+    file: File,
+}
+
+impl PositionedBackingFile {
+    fn new(file: File) -> Self {
+        Self { file }
+    }
+}
+
+impl BackingFile for PositionedBackingFile {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> FuseResult<usize> {
+        use std::os::unix::fs::FileExt;
+        self.file
+            .read_at(buf, offset)
+            .map_err(|e| io_error_to_fuse_error(&e))
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> FuseResult<usize> {
+        use std::os::unix::fs::FileExt;
+        self.file
+            .write_at(data, offset)
+            .map_err(|e| io_error_to_fuse_error(&e))
+    }
+
+    fn lseek(&self, offset: i64, whence: u32) -> FuseResult<u64> {
+        let len = self.file_size()?;
+        match whence {
+            passthrough::SEEK_SET => {
+                if offset < 0 {
+                    return Err(FuseError::Errno(linux_errno::EINVAL));
+                }
+                Ok(offset as u64)
+            }
+            passthrough::SEEK_END => {
+                let base =
+                    i64::try_from(len).map_err(|_| FuseError::Errno(linux_errno::EOVERFLOW))?;
+                let target = base
+                    .checked_add(offset)
+                    .ok_or(FuseError::Errno(linux_errno::EOVERFLOW))?;
+                if target < 0 {
+                    return Err(FuseError::Errno(linux_errno::EINVAL));
+                }
+                Ok(target as u64)
+            }
+            passthrough::SEEK_DATA => {
+                if offset < 0 || (offset as u64) >= len {
+                    return Err(FuseError::Errno(linux_errno::ENXIO));
+                }
+                Ok(offset as u64)
+            }
+            passthrough::SEEK_HOLE => {
+                if offset < 0 || (offset as u64) >= len {
+                    return Err(FuseError::Errno(linux_errno::ENXIO));
+                }
+                Ok(len)
+            }
+            _ => Err(FuseError::Errno(linux_errno::EINVAL)),
+        }
+    }
+
+    fn fsync(&self, datasync: bool) -> FuseResult<()> {
+        let res = if datasync {
+            self.file.sync_data()
+        } else {
+            self.file.sync_all()
+        };
+        res.map_err(|e| io_error_to_fuse_error(&e))
+    }
+
+    fn file_size(&self) -> FuseResult<u64> {
+        self.file
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|e| io_error_to_fuse_error(&e))
+    }
+
+    fn truncate(&self, size: u64) -> FuseResult<()> {
+        self.file
+            .set_len(size)
+            .map_err(|e| io_error_to_fuse_error(&e))
+    }
+
+    fn dup_backing_file(&self) -> Option<File> {
+        self.file.try_clone().ok()
+    }
+}
+
+/// Fetch the authoritative file size for an open file handle.
+///
+/// For passthrough handles backed by a host file, `fstat` the backing file directly
+/// (0 daemon round-trips, always reflects live passthrough writes, never touches the
+/// host file offset). Otherwise fall back to `vfs.getattr`.
+fn resolve_file_size(vfs: &FuseVfs, ino: u64, fh: &OpenFileHandle) -> Result<u64, i32> {
+    if let Some(backing_file) = fh.dup_backing_file() {
+        return backing_file
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|e| io_error_to_linux_wire(&e));
+    }
+    let attr_fh = (!fh.synthetic_no_open).then_some(fh.fh);
+    Ok(vfs.getattr(ino, attr_fh).map_err(fuse_error_to_wire)?.size)
+}
 
 // Linux aarch64 open(2) flags used when interpreting VFS_OPEN requests from `hl`.
 const LINUX_O_ACCMODE: u32 = 0o3;
@@ -45,9 +276,11 @@ const LINUX_O_EXCL: u32 = 0o200;
 const LINUX_O_TRUNC: u32 = 0o1000;
 const LINUX_O_APPEND: u32 = 0o2000;
 const LINUX_O_DIRECTORY: u32 = 0o40000;
+const LINUX_O_NOFOLLOW: u32 = 0o100000;
 
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
+const S_IFLNK: u32 = 0o120000;
 
 const MNT_FORCE: i32 = 1;
 const MNT_DETACH: i32 = 2;
@@ -83,6 +316,10 @@ struct OpenVfsHandle {
 
 struct BrokerState {
     broker: Arc<FuseBroker>,
+    /// Serializes mount/unmount table updates and tracks `FuseVfs` pointers currently
+    /// draining `FUSE_DESTROY` so `umount_target` never races `release_session` or a
+    /// concurrent remount/double-umount.
+    mount_lock: Mutex<BTreeSet<usize>>,
     sessions: Mutex<BTreeMap<u64, Arc<FuseSessionEntry>>>,
     next_session_id: AtomicU64,
     handles: Mutex<BTreeMap<u64, Mutex<OpenVfsHandle>>>,
@@ -93,10 +330,30 @@ impl BrokerState {
     fn new(broker: Arc<FuseBroker>) -> Self {
         Self {
             broker,
+            mount_lock: Mutex::new(BTreeSet::new()),
             sessions: Mutex::new(BTreeMap::new()),
             next_session_id: AtomicU64::new(1),
             handles: Mutex::new(BTreeMap::new()),
             next_handle_id: AtomicU64::new(1),
+        }
+    }
+
+    fn unmount_matching_locked(&self, target: &str, expected: &Arc<FuseVfs>) -> bool {
+        match self.broker.mount_table().get(target) {
+            Some(current) if Arc::ptr_eq(&current, expected) => {
+                let _ = self.broker.unmount(target);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn clear_session_mountpoint(&self, vfs: &Arc<FuseVfs>) {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in sessions.values() {
+            if Arc::ptr_eq(&entry.vfs, vfs) {
+                *entry.mountpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
         }
     }
 
@@ -106,7 +363,7 @@ impl BrokerState {
             .unwrap_or_else(|e| e.into_inner())
             .get(&session_id)
             .cloned()
-            .ok_or(-libc::EBADF)
+            .ok_or(-linux_errno::EBADF)
     }
 
     fn create_session(&self, use_stream: bool) -> Result<(u64, Option<OwnedFd>), i32> {
@@ -121,7 +378,8 @@ impl BrokerState {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
 
         let (out_rx, stored_rx) = if use_stream {
-            let (client_rx, mut pump_tx) = UnixStream::pair().map_err(|_| -libc::EMFILE)?;
+            let (client_rx, mut pump_tx) =
+                UnixStream::pair().map_err(|e| io_error_to_linux_wire(&e))?;
             // Generous buffers for bursty FUSE packets.
             let sz: libc::c_int = 262_144;
             // SAFETY: setsockopt takes a c_int borrowed only for this call.
@@ -153,7 +411,9 @@ impl BrokerState {
                 }
             }
             let rx_owned = OwnedFd::from(client_rx);
-            let rx_for_client = rx_owned.try_clone().map_err(|_| -libc::EMFILE)?;
+            let rx_for_client = rx_owned
+                .try_clone()
+                .map_err(|e| io_error_to_linux_wire(&e))?;
             let pump_transport = Arc::clone(&transport);
             let _ = thread::Builder::new()
                 .name(format!("wc-fuse-pump-{session_id}"))
@@ -199,7 +459,7 @@ impl BrokerState {
         entry.refcount.fetch_add(1, Ordering::AcqRel);
         let guard = entry.stream_rx.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
-            Some(fd) => Ok(Some(fd.try_clone().map_err(|_| -libc::EMFILE)?)),
+            Some(fd) => Ok(Some(fd.try_clone().map_err(|e| io_error_to_linux_wire(&e))?)),
             None => Ok(None),
         }
     }
@@ -219,13 +479,16 @@ impl BrokerState {
             }
         };
         if let Some(entry) = entry_opt {
-            let mp = entry
-                .mountpoint
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(mp) = mp {
-                let _ = self.broker.unmount(&mp);
+            {
+                let _mount_guard = self.mount_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mp = entry
+                    .mountpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(mp) = mp {
+                    let _ = self.unmount_matching_locked(&mp, &entry.vfs);
+                }
             }
             entry.transport.abort();
             // Drop stored stream fd so any peer sees EOF promptly.
@@ -245,24 +508,26 @@ impl BrokerState {
     ) -> Result<(), i32> {
         let entry = self.get_session(session_id)?;
         if entry.transport.is_aborted() {
-            return Err(-libc::ENOTCONN);
+            return Err(-linux_errno::ENOTCONN);
         }
         {
+            let _mount_guard = self.mount_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut mp = entry.mountpoint.lock().unwrap_or_else(|e| e.into_inner());
             if mp.is_some() {
-                return Err(-libc::EBUSY);
+                return Err(-linux_errno::EBUSY);
             }
             self.broker
                 .mount(target, Arc::clone(&entry.vfs))
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
             *mp = Some(target.to_owned());
         }
 
         if sync_init {
             if let Err(e) = entry.vfs.init() {
-                let _ = self.broker.unmount(target);
+                let _mount_guard = self.mount_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = self.unmount_matching_locked(target, &entry.vfs);
                 *entry.mountpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                return Err(e.to_wire_error());
+                return Err(fuse_error_to_wire(e));
             }
         } else {
             let vfs = Arc::clone(&entry.vfs);
@@ -276,41 +541,111 @@ impl BrokerState {
     }
 
     fn umount_target(&self, target: &str, flags: i32) -> Result<(), i32> {
-        let Some(vfs) = self.broker.mount_table().get(target) else {
-            return Err(-libc::ENOENT);
-        };
-        if (flags & (MNT_FORCE | MNT_DETACH)) == 0 && vfs.negotiated_session().is_some() {
-            // Best-effort FUSE_DESTROY with short timeout so stuck daemons cannot hang umount.
-            let destroy_vfs = Arc::clone(&vfs);
-            let _ = thread::Builder::new()
-                .name("wc-fuse-destroy".into())
-                .spawn(move || {
-                    let _ = destroy_vfs.destroy();
-                });
-            thread::sleep(Duration::from_millis(20));
-        }
-        self.broker
-            .unmount(target)
-            .map_err(|e| e.to_wire_error())?;
-        // Clear mountpoint pointer on any matching session entry.
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in sessions.values() {
-            if Arc::ptr_eq(&entry.vfs, &vfs) {
-                *entry.mountpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let (vfs, vfs_ptr) = {
+            let mut unmounting = self.mount_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(vfs) = self.broker.mount_table().get(target) else {
+                return Err(-linux_errno::ENOENT);
+            };
+            let vfs_ptr = Arc::as_ptr(&vfs) as usize;
+            if unmounting.contains(&vfs_ptr) {
+                return Err(-linux_errno::ENOENT);
             }
+            if (flags & (MNT_FORCE | MNT_DETACH)) != 0 || vfs.negotiated_session().is_none() {
+                let _ = self.unmount_matching_locked(target, &vfs);
+                vfs.transport().abort();
+                self.clear_session_mountpoint(&vfs);
+                return Ok(());
+            }
+            unmounting.insert(vfs_ptr);
+            (vfs, vfs_ptr)
+        };
+
+        // Best-effort FUSE_DESTROY with bounded wait so stuck daemons cannot hang umount,
+        // while fast-exit daemons wake us immediately upon reply or EOF.
+        let destroy_vfs = Arc::clone(&vfs);
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        if thread::Builder::new()
+            .name("wc-fuse-destroy".into())
+            .spawn(move || {
+                let _ = destroy_vfs.destroy();
+                let _ = tx.send(());
+            })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(Duration::from_millis(50));
+        }
+
+        // Complete detach: if `release_session()` already unmounted this exact `vfs` when
+        // the daemon exited cleanly on `FUSE_DESTROY`, treat that as success instead of
+        // failing with `-ENOENT`, and never disturb a new mount placed at `target`.
+        {
+            let mut unmounting = self.mount_lock.lock().unwrap_or_else(|e| e.into_inner());
+            unmounting.remove(&vfs_ptr);
+            let _ = self.unmount_matching_locked(target, &vfs);
+            vfs.transport().abort();
+            self.clear_session_mountpoint(&vfs);
         }
         Ok(())
     }
 
     fn resolve_ready(&self, path: &str) -> Result<(Arc<FuseVfs>, String), i32> {
         let Some((vfs, rel)) = self.broker.resolve_mount(path) else {
-            return Err(-libc::ENOENT);
+            return Err(-linux_errno::ENOENT);
         };
         if vfs.negotiated_session().is_none() {
             vfs.wait_for_session(DEFAULT_INIT_WAIT)
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
         }
         Ok((vfs, rel))
+    }
+
+    /// Resolve a full guest path across all active FUSE mounts, waiting for
+    /// `FUSE_INIT` on each mount encountered and following absolute symlinks
+    /// across submounts/peer mounts with shared `MAXSYMLINKS` (40) protection.
+    fn lookup_path_opts(
+        &self,
+        full_path: &str,
+        follow_final: bool,
+    ) -> Result<(Arc<FuseVfs>, FuseEntryOut), i32> {
+        let mut cur_path = full_path.to_owned();
+        let mut hops = 0usize;
+        loop {
+            let trailing_slash = cur_path.len() > 1 && cur_path.ends_with('/');
+            let (vfs, mut rel) = self.resolve_ready(&cur_path)?;
+            if trailing_slash && rel != "/" && !rel.ends_with('/') {
+                rel.push('/');
+            }
+            match vfs
+                .lookup_path_step(&rel, follow_final, hops)
+                .map_err(fuse_error_to_wire)?
+            {
+                LookupOutcome::Found(entry) => return Ok((vfs, entry)),
+                LookupOutcome::AbsoluteSymlink {
+                    target,
+                    remaining,
+                    trailing_slash,
+                    hops_used,
+                } => {
+                    hops = hops_used;
+                    cur_path = compose_symlink_path(&target, &remaining, trailing_slash);
+                }
+            }
+        }
+    }
+
+    /// Resolve the parent directory of `full_path` (following symlinks across
+    /// FUSE mounts) and return `(parent_vfs, parent_entry, leaf_name)`.
+    fn lookup_parent_and_name(
+        &self,
+        full_path: &str,
+    ) -> Result<(Arc<FuseVfs>, FuseEntryOut, String), i32> {
+        let (_vfs, rel) = self.resolve_ready(full_path)?;
+        if rel.trim_end_matches('/').is_empty() {
+            return Err(-linux_errno::EINVAL);
+        }
+        let (parent_full, name) = split_parent_and_name(full_path)?;
+        let (parent_vfs, parent_entry) = self.lookup_path_opts(parent_full, true)?;
+        Ok((parent_vfs, parent_entry, name.to_owned()))
     }
 
     fn close_handle(&self, handle_id: u64) -> Result<(), i32> {
@@ -320,7 +655,7 @@ impl BrokerState {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&handle_id);
         let Some(handle_mtx) = removed else {
-            return Err(-libc::EBADF);
+            return Err(-linux_errno::EBADF);
         };
         let guard = handle_mtx.into_inner().unwrap_or_else(|e| e.into_inner());
         let res = match guard.kind {
@@ -329,7 +664,7 @@ impl BrokerState {
         };
         match res {
             Ok(()) | Err(FuseError::Aborted) => Ok(()),
-            Err(e) => Err(e.to_wire_error()),
+            Err(e) => Err(fuse_error_to_wire(e)),
         }
     }
 
@@ -345,7 +680,7 @@ impl BrokerState {
 fn split_parent_and_name(rel: &str) -> Result<(&str, &str), i32> {
     let trimmed = rel.trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "/" {
-        return Err(-libc::EINVAL);
+        return Err(-linux_errno::EINVAL);
     }
     match trimmed.rfind('/') {
         Some(0) => Ok(("/", &trimmed[1..])),
@@ -459,7 +794,7 @@ fn handle_request(
             let negotiated = entry
                 .vfs
                 .wait_for_session(timeout)
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
             enc.u32(negotiated.major);
             enc.u32(negotiated.minor);
             enc.u64(negotiated.capabilities.bits());
@@ -475,9 +810,9 @@ fn handle_request(
             let pkt = entry
                 .transport
                 .dev_read_vec()
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
             if max_len > 0 && pkt.len() > max_len {
-                return Err(-libc::EINVAL);
+                return Err(-linux_errno::EINVAL);
             }
             enc.bytes(&pkt);
         }
@@ -488,20 +823,20 @@ fn handle_request(
             let written = entry
                 .transport
                 .dev_write(data)
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
             enc.u32(written as u32);
         }
         FUSE_RPC_BACKING_OPEN => {
             let session_id = dec.u64()?;
             let flags = dec.u32()?;
             let entry = state.get_session(session_id)?;
-            let fd = in_fds.into_iter().next().ok_or(-libc::EBADF)?;
-            let backing = Arc::new(StdBackingFile::new(File::from(fd)));
+            let fd = in_fds.into_iter().next().ok_or(-linux_errno::EBADF)?;
+            let backing = Arc::new(PositionedBackingFile::new(File::from(fd)));
             let id = entry
                 .vfs
                 .passthrough()
                 .backing_open(backing, flags)
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
             enc.i32(id);
         }
         FUSE_RPC_BACKING_CREATE => {
@@ -509,13 +844,13 @@ fn handle_request(
             let flags = dec.u32()?;
             let stack_depth = dec.u32()?;
             let entry = state.get_session(session_id)?;
-            let fd = in_fds.into_iter().next().ok_or(-libc::EBADF)?;
-            let backing = Arc::new(StdBackingFile::new(File::from(fd)));
+            let fd = in_fds.into_iter().next().ok_or(-linux_errno::EBADF)?;
+            let backing = Arc::new(PositionedBackingFile::new(File::from(fd)));
             let id = entry
                 .vfs
                 .passthrough()
                 .backing_create(backing, flags, stack_depth)
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
             enc.i32(id);
         }
         FUSE_RPC_BACKING_CLOSE => {
@@ -526,7 +861,7 @@ fn handle_request(
                 .vfs
                 .passthrough()
                 .backing_close(backing_id)
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
         }
         FUSE_RPC_URING_CMD => {
             let session_id = dec.u64()?;
@@ -537,11 +872,11 @@ fn handle_request(
             let hdr_bytes = dec.bytes()?;
             let mut payload = dec.bytes()?.to_vec();
             let entry = state.get_session(session_id)?;
-            let cmd = abi::FuseIoUringCmd::from_u32(cmd_op).ok_or(-libc::EINVAL)?;
+            let cmd = abi::FuseIoUringCmd::from_u32(cmd_op).ok_or(-linux_errno::EINVAL)?;
             let mut header = if hdr_bytes.is_empty() {
                 abi::FuseUringReqHeader::default()
             } else {
-                abi::FuseUringReqHeader::decode(hdr_bytes).map_err(|e| e.to_wire_error())?
+                abi::FuseUringReqHeader::decode(hdr_bytes).map_err(fuse_error_to_wire)?
             };
             let req = abi::FuseUringCmdReq {
                 flags,
@@ -552,7 +887,7 @@ fn handle_request(
             let cqe = entry
                 .transport
                 .uring_cmd(cmd, req, &mut header, Some(&mut payload))
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
             let mut out_hdr = Vec::with_capacity(abi::FuseUringReqHeader::SIZE);
             header.encode_into(&mut out_hdr);
             enc.u16(cqe.qid);
@@ -570,7 +905,7 @@ fn handle_request(
             let payload = dec.bytes()?;
             let entry = state.get_session(session_id)?;
             let header =
-                abi::FuseUringReqHeader::decode(hdr_bytes).map_err(|e| e.to_wire_error())?;
+                abi::FuseUringReqHeader::decode(hdr_bytes).map_err(fuse_error_to_wire)?;
             let payload_opt = if payload.is_empty() {
                 None
             } else {
@@ -579,7 +914,7 @@ fn handle_request(
             entry
                 .transport
                 .uring_commit_only(qid, commit_id, &header, payload_opt)
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
         }
         FUSE_RPC_METRICS => {
             let session_id = dec.u64()?;
@@ -609,9 +944,8 @@ fn handle_request(
         }
         FUSE_RPC_VFS_STAT => {
             let path = dec.str()?;
-            let _follow = dec.u8()?;
-            let (vfs, rel) = state.resolve_ready(&path)?;
-            let entry = vfs.lookup_path(&rel).map_err(|e| e.to_wire_error())?;
+            let follow = dec.u8()? != 0;
+            let (_vfs, entry) = state.lookup_path_opts(&path, follow)?;
             encode_attr(&mut enc, &entry.attr);
         }
         FUSE_RPC_VFS_OPEN => {
@@ -619,24 +953,29 @@ fn handle_request(
             let flags = dec.u32()?;
             let mode = dec.u32()?;
             let umask = dec.u32()?;
-            let (vfs, rel) = state.resolve_ready(&path)?;
 
             let want_dir = (flags & LINUX_O_DIRECTORY) != 0;
+            let want_nofollow = (flags & LINUX_O_NOFOLLOW) != 0;
             let want_creat = (flags & LINUX_O_CREAT) != 0;
             let want_excl = (flags & LINUX_O_EXCL) != 0;
             let want_trunc = (flags & LINUX_O_TRUNC) != 0;
             let want_write = (flags & LINUX_O_ACCMODE) == LINUX_O_WRONLY
                 || (flags & LINUX_O_ACCMODE) == LINUX_O_RDWR;
+            let follow_final = !want_nofollow && !(want_creat && want_excl);
 
-            let (ino, attr, kind) = if want_dir {
-                let entry = vfs.lookup_path(&rel).map_err(|e| e.to_wire_error())?;
+            let (vfs, ino, attr, kind) = if want_dir {
+                let (vfs, entry) = state.lookup_path_opts(&path, !want_nofollow)?;
+                if want_nofollow && (entry.attr.mode & S_IFMT) == S_IFLNK {
+                    return Err(-linux_errno::ELOOP);
+                }
                 if (entry.attr.mode & S_IFMT) != S_IFDIR {
-                    return Err(-libc::ENOTDIR);
+                    return Err(-linux_errno::ENOTDIR);
                 }
                 let dir_h = vfs
                     .opendir(entry.nodeid, flags)
-                    .map_err(|e| e.to_wire_error())?;
+                    .map_err(fuse_error_to_wire)?;
                 (
+                    vfs,
                     entry.nodeid,
                     entry.attr,
                     OpenVfsKind::Dir {
@@ -646,20 +985,23 @@ fn handle_request(
                 )
             } else {
                 // Try existing lookup first unless O_CREAT | O_EXCL.
-                let existing = vfs.lookup_path(&rel);
-                match existing {
-                    Ok(entry) => {
+                match state.lookup_path_opts(&path, follow_final) {
+                    Ok((vfs, entry)) => {
                         if want_creat && want_excl {
-                            return Err(-libc::EEXIST);
+                            return Err(-linux_errno::EEXIST);
+                        }
+                        if want_nofollow && (entry.attr.mode & S_IFMT) == S_IFLNK {
+                            return Err(-linux_errno::ELOOP);
                         }
                         if (entry.attr.mode & S_IFMT) == S_IFDIR {
                             if want_write {
-                                return Err(-libc::EISDIR);
+                                return Err(-linux_errno::EISDIR);
                             }
                             let dir_h = vfs
                                 .opendir(entry.nodeid, flags)
-                                .map_err(|e| e.to_wire_error())?;
+                                .map_err(fuse_error_to_wire)?;
                             (
+                                vfs,
                                 entry.nodeid,
                                 entry.attr,
                                 OpenVfsKind::Dir {
@@ -670,7 +1012,7 @@ fn handle_request(
                         } else {
                             let file_h = vfs
                                 .open(entry.nodeid, flags)
-                                .map_err(|e| e.to_wire_error())?;
+                                .map_err(fuse_error_to_wire)?;
                             let mut attr = entry.attr;
                             if want_trunc {
                                 let set = abi::FuseSetattrIn {
@@ -684,6 +1026,7 @@ fn handle_request(
                                 }
                             }
                             (
+                                vfs,
                                 entry.nodeid,
                                 attr,
                                 OpenVfsKind::File {
@@ -694,15 +1037,14 @@ fn handle_request(
                             )
                         }
                     }
-                    Err(FuseError::Errno(e)) if e == crate::fuse::errno::ENOENT && want_creat => {
-                        let (parent_rel, name) = split_parent_and_name(&rel)?;
-                        let parent_entry = vfs
-                            .lookup_path(parent_rel)
-                            .map_err(|err| err.to_wire_error())?;
-                        let (entry, file_h) = vfs
-                            .open_atomic(parent_entry.nodeid, name, flags, mode, umask)
-                            .map_err(|err| err.to_wire_error())?;
+                    Err(e) if e == -linux_errno::ENOENT && want_creat => {
+                        let (parent_vfs, parent_entry, name) =
+                            state.lookup_parent_and_name(&path)?;
+                        let (entry, file_h) = parent_vfs
+                            .open_atomic(parent_entry.nodeid, &name, flags, mode, umask)
+                            .map_err(fuse_error_to_wire)?;
                         (
+                            parent_vfs,
                             entry.nodeid,
                             entry.attr,
                             OpenVfsKind::File {
@@ -712,12 +1054,18 @@ fn handle_request(
                             },
                         )
                     }
-                    Err(err) => return Err(err.to_wire_error()),
+                    Err(err) => return Err(err),
                 }
             };
 
             let is_dir = matches!(kind, OpenVfsKind::Dir { .. });
-            let is_passthrough = matches!(&kind, OpenVfsKind::File { handle, .. } if handle.is_passthrough());
+            let is_passthrough =
+                matches!(&kind, OpenVfsKind::File { handle, .. } if handle.is_passthrough());
+            if let OpenVfsKind::File { handle, .. } = &kind
+                && let Some(backing_file) = handle.dup_backing_file()
+            {
+                out_fds.push(OwnedFd::from(backing_file));
+            }
             let handle_id = state.next_handle_id.fetch_add(1, Ordering::Relaxed);
             state
                 .handles
@@ -742,19 +1090,19 @@ fn handle_request(
 
             let (vfs, file_handle, offset) = {
                 let map = state.handles.lock().unwrap_or_else(|e| e.into_inner());
-                let h_mtx = map.get(&handle_id).ok_or(-libc::EBADF)?;
+                let h_mtx = map.get(&handle_id).ok_or(-linux_errno::EBADF)?;
                 let h = h_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 match &h.kind {
                     OpenVfsKind::File { handle, cursor, .. } => {
                         let off = if use_cursor { *cursor } else { req_offset };
                         (Arc::clone(&h.vfs), handle.clone(), off)
                     }
-                    OpenVfsKind::Dir { .. } => return Err(-libc::EISDIR),
+                    OpenVfsKind::Dir { .. } => return Err(-linux_errno::EISDIR),
                 }
             };
             let data = vfs
                 .read(&file_handle, offset, size)
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
             if use_cursor && !data.is_empty() {
                 let map = state.handles.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(h_mtx) = map.get(&handle_id) {
@@ -774,7 +1122,7 @@ fn handle_request(
 
             let (vfs, ino, file_handle, offset, append) = {
                 let map = state.handles.lock().unwrap_or_else(|e| e.into_inner());
-                let h_mtx = map.get(&handle_id).ok_or(-libc::EBADF)?;
+                let h_mtx = map.get(&handle_id).ok_or(-linux_errno::EBADF)?;
                 let h = h_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 match &h.kind {
                     OpenVfsKind::File {
@@ -785,19 +1133,17 @@ fn handle_request(
                         let off = if use_cursor { *cursor } else { req_offset };
                         (Arc::clone(&h.vfs), h.ino, handle.clone(), off, *append)
                     }
-                    OpenVfsKind::Dir { .. } => return Err(-libc::EISDIR),
+                    OpenVfsKind::Dir { .. } => return Err(-linux_errno::EISDIR),
                 }
             };
             let eff_offset = if use_cursor && append {
-                vfs.getattr(ino, Some(file_handle.fh))
-                    .map(|a| a.size)
-                    .unwrap_or(offset)
+                resolve_file_size(&vfs, ino, &file_handle).unwrap_or(offset)
             } else {
                 offset
             };
             let written = vfs
                 .write(&file_handle, eff_offset, data)
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
             if use_cursor {
                 let map = state.handles.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(h_mtx) = map.get(&handle_id) {
@@ -816,7 +1162,7 @@ fn handle_request(
 
             let (vfs, ino, is_dir, cur_pos, file_handle_opt) = {
                 let map = state.handles.lock().unwrap_or_else(|e| e.into_inner());
-                let h_mtx = map.get(&handle_id).ok_or(-libc::EBADF)?;
+                let h_mtx = map.get(&handle_id).ok_or(-linux_errno::EBADF)?;
                 let h = h_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 match &h.kind {
                     OpenVfsKind::File { handle, cursor, .. } => {
@@ -830,35 +1176,46 @@ fn handle_request(
 
             let new_pos: u64 = if is_dir {
                 match whence {
-                    0 => {
+                    passthrough::SEEK_SET => {
                         if offset < 0 {
-                            return Err(-libc::EINVAL);
+                            return Err(-linux_errno::EINVAL);
                         }
                         offset as u64
                     }
-                    1 if offset == 0 => cur_pos,
-                    _ => return Err(-libc::EINVAL),
+                    passthrough::SEEK_CUR if offset == 0 => cur_pos,
+                    _ => return Err(-linux_errno::EINVAL),
                 }
             } else {
-                let fh = file_handle_opt.as_ref().ok_or(-libc::EBADF)?;
-                if fh.is_passthrough() || whence >= 3 {
-                    vfs.lseek(fh, offset, whence)
-                        .map_err(|e| e.to_wire_error())?
-                } else {
-                    let base: i64 = match whence {
-                        0 => 0,
-                        1 => cur_pos as i64,
-                        2 => vfs
-                            .getattr(ino, Some(fh.fh))
-                            .map_err(|e| e.to_wire_error())?
-                            .size as i64,
-                        _ => return Err(-libc::EINVAL),
-                    };
-                    let target = base.checked_add(offset).ok_or(-libc::EOVERFLOW)?;
-                    if target < 0 {
-                        return Err(-libc::EINVAL);
+                let fh = file_handle_opt.as_ref().ok_or(-linux_errno::EBADF)?;
+                match whence {
+                    passthrough::SEEK_SET => {
+                        if offset < 0 {
+                            return Err(-linux_errno::EINVAL);
+                        }
+                        offset as u64
                     }
-                    target as u64
+                    passthrough::SEEK_CUR => {
+                        let base =
+                            i64::try_from(cur_pos).map_err(|_| -linux_errno::EOVERFLOW)?;
+                        let target = base.checked_add(offset).ok_or(-linux_errno::EOVERFLOW)?;
+                        if target < 0 {
+                            return Err(-linux_errno::EINVAL);
+                        }
+                        target as u64
+                    }
+                    passthrough::SEEK_END => {
+                        let size = resolve_file_size(&vfs, ino, fh)?;
+                        let base = i64::try_from(size).map_err(|_| -linux_errno::EOVERFLOW)?;
+                        let target = base.checked_add(offset).ok_or(-linux_errno::EOVERFLOW)?;
+                        if target < 0 {
+                            return Err(-linux_errno::EINVAL);
+                        }
+                        target as u64
+                    }
+                    passthrough::SEEK_DATA | passthrough::SEEK_HOLE => {
+                        vfs.lseek(fh, offset, whence).map_err(fuse_error_to_wire)?
+                    }
+                    _ => return Err(-linux_errno::EINVAL),
                 }
             };
 
@@ -877,7 +1234,7 @@ fn handle_request(
             let handle_id = dec.u64()?;
             let (vfs, ino, fh_opt) = {
                 let map = state.handles.lock().unwrap_or_else(|e| e.into_inner());
-                let h_mtx = map.get(&handle_id).ok_or(-libc::EBADF)?;
+                let h_mtx = map.get(&handle_id).ok_or(-linux_errno::EBADF)?;
                 let h = h_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 let fh = match &h.kind {
                     OpenVfsKind::File { handle, .. } if !handle.synthetic_no_open => {
@@ -887,7 +1244,7 @@ fn handle_request(
                 };
                 (Arc::clone(&h.vfs), h.ino, fh)
             };
-            let attr = vfs.getattr(ino, fh_opt).map_err(|e| e.to_wire_error())?;
+            let attr = vfs.getattr(ino, fh_opt).map_err(fuse_error_to_wire)?;
             encode_attr(&mut enc, &attr);
         }
         FUSE_RPC_VFS_FSYNC => {
@@ -895,14 +1252,14 @@ fn handle_request(
             let datasync = dec.u8()? != 0;
             let (vfs, fh) = {
                 let map = state.handles.lock().unwrap_or_else(|e| e.into_inner());
-                let h_mtx = map.get(&handle_id).ok_or(-libc::EBADF)?;
+                let h_mtx = map.get(&handle_id).ok_or(-linux_errno::EBADF)?;
                 let h = h_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 match &h.kind {
                     OpenVfsKind::File { handle, .. } => (Arc::clone(&h.vfs), handle.clone()),
                     OpenVfsKind::Dir { .. } => return Ok((enc.finish(), out_fds)),
                 }
             };
-            vfs.fsync(&fh, datasync).map_err(|e| e.to_wire_error())?;
+            vfs.fsync(&fh, datasync).map_err(fuse_error_to_wire)?;
         }
         FUSE_RPC_VFS_CLOSE => {
             let handle_id = dec.u64()?;
@@ -919,19 +1276,19 @@ fn handle_request(
 
             let (vfs, dir_h, offset) = {
                 let map = state.handles.lock().unwrap_or_else(|e| e.into_inner());
-                let h_mtx = map.get(&handle_id).ok_or(-libc::EBADF)?;
+                let h_mtx = map.get(&handle_id).ok_or(-linux_errno::EBADF)?;
                 let h = h_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 match &h.kind {
                     OpenVfsKind::Dir { handle, cursor } => {
                         let off = if use_cursor { *cursor } else { req_offset };
                         (Arc::clone(&h.vfs), handle.clone(), off)
                     }
-                    OpenVfsKind::File { .. } => return Err(-libc::ENOTDIR),
+                    OpenVfsKind::File { .. } => return Err(-linux_errno::ENOTDIR),
                 }
             };
             let entries = vfs
                 .readdir(&dir_h, offset, max_bytes)
-                .map_err(|e| e.to_wire_error())?;
+                .map_err(fuse_error_to_wire)?;
             if use_cursor && let Some(last) = entries.last() {
                 let map = state.handles.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(h_mtx) = map.get(&handle_id) {
@@ -953,71 +1310,56 @@ fn handle_request(
             let path = dec.str()?;
             let mode = dec.u32()?;
             let umask = dec.u32()?;
-            let (vfs, rel) = state.resolve_ready(&path)?;
-            let (parent_rel, name) = split_parent_and_name(&rel)?;
-            let parent = vfs
-                .lookup_path(parent_rel)
-                .map_err(|e| e.to_wire_error())?;
+            let (vfs, parent, name) = state.lookup_parent_and_name(&path)?;
             let entry = vfs
-                .mkdir(parent.nodeid, name, mode, umask)
-                .map_err(|e| e.to_wire_error())?;
+                .mkdir(parent.nodeid, &name, mode, umask)
+                .map_err(fuse_error_to_wire)?;
             encode_attr(&mut enc, &entry.attr);
         }
         FUSE_RPC_VFS_UNLINK => {
             let path = dec.str()?;
             let is_rmdir = dec.u8()? != 0;
-            let (vfs, rel) = state.resolve_ready(&path)?;
-            let (parent_rel, name) = split_parent_and_name(&rel)?;
-            let parent = vfs
-                .lookup_path(parent_rel)
-                .map_err(|e| e.to_wire_error())?;
+            let (vfs, parent, name) = state.lookup_parent_and_name(&path)?;
             if is_rmdir {
-                vfs.rmdir(parent.nodeid, name)
-                    .map_err(|e| e.to_wire_error())?;
+                vfs.rmdir(parent.nodeid, &name)
+                    .map_err(fuse_error_to_wire)?;
             } else {
-                vfs.unlink(parent.nodeid, name)
-                    .map_err(|e| e.to_wire_error())?;
+                vfs.unlink(parent.nodeid, &name)
+                    .map_err(fuse_error_to_wire)?;
             }
         }
         FUSE_RPC_VFS_RENAME => {
             let old_path = dec.str()?;
             let new_path = dec.str()?;
             let flags = dec.u32()?;
-            let (old_vfs, old_rel) = state.resolve_ready(&old_path)?;
-            let (new_vfs, new_rel) = state.resolve_ready(&new_path)?;
+            let (old_vfs, old_parent, old_name) = state.lookup_parent_and_name(&old_path)?;
+            let (new_vfs, new_parent, new_name) = state.lookup_parent_and_name(&new_path)?;
             if !Arc::ptr_eq(&old_vfs, &new_vfs) {
-                return Err(-libc::EXDEV);
+                return Err(-linux_errno::EXDEV);
             }
-            let (old_parent_rel, old_name) = split_parent_and_name(&old_rel)?;
-            let (new_parent_rel, new_name) = split_parent_and_name(&new_rel)?;
-            let old_parent = old_vfs
-                .lookup_path(old_parent_rel)
-                .map_err(|e| e.to_wire_error())?;
-            let new_parent = new_vfs
-                .lookup_path(new_parent_rel)
-                .map_err(|e| e.to_wire_error())?;
             old_vfs
-                .rename(old_parent.nodeid, old_name, new_parent.nodeid, new_name, flags)
-                .map_err(|e| e.to_wire_error())?;
+                .rename(
+                    old_parent.nodeid,
+                    &old_name,
+                    new_parent.nodeid,
+                    &new_name,
+                    flags,
+                )
+                .map_err(fuse_error_to_wire)?;
         }
         FUSE_RPC_VFS_SYMLINK => {
             let target = dec.str()?;
             let link_path = dec.str()?;
-            let (vfs, rel) = state.resolve_ready(&link_path)?;
-            let (parent_rel, name) = split_parent_and_name(&rel)?;
-            let parent = vfs
-                .lookup_path(parent_rel)
-                .map_err(|e| e.to_wire_error())?;
+            let (vfs, parent, name) = state.lookup_parent_and_name(&link_path)?;
             let entry = vfs
-                .symlink(parent.nodeid, name, &target)
-                .map_err(|e| e.to_wire_error())?;
+                .symlink(parent.nodeid, &name, &target)
+                .map_err(fuse_error_to_wire)?;
             encode_attr(&mut enc, &entry.attr);
         }
         FUSE_RPC_VFS_READLINK => {
             let path = dec.str()?;
-            let (vfs, rel) = state.resolve_ready(&path)?;
-            let entry = vfs.lookup_path(&rel).map_err(|e| e.to_wire_error())?;
-            let target = vfs.readlink(entry.nodeid).map_err(|e| e.to_wire_error())?;
+            let (vfs, entry) = state.lookup_path_opts(&path, false)?;
+            let target = vfs.readlink(entry.nodeid).map_err(fuse_error_to_wire)?;
             enc.str(&target);
         }
         FUSE_RPC_VFS_TRUNCATE => {
@@ -1026,16 +1368,15 @@ fn handle_request(
             let size = dec.u64()?;
             let (vfs, ino, fh) = if handle_id != 0 {
                 let map = state.handles.lock().unwrap_or_else(|e| e.into_inner());
-                let h_mtx = map.get(&handle_id).ok_or(-libc::EBADF)?;
+                let h_mtx = map.get(&handle_id).ok_or(-linux_errno::EBADF)?;
                 let h = h_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 let fh = match &h.kind {
                     OpenVfsKind::File { handle, .. } => handle.fh,
-                    OpenVfsKind::Dir { .. } => return Err(-libc::EISDIR),
+                    OpenVfsKind::Dir { .. } => return Err(-linux_errno::EISDIR),
                 };
                 (Arc::clone(&h.vfs), h.ino, Some(fh))
             } else {
-                let (vfs, rel) = state.resolve_ready(&path)?;
-                let entry = vfs.lookup_path(&rel).map_err(|e| e.to_wire_error())?;
+                let (vfs, entry) = state.lookup_path_opts(&path, true)?;
                 (vfs, entry.nodeid, None)
             };
             let set = abi::FuseSetattrIn {
@@ -1044,17 +1385,19 @@ fn handle_request(
                 size,
                 ..Default::default()
             };
-            let attr = vfs.setattr(ino, set).map_err(|e| e.to_wire_error())?;
+            let attr = vfs.setattr(ino, set).map_err(fuse_error_to_wire)?;
             encode_attr(&mut enc, &attr);
         }
         FUSE_RPC_VFS_STATFS => {
             let path = dec.str()?;
-            let (vfs, rel) = state.resolve_ready(&path)?;
-            let ino = vfs
-                .lookup_path(&rel)
-                .map(|e| e.nodeid)
-                .unwrap_or(abi::FUSE_ROOT_ID);
-            let sf = vfs.statfs(ino).map_err(|e| e.to_wire_error())?;
+            let (vfs, ino) = match state.lookup_path_opts(&path, true) {
+                Ok((vfs, entry)) => (vfs, entry.nodeid),
+                Err(_) => {
+                    let (vfs, _rel) = state.resolve_ready(&path)?;
+                    (vfs, abi::FUSE_ROOT_ID)
+                }
+            };
+            let sf = vfs.statfs(ino).map_err(fuse_error_to_wire)?;
             enc.u64(sf.st.blocks);
             enc.u64(sf.st.bfree);
             enc.u64(sf.st.bavail);
@@ -1078,7 +1421,7 @@ fn handle_request(
             let mtimensec = dec.u32()?;
             let (vfs, ino, fh) = if handle_id != 0 {
                 let map = state.handles.lock().unwrap_or_else(|e| e.into_inner());
-                let h_mtx = map.get(&handle_id).ok_or(-libc::EBADF)?;
+                let h_mtx = map.get(&handle_id).ok_or(-linux_errno::EBADF)?;
                 let h = h_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 let fh = match &h.kind {
                     OpenVfsKind::File { handle, .. } => handle.fh,
@@ -1086,8 +1429,7 @@ fn handle_request(
                 };
                 (Arc::clone(&h.vfs), h.ino, Some(fh))
             } else {
-                let (vfs, rel) = state.resolve_ready(&path)?;
-                let entry = vfs.lookup_path(&rel).map_err(|e| e.to_wire_error())?;
+                let (vfs, entry) = state.lookup_path_opts(&path, true)?;
                 (vfs, entry.nodeid, None)
             };
             let set = abi::FuseSetattrIn {
@@ -1103,10 +1445,33 @@ fn handle_request(
                 gid,
                 ..Default::default()
             };
-            let attr = vfs.setattr(ino, set).map_err(|e| e.to_wire_error())?;
+            let attr = vfs.setattr(ino, set).map_err(fuse_error_to_wire)?;
             encode_attr(&mut enc, &attr);
         }
-        _ => return Err(-libc::ENOSYS),
+        FUSE_RPC_VFS_GETXATTR => {
+            let path = dec.str()?;
+            let name = dec.str()?;
+            let size = dec.u32()?;
+            let follow = dec.u8()? != 0;
+            let (vfs, entry) = state.lookup_path_opts(&path, follow)?;
+            let (total_sz, data) = vfs
+                .getxattr(entry.nodeid, &name, size)
+                .map_err(fuse_error_to_wire)?;
+            enc.u32(total_sz);
+            enc.bytes(&data);
+        }
+        FUSE_RPC_VFS_LISTXATTR => {
+            let path = dec.str()?;
+            let size = dec.u32()?;
+            let follow = dec.u8()? != 0;
+            let (vfs, entry) = state.lookup_path_opts(&path, follow)?;
+            let (total_sz, data) = vfs
+                .listxattr(entry.nodeid, size)
+                .map_err(fuse_error_to_wire)?;
+            enc.u32(total_sz);
+            enc.bytes(&data);
+        }
+        _ => return Err(-linux_errno::ENOSYS),
     }
 
     Ok((enc.finish(), out_fds))
@@ -1308,8 +1673,8 @@ impl FuseBrokerClient {
         fds: &[i32],
     ) -> Result<(Vec<u8>, Vec<OwnedFd>), i32> {
         let sock = self.stream.as_raw_fd();
-        protocol::send_frame(sock, payload, fds).map_err(|_| -libc::EPIPE)?;
-        let (resp, out_fds) = protocol::recv_frame(sock).map_err(|_| -libc::EPIPE)?;
+        protocol::send_frame(sock, payload, fds).map_err(|_| -linux_errno::EPIPE)?;
+        let (resp, out_fds) = protocol::recv_frame(sock).map_err(|_| -linux_errno::EPIPE)?;
         let mut dec = Decoder::new(&resp);
         let status = dec.i32()?;
         let body = dec.bytes()?.to_vec();
@@ -1510,7 +1875,8 @@ impl FuseBrokerClient {
         let opcode = dec.u32()?;
         let out_hdr_bytes = dec.bytes()?;
         let out_payload = dec.bytes()?.to_vec();
-        let out_header = abi::FuseUringReqHeader::decode(out_hdr_bytes).map_err(|_| -libc::EPROTO)?;
+        let out_header = abi::FuseUringReqHeader::decode(out_hdr_bytes)
+            .map_err(|_| -linux_errno::EPROTO)?;
         Ok(UringCmdReply {
             qid: out_qid,
             commit_id: out_commit_id,
@@ -1591,24 +1957,38 @@ impl FuseBrokerClient {
         mode: u32,
         umask: u32,
     ) -> Result<VfsOpenReply, i32> {
+        self.vfs_open_with_fd(path, flags, mode, umask)
+            .map(|(reply, _)| reply)
+    }
+
+    pub fn vfs_open_with_fd(
+        &mut self,
+        path: &str,
+        flags: u32,
+        mode: u32,
+        umask: u32,
+    ) -> Result<(VfsOpenReply, Option<OwnedFd>), i32> {
         let mut enc = Encoder::new();
         enc.u16(FUSE_RPC_VFS_OPEN);
         enc.str(path);
         enc.u32(flags);
         enc.u32(mode);
         enc.u32(umask);
-        let (body, _) = self.call(&enc.finish(), &[])?;
+        let (body, mut fds) = self.call(&enc.finish(), &[])?;
         let mut dec = Decoder::new(&body);
         let handle_id = dec.u64()?;
         let is_dir = dec.u8()? != 0;
         let is_passthrough = dec.u8()? != 0;
         let attr = decode_attr(&mut dec)?;
-        Ok(VfsOpenReply {
-            handle_id,
-            is_dir,
-            is_passthrough,
-            attr,
-        })
+        Ok((
+            VfsOpenReply {
+                handle_id,
+                is_dir,
+                is_passthrough,
+                attr,
+            },
+            fds.drain(..).next(),
+        ))
     }
 
     pub fn vfs_read(
@@ -1764,6 +2144,44 @@ impl FuseBrokerClient {
         let (body, _) = self.call(&enc.finish(), &[])?;
         let mut dec = Decoder::new(&body);
         dec.str()
+    }
+
+    pub fn vfs_getxattr(
+        &mut self,
+        path: &str,
+        name: &str,
+        size: u32,
+        follow_symlinks: bool,
+    ) -> Result<(u32, Vec<u8>), i32> {
+        let mut enc = Encoder::new();
+        enc.u16(FUSE_RPC_VFS_GETXATTR);
+        enc.str(path);
+        enc.str(name);
+        enc.u32(size);
+        enc.u8(u8::from(follow_symlinks));
+        let (body, _) = self.call(&enc.finish(), &[])?;
+        let mut dec = Decoder::new(&body);
+        let total = dec.u32()?;
+        let data = dec.bytes()?.to_vec();
+        Ok((total, data))
+    }
+
+    pub fn vfs_listxattr(
+        &mut self,
+        path: &str,
+        size: u32,
+        follow_symlinks: bool,
+    ) -> Result<(u32, Vec<u8>), i32> {
+        let mut enc = Encoder::new();
+        enc.u16(FUSE_RPC_VFS_LISTXATTR);
+        enc.str(path);
+        enc.u32(size);
+        enc.u8(u8::from(follow_symlinks));
+        let (body, _) = self.call(&enc.finish(), &[])?;
+        let mut dec = Decoder::new(&body);
+        let total = dec.u32()?;
+        let data = dec.bytes()?.to_vec();
+        Ok((total, data))
     }
 }
 
@@ -1957,8 +2375,11 @@ mod tests {
                     }
                     Some(abi::FuseOpcode::Read) => {
                         read_count += 1;
-                        wr.dev_write(session_id, &build_reply(hdr.unique, -libc::EIO, &[]))
-                            .unwrap();
+                        wr.dev_write(
+                            session_id,
+                            &build_reply(hdr.unique, -linux_errno::EIO, &[]),
+                        )
+                        .unwrap();
                     }
                     Some(abi::FuseOpcode::Release) => {
                         wr.dev_write(session_id, &build_reply(hdr.unique, 0, &[]))
@@ -1969,7 +2390,10 @@ mod tests {
                         break;
                     }
                     _ => {
-                        let _ = wr.dev_write(session_id, &build_reply(hdr.unique, -libc::ENOSYS, &[]));
+                        let _ = wr.dev_write(
+                            session_id,
+                            &build_reply(hdr.unique, -linux_errno::ENOSYS, &[]),
+                        );
                     }
                 }
             }
@@ -2155,7 +2579,7 @@ mod tests {
                     _ => {
                         hdr.set_out_header(&abi::FuseOutHeader {
                             len: abi::FuseOutHeader::SIZE as u32,
-                            error: -libc::ENOSYS,
+                            error: -linux_errno::ENOSYS,
                             unique: reply.unique,
                         });
                     }
@@ -2243,7 +2667,7 @@ mod tests {
 
         // Blocked client MUST wake up promptly with -ENOTCONN, never deadlock!
         let err = waiter.join().unwrap().unwrap_err();
-        assert_eq!(err, -libc::ENOTCONN);
+        assert_eq!(err, -linux_errno::ENOTCONN);
 
         // Mountpoint is automatically cleaned up after daemon crash.
         let mut probe = FuseBrokerClient::connect(&sock).unwrap();
@@ -2280,7 +2704,7 @@ mod tests {
         let err = daemon_ctl
             .backing_create(session_id, backing_file.as_raw_fd(), 0, 3)
             .unwrap_err();
-        assert_eq!(err, -libc::ELOOP);
+        assert_eq!(err, -linux_errno::ELOOP);
         daemon_ctl.backing_close(session_id, bid).unwrap();
 
         // Session clone increments refcount and preserves mount until all clones close.
@@ -2353,7 +2777,10 @@ mod tests {
                         break;
                     }
                     _ => {
-                        let _ = d.dev_write(session_id, &build_reply(hdr.unique, -libc::ENOSYS, &[]));
+                        let _ = d.dev_write(
+                            session_id,
+                            &build_reply(hdr.unique, -linux_errno::ENOSYS, &[]),
+                        );
                     }
                 }
             }
@@ -2374,6 +2801,737 @@ mod tests {
         daemon_ctl.umount("/mnt/ns", 0).unwrap();
         daemon_thread.join().unwrap();
         daemon_ctl.session_close(session_id).unwrap();
+        server.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passthrough_open_transfers_backing_fd_and_supports_symlinks_xattrs_and_cross_mount() {
+        let (dir, sock) = temp_sock("wave93-full");
+        let server = FuseBrokerServer::start_at(sock.clone(), Arc::new(FuseBroker::new())).unwrap();
+
+        let sys_backing_path = dir.join("toybox.bin");
+        fs::write(&sys_backing_path, b"TOYBOX_ELF_PAYLOAD").unwrap();
+        let sys_backing = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&sys_backing_path)
+            .unwrap();
+
+        let vend_backing_path = dir.join("vendor_hal.so");
+        fs::write(&vend_backing_path, b"VENDOR_HAL_BYTES").unwrap();
+        let vend_backing = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&vend_backing_path)
+            .unwrap();
+
+        let mut daemon_ctl = FuseBrokerClient::connect(&sock).unwrap();
+        let (sys_sid, sys_rx) = daemon_ctl.session_open(true).unwrap();
+        let (vend_sid, vend_rx) = daemon_ctl.session_open(true).unwrap();
+        let mut sys_stream = UnixStream::from(sys_rx.unwrap());
+        let mut vend_stream = UnixStream::from(vend_rx.unwrap());
+
+        let sys_bid = daemon_ctl
+            .backing_open(sys_sid, sys_backing.as_raw_fd(), 0)
+            .unwrap();
+        let vend_bid = daemon_ctl
+            .backing_open(vend_sid, vend_backing.as_raw_fd(), 0)
+            .unwrap();
+
+        daemon_ctl
+            .mount(sys_sid, "/system", "fuse.system", 0, false)
+            .unwrap();
+        daemon_ctl
+            .mount(vend_sid, "/vendor", "fuse.vendor", 0, false)
+            .unwrap();
+
+        let link_attr = |ino: u64| FuseAttr {
+            ino,
+            size: 16,
+            mode: S_IFLNK | 0o777,
+            nlink: 1,
+            blksize: 4096,
+            ..Default::default()
+        };
+
+        // /system daemon:
+        //   /bin/toybox (ino 10, passthrough, xattr security.selinux & user.role)
+        //   /bin/sh (ino 11, symlink -> "/system/bin/toybox")
+        //   /bin/hal (ino 12, symlink -> "/vendor/lib/hal.so")
+        //   /bin/loop_a (ino 13, symlink -> "/vendor/lib/loop_b")
+        let sock_sys = sock.clone();
+        let sys_thread = thread::spawn(move || {
+            let mut wr = FuseBrokerClient::connect(&sock_sys).unwrap();
+            while let Ok(pkt) = read_stream_packet(&mut sys_stream) {
+                let hdr = abi::FuseInHeader::decode(&pkt[..abi::FuseInHeader::SIZE]).unwrap();
+                let body = &pkt[abi::FuseInHeader::SIZE..];
+                let reply = match abi::FuseOpcode::from_u32(hdr.opcode) {
+                    Some(abi::FuseOpcode::Init) => {
+                        let caps = abi::FUSE_INIT_EXT
+                            | abi::FUSE_PASSTHROUGH
+                            | abi::FUSE_PASSTHROUGH_V2
+                            | abi::FUSE_CACHE_SYMLINKS;
+                        build_reply(hdr.unique, 0, &init_out_748(caps))
+                    }
+                    Some(abi::FuseOpcode::Getattr) => {
+                        let attr = match hdr.nodeid {
+                            abi::FUSE_ROOT_ID | 2 => dir_attr(hdr.nodeid),
+                            10 => file_attr(10, 18),
+                            11..=13 => link_attr(hdr.nodeid),
+                            _ => return,
+                        };
+                        let out = abi::FuseAttrOut {
+                            attr_valid: 60,
+                            attr_valid_nsec: 0,
+                            dummy: 0,
+                            attr,
+                        };
+                        build_reply(hdr.unique, 0, &out.to_bytes())
+                    }
+                    Some(abi::FuseOpcode::Lookup) => {
+                        let name = std::str::from_utf8(body)
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        let entry = match (hdr.nodeid, name) {
+                            (abi::FUSE_ROOT_ID, "bin") => Some((2, dir_attr(2))),
+                            (2, "toybox") => Some((10, file_attr(10, 18))),
+                            (2, "sh") => Some((11, link_attr(11))),
+                            (2, "hal") => Some((12, link_attr(12))),
+                            (2, "loop_a") => Some((13, link_attr(13))),
+                            _ => None,
+                        };
+                        match entry {
+                            Some((ino, attr)) => {
+                                let out = abi::FuseEntryOut {
+                                    nodeid: ino,
+                                    generation: 1,
+                                    entry_valid: 60,
+                                    attr_valid: 60,
+                                    entry_valid_nsec: 0,
+                                    attr_valid_nsec: 0,
+                                    attr,
+                                };
+                                build_reply(hdr.unique, 0, &out.to_bytes())
+                            }
+                            None => build_reply(hdr.unique, -linux_errno::ENOENT, &[]),
+                        }
+                    }
+                    Some(abi::FuseOpcode::Readlink) => {
+                        let target: &[u8] = match hdr.nodeid {
+                            11 => b"/system/bin/toybox",
+                            12 => b"/vendor/lib/hal.so",
+                            13 => b"/vendor/lib/loop_b",
+                            _ => b"",
+                        };
+                        if target.is_empty() {
+                            build_reply(hdr.unique, -linux_errno::EINVAL, &[])
+                        } else {
+                            build_reply(hdr.unique, 0, target)
+                        }
+                    }
+                    Some(abi::FuseOpcode::Open) => {
+                        let out = abi::FuseOpenOut {
+                            fh: 100,
+                            open_flags: abi::FOPEN_PASSTHROUGH,
+                            backing_id: sys_bid,
+                        };
+                        build_reply(hdr.unique, 0, &out.to_bytes())
+                    }
+                    Some(abi::FuseOpcode::Getxattr) => {
+                        let req = abi::FuseGetxattrIn::decode(body).unwrap();
+                        let name = std::str::from_utf8(&body[abi::FuseGetxattrIn::SIZE..])
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        let val: Option<&[u8]> = match (hdr.nodeid, name) {
+                            (10, "security.selinux") => Some(b"u:object_r:toolbox_exec:s0\0"),
+                            (11, "security.selinux") => Some(b"u:object_r:sh_symlink:s0\0"),
+                            _ => None,
+                        };
+                        match val {
+                            Some(v) if req.size == 0 => {
+                                let mut b = Vec::new();
+                                abi::FuseGetxattrOut {
+                                    size: v.len() as u32,
+                                    padding: 0,
+                                }
+                                .encode_into(&mut b);
+                                build_reply(hdr.unique, 0, &b)
+                            }
+                            Some(v) if (req.size as usize) < v.len() => {
+                                build_reply(hdr.unique, -linux_errno::ERANGE, &[])
+                            }
+                            Some(v) => build_reply(hdr.unique, 0, v),
+                            None => build_reply(hdr.unique, -linux_errno::ENODATA, &[]),
+                        }
+                    }
+                    Some(abi::FuseOpcode::Listxattr) => {
+                        let req = abi::FuseGetxattrIn::decode(body).unwrap();
+                        let list = b"security.selinux\0";
+                        if req.size == 0 {
+                            let mut b = Vec::new();
+                            abi::FuseGetxattrOut {
+                                size: list.len() as u32,
+                                padding: 0,
+                            }
+                            .encode_into(&mut b);
+                            build_reply(hdr.unique, 0, &b)
+                        } else if (req.size as usize) < list.len() {
+                            build_reply(hdr.unique, -linux_errno::ERANGE, &[])
+                        } else {
+                            build_reply(hdr.unique, 0, list)
+                        }
+                    }
+                    Some(abi::FuseOpcode::Release) => build_reply(hdr.unique, 0, &[]),
+                    Some(abi::FuseOpcode::Destroy) => {
+                        let _ = wr.dev_write(sys_sid, &build_reply(hdr.unique, 0, &[]));
+                        break;
+                    }
+                    _ => build_reply(hdr.unique, -linux_errno::ENOSYS, &[]),
+                };
+                if wr.dev_write(sys_sid, &reply).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // /vendor daemon:
+        //   /lib/hal.so (ino 20, passthrough)
+        //   /lib/loop_b (ino 21, symlink -> "/system/bin/loop_a")
+        let sock_vend = sock.clone();
+        let vend_thread = thread::spawn(move || {
+            let mut wr = FuseBrokerClient::connect(&sock_vend).unwrap();
+            while let Ok(pkt) = read_stream_packet(&mut vend_stream) {
+                let hdr = abi::FuseInHeader::decode(&pkt[..abi::FuseInHeader::SIZE]).unwrap();
+                let body = &pkt[abi::FuseInHeader::SIZE..];
+                let reply = match abi::FuseOpcode::from_u32(hdr.opcode) {
+                    Some(abi::FuseOpcode::Init) => {
+                        let caps = abi::FUSE_INIT_EXT
+                            | abi::FUSE_PASSTHROUGH
+                            | abi::FUSE_PASSTHROUGH_V2
+                            | abi::FUSE_CACHE_SYMLINKS;
+                        build_reply(hdr.unique, 0, &init_out_748(caps))
+                    }
+                    Some(abi::FuseOpcode::Lookup) => {
+                        let name = std::str::from_utf8(body)
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        let entry = match (hdr.nodeid, name) {
+                            (abi::FUSE_ROOT_ID, "lib") => Some((2, dir_attr(2))),
+                            (2, "hal.so") => Some((20, file_attr(20, 16))),
+                            (2, "loop_b") => Some((21, link_attr(21))),
+                            _ => None,
+                        };
+                        match entry {
+                            Some((ino, attr)) => {
+                                let out = abi::FuseEntryOut {
+                                    nodeid: ino,
+                                    generation: 1,
+                                    entry_valid: 60,
+                                    attr_valid: 60,
+                                    entry_valid_nsec: 0,
+                                    attr_valid_nsec: 0,
+                                    attr,
+                                };
+                                build_reply(hdr.unique, 0, &out.to_bytes())
+                            }
+                            None => build_reply(hdr.unique, -linux_errno::ENOENT, &[]),
+                        }
+                    }
+                    Some(abi::FuseOpcode::Readlink) => match hdr.nodeid {
+                        21 => build_reply(hdr.unique, 0, b"/system/bin/loop_a"),
+                        _ => build_reply(hdr.unique, -linux_errno::EINVAL, &[]),
+                    },
+                    Some(abi::FuseOpcode::Open) => {
+                        let out = abi::FuseOpenOut {
+                            fh: 200,
+                            open_flags: abi::FOPEN_PASSTHROUGH,
+                            backing_id: vend_bid,
+                        };
+                        build_reply(hdr.unique, 0, &out.to_bytes())
+                    }
+                    Some(abi::FuseOpcode::Release) => build_reply(hdr.unique, 0, &[]),
+                    Some(abi::FuseOpcode::Destroy) => {
+                        let _ = wr.dev_write(vend_sid, &build_reply(hdr.unique, 0, &[]));
+                        break;
+                    }
+                    _ => build_reply(hdr.unique, -linux_errno::ENOSYS, &[]),
+                };
+                if wr.dev_write(vend_sid, &reply).is_err() {
+                    break;
+                }
+            }
+        });
+
+        daemon_ctl.sync_init(sys_sid, 3000).unwrap();
+        daemon_ctl.sync_init(vend_sid, 3000).unwrap();
+
+        let mut client = FuseBrokerClient::connect(&sock).unwrap();
+
+        // 1. Submount absolute symlink (/system/bin/sh -> /system/bin/toybox) + SCM_RIGHTS backing fd.
+        assert_eq!(client.vfs_readlink("/system/bin/sh").unwrap(), "/system/bin/toybox");
+        let lstat = client.vfs_stat("/system/bin/sh", false).unwrap();
+        assert_eq!(lstat.mode & S_IFMT, S_IFLNK);
+        let stat = client.vfs_stat("/system/bin/sh", true).unwrap();
+        assert_eq!(stat.ino, 10);
+        assert_eq!(stat.size, 18);
+
+        // O_NOFOLLOW on symlink returns -ELOOP (Linux ABI -40).
+        assert_eq!(
+            client
+                .vfs_open_with_fd("/system/bin/sh", LINUX_O_NOFOLLOW, 0, 0)
+                .unwrap_err(),
+            -40
+        );
+        assert_eq!(
+            client
+                .vfs_open_with_fd("/system/bin/sh", LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW, 0, 0)
+                .unwrap_err(),
+            -40
+        );
+
+        let (reply, backing_fd) = client
+            .vfs_open_with_fd("/system/bin/sh", 0, 0, 0)
+            .unwrap();
+        assert!(reply.is_passthrough);
+        let mut host_file = File::from(backing_fd.expect("SCM_RIGHTS backing fd must be returned"));
+        let mut content = Vec::new();
+        host_file.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"TOYBOX_ELF_PAYLOAD");
+        client.vfs_close(reply.handle_id).unwrap();
+
+        // 2. Cross-mount absolute symlink (/system/bin/hal -> /vendor/lib/hal.so) opens on /vendor!
+        let (v_reply, v_fd) = client
+            .vfs_open_with_fd("/system/bin/hal", 0, 0, 0)
+            .unwrap();
+        assert!(v_reply.is_passthrough);
+        assert_eq!(v_reply.attr.ino, 20);
+        let mut vend_file = File::from(v_fd.expect("cross-mount SCM_RIGHTS fd must be returned"));
+        let mut vend_content = Vec::new();
+        vend_file.read_to_end(&mut vend_content).unwrap();
+        assert_eq!(vend_content, b"VENDOR_HAL_BYTES");
+        client.vfs_close(v_reply.handle_id).unwrap();
+
+        // 3. Cross-mount symlink loop terminates with -ELOOP (Linux ABI -40).
+        assert_eq!(
+            client.vfs_stat("/system/bin/loop_a", true).unwrap_err(),
+            -40
+        );
+
+        // 4. getxattr / listxattr (follow_symlinks = true vs false, size == 0, ERANGE).
+        let (sz, _) = client
+            .vfs_getxattr("/system/bin/sh", "security.selinux", 0, true)
+            .unwrap();
+        assert_eq!(sz as usize, b"u:object_r:toolbox_exec:s0\0".len());
+        let (_, val_follow) = client
+            .vfs_getxattr("/system/bin/sh", "security.selinux", sz, true)
+            .unwrap();
+        assert_eq!(val_follow, b"u:object_r:toolbox_exec:s0\0");
+        let (_, val_nofollow) = client
+            .vfs_getxattr("/system/bin/sh", "security.selinux", 64, false)
+            .unwrap();
+        assert_eq!(val_nofollow, b"u:object_r:sh_symlink:s0\0");
+        assert_eq!(
+            client
+                .vfs_getxattr("/system/bin/sh", "security.selinux", 4, true)
+                .unwrap_err(),
+            -linux_errno::ERANGE
+        );
+        let (lsz, _) = client.vfs_listxattr("/system/bin/sh", 0, true).unwrap();
+        let (_, lbytes) = client.vfs_listxattr("/system/bin/sh", lsz, true).unwrap();
+        assert_eq!(lbytes, b"security.selinux\0");
+
+        daemon_ctl.umount("/system", 0).unwrap();
+        daemon_ctl.umount("/vendor", 0).unwrap();
+        sys_thread.join().unwrap();
+        vend_thread.join().unwrap();
+        daemon_ctl.backing_close(sys_sid, sys_bid).unwrap();
+        daemon_ctl.backing_close(vend_sid, vend_bid).unwrap();
+        daemon_ctl.session_close(sys_sid).unwrap();
+        daemon_ctl.session_close(vend_sid).unwrap();
+        server.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wire_errnos_match_linux_abi_and_translate_host_io_errors() {
+        // Explicit Linux ABI errno values (invariant across Linux & macOS hosts).
+        assert_eq!(linux_errno::EAGAIN, 11);
+        assert_eq!(linux_errno::EDEADLK, 35);
+        assert_eq!(linux_errno::ENAMETOOLONG, 36);
+        assert_eq!(linux_errno::ENOSYS, 38);
+        assert_eq!(linux_errno::ENOTEMPTY, 39);
+        assert_eq!(linux_errno::ELOOP, 40);
+        assert_eq!(linux_errno::ENODATA, 61);
+        assert_eq!(linux_errno::EPROTO, 71);
+        assert_eq!(linux_errno::EOVERFLOW, 75);
+        assert_eq!(linux_errno::EOPNOTSUPP, 95);
+        assert_eq!(linux_errno::ENOTCONN, 107);
+        assert_eq!(linux_errno::ESTALE, 116);
+
+        // Host -> Linux translation covers every diverging Darwin/Linux errno.
+        assert_eq!(host_errno_to_linux(libc::ELOOP), 40);
+        assert_eq!(host_errno_to_linux(libc::ENOSYS), 38);
+        assert_eq!(host_errno_to_linux(libc::ENOTEMPTY), 39);
+        assert_eq!(host_errno_to_linux(libc::ENODATA), 61);
+        assert_eq!(host_errno_to_linux(libc::EPROTO), 71);
+        assert_eq!(host_errno_to_linux(libc::EOVERFLOW), 75);
+        assert_eq!(host_errno_to_linux(libc::ENOTCONN), 107);
+        assert_eq!(host_errno_to_linux(libc::ENAMETOOLONG), 36);
+        assert_eq!(host_errno_to_linux(libc::EAGAIN), 11);
+        assert_eq!(host_errno_to_linux(libc::EDEADLK), 35);
+        assert_eq!(host_errno_to_linux(libc::EOPNOTSUPP), 95);
+        assert_eq!(host_errno_to_linux(libc::ESTALE), 116);
+
+        // FuseError::Io translates raw host OS errnos onto the Linux wire.
+        assert_eq!(
+            fuse_error_to_wire(FuseError::Io {
+                errno: libc::ELOOP,
+                message: "loop".into(),
+            }),
+            -40
+        );
+        assert_eq!(
+            fuse_error_to_wire(FuseError::Io {
+                errno: libc::ENOSYS,
+                message: "nosys".into(),
+            }),
+            -38
+        );
+        assert_eq!(
+            fuse_error_to_wire(FuseError::Io {
+                errno: libc::ENOTCONN,
+                message: "notconn".into(),
+            }),
+            -107
+        );
+        assert_eq!(
+            fuse_error_to_wire(FuseError::Io {
+                errno: libc::EOVERFLOW,
+                message: "overflow".into(),
+            }),
+            -75
+        );
+
+        // Unknown RPC opcode over the wire returns exact Linux -ENOSYS (-38).
+        let (dir, sock) = temp_sock("wire-enosys");
+        let server = FuseBrokerServer::start_at(sock.clone(), Arc::new(FuseBroker::new())).unwrap();
+        let mut client = FuseBrokerClient::connect(&sock).unwrap();
+        let mut enc = Encoder::new();
+        enc.u16(0xFFFF);
+        assert_eq!(client.call(&enc.finish(), &[]).unwrap_err(), -38);
+        server.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passthrough_lseek_keeps_independent_per_handle_cursors_and_validates_whence() {
+        use std::io::{Seek, SeekFrom};
+
+        let (dir, sock) = temp_sock("pt-lseek");
+        let server = FuseBrokerServer::start_at(sock.clone(), Arc::new(FuseBroker::new())).unwrap();
+
+        let backing_path = dir.join("shared.bin");
+        fs::write(&backing_path, b"0123456789abcdef").unwrap();
+        let mut backing_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&backing_path)
+            .unwrap();
+
+        let mut daemon_ctl = FuseBrokerClient::connect(&sock).unwrap();
+        let (session_id, rx_fd) = daemon_ctl.session_open(true).unwrap();
+        let mut rx_stream = UnixStream::from(rx_fd.unwrap());
+
+        let backing_id = daemon_ctl
+            .backing_open(session_id, backing_file.as_raw_fd(), 0)
+            .unwrap();
+        daemon_ctl
+            .mount(session_id, "/mnt/pt", "fuse.pt", 0, false)
+            .unwrap();
+
+        let sock_d = sock.clone();
+        let daemon_thread = thread::spawn(move || {
+            let mut wr = FuseBrokerClient::connect(&sock_d).unwrap();
+            let mut next_fh = 100u64;
+            let mut read_or_write_rpcs = 0usize;
+            while let Ok(pkt) = read_stream_packet(&mut rx_stream) {
+                let hdr = abi::FuseInHeader::decode(&pkt[..abi::FuseInHeader::SIZE]).unwrap();
+                let body = &pkt[abi::FuseInHeader::SIZE..];
+                let reply = match abi::FuseOpcode::from_u32(hdr.opcode) {
+                    Some(abi::FuseOpcode::Init) => {
+                        let caps =
+                            abi::FUSE_INIT_EXT | abi::FUSE_PASSTHROUGH | abi::FUSE_PASSTHROUGH_V2;
+                        build_reply(hdr.unique, 0, &init_out_748(caps))
+                    }
+                    Some(abi::FuseOpcode::Lookup) => {
+                        let name = std::str::from_utf8(body)
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        if hdr.nodeid == abi::FUSE_ROOT_ID && name == "data.bin" {
+                            let out = abi::FuseEntryOut {
+                                nodeid: 2,
+                                generation: 1,
+                                entry_valid: 60,
+                                attr_valid: 60,
+                                entry_valid_nsec: 0,
+                                attr_valid_nsec: 0,
+                                attr: file_attr(2, 16),
+                            };
+                            build_reply(hdr.unique, 0, &out.to_bytes())
+                        } else {
+                            build_reply(hdr.unique, -linux_errno::ENOENT, &[])
+                        }
+                    }
+                    Some(abi::FuseOpcode::Open) => {
+                        next_fh += 1;
+                        let out = abi::FuseOpenOut {
+                            fh: next_fh,
+                            open_flags: abi::FOPEN_PASSTHROUGH,
+                            backing_id,
+                        };
+                        build_reply(hdr.unique, 0, &out.to_bytes())
+                    }
+                    Some(abi::FuseOpcode::Read | abi::FuseOpcode::Write) => {
+                        read_or_write_rpcs += 1;
+                        build_reply(hdr.unique, -linux_errno::EIO, &[])
+                    }
+                    Some(abi::FuseOpcode::Release) => build_reply(hdr.unique, 0, &[]),
+                    Some(abi::FuseOpcode::Destroy) => {
+                        let _ = wr.dev_write(session_id, &build_reply(hdr.unique, 0, &[]));
+                        break;
+                    }
+                    _ => build_reply(hdr.unique, -linux_errno::ENOSYS, &[]),
+                };
+                if wr.dev_write(session_id, &reply).is_err() {
+                    break;
+                }
+            }
+            read_or_write_rpcs
+        });
+
+        daemon_ctl.sync_init(session_id, 3000).unwrap();
+
+        let mut client = FuseBrokerClient::connect(&sock).unwrap();
+        let open1 = client.vfs_open("/mnt/pt/data.bin", LINUX_O_RDWR, 0, 0).unwrap();
+        let open2 = client.vfs_open("/mnt/pt/data.bin", LINUX_O_RDWR, 0, 0).unwrap();
+        assert!(open1.is_passthrough);
+        assert!(open2.is_passthrough);
+        assert_ne!(open1.handle_id, open2.handle_id);
+
+        // Read Open #1 all the way to EOF.
+        let r1 = client.vfs_read(open1.handle_id, 0, 64, true).unwrap();
+        assert_eq!(r1, b"0123456789abcdef");
+        assert!(client.vfs_read(open1.handle_id, 0, 64, true).unwrap().is_empty());
+        assert_eq!(
+            client.vfs_lseek(open1.handle_id, 0, passthrough::SEEK_CUR).unwrap(),
+            16
+        );
+
+        // Even if the underlying host fd's shared kernel offset is pushed to EOF
+        // (e.g. via a dup'd fd), Open #2's SEEK_CUR MUST stay at 0 and read full bytes!
+        backing_file.seek(SeekFrom::End(0)).unwrap();
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, 0, passthrough::SEEK_CUR).unwrap(),
+            0
+        );
+        let r2 = client.vfs_read(open2.handle_id, 0, 64, true).unwrap();
+        assert_eq!(r2, b"0123456789abcdef");
+
+        // SEEK_SET, SEEK_CUR (+/-), SEEK_END on Open #2.
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, 5, passthrough::SEEK_SET).unwrap(),
+            5
+        );
+        assert_eq!(
+            client.vfs_read(open2.handle_id, 0, 4, true).unwrap(),
+            b"5678"
+        );
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, -3, passthrough::SEEK_CUR).unwrap(),
+            6
+        );
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, 4, passthrough::SEEK_CUR).unwrap(),
+            10
+        );
+        assert_eq!(
+            client.vfs_read(open2.handle_id, 0, 6, true).unwrap(),
+            b"abcdef"
+        );
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, 0, passthrough::SEEK_END).unwrap(),
+            16
+        );
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, -4, passthrough::SEEK_END).unwrap(),
+            12
+        );
+        assert_eq!(
+            client.vfs_read(open2.handle_id, 0, 4, true).unwrap(),
+            b"cdef"
+        );
+
+        // Passthrough write on Open #1 grows file to 19 bytes; SEEK_END on Open #2
+        // sees live backing size 19 while Open #1 cursor advances independently.
+        assert_eq!(client.vfs_write(open1.handle_id, 0, true, b"XYZ").unwrap(), 3);
+        assert_eq!(
+            client.vfs_lseek(open1.handle_id, 0, passthrough::SEEK_CUR).unwrap(),
+            19
+        );
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, 0, passthrough::SEEK_CUR).unwrap(),
+            16
+        );
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, 0, passthrough::SEEK_END).unwrap(),
+            19
+        );
+
+        // SEEK_DATA / SEEK_HOLE delegate cleanly and report ENXIO past EOF.
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, 4, passthrough::SEEK_DATA).unwrap(),
+            4
+        );
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, 4, passthrough::SEEK_HOLE).unwrap(),
+            19
+        );
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, 100, passthrough::SEEK_DATA).unwrap_err(),
+            -linux_errno::ENXIO
+        );
+
+        // Negative target -> -EINVAL (-22), overflow -> -EOVERFLOW (-75), unknown whence -> -EINVAL (-22).
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, -1, passthrough::SEEK_SET).unwrap_err(),
+            -22
+        );
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, -100, passthrough::SEEK_CUR).unwrap_err(),
+            -22
+        );
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, -100, passthrough::SEEK_END).unwrap_err(),
+            -22
+        );
+        assert_eq!(
+            client.vfs_lseek(open2.handle_id, 10, passthrough::SEEK_SET).unwrap(),
+            10
+        );
+        assert_eq!(
+            client
+                .vfs_lseek(open2.handle_id, i64::MAX, passthrough::SEEK_CUR)
+                .unwrap_err(),
+            -75
+        );
+        assert_eq!(
+            client
+                .vfs_lseek(open2.handle_id, i64::MAX, passthrough::SEEK_END)
+                .unwrap_err(),
+            -75
+        );
+        assert_eq!(client.vfs_lseek(open2.handle_id, 0, 5).unwrap_err(), -22);
+        assert_eq!(client.vfs_lseek(open2.handle_id, 0, 99).unwrap_err(), -22);
+
+        // Positioned pread/pwrite never disturbed the host File's kernel seek offset (still 16).
+        assert_eq!(backing_file.stream_position().unwrap(), 16);
+
+        client.vfs_close(open1.handle_id).unwrap();
+        client.vfs_close(open2.handle_id).unwrap();
+        daemon_ctl.umount("/mnt/pt", 0).unwrap();
+        assert_eq!(daemon_thread.join().unwrap(), 0);
+        daemon_ctl.backing_close(session_id, backing_id).unwrap();
+        daemon_ctl.session_close(session_id).unwrap();
+        server.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn umount_succeeds_when_fast_exit_daemon_closes_session_on_destroy() {
+        let (dir, sock) = temp_sock("fast-exit-umount");
+        let server = FuseBrokerServer::start_at(sock.clone(), Arc::new(FuseBroker::new())).unwrap();
+
+        // Exercise both fast-exit patterns across multiple rounds to catch any timing race:
+        // - reply_before_close = true: daemon replies 0 to FUSE_DESTROY then immediately closes session.
+        // - reply_before_close = false: daemon immediately drops `/dev/fuse` upon seeing FUSE_DESTROY.
+        for (round, reply_before_close) in [true, false, true, false, true].into_iter().enumerate() {
+            let mountpoint = format!("/mnt/fast-{round}");
+            let destroy_seen = Arc::new(AtomicBool::new(false));
+            let destroy_seen_d = Arc::clone(&destroy_seen);
+            let sock_d = sock.clone();
+            let mp_d = mountpoint.clone();
+
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+            let daemon = thread::spawn(move || {
+                let mut ctl = FuseBrokerClient::connect(&sock_d).unwrap();
+                let (sid, rx_fd) = ctl.session_open(true).unwrap();
+                let mut rx_stream = UnixStream::from(rx_fd.unwrap());
+                ctl.mount(sid, &mp_d, "fuse.fast", 0, false).unwrap();
+
+                let mut wr = FuseBrokerClient::connect(&sock_d).unwrap();
+                while let Ok(pkt) = read_stream_packet(&mut rx_stream) {
+                    let hdr = abi::FuseInHeader::decode(&pkt[..abi::FuseInHeader::SIZE]).unwrap();
+                    match abi::FuseOpcode::from_u32(hdr.opcode) {
+                        Some(abi::FuseOpcode::Init) => {
+                            wr.dev_write(
+                                sid,
+                                &build_reply(hdr.unique, 0, &init_out_748(abi::FUSE_INIT_EXT)),
+                            )
+                            .unwrap();
+                            ctl.sync_init(sid, 3000).unwrap();
+                            let _ = ready_tx.send(());
+                        }
+                        Some(abi::FuseOpcode::Destroy) => {
+                            destroy_seen_d.store(true, Ordering::Release);
+                            if reply_before_close {
+                                let _ = wr.dev_write(sid, &build_reply(hdr.unique, 0, &[]));
+                                let _ = ctl.session_close(sid);
+                            }
+                            // Drop both connections immediately so handle_client triggers
+                            // release_session() before umount_target finishes draining.
+                            break;
+                        }
+                        _ => {
+                            let _ = wr.dev_write(
+                                sid,
+                                &build_reply(hdr.unique, -linux_errno::ENOSYS, &[]),
+                            );
+                        }
+                    }
+                }
+            });
+
+            ready_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("daemon must complete FUSE_INIT");
+
+            let mut client = FuseBrokerClient::connect(&sock).unwrap();
+            // Wait until mount is visible and initialized.
+            assert_eq!(client.list_mounts().unwrap(), vec![mountpoint.clone()]);
+
+            // Clean umount MUST return Ok(()) even when daemon exits and calls release_session()
+            // in < 1ms upon receiving FUSE_DESTROY.
+            client.umount(&mountpoint, 0).unwrap();
+            daemon.join().unwrap();
+
+            assert!(
+                destroy_seen.load(Ordering::Acquire),
+                "FUSE_DESTROY must be delivered before closing"
+            );
+            assert!(client.list_mounts().unwrap().is_empty());
+
+            // Second umount on the now-unmounted path MUST fail with -ENOENT (-2).
+            assert_eq!(client.umount(&mountpoint, 0).unwrap_err(), -linux_errno::ENOENT);
+        }
+
+        // Unmounting a path that was never mounted returns -ENOENT (-2).
+        let mut client = FuseBrokerClient::connect(&sock).unwrap();
+        assert_eq!(
+            client.umount("/mnt/never-mounted", 0).unwrap_err(),
+            -linux_errno::ENOENT
+        );
+
         server.stop();
         let _ = fs::remove_dir_all(&dir);
     }

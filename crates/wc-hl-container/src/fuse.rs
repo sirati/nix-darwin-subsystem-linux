@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 pub use engine::{
     BackingFile, DirEntry, FuseAttr, FuseBroker, FuseBufPool, FuseCapabilities, FuseEntryOut,
     FuseError, FuseMountTable, FuseNotification, FuseOpcode, FuseResult, FuseTransport,
-    FuseUringCqe, FuseUringQueue, FuseVfs, FuseVfsConfig, MemoryBackingFile, NegotiatedSession,
-    OpenDirHandle, OpenFileHandle, PassthroughTable, RoundTripMetrics, RoundTripSnapshot,
-    StdBackingFile, abi, cache, errno, passthrough, transport, vfs,
+    FuseUringCqe, FuseUringQueue, FuseVfs, FuseVfsConfig, LookupOutcome, MAXSYMLINKS,
+    MemoryBackingFile, NegotiatedSession, OpenDirHandle, OpenFileHandle, PassthroughTable,
+    RoundTripMetrics, RoundTripSnapshot, StdBackingFile, abi, cache, compose_symlink_path, errno,
+    passthrough, transport, vfs,
 };
 
 // ---------------------------------------------------------------------------
@@ -76,6 +77,8 @@ pub const FUSE_RPC_VFS_READLINK: u16 = 34;
 pub const FUSE_RPC_VFS_TRUNCATE: u16 = 35;
 pub const FUSE_RPC_VFS_STATFS: u16 = 36;
 pub const FUSE_RPC_VFS_SETATTR: u16 = 37;
+pub const FUSE_RPC_VFS_GETXATTR: u16 = 38;
+pub const FUSE_RPC_VFS_LISTXATTR: u16 = 39;
 
 /// Linux `FUSE_SUPER_MAGIC` reported by `statfs` / `fstatfs`.
 pub const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;

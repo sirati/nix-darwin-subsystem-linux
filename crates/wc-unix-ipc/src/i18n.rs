@@ -90,6 +90,7 @@ pub fn raw_locale_json(locale: &str) -> Option<&'static str> {
 pub fn parse_flat_json_object(input: &str) -> Result<BTreeMap<String, String>, String> {
     let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut parser = JsonParser {
+        input: trimmed,
         bytes: trimmed.as_bytes(),
         pos: 0,
     };
@@ -144,6 +145,7 @@ pub fn parse_flat_json_object(input: &str) -> Result<BTreeMap<String, String>, S
 }
 
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -230,7 +232,12 @@ impl<'a> JsonParser<'a> {
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code) {
                             // High surrogate: must be followed by \uDC00..\uDFFF.
-                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                            if self
+                                .pos
+                                .checked_add(2)
+                                .and_then(|end| self.bytes.get(self.pos..end))
+                                != Some(b"\\u")
+                            {
                                 return Err(format!(
                                     "unpaired high surrogate \\u{code:04X} at offset {}",
                                     self.pos
@@ -280,12 +287,15 @@ impl<'a> JsonParser<'a> {
                 out.push(b as char);
                 self.pos += 1;
             } else {
-                // Decode a valid UTF-8 sequence directly from the remaining slice.
-                let rest = &self.bytes[self.pos..];
-                let s = std::str::from_utf8(rest).map_err(|_| {
-                    format!("invalid UTF-8 inside JSON string at offset {}", self.pos)
-                })?;
-                let Some(ch) = s.chars().next() else {
+                // `self.input` is already valid UTF-8 and `self.pos` only advances
+                // by ASCII bytes or full `char::len_utf8()`, so slicing here is O(1).
+                let Some(rest) = self.input.get(self.pos..) else {
+                    return Err(format!(
+                        "invalid UTF-8 boundary inside JSON string at offset {}",
+                        self.pos
+                    ));
+                };
+                let Some(ch) = rest.chars().next() else {
                     return Err("unexpected EOF inside UTF-8 JSON string".to_string());
                 };
                 out.push(ch);
@@ -805,5 +815,17 @@ mod tests {
         // Ensure single-pass substitution does not re-expand braces inside values.
         let safe = format_template("{a} -> {b}", &[("a", "{b}"), ("b", "ok")]);
         assert_eq!(safe, "{b} -> ok");
+    }
+
+    #[test]
+    fn flat_json_parser_handles_large_non_ascii_linearly_and_rejects_bad_surrogates() {
+        let big = "界".repeat(20_000);
+        let json = format!("{{\"k\":\"{big}\"}}");
+        let parsed = parse_flat_json_object(&json).expect("large non-ASCII json must parse");
+        assert_eq!(parsed["k"], big);
+
+        assert!(parse_flat_json_object(r#"{"a":"\uD800"}"#).is_err());
+        assert!(parse_flat_json_object(r#"{"a":"\uDC00"}"#).is_err());
+        assert!(parse_flat_json_object(r#"{"a":"\uD83D\u0041"}"#).is_err());
     }
 }

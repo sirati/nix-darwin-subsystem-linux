@@ -85,7 +85,7 @@ impl SyncPage {
         // SAFETY: plain syscall into a zeroed struct.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         cvt(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) })?;
-        if (st.st_size as u64) < SYNC_OFFSET + SYNC_LEN as u64 {
+        if st.st_size < 0 || (st.st_size as u64) < SYNC_OFFSET + SYNC_LEN as u64 {
             return Err(TokenError::BadLength);
         }
         // SAFETY: a read-only shared mapping of a sealed memfd that cannot

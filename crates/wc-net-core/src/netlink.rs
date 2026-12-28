@@ -64,7 +64,7 @@ fn number(b: &[u8]) -> Result<u32> {
     Ok(u32::from_ne_bytes(b.try_into().map_err(|_| 22)?))
 }
 fn align(n: usize) -> usize {
-    (n + 3) & !3
+    n.saturating_add(3) & !3
 }
 fn attrs(mut b: &[u8]) -> Result<Vec<(u16, &[u8])>> {
     let mut out = vec![];
@@ -243,7 +243,7 @@ pub fn frame(op: u16, flags: u16, seq: u32, b: &[u8]) -> Vec<u8> {
     v
 }
 pub fn ack(m: &Message, errno: i32) -> Vec<u8> {
-    let mut b = (-errno).to_ne_bytes().to_vec();
+    let mut b = errno.saturating_neg().to_ne_bytes().to_vec();
     b.extend(m.header);
     frame(2, 0, m.seq, &b)
 }

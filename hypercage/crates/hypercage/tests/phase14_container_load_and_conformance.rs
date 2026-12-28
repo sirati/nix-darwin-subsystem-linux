@@ -380,16 +380,22 @@ int main(void) {
     if (pid == 0) {
         if (getpid() != 1 || getppid() != 0) _exit(42);
         // Also test chroot("/sub") + cwd rebasing inside the child!
+        // Preserve open `/proc` dirfd across chroot (real Linux & M5K hide `/proc` after chroot).
+        int proc_fd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (proc_fd < 0) _exit(42);
         if (chdir("/sub") != 0) _exit(43);
         if (chroot("/sub") != 0) _exit(44);
         char cwd[128];
         if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/") != 0) _exit(45);
-        ssize_t cl = readlink("/proc/self/cwd", cwd, sizeof(cwd) - 1);
+        struct stat pst;
+        if (stat("/proc", &pst) == 0 || errno != ENOENT) _exit(49);
+        ssize_t cl = readlinkat(proc_fd, "self/cwd", cwd, sizeof(cwd) - 1);
         if (cl <= 0) _exit(46);
         cwd[cl] = '\0';
         if (strcmp(cwd, "/") != 0) _exit(47);
         struct stat r1, r2;
-        if (stat("/", &r1) != 0 || stat("/proc/self/root", &r2) != 0 || r1.st_ino != r2.st_ino) _exit(48);
+        if (stat("/", &r1) != 0 || fstatat(proc_fd, "self/root", &r2, 0) != 0 || r1.st_ino != r2.st_ino) _exit(48);
+        close(proc_fd);
         _exit(0);
     }
     int status = 0;

@@ -2,7 +2,7 @@
 //! delivery (`SignalState`, x86_64 `rt_sigframe` injection & `rt_sigreturn` restore).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,8 +13,9 @@ use hypercage_abi::structs::{GuestRegs, LinuxSigAction, LinuxSigInfo, LinuxUcont
 use hypercage_abi::syscall::{
     FUTEX_BITSET_MATCH_ANY, FUTEX_TID_MASK, FUTEX_WAITERS, SA_NODEFER, SA_ONSTACK, SA_RESETHAND,
     SA_RESTART, SA_RESTORER, SEGV_ACCERR, SEGV_MAPERR, SIGABRT, SIGALRM, SIGBUS, SIGCHLD,
-    SIGCONT, SIGFPE, SIGILL, SIGKILL, SIGQUIT, SIGSEGV, SIGSTOP, SIGSYS, SIGTRAP, SIGTSTP,
-    SIGTTIN, SIGTTOU, SIGURG, SIGWINCH, SIGXCPU, SIGXFSZ, SIG_DFL, SIG_IGN, SS_DISABLE,
+    SIGCONT, SIGFPE, SIGILL, SIGKILL, SIGPROF, SIGQUIT, SIGSEGV, SIGSTOP, SIGSYS, SIGTRAP,
+    SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGVTALRM, SIGWINCH, SIGXCPU, SIGXFSZ, SIG_DFL, SIG_IGN,
+    SI_TIMER, SS_DISABLE,
 };
 
 /// Returns `true` for POSIX/Linux signals whose default action produces a core dump.
@@ -930,6 +931,9 @@ pub struct SignalState {
     pending_by_tid: Mutex<BTreeMap<u32, Vec<PendingSignal>>>,
     pending_process: Mutex<Vec<PendingSignal>>,
     has_any_pending: AtomicBool,
+    ptrace_traced: AtomicBool,
+    ptrace_bypass_sig: AtomicU32,
+    ptrace_resume_cmd: Mutex<Option<u32>>,
     event_bus: Arc<EventBus>,
 }
 
@@ -943,8 +947,31 @@ impl SignalState {
             pending_by_tid: Mutex::new(BTreeMap::new()),
             pending_process: Mutex::new(Vec::new()),
             has_any_pending: AtomicBool::new(false),
+            ptrace_traced: AtomicBool::new(false),
+            ptrace_bypass_sig: AtomicU32::new(0),
+            ptrace_resume_cmd: Mutex::new(None),
             event_bus,
         }
+    }
+
+    pub fn set_ptrace_traced(&self, traced: bool) {
+        self.ptrace_traced.store(traced, Ordering::Release);
+        if !traced {
+            self.ptrace_bypass_sig.store(0, Ordering::Release);
+            *self.ptrace_resume_cmd.lock().unwrap() = Some(0);
+            self.event_bus.notify();
+        }
+    }
+
+    pub fn is_ptrace_traced(&self) -> bool {
+        self.ptrace_traced.load(Ordering::Acquire)
+    }
+
+    /// Resume a ptrace-stopped tracee (`inject_sig == 0` suppresses the signal;
+    /// `1..=64` delivers `inject_sig` directly without stopping again).
+    pub fn ptrace_continue(&self, inject_sig: u32) {
+        *self.ptrace_resume_cmd.lock().unwrap() = Some(inject_sig);
+        self.event_bus.notify();
     }
 
     #[inline]
@@ -1055,6 +1082,9 @@ impl SignalState {
             pending_by_tid: Mutex::new(BTreeMap::new()),
             pending_process: Mutex::new(Vec::new()),
             has_any_pending: AtomicBool::new(false),
+            ptrace_traced: AtomicBool::new(false),
+            ptrace_bypass_sig: AtomicU32::new(0),
+            ptrace_resume_cmd: Mutex::new(None),
             event_bus,
         }
     }
@@ -1098,6 +1128,9 @@ impl SignalState {
     /// True if `signum` has a non-ignored disposition (custom handler, stop, or fatal default).
     fn is_actionable(&self, signum: u32) -> bool {
         if signum == SIGKILL || signum == SIGSTOP {
+            return true;
+        }
+        if self.ptrace_traced.load(Ordering::Acquire) && (1..=64).contains(&signum) {
             return true;
         }
         let act = self.get_action(signum);
@@ -1168,8 +1201,8 @@ impl SignalState {
             .any(|s| s.signum == target_sig)
     }
 
-    /// Block a job-control-stopped thread until `SIGCONT` (returning `Ok(())`) or
-    /// `SIGKILL` / abort (returning `Err(exit_code)`).
+    /// Block a job-control-stopped or ptrace-stopped thread until resumed (`Ok(())`)
+    /// or `SIGKILL` / abort (`Err(exit_code)`).
     pub fn wait_for_continue(
         &self,
         tid: u32,
@@ -1180,7 +1213,27 @@ impl SignalState {
             if self.pop_specific(tid, SIGKILL).is_some() {
                 return Err(128 + SIGKILL as i32);
             }
-            if self.has_pending_signal(tid, SIGCONT) {
+            if let Some(inject_sig) = self.ptrace_resume_cmd.lock().unwrap().take() {
+                if (1..=64).contains(&inject_sig) {
+                    if inject_sig == SIGKILL {
+                        return Err(128 + SIGKILL as i32);
+                    }
+                    self.ptrace_bypass_sig.store(inject_sig, Ordering::Release);
+                    let _ = self.queue_to_thread(
+                        tid,
+                        PendingSignal {
+                            signum: inject_sig,
+                            si_code: 0,
+                            si_pid: 0,
+                            si_uid: 0,
+                            si_value: None,
+                            si_sigsys: None,
+                        },
+                    );
+                }
+                return Ok(());
+            }
+            if !self.ptrace_traced.load(Ordering::Acquire) && self.has_pending_signal(tid, SIGCONT) {
                 let act = self.get_action(SIGCONT);
                 if act.sa_handler == SIG_DFL || act.sa_handler == SIG_IGN {
                     let _ = self.pop_specific(tid, SIGCONT);
@@ -1381,6 +1434,14 @@ impl SignalState {
         while let Some(sig) = self.pop_deliverable(tid, delivery_sigmask) {
             if sig.signum == SIGKILL {
                 return Ok(Some(SignalDelivery::Terminate(128 + SIGKILL as i32)));
+            }
+            if self.ptrace_traced.load(Ordering::Acquire)
+                && self
+                    .ptrace_bypass_sig
+                    .compare_exchange(sig.signum, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                return Ok(Some(SignalDelivery::Stop(sig.signum)));
             }
             if sig.signum == SIGSTOP {
                 return Ok(Some(SignalDelivery::Stop(SIGSTOP)));
@@ -1684,6 +1745,14 @@ impl SignalState {
             if sig.signum == SIGKILL {
                 return Ok(Some(SignalDelivery::Terminate(128 + SIGKILL as i32)));
             }
+            if self.ptrace_traced.load(Ordering::Acquire)
+                && self
+                    .ptrace_bypass_sig
+                    .compare_exchange(sig.signum, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                return Ok(Some(SignalDelivery::Stop(sig.signum)));
+            }
             if sig.signum == SIGSTOP {
                 return Ok(Some(SignalDelivery::Stop(SIGSTOP)));
             }
@@ -1966,22 +2035,33 @@ impl SignalState {
     }
 }
 
+struct ArmedPosixTimer {
+    deadline: Instant,
+    interval: Duration,
+    signum: u32,
+    sigev_value: u64,
+    overrun: Arc<AtomicI32>,
+}
+
 struct AlarmState {
     deadline: Option<Instant>,
     interval: Duration,
     cpu_soft_deadline: Option<Instant>,
     cpu_hard_deadline: Option<Instant>,
-    virt_timer: (Duration, Duration),
-    prof_timer: (Duration, Duration),
+    virt_deadline: Option<Instant>,
+    virt_interval: Duration,
+    prof_deadline: Option<Instant>,
+    prof_interval: Duration,
+    posix_timers: BTreeMap<i32, ArmedPosixTimer>,
     shutdown: bool,
     worker_started: bool,
 }
 
 type KickCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// Process-wide `alarm(2)` / `setitimer(ITIMER_REAL)` / `RLIMIT_CPU` timer delivering
-/// `SIGALRM` / `SIGXCPU` / `SIGKILL` into `SignalState`, waking blocked syscalls
-/// (`futex`/`poll`/`epoll`/`sigsuspend`), and kicking any spinning vCPU.
+/// Process-wide `alarm(2)` / `setitimer(ITIMER_REAL/VIRTUAL/PROF)` / `RLIMIT_CPU` /
+/// POSIX `timer_settime` worker delivering signals into `SignalState`, waking blocked
+/// syscalls (`futex`/`poll`/`epoll`/`sigsuspend`), and kicking any spinning vCPU.
 pub struct AlarmTimer {
     inner: Arc<(Mutex<AlarmState>, Condvar)>,
     signals: Arc<SignalState>,
@@ -2003,8 +2083,11 @@ impl AlarmTimer {
                     interval: Duration::ZERO,
                     cpu_soft_deadline: None,
                     cpu_hard_deadline: None,
-                    virt_timer: (Duration::ZERO, Duration::ZERO),
-                    prof_timer: (Duration::ZERO, Duration::ZERO),
+                    virt_deadline: None,
+                    virt_interval: Duration::ZERO,
+                    prof_deadline: None,
+                    prof_interval: Duration::ZERO,
+                    posix_timers: BTreeMap::new(),
                     shutdown: false,
                     worker_started: false,
                 }),
@@ -2022,13 +2105,25 @@ impl AlarmTimer {
         *self.kicker.lock().unwrap() = Some(kick);
     }
 
+    /// Trigger the installed vCPU kicker immediately (e.g. for an already-expired `TIMER_ABSTIME`).
+    pub fn kick_now(&self) {
+        self.futex.notify_signals();
+        self.event_bus.notify();
+        if let Some(ref k) = *self.kicker.lock().unwrap() {
+            k();
+        }
+    }
+
     fn ensure_worker_spawned(&self) {
         let spawn_worker = {
             let (lock, cvar) = &*self.inner;
             let mut st = lock.lock().unwrap();
             let has_any = st.deadline.is_some()
                 || st.cpu_soft_deadline.is_some()
-                || st.cpu_hard_deadline.is_some();
+                || st.cpu_hard_deadline.is_some()
+                || st.virt_deadline.is_some()
+                || st.prof_deadline.is_some()
+                || !st.posix_timers.is_empty();
             let need_spawn = has_any && !st.worker_started && !st.shutdown;
             if need_spawn {
                 st.worker_started = true;
@@ -2053,43 +2148,127 @@ impl AlarmTimer {
                     if st.shutdown {
                         break;
                     }
-                    let next_dl = [st.deadline, st.cpu_soft_deadline, st.cpu_hard_deadline]
-                        .into_iter()
-                        .flatten()
-                        .min();
+                    let posix_min = st.posix_timers.values().map(|t| t.deadline).min();
+                    let next_dl = [
+                        st.deadline,
+                        st.cpu_soft_deadline,
+                        st.cpu_hard_deadline,
+                        st.virt_deadline,
+                        st.prof_deadline,
+                        posix_min,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
                     let Some(dl) = next_dl else {
                         st = cvar.wait(st).unwrap();
                         continue;
                     };
                     let now = Instant::now();
                     if now >= dl {
-                        let mut to_send: Vec<u32> = Vec::new();
+                        let mut to_send: Vec<PendingSignal> = Vec::new();
                         if st.deadline.is_some_and(|d| now >= d) {
                             if !st.interval.is_zero() {
                                 st.deadline = Some(now + st.interval);
                             } else {
                                 st.deadline = None;
                             }
-                            to_send.push(SIGALRM);
-                        }
-                        if st.cpu_hard_deadline.is_some_and(|d| now >= d) {
-                            st.cpu_hard_deadline = None;
-                            st.cpu_soft_deadline = None;
-                            to_send.push(SIGKILL);
-                        } else if st.cpu_soft_deadline.is_some_and(|d| now >= d) {
-                            st.cpu_soft_deadline = Some(now + Duration::from_secs(1));
-                            to_send.push(SIGXCPU);
-                        }
-                        drop(st);
-                        for sig in to_send {
-                            signals.queue_to_process(PendingSignal {
-                                signum: sig,
+                            to_send.push(PendingSignal {
+                                signum: SIGALRM,
                                 si_code: 0x80, // SI_KERNEL
                                 si_pid: 0,
                                 si_uid: 0,
                                 si_value: None,
                                 si_sigsys: None,
                             });
+                        }
+                        if st.virt_deadline.is_some_and(|d| now >= d) {
+                            if !st.virt_interval.is_zero() {
+                                let step = st.virt_interval.max(Duration::from_millis(1));
+                                st.virt_deadline = Some(now + step);
+                            } else {
+                                st.virt_deadline = None;
+                            }
+                            to_send.push(PendingSignal {
+                                signum: SIGVTALRM,
+                                si_code: 0x80,
+                                si_pid: 0,
+                                si_uid: 0,
+                                si_value: None,
+                                si_sigsys: None,
+                            });
+                        }
+                        if st.prof_deadline.is_some_and(|d| now >= d) {
+                            if !st.prof_interval.is_zero() {
+                                let step = st.prof_interval.max(Duration::from_millis(1));
+                                st.prof_deadline = Some(now + step);
+                            } else {
+                                st.prof_deadline = None;
+                            }
+                            to_send.push(PendingSignal {
+                                signum: SIGPROF,
+                                si_code: 0x80,
+                                si_pid: 0,
+                                si_uid: 0,
+                                si_value: None,
+                                si_sigsys: None,
+                            });
+                        }
+                        if st.cpu_hard_deadline.is_some_and(|d| now >= d) {
+                            st.cpu_hard_deadline = None;
+                            st.cpu_soft_deadline = None;
+                            to_send.push(PendingSignal {
+                                signum: SIGKILL,
+                                si_code: 0x80,
+                                si_pid: 0,
+                                si_uid: 0,
+                                si_value: None,
+                                si_sigsys: None,
+                            });
+                        } else if st.cpu_soft_deadline.is_some_and(|d| now >= d) {
+                            st.cpu_soft_deadline = Some(now + Duration::from_secs(1));
+                            to_send.push(PendingSignal {
+                                signum: SIGXCPU,
+                                si_code: 0x80,
+                                si_pid: 0,
+                                si_uid: 0,
+                                si_value: None,
+                                si_sigsys: None,
+                            });
+                        }
+                        let mut expired_posix: Vec<i32> = Vec::new();
+                        for (&tid, pt) in st.posix_timers.iter_mut() {
+                            if now >= pt.deadline {
+                                to_send.push(PendingSignal {
+                                    signum: pt.signum,
+                                    si_code: SI_TIMER,
+                                    si_pid: 0,
+                                    si_uid: 0,
+                                    si_value: Some(pt.sigev_value),
+                                    si_sigsys: None,
+                                });
+                                if !pt.interval.is_zero() {
+                                    let late = now.saturating_duration_since(pt.deadline);
+                                    let interval_ns = pt.interval.as_nanos().max(1);
+                                    let extra = (late.as_nanos() / interval_ns)
+                                        .min(i32::MAX as u128) as i32;
+                                    if extra > 0 {
+                                        let cur = pt.overrun.load(Ordering::Acquire);
+                                        pt.overrun.store(cur.saturating_add(extra), Ordering::Release);
+                                    }
+                                    let step = pt.interval.max(Duration::from_millis(1));
+                                    pt.deadline = now + step;
+                                } else {
+                                    expired_posix.push(tid);
+                                }
+                            }
+                        }
+                        for tid in expired_posix {
+                            st.posix_timers.remove(&tid);
+                        }
+                        drop(st);
+                        for sig in to_send {
+                            signals.queue_to_process(sig);
                         }
                         futex.notify_signals();
                         event_bus.notify();
@@ -2152,15 +2331,20 @@ impl AlarmTimer {
         (rem, st.interval)
     }
 
-    /// Query or update `ITIMER_VIRTUAL` / `ITIMER_PROF` `(value, interval)`.
+    /// Query current `ITIMER_VIRTUAL` / `ITIMER_PROF` `(remaining, interval)`.
     pub fn get_soft_timer(&self, is_prof: bool) -> (Duration, Duration) {
+        let now = Instant::now();
         let (lock, _) = &*self.inner;
         let st = lock.lock().unwrap();
-        if is_prof {
-            st.prof_timer
+        let (dl, intv) = if is_prof {
+            (st.prof_deadline, st.prof_interval)
         } else {
-            st.virt_timer
-        }
+            (st.virt_deadline, st.virt_interval)
+        };
+        let rem = dl
+            .map(|d| d.saturating_duration_since(now))
+            .unwrap_or(Duration::ZERO);
+        (rem, intv)
     }
 
     pub fn set_soft_timer(
@@ -2169,20 +2353,71 @@ impl AlarmTimer {
         value: Duration,
         interval: Duration,
     ) -> (Duration, Duration) {
-        let (lock, _) = &*self.inner;
-        let mut st = lock.lock().unwrap();
-        let slot = if is_prof {
-            &mut st.prof_timer
-        } else {
-            &mut st.virt_timer
+        let now = Instant::now();
+        let prev = {
+            let (lock, cvar) = &*self.inner;
+            let mut st_guard = lock.lock().unwrap();
+            let st = &mut *st_guard;
+            let (dl, intv) = if is_prof {
+                (&mut st.prof_deadline, &mut st.prof_interval)
+            } else {
+                (&mut st.virt_deadline, &mut st.virt_interval)
+            };
+            let prev_rem = dl
+                .map(|d| d.saturating_duration_since(now))
+                .unwrap_or(Duration::ZERO);
+            let prev_int = *intv;
+            if value.is_zero() {
+                *dl = None;
+                *intv = Duration::ZERO;
+            } else {
+                *dl = Some(now + value);
+                *intv = interval;
+            }
+            cvar.notify_all();
+            (prev_rem, prev_int)
         };
-        let prev = *slot;
-        *slot = if value.is_zero() {
-            (Duration::ZERO, Duration::ZERO)
-        } else {
-            (value, interval)
-        };
+        self.ensure_worker_spawned();
         prev
+    }
+
+    /// Arm or cancel a POSIX interval timer (`timer_settime`) for signal delivery.
+    pub fn set_posix_timer(
+        &self,
+        timer_id: i32,
+        delay: Option<Duration>,
+        interval: Duration,
+        signum: u32,
+        sigev_value: u64,
+        overrun: Arc<AtomicI32>,
+    ) {
+        {
+            let (lock, cvar) = &*self.inner;
+            let mut st = lock.lock().unwrap();
+            if let Some(d) = delay {
+                st.posix_timers.insert(
+                    timer_id,
+                    ArmedPosixTimer {
+                        deadline: Instant::now() + d,
+                        interval,
+                        signum,
+                        sigev_value,
+                        overrun,
+                    },
+                );
+            } else {
+                st.posix_timers.remove(&timer_id);
+            }
+            cvar.notify_all();
+        }
+        self.ensure_worker_spawned();
+    }
+
+    pub fn cancel_posix_timer(&self, timer_id: i32) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        st.posix_timers.remove(&timer_id);
+        cvar.notify_all();
     }
 
     /// Schedule or cancel an `ITIMER_REAL` / `alarm()` timer, returning `(prev_remaining, prev_interval)`.
@@ -2216,6 +2451,9 @@ impl AlarmTimer {
         st.deadline = None;
         st.cpu_soft_deadline = None;
         st.cpu_hard_deadline = None;
+        st.virt_deadline = None;
+        st.prof_deadline = None;
+        st.posix_timers.clear();
         cvar.notify_all();
     }
 }

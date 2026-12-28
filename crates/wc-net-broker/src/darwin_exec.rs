@@ -65,10 +65,20 @@ pub fn execute_darwin_host_net_op(op: &DarwinHostNetOp) -> io::Result<()> {
         let n = b.len();
         b[..2].copy_from_slice(&(n as u16).to_ne_bytes());
         // SAFETY: the live route descriptor consumes the initialized message synchronously.
-        if unsafe { libc::write(fd.as_raw_fd(), b.as_ptr().cast(), n) } != n as isize {
-            return Err(io::Error::last_os_error());
+        loop {
+            let written = unsafe { libc::write(fd.as_raw_fd(), b.as_ptr().cast(), n) };
+            if written == n as isize {
+                return Ok(());
+            }
+            if written < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Err(io::ErrorKind::WriteZero.into());
         }
-        return Ok(());
     }
     let v6 = matches!(op, AddAddrV6(..) | DelAddrV6(..));
     let fd = crate::ipc::socket(
@@ -77,17 +87,28 @@ pub fn execute_darwin_host_net_op(op: &DarwinHostNetOp) -> io::Result<()> {
         0,
     )?;
     let ioctl = |cmd: u64, b: &mut [u8; 288]| -> io::Result<()> {
-        // SAFETY: all commands below encode a request size <= 288, b is writable.
-        if unsafe { libc::ioctl(fd.as_raw_fd(), cmd, b.as_mut_ptr()) } < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+        loop {
+            // SAFETY: all commands below encode a request size <= 288, b is writable.
+            if unsafe { libc::ioctl(fd.as_raw_fd(), cmd, b.as_mut_ptr()) } >= 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         }
+    };
+    let check_name = |n: [u8; 16]| -> io::Result<[u8; 16]> {
+        if !n.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(n)
     };
     let mut b = [0; 288];
     // XNU sockio.h and in6_var.h LP64 _IOW('i', number, request).
     let (n, len, num) = match *op {
         SetFlags(n, f, change) => {
+            let n = check_name(n)?;
             b[..16].copy_from_slice(&n);
             ioctl(0xc0206911, &mut b)?;
             let old = u16::from_ne_bytes([b[16], b[17]]);
@@ -96,10 +117,12 @@ pub fn execute_darwin_host_net_op(op: &DarwinHostNetOp) -> io::Result<()> {
             (n, 32, 16)
         }
         SetMtu(n, v) => {
+            let n = check_name(n)?;
             b[16..20].copy_from_slice(&v.to_ne_bytes());
             (n, 32, 52)
         }
         AddAddrV4(n, a) | DelAddrV4(n, a) => {
+            let n = check_name(n)?;
             b[16..32].copy_from_slice(&sa(a.addr.into()));
             if matches!(op, AddAddrV4(..)) {
                 b[48..64].copy_from_slice(&sa(mask(true, a.prefix)?));
@@ -109,6 +132,7 @@ pub fn execute_darwin_host_net_op(op: &DarwinHostNetOp) -> io::Result<()> {
             }
         }
         AddAddrV6(n, a) | DelAddrV6(n, a) => {
+            let n = check_name(n)?;
             b[16..44].copy_from_slice(&sa(a.addr.into()));
             if matches!(op, AddAddrV6(..)) {
                 b[72..100].copy_from_slice(&sa(mask(false, a.prefix)?));
@@ -120,9 +144,6 @@ pub fn execute_darwin_host_net_op(op: &DarwinHostNetOp) -> io::Result<()> {
         }
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    if !n.contains(&0) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
     b[..16].copy_from_slice(&n);
     ioctl(0x80006900 | (len << 16) | num, &mut b)
 }

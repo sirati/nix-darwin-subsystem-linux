@@ -1630,7 +1630,11 @@ int main(int argc, char **argv) {
     ((char *)anon)[0] = 1;
     ((char *)anon)[pgsz] = 2;
     if (mlock(anon, (size_t)pgsz) != 0) die("mlock page 0");
-    if (madvise(anon, (size_t)(pgsz * 2), MADV_DONTNEED) != 0) die("madvise dontneed");
+    // Linux rejects MADV_DONTNEED over mlock()'d pages with EINVAL (madvise02).
+    if (madvise(anon, (size_t)(pgsz * 2), MADV_DONTNEED) != -1 || errno != EINVAL)
+        die("madvise dontneed over mlocked page must fail EINVAL");
+    if (madvise((char *)anon + pgsz, (size_t)pgsz, MADV_DONTNEED) != 0)
+        die("madvise dontneed unlocked page");
     unsigned char vec[2] = {0, 0};
     if (mincore(anon, (size_t)(pgsz * 2), vec) != 0) die("mincore");
     if ((vec[0] & 1) != 1 || (vec[1] & 1) != 0) die("mincore locked vs dontneed");

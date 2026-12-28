@@ -26,7 +26,7 @@ pub fn get_peer_cred(sock: BorrowedFd<'_>) -> io::Result<PeerCred> {
             &mut len,
         )
     })?;
-    if len as usize != size_of_val(&cred) || cred.uid == u32::MAX {
+    if len as usize != size_of_val(&cred) || cred.uid == u32::MAX || cred.gid == u32::MAX {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(PeerCred {

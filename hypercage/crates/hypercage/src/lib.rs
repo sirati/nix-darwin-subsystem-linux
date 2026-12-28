@@ -8,7 +8,7 @@ pub mod daemon;
 pub mod hl_cli;
 pub mod hvf_fork;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,13 +17,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hypercage_abi::elf::ParsedElf;
-use hypercage_abi::errno::{self, ECHILD, EFAULT, EINVAL, ENOENT, ENOEXEC, ENOSYS, EPERM, ESRCH};
+use hypercage_abi::errno::{self, ECHILD, EFAULT, EINVAL, EIO, ENOENT, ENOEXEC, ENOSYS, EPERM, ESRCH};
 use hypercage_abi::memory::GuestMemory;
 use hypercage_abi::ratchet::{OuterSeccompTightening, PrivilegeRatchet, RatchetSnapshot};
 use hypercage_abi::structs::LinuxSigInfo;
 use hypercage_abi::syscall::{
-    AT_FDCWD, CLD_EXITED, CLD_KILLED, P_ALL, P_PGID, P_PID, P_PIDFD, SIGCHLD, SIGKILL, SI_USER,
-    WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
+    AT_FDCWD, CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, PTRACE_ATTACH, PTRACE_CONT,
+    PTRACE_DETACH, PTRACE_GETEVENTMSG, PTRACE_GETSIGINFO, PTRACE_INTERRUPT, PTRACE_KILL,
+    PTRACE_LISTEN, PTRACE_SEIZE, PTRACE_SETOPTIONS, PTRACE_SINGLESTEP, PTRACE_SYSCALL, P_ALL,
+    P_PGID, P_PID, P_PIDFD, SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTRAP, SI_USER, WCONTINUED,
+    WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
 };
 pub use backend::{
     build_seatbelt_policy_for_sandbox, notify_parent_then_teardown_parallel, run_elf_on_vcpu,
@@ -51,8 +54,8 @@ pub use hypercage_kernel::{
 use hypercage_kernel::{
     load_elf64_with_interp, AuditStats, CloneThreadRequest, EventBus, FutexTable, GuestKernel,
     JailedFs, KernelConfig, KillRequest, LoadError, MountSpec, PendingSignal, PidFdOpenRequest,
-    SignalDelivery, SignalState, StdioMode, SyscallOutcome, VirtualDeviceFactory, Wait4Request,
-    WaitIdRequest,
+    ProcessControlHooks, SignalDelivery, SignalState, StdioMode, SyscallOutcome,
+    VirtualDeviceFactory, Wait4Request, WaitIdRequest,
 };
 pub use hypercage_net;
 pub use hypercage_uring;
@@ -61,7 +64,7 @@ use hypercage_kvm::process::{
     ChildSignalReceiver, ChildStatusReader, ChildStatusWriter, ForkOutcome,
     LinuxHostFileLockBackend, ParentSignalSender,
 };
-use hypercage_kvm::{KvmConfig, KvmError, KvmVcpu, KvmVm, VmExit};
+use hypercage_kvm::{KvmConfig, KvmError, KvmVcpu, KvmVcpuKicker, KvmVm, VmExit};
 
 /// Configuration for executing an ELF64 binary inside HyperCage.
 #[derive(Clone)]
@@ -595,8 +598,36 @@ impl WaitFilter {
     }
 }
 
+// Encoded control commands sent over the existing 4-byte parent->child signal pipe.
+const KVM_CCTRL_MASK: u32 = 0xFF00_0000;
+const KVM_CCTRL_PTRACE_ATTACH: u32 = 0x0100_0000;
+const KVM_CCTRL_PTRACE_CONT: u32 = 0x0200_0000;
+const KVM_CCTRL_PTRACE_DETACH: u32 = 0x0300_0000;
+const KVM_CCTRL_EPOLL_REPLY: u32 = 0x0400_0000;
+
+// Encoded control events sent over the existing 24-byte child->parent signal pipe.
+const KVM_PCTRL_MASK: u32 = 0xFF00_0000;
+const KVM_PCTRL_TRACEME: u32 = 0x0100_0000;
+const KVM_PCTRL_STOP: u32 = 0x0200_0000;
+const KVM_PCTRL_CONT: u32 = 0x0300_0000;
+const KVM_PCTRL_ASYNC: u32 = 0x0400_0000;
+const KVM_PCTRL_PIPE_WRITE: u32 = 0x0500_0000;
+const KVM_PCTRL_EPOLL_CLAIM: u32 = 0x0600_0000;
+
+struct RunningKvmChild {
+    reader: ChildStatusReader,
+    pgid: u32,
+    ptraced: bool,
+    stopped_sig: Option<i32>,
+    is_currently_stopped: bool,
+    last_stop_sig: u32,
+    continued: bool,
+    ptrace_options: u64,
+    ptrace_event_msg: u64,
+}
+
 struct ChildrenInner {
-    running: Vec<(ChildStatusReader, u32)>, // (reader, pgid)
+    running: Vec<RunningKvmChild>,
     inproc_running: Vec<(i32, u32)>,        // (guest_pid, pgid) for CLONE_VM|CLONE_FS children
     exited: Vec<(i32, i32, i32, u32)>,      // (guest_pid, host_pid, wstatus, pgid)
     pending_reap_pids: Vec<i32>,
@@ -614,6 +645,7 @@ struct SharedChildrenState {
     known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
     known_child_host_pids: Arc<Mutex<BTreeMap<i32, i32>>>,
     uid: u32,
+    pipe_epoll_gen: Mutex<HashMap<u64, (u64, u64)>>,
 }
 
 impl SharedChildrenState {
@@ -642,6 +674,7 @@ impl SharedChildrenState {
             known_children,
             known_child_host_pids,
             uid,
+            pipe_epoll_gen: Mutex::new(HashMap::new()),
         })
     }
 
@@ -659,6 +692,14 @@ impl SharedChildrenState {
             .insert(gpid, Arc::new(AtomicBool::new(false)));
         let mut g = self.inner.lock().unwrap();
         g.inproc_running.push((gpid, pgid));
+    }
+
+    fn remove_inproc_child(&self, gpid: i32) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(pos) = g.inproc_running.iter().position(|&(p, _)| p == gpid) {
+            g.inproc_running.remove(pos);
+        }
+        self.cvar.notify_all();
     }
 
     fn finish_inproc_child(&self, gpid: i32, wstatus: i32) {
@@ -700,7 +741,17 @@ impl SharedChildrenState {
             .insert(reader.guest_pid, reader.host_pid);
         let should_spawn = {
             let mut g = self.inner.lock().unwrap();
-            g.running.push((reader, pgid));
+            g.running.push(RunningKvmChild {
+                reader,
+                pgid,
+                ptraced: false,
+                stopped_sig: None,
+                is_currently_stopped: false,
+                last_stop_sig: 0,
+                continued: false,
+                ptrace_options: 0,
+                ptrace_event_msg: 0,
+            });
             if !g.watcher_started {
                 g.watcher_started = true;
                 true
@@ -720,10 +771,72 @@ impl SharedChildrenState {
         self.cvar.notify_all();
     }
 
+    /// Drain pending packets on a child's `psig` pipe, updating ptrace/stop/cont state in place
+    /// and collecting any normal signals or async-IO forwards for delivery after releasing `inner`.
+    fn drain_child_ctrl_packets(
+        &self,
+        child: &mut RunningKvmChild,
+        parent_signals: &mut Vec<(u32, i32, i32, Option<u64>)>,
+        async_forwards: &mut Vec<(i32, i32, u32)>,
+        notify_sigchld: &mut Vec<(i32, i32)>, // (gpid, si_code)
+    ) -> bool {
+        let mut changed = false;
+        while let Some(pkt) = child.reader.try_read_parent_signal() {
+            let (word, si_code, si_pid, si_value) = pkt;
+            let tag = word & KVM_PCTRL_MASK;
+            if tag == 0 {
+                parent_signals.push(pkt);
+                continue;
+            }
+            changed = true;
+            match tag {
+                KVM_PCTRL_TRACEME => {
+                    child.ptraced = true;
+                }
+                KVM_PCTRL_STOP => {
+                    let stop_sig = (word & 0xFF) as i32;
+                    child.stopped_sig = Some(stop_sig);
+                    child.is_currently_stopped = true;
+                    child.last_stop_sig = stop_sig as u32;
+                    child.continued = false;
+                    notify_sigchld.push((child.reader.guest_pid, CLD_STOPPED));
+                }
+                KVM_PCTRL_CONT => {
+                    child.stopped_sig = None;
+                    child.is_currently_stopped = false;
+                    child.continued = true;
+                    notify_sigchld.push((child.reader.guest_pid, CLD_CONTINUED));
+                }
+                KVM_PCTRL_ASYNC => {
+                    let sig = word & 0xFF;
+                    async_forwards.push((si_pid, si_code, sig));
+                }
+                KVM_PCTRL_PIPE_WRITE => {
+                    if let Some(ino) = si_value {
+                        self.record_pipe_write(ino);
+                    }
+                }
+                KVM_PCTRL_EPOLL_CLAIM => {
+                    let won = si_value
+                        .map(|ino| self.try_claim_epoll_exclusive(ino))
+                        .unwrap_or(false);
+                    let _ = child
+                        .reader
+                        .send_signal(KVM_CCTRL_EPOLL_REPLY | u32::from(won));
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
     fn watcher_loop(&self) {
         loop {
             let mut newly_exited: Vec<(i32, i32, i32, u32)> = Vec::new();
             let mut parent_signals: Vec<(u32, i32, i32, Option<u64>)> = Vec::new();
+            let mut async_forwards: Vec<(i32, i32, u32)> = Vec::new();
+            let mut stop_cont_sigchld: Vec<(i32, i32)> = Vec::new();
+            let mut ctrl_changed = false;
             {
                 let mut g = self.inner.lock().unwrap();
                 while g.running.is_empty() && !g.shutdown {
@@ -734,55 +847,117 @@ impl SharedChildrenState {
                 }
                 let mut i = 0usize;
                 while i < g.running.len() {
-                    while let Some(pkt) = g.running[i].0.try_read_parent_signal() {
-                        parent_signals.push(pkt);
+                    if self.drain_child_ctrl_packets(
+                        &mut g.running[i],
+                        &mut parent_signals,
+                        &mut async_forwards,
+                        &mut stop_cont_sigchld,
+                    ) {
+                        ctrl_changed = true;
                     }
-                    match g.running[i].0.try_read_status() {
+                    match g.running[i].reader.try_read_status() {
                         Ok(Some((gpid, wstatus))) => {
-                            while let Some(pkt) = g.running[i].0.try_read_parent_signal() {
-                                parent_signals.push(pkt);
+                            if self.drain_child_ctrl_packets(
+                                &mut g.running[i],
+                                &mut parent_signals,
+                                &mut async_forwards,
+                                &mut stop_cont_sigchld,
+                            ) {
+                                ctrl_changed = true;
                             }
                             let actual_gpid = if gpid == 0 {
-                                g.running[i].0.guest_pid
+                                g.running[i].reader.guest_pid
                             } else {
                                 gpid
                             };
-                            let (removed, pgid) = g.running.remove(i);
-                            newly_exited.push((actual_gpid, removed.host_pid, wstatus, pgid));
+                            let removed = g.running.remove(i);
+                            newly_exited.push((
+                                actual_gpid,
+                                removed.reader.host_pid,
+                                wstatus,
+                                removed.pgid,
+                            ));
                         }
                         Ok(None) => {
                             i += 1;
                         }
                         Err(_) => {
-                            let (removed, pgid) = g.running.remove(i);
-                            newly_exited.push((removed.guest_pid, removed.host_pid, 9, pgid));
+                            let removed = g.running.remove(i);
+                            newly_exited.push((
+                                removed.reader.guest_pid,
+                                removed.reader.host_pid,
+                                9,
+                                removed.pgid,
+                            ));
                         }
                     }
                 }
+                // Queue child->parent signals BEFORE publishing into `g.exited`, AND push
+                // `g.exited` while still holding `g` so `wait_for_child` never sees a child
+                // absent from both `g.running` and `g.exited` (prevents spurious `ECHILD`).
+                for (signum, si_code, si_pid, si_value) in parent_signals.drain(..) {
+                    self.signals.queue_to_process(PendingSignal {
+                        signum,
+                        si_code,
+                        si_pid,
+                        si_uid: self.uid,
+                        si_value,
+                        si_sigsys: None,
+                    });
+                    self.futex.notify_signals();
+                    self.event_bus.notify();
+                }
+                for &(gpid, host_pid, wstatus, pgid) in &newly_exited {
+                    g.exited.push((gpid, host_pid, wstatus, pgid));
+                }
             }
-            let had_activity = !parent_signals.is_empty() || !newly_exited.is_empty();
-            // Queue all child->parent signals BEFORE publishing child exit status into
-            // `g.exited`, so a parent returning from `waitpid(child)` is guaranteed to
-            // observe any signal the child sent prior to `_exit()`.
-            for (signum, si_code, si_pid, si_value) in parent_signals {
-                self.signals.queue_to_process(PendingSignal {
-                    signum,
-                    si_code,
-                    si_pid,
-                    si_uid: self.uid,
-                    si_value,
-                    si_sigsys: None,
-                });
+            let had_activity = !newly_exited.is_empty()
+                || !async_forwards.is_empty()
+                || !stop_cont_sigchld.is_empty()
+                || ctrl_changed;
+            for (owner_pid, owner_type, signum) in async_forwards {
+                if owner_type == 2 || owner_pid < 0 {
+                    let pgrp = owner_pid.unsigned_abs();
+                    let _ = self.send_signal_to_pgid(pgrp, signum);
+                    self.signals.queue_to_process(PendingSignal {
+                        signum,
+                        si_code: 1, // POLL_IN
+                        si_pid: owner_pid,
+                        si_uid: self.uid,
+                        si_value: None,
+                        si_sigsys: None,
+                    });
+                    self.futex.notify_signals();
+                    self.event_bus.notify();
+                } else if owner_pid > 0 && self.send_signal_to_child(owner_pid, signum) != 0 {
+                    self.signals.queue_to_process(PendingSignal {
+                        signum,
+                        si_code: 1, // POLL_IN
+                        si_pid: owner_pid,
+                        si_uid: self.uid,
+                        si_value: None,
+                        si_sigsys: None,
+                    });
+                    self.futex.notify_signals();
+                    self.event_bus.notify();
+                }
+            }
+            if !stop_cont_sigchld.is_empty() || ctrl_changed {
+                for (gpid, si_code) in stop_cont_sigchld {
+                    self.signals.queue_to_process(PendingSignal {
+                        signum: SIGCHLD,
+                        si_code,
+                        si_pid: gpid,
+                        si_uid: self.uid,
+                        si_value: None,
+                        si_sigsys: None,
+                    });
+                }
                 self.futex.notify_signals();
                 self.event_bus.notify();
+                self.cvar.notify_all();
             }
             if !newly_exited.is_empty() {
-                {
-                    let mut g = self.inner.lock().unwrap();
-                    for &(gpid, host_pid, wstatus, pgid) in &newly_exited {
-                        g.exited.push((gpid, host_pid, wstatus, pgid));
-                    }
-                }
                 for (gpid, _host_pid, wstatus, _pgid) in newly_exited {
                     self.mark_child_exited(gpid);
                     let sig = wstatus & 0x7F;
@@ -812,6 +987,11 @@ impl SharedChildrenState {
         }
     }
 
+    fn with_locked<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _g = self.inner.lock().unwrap();
+        f()
+    }
+
     fn shutdown(&self) {
         {
             let mut g = self.inner.lock().unwrap();
@@ -825,11 +1005,11 @@ impl SharedChildrenState {
 
     fn send_signal_to_child(&self, target_pid: i32, signum: u32) -> i64 {
         let g = self.inner.lock().unwrap();
-        if let Some((child, _)) = g.running.iter().find(|(c, _)| c.guest_pid == target_pid) {
+        if let Some(child) = g.running.iter().find(|c| c.reader.guest_pid == target_pid) {
             if signum == 0 {
                 return 0;
             }
-            return match child.send_signal(signum) {
+            return match child.reader.send_signal(signum) {
                 Ok(()) => 0,
                 Err(e) => errno::neg(e),
             };
@@ -844,11 +1024,11 @@ impl SharedChildrenState {
     fn send_signal_to_pgid(&self, target_pgid: u32, signum: u32) -> i64 {
         let g = self.inner.lock().unwrap();
         let mut matched = false;
-        for (child, pgid) in &g.running {
-            if *pgid == target_pgid {
+        for child in &g.running {
+            if child.pgid == target_pgid {
                 matched = true;
                 if signum != 0 {
-                    let _ = child.send_signal(signum);
+                    let _ = child.reader.send_signal(signum);
                 }
             }
         }
@@ -856,6 +1036,127 @@ impl SharedChildrenState {
             0
         } else {
             errno::neg(ESRCH)
+        }
+    }
+
+    fn record_pipe_write(&self, pipe_ino: u64) {
+        let mut g = self.pipe_epoll_gen.lock().unwrap();
+        let entry = g.entry(pipe_ino).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+    }
+
+    fn try_claim_epoll_exclusive(&self, pipe_ino: u64) -> bool {
+        let mut g = self.pipe_epoll_gen.lock().unwrap();
+        let entry = g.entry(pipe_ino).or_insert((0, 0));
+        if entry.0 == 0 {
+            return false;
+        }
+        if entry.1 < entry.0 {
+            entry.1 = entry.1.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ptrace_child(&self, request: u64, pid: i32, data: u64) -> Result<i64, i32> {
+        let mut g = self.inner.lock().unwrap();
+        let Some(ch) = g.running.iter_mut().find(|c| c.reader.guest_pid == pid) else {
+            return Err(ESRCH);
+        };
+        match request {
+            PTRACE_ATTACH | PTRACE_SEIZE => {
+                if ch.ptraced {
+                    return Err(EPERM);
+                }
+                ch.ptraced = true;
+                let send_stop = u32::from(request == PTRACE_ATTACH);
+                ch.reader
+                    .send_signal(KVM_CCTRL_PTRACE_ATTACH | send_stop)?;
+                Ok(0)
+            }
+            PTRACE_CONT | PTRACE_SYSCALL | PTRACE_SINGLESTEP => {
+                if !ch.ptraced || !ch.is_currently_stopped {
+                    return Err(ESRCH);
+                }
+                ch.stopped_sig = None;
+                ch.is_currently_stopped = false;
+                ch.reader
+                    .send_signal(KVM_CCTRL_PTRACE_CONT | (data as u32 & 0xFF))?;
+                Ok(0)
+            }
+            PTRACE_DETACH => {
+                if !ch.ptraced {
+                    return Err(ESRCH);
+                }
+                ch.ptraced = false;
+                ch.stopped_sig = None;
+                ch.is_currently_stopped = false;
+                ch.reader
+                    .send_signal(KVM_CCTRL_PTRACE_DETACH | (data as u32 & 0xFF))?;
+                Ok(0)
+            }
+            PTRACE_KILL => {
+                if !ch.ptraced {
+                    return Err(ESRCH);
+                }
+                ch.stopped_sig = None;
+                ch.is_currently_stopped = false;
+                ch.reader.send_signal(SIGKILL)?;
+                Ok(0)
+            }
+            PTRACE_SETOPTIONS => {
+                if !ch.ptraced || !ch.is_currently_stopped {
+                    return Err(ESRCH);
+                }
+                if (data & !0x001F_FFFF) != 0 {
+                    return Err(EINVAL);
+                }
+                ch.ptrace_options = data;
+                Ok(0)
+            }
+            PTRACE_INTERRUPT => {
+                if !ch.ptraced {
+                    return Err(ESRCH);
+                }
+                ch.reader.send_signal(SIGTRAP)?;
+                Ok(0)
+            }
+            PTRACE_LISTEN => {
+                if !ch.ptraced {
+                    return Err(ESRCH);
+                }
+                Ok(0)
+            }
+            _ => Err(EIO),
+        }
+    }
+
+    fn ptrace_read(&self, request: u64, pid: i32) -> Result<Vec<u8>, i32> {
+        let g = self.inner.lock().unwrap();
+        let Some(ch) = g.running.iter().find(|c| c.reader.guest_pid == pid) else {
+            return Err(ESRCH);
+        };
+        if !ch.ptraced || !ch.is_currently_stopped {
+            return Err(ESRCH);
+        }
+        match request {
+            PTRACE_GETEVENTMSG => Ok(ch.ptrace_event_msg.to_le_bytes().to_vec()),
+            PTRACE_GETSIGINFO => {
+                let si = LinuxSigInfo {
+                    si_signo: ch.last_stop_sig as i32,
+                    si_errno: 0,
+                    si_code: SI_USER,
+                    si_pid: 0,
+                    si_uid: 0,
+                    si_status: 0,
+                    si_addr: None,
+                    si_value: None,
+                    si_sigsys: None,
+                };
+                Ok(si.to_bytes().to_vec())
+            }
+            _ => Err(EIO),
         }
     }
 
@@ -881,6 +1182,8 @@ impl SharedChildrenState {
     fn wait_for_child(
         &self,
         filter: WaitFilter,
+        want_stopped: bool,
+        want_continued: bool,
         nonblocking: bool,
         nowait: bool,
         should_abort: impl Fn() -> bool,
@@ -914,7 +1217,7 @@ impl SharedChildrenState {
             let has_matching_running = g
                 .running
                 .iter()
-                .any(|(c, pg)| filter.matches(c.guest_pid, *pg))
+                .any(|c| filter.matches(c.reader.guest_pid, c.pgid))
                 || g.inproc_running
                     .iter()
                     .any(|&(gp, pg)| filter.matches(gp, pg));
@@ -922,25 +1225,75 @@ impl SharedChildrenState {
                 return Err(ECHILD);
             }
 
-            // 2. Poll matching running children directly in case one exited before the watcher ticked.
+            // 2. Drain any pending control packets (PTRACE_TRACEME / STOP / CONT) on matching children
+            // before checking stop/continued/exited status so stop notifications never race.
+            let mut parent_sigs = Vec::new();
+            let mut async_fwds = Vec::new();
+            let mut sc_sigchld = Vec::new();
+            for ch in &mut g.running {
+                if filter.matches(ch.reader.guest_pid, ch.pgid) {
+                    let _ = self.drain_child_ctrl_packets(
+                        ch,
+                        &mut parent_sigs,
+                        &mut async_fwds,
+                        &mut sc_sigchld,
+                    );
+                }
+            }
+            for (signum, si_code, si_pid, si_value) in parent_sigs {
+                self.signals.queue_to_process(PendingSignal {
+                    signum,
+                    si_code,
+                    si_pid,
+                    si_uid: self.uid,
+                    si_value,
+                    si_sigsys: None,
+                });
+            }
+
+            if let Some(ch) = g.running.iter_mut().find(|c| {
+                c.stopped_sig.is_some()
+                    && (want_stopped || c.ptraced)
+                    && filter.matches(c.reader.guest_pid, c.pgid)
+            }) {
+                let sig = ch.stopped_sig.unwrap();
+                if !nowait {
+                    ch.stopped_sig = None;
+                }
+                return Ok(Some((ch.reader.guest_pid, ((sig & 0xFF) << 8) | 0x7F)));
+            }
+            if want_continued {
+                if let Some(ch) = g
+                    .running
+                    .iter_mut()
+                    .find(|c| c.continued && filter.matches(c.reader.guest_pid, c.pgid))
+                {
+                    if !nowait {
+                        ch.continued = false;
+                    }
+                    return Ok(Some((ch.reader.guest_pid, 0xFFFF)));
+                }
+            }
+
+            // 3. Poll matching running children directly in case one exited before the watcher ticked.
             let mut idx = 0usize;
             while idx < g.running.len() {
-                if !filter.matches(g.running[idx].0.guest_pid, g.running[idx].1) {
+                if !filter.matches(g.running[idx].reader.guest_pid, g.running[idx].pgid) {
                     idx += 1;
                     continue;
                 }
-                match g.running[idx].0.try_read_status() {
+                match g.running[idx].reader.try_read_status() {
                     Ok(Some((gpid, wstatus))) => {
                         let actual_gpid = if gpid == 0 {
-                            g.running[idx].0.guest_pid
+                            g.running[idx].reader.guest_pid
                         } else {
                             gpid
                         };
-                        let (removed, pgid) = g.running.remove(idx);
+                        let removed = g.running.remove(idx);
                         self.mark_child_exited(actual_gpid);
                         if nowait {
                             g.exited
-                                .push((actual_gpid, removed.host_pid, wstatus, pgid));
+                                .push((actual_gpid, removed.reader.host_pid, wstatus, removed.pgid));
                             return Ok(Some((actual_gpid, wstatus)));
                         }
                         self.known_children.lock().unwrap().remove(&actual_gpid);
@@ -948,7 +1301,7 @@ impl SharedChildrenState {
                             .lock()
                             .unwrap()
                             .remove(&actual_gpid);
-                        g.pending_reap_pids.push(removed.host_pid);
+                        g.pending_reap_pids.push(removed.reader.host_pid);
                         reap_host_pids_nonblocking(&mut g.pending_reap_pids);
                         return Ok(Some((actual_gpid, wstatus)));
                     }
@@ -956,16 +1309,17 @@ impl SharedChildrenState {
                         idx += 1;
                     }
                     Err(_) => {
-                        let (removed, pgid) = g.running.remove(idx);
-                        let gpid = removed.guest_pid;
+                        let removed = g.running.remove(idx);
+                        let gpid = removed.reader.guest_pid;
                         self.mark_child_exited(gpid);
                         if nowait {
-                            g.exited.push((gpid, removed.host_pid, 9, pgid));
+                            g.exited
+                                .push((gpid, removed.reader.host_pid, 9, removed.pgid));
                             return Ok(Some((gpid, 9)));
                         }
                         self.known_children.lock().unwrap().remove(&gpid);
                         self.known_child_host_pids.lock().unwrap().remove(&gpid);
-                        g.pending_reap_pids.push(removed.host_pid);
+                        g.pending_reap_pids.push(removed.reader.host_pid);
                         reap_host_pids_nonblocking(&mut g.pending_reap_pids);
                         return Ok(Some((gpid, 9)));
                     }
@@ -986,6 +1340,90 @@ impl SharedChildrenState {
     }
 }
 
+struct KvmProcessHooks {
+    children: Arc<SharedChildrenState>,
+    parent_sig_tx: Option<Arc<ParentSignalSender>>,
+    parent_ns_pid: i32,
+    epoll_claim_ack: Arc<(Mutex<Option<bool>>, Condvar)>,
+}
+
+impl ProcessControlHooks for KvmProcessHooks {
+    fn on_ptrace_traceme(&self) {
+        if let Some(ref tx) = self.parent_sig_tx {
+            let _ = tx.send_signal(KVM_PCTRL_TRACEME, 0, self.parent_ns_pid, None);
+        }
+    }
+
+    fn on_ptrace_child(
+        &self,
+        request: u64,
+        pid: i32,
+        _addr: u64,
+        data: u64,
+    ) -> Result<i64, i32> {
+        self.children.ptrace_child(request, pid, data)
+    }
+
+    fn on_ptrace_read(
+        &self,
+        request: u64,
+        pid: i32,
+        _addr: u64,
+        _len: usize,
+    ) -> Result<Vec<u8>, i32> {
+        self.children.ptrace_read(request, pid)
+    }
+
+    fn on_async_io_signal(&self, owner_pid: i32, owner_type: i32, signum: u32) {
+        if owner_type == 2 || owner_pid < 0 {
+            let pgrp = owner_pid.unsigned_abs();
+            let _ = self.children.send_signal_to_pgid(pgrp, signum);
+            if let Some(ref tx) = self.parent_sig_tx {
+                let _ = tx.send_signal(KVM_PCTRL_ASYNC | (signum & 0xFF), owner_type, owner_pid, None);
+            }
+        } else if owner_pid > 0 && self.children.send_signal_to_child(owner_pid, signum) != 0 {
+            if let Some(ref tx) = self.parent_sig_tx {
+                let _ = tx.send_signal(KVM_PCTRL_ASYNC | (signum & 0xFF), owner_type, owner_pid, None);
+            }
+        }
+    }
+
+    fn on_pipe_write(&self, pipe_ino: u64) {
+        self.children.record_pipe_write(pipe_ino);
+        if let Some(ref tx) = self.parent_sig_tx {
+            let _ = tx.send_signal(KVM_PCTRL_PIPE_WRITE, 0, self.parent_ns_pid, Some(pipe_ino));
+        }
+    }
+
+    fn try_claim_epoll_exclusive(&self, pipe_ino: u64) -> Option<bool> {
+        if let Some(ref tx) = self.parent_sig_tx {
+            let (lock, cv) = &*self.epoll_claim_ack;
+            {
+                let mut g = lock.lock().unwrap();
+                *g = None;
+            }
+            if tx
+                .send_signal(KVM_PCTRL_EPOLL_CLAIM, 0, self.parent_ns_pid, Some(pipe_ino))
+                .is_err()
+            {
+                return None;
+            }
+            let mut g = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_millis(80);
+            while g.is_none() {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (ng, _) = cv.wait_timeout(g, deadline - now).unwrap();
+                g = ng;
+            }
+            return g.take();
+        }
+        Some(self.children.try_claim_epoll_exclusive(pipe_ino))
+    }
+}
+
 fn handle_wait4_outcome<M: GuestMemory, R: PrivilegeRatchet>(
     mem: &mut M,
     kernel: &GuestKernel<R>,
@@ -1000,6 +1438,8 @@ fn handle_wait4_outcome<M: GuestMemory, R: PrivilegeRatchet>(
         return errno::neg(ESRCH);
     }
     let nonblocking = (req.options & WNOHANG) != 0;
+    let want_stopped = (req.options & WUNTRACED) != 0;
+    let want_continued = (req.options & WCONTINUED) != 0;
     let filter = if req.pid > 0 {
         WaitFilter::Pid(req.pid)
     } else if req.pid == 0 {
@@ -1009,7 +1449,14 @@ fn handle_wait4_outcome<M: GuestMemory, R: PrivilegeRatchet>(
     } else {
         WaitFilter::Pgid((-req.pid) as u32)
     };
-    match shared_children.wait_for_child(filter, nonblocking, false, || kernel.futex.is_exiting()) {
+    match shared_children.wait_for_child(
+        filter,
+        want_stopped,
+        want_continued,
+        nonblocking,
+        false,
+        || kernel.futex.is_exiting(),
+    ) {
         Ok(Some((gpid, wstatus))) => {
             if req.wstatus_ptr != 0 && mem.write_u32(req.wstatus_ptr, wstatus as u32).is_err() {
                 return errno::neg(EFAULT);
@@ -1035,6 +1482,8 @@ fn handle_waitid_outcome<M: GuestMemory, R: PrivilegeRatchet>(
     }
     let nonblocking = (req.options & WNOHANG) != 0;
     let nowait = (req.options & WNOWAIT) != 0;
+    let want_stopped = (req.options & hypercage_abi::syscall::WSTOPPED) != 0;
+    let want_continued = (req.options & WCONTINUED) != 0;
     let filter = match req.idtype {
         P_PID => WaitFilter::Pid(req.id),
         P_PIDFD => match kernel.fs.pidfd_pid(req.id) {
@@ -1055,11 +1504,22 @@ fn handle_waitid_outcome<M: GuestMemory, R: PrivilegeRatchet>(
         P_ALL => WaitFilter::Any,
         _ => return errno::neg(EINVAL),
     };
-    match shared_children.wait_for_child(filter, nonblocking, nowait, || kernel.futex.is_exiting()) {
+    match shared_children.wait_for_child(
+        filter,
+        want_stopped,
+        want_continued,
+        nonblocking,
+        nowait,
+        || kernel.futex.is_exiting(),
+    ) {
         Ok(Some((gpid, wstatus))) => {
             if req.infop != 0 {
                 let sig = wstatus & 0x7F;
-                let (si_code, si_status) = if sig == 0 {
+                let (si_code, si_status) = if wstatus == 0xFFFF {
+                    (CLD_CONTINUED, SIGCONT as i32)
+                } else if (wstatus & 0xFF) == 0x7F {
+                    (CLD_STOPPED, (wstatus >> 8) & 0xFF)
+                } else if sig == 0 {
                     (CLD_EXITED, (wstatus >> 8) & 0xFF)
                 } else {
                     let is_core_sig = matches!(sig, 3 | 4 | 5 | 6 | 7 | 8 | 11 | 24 | 25 | 31);
@@ -1178,6 +1638,8 @@ fn handle_pidfd_open_outcome<R: PrivilegeRatchet>(
 fn spawn_child_signal_receiver<R: PrivilegeRatchet>(
     sig_rx: ChildSignalReceiver,
     kernel: &GuestKernel<R>,
+    kicker: KvmVcpuKicker,
+    epoll_claim_ack: Arc<(Mutex<Option<bool>>, Condvar)>,
 ) -> Option<JoinHandle<()>> {
     let signals = Arc::clone(&kernel.signals);
     let futex = Arc::clone(&kernel.futex);
@@ -1193,7 +1655,59 @@ fn spawn_child_signal_receiver<R: PrivilegeRatchet>(
                 return;
             }
             match sig_rx.poll_signal(50) {
-                Ok(Some(signum)) => {
+                Ok(Some(word)) => {
+                    let tag = word & KVM_CCTRL_MASK;
+                    if tag != 0 {
+                        let arg = word & 0xFF;
+                        match tag {
+                            KVM_CCTRL_PTRACE_ATTACH => {
+                                signals.set_ptrace_traced(true);
+                                if arg != 0 {
+                                    signals.queue_to_process(PendingSignal {
+                                        signum: SIGSTOP,
+                                        si_code: SI_USER,
+                                        si_pid: ppid,
+                                        si_uid: uid,
+                                        si_value: None,
+                                        si_sigsys: None,
+                                    });
+                                    futex.notify_signals();
+                                    bus.notify();
+                                    kicker.kick();
+                                }
+                            }
+                            KVM_CCTRL_PTRACE_CONT => {
+                                signals.ptrace_continue(arg);
+                                futex.notify_signals();
+                                bus.notify();
+                                kicker.kick();
+                            }
+                            KVM_CCTRL_PTRACE_DETACH => {
+                                signals.set_ptrace_traced(false);
+                                if arg != 0 {
+                                    signals.queue_to_process(PendingSignal {
+                                        signum: arg,
+                                        si_code: SI_USER,
+                                        si_pid: ppid,
+                                        si_uid: uid,
+                                        si_value: None,
+                                        si_sigsys: None,
+                                    });
+                                }
+                                futex.notify_signals();
+                                bus.notify();
+                                kicker.kick();
+                            }
+                            KVM_CCTRL_EPOLL_REPLY => {
+                                let (lock, cv) = &*epoll_claim_ack;
+                                *lock.lock().unwrap() = Some(arg != 0);
+                                cv.notify_all();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    let signum = word;
                     if signum == SIGKILL {
                         let _ = exit_sig.compare_exchange(
                             0,
@@ -1207,8 +1721,17 @@ fn spawn_child_signal_receiver<R: PrivilegeRatchet>(
                             Ordering::SeqCst,
                             Ordering::SeqCst,
                         );
+                        signals.queue_to_process(PendingSignal {
+                            signum: SIGKILL,
+                            si_code: SI_USER,
+                            si_pid: ppid,
+                            si_uid: uid,
+                            si_value: None,
+                            si_sigsys: None,
+                        });
                         futex.wake_all_for_exit();
                         bus.notify();
+                        kicker.kick();
                         return;
                     }
                     signals.queue_to_process(PendingSignal {
@@ -1221,6 +1744,7 @@ fn spawn_child_signal_receiver<R: PrivilegeRatchet>(
                     });
                     futex.notify_signals();
                     bus.notify();
+                    kicker.kick();
                 }
                 Ok(None) => {}
                 Err(_) => return,
@@ -1229,6 +1753,16 @@ fn spawn_child_signal_receiver<R: PrivilegeRatchet>(
         .ok()
 }
 
+enum KvmVforkOutcome {
+    Exited,
+    HandoffExec(
+        hypercage_abi::structs::GuestRegs,
+        hypercage_kernel::JailedFs,
+        u64,
+    ),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_guest_thread<R: PrivilegeRatchet + Send + 'static>(
     parent_vcpu: &KvmVcpu,
     parent_kernel: &GuestKernel<R>,
@@ -1237,7 +1771,8 @@ fn spawn_guest_thread<R: PrivilegeRatchet + Send + 'static>(
     shared_children: &Arc<SharedChildrenState>,
     parent_sig_tx: Option<Arc<ParentSignalSender>>,
     vvar_addr: u64,
-) -> Result<(), i32> {
+    vfork_gate: Option<Arc<(Mutex<Option<KvmVforkOutcome>>, Condvar)>>,
+) -> Result<Option<JoinHandle<()>>, i32> {
     let mut child_vcpu = parent_vcpu.spawn_vcpu().map_err(|_| hypercage_abi::errno::ENOMEM)?;
     if req.parent_tid_ptr != 0 {
         let _ = child_vcpu.write_u32(req.parent_tid_ptr, req.child_tid);
@@ -1259,7 +1794,14 @@ fn spawn_guest_thread<R: PrivilegeRatchet + Send + 'static>(
     let waitable_pid = req.waitable_child_pid;
     let child_kernel = if let Some(gpid) = waitable_pid {
         shared_children.push_inproc_child(gpid, parent_kernel.config.pgid);
-        parent_kernel.clone_for_waitable_vm_child(gpid, clear_ctid, child_ratchet)
+        parent_kernel.clone_for_waitable_vm_child(
+            gpid,
+            clear_ctid,
+            req.clone_fs,
+            req.clone_files,
+            req.clone_sighand,
+            child_ratchet,
+        )
     } else {
         parent_kernel.clone_for_thread(req.child_tid, clear_ctid, child_ratchet)
     };
@@ -1269,11 +1811,16 @@ fn spawn_guest_thread<R: PrivilegeRatchet + Send + 'static>(
             if let Some(gpid) = waitable_pid {
                 shared_children.finish_inproc_child(gpid, 1 << 8);
             }
+            if let Some(ref gate) = vfork_gate {
+                *gate.0.lock().unwrap() = Some(KvmVforkOutcome::Exited);
+                gate.1.notify_all();
+            }
             hypercage_abi::errno::EINVAL
         })?;
 
     let handles_bg = Arc::clone(worker_handles);
     let children_bg = Arc::clone(shared_children);
+    let gate_bg = vfork_gate.clone();
     let handle = std::thread::Builder::new()
         .name(format!("hypercage-vcpu-{}", req.child_tid))
         .spawn(move || {
@@ -1285,18 +1832,28 @@ fn spawn_guest_thread<R: PrivilegeRatchet + Send + 'static>(
                 parent_sig_tx,
                 vvar_addr,
                 waitable_pid,
+                gate_bg,
             );
         })
         .map_err(|_| {
             if let Some(gpid) = waitable_pid {
                 shared_children.finish_inproc_child(gpid, 1 << 8);
             }
+            if let Some(ref gate) = vfork_gate {
+                *gate.0.lock().unwrap() = Some(KvmVforkOutcome::Exited);
+                gate.1.notify_all();
+            }
             hypercage_abi::errno::EAGAIN
         })?;
-    worker_handles.lock().unwrap().push(handle);
-    Ok(())
+    if vfork_gate.is_some() {
+        Ok(Some(handle))
+    } else {
+        worker_handles.lock().unwrap().push(handle);
+        Ok(None)
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
     mut vcpu: KvmVcpu,
     mut kernel: GuestKernel<R>,
@@ -1305,6 +1862,7 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
     parent_sig_tx: Option<Arc<ParentSignalSender>>,
     vvar_addr: u64,
     waitable_pid: Option<i32>,
+    vfork_gate: Option<Arc<(Mutex<Option<KvmVforkOutcome>>, Condvar)>>,
 ) {
     let finish_if_waitable = |kernel: &mut GuestKernel<R>, vcpu: &mut KvmVcpu, wstatus: i32| {
         // Unregister thread BEFORE waking parent's wait4 so `/proc/self/task` immediately
@@ -1312,6 +1870,13 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
         kernel.handle_thread_exit(vcpu);
         if let Some(gpid) = waitable_pid {
             shared_children.finish_inproc_child(gpid, wstatus);
+        }
+        if let Some(ref gate) = vfork_gate {
+            let mut g = gate.0.lock().unwrap();
+            if g.is_none() {
+                *g = Some(KvmVforkOutcome::Exited);
+                gate.1.notify_all();
+            }
         }
     };
     loop {
@@ -1329,6 +1894,11 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                 }
                 match kernel.handle_syscall(&mut vcpu, &regs) {
                     SyscallOutcome::Continue(ret) => {
+                        if regs.rax == hypercage_abi::syscall::SYS_PRCTL {
+                            let tsd = kernel.tsc_mode.load(Ordering::Acquire) == 2;
+                            vcpu.set_tsc_sigsegv_mode(tsd);
+                            vcpu.set_vvar_tsc_valid(vvar_addr, !tsd);
+                        }
                         match kernel.try_deliver_pending_signal(&mut vcpu, &regs, ret) {
                             Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
                                 if vcpu.enter_ring3_with_regs(&handler_regs).is_err() {
@@ -1360,7 +1930,7 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                         }
                     }
                     SyscallOutcome::SigReturn(restored) => {
-                        match kernel.try_deliver_pending_signal(&mut vcpu, &restored, restored.rax as i64) {
+                        match kernel.try_deliver_async_interrupt_signal(&mut vcpu, &restored) {
                             Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
                                 if vcpu.enter_ring3_with_regs(&handler_regs).is_err() {
                                     finish_if_waitable(&mut kernel, &mut vcpu, 11);
@@ -1404,6 +1974,11 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                         return;
                     }
                     SyscallOutcome::CloneThread(req) => {
+                        let sub_vfork_gate = if req.clone_vfork {
+                            Some(Arc::new((Mutex::new(None), Condvar::new())))
+                        } else {
+                            None
+                        };
                         match spawn_guest_thread(
                             &vcpu,
                             &kernel,
@@ -1412,9 +1987,169 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                             &shared_children,
                             parent_sig_tx.clone(),
                             vvar_addr,
+                            sub_vfork_gate.clone(),
                         ) {
-                            Ok(()) => {
-                                if vcpu.complete_syscall(i64::from(req.child_tid)).is_err() {
+                            Ok(vfork_handle) => {
+                                let mut handoff_exec: Option<(
+                                    hypercage_abi::structs::GuestRegs,
+                                    hypercage_kernel::JailedFs,
+                                    u64,
+                                )> = None;
+                                let mut vfork_finished = false;
+                                if let Some(ref gate) = sub_vfork_gate {
+                                    let deadline = Instant::now() + Duration::from_secs(10);
+                                    let mut g = gate.0.lock().unwrap();
+                                    while g.is_none()
+                                        && !kernel.is_timed_out()
+                                        && !kernel.futex.is_exiting()
+                                    {
+                                        let now = Instant::now();
+                                        if now >= deadline {
+                                            break;
+                                        }
+                                        let (ng, _) = gate
+                                            .1
+                                            .wait_timeout(
+                                                g,
+                                                (deadline - now).min(Duration::from_millis(20)),
+                                            )
+                                            .unwrap();
+                                        g = ng;
+                                    }
+                                    match g.take() {
+                                        Some(KvmVforkOutcome::HandoffExec(er, hfs, hfsb)) => {
+                                            vfork_finished = true;
+                                            handoff_exec = Some((er, hfs, hfsb));
+                                        }
+                                        Some(KvmVforkOutcome::Exited) => {
+                                            vfork_finished = true;
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                // Wait for the vfork worker thread to completely exit and release
+                                // all Rust mutexes / allocator locks BEFORE calling `fork()`!
+                                if let Some(vh) = vfork_handle {
+                                    if vfork_finished {
+                                        let _ = vh.join();
+                                    } else {
+                                        worker_handles.lock().unwrap().push(vh);
+                                    }
+                                }
+                                if let Some((exec_regs, handoff_fs, handoff_fs_base)) =
+                                    handoff_exec
+                                {
+                                    let gpid =
+                                        req.waitable_child_pid.unwrap_or(req.child_tid as i32);
+                                    let fork_res = shared_children.with_locked(|| {
+                                        kernel.fs.with_fork_quiesce(|| {
+                                            kernel.vma.with_locked(|| {
+                                                vcpu.with_pt_locked(|| {
+                                                    kernel.signals.with_actions_locked(|| {
+                                                        fork_child_process(gpid)
+                                                    })
+                                                })
+                                            })
+                                        })
+                                    });
+                                    match fork_res {
+                                        Ok(ForkOutcome::Parent(reader)) => {
+                                            drop(handoff_fs);
+                                            shared_children.push_child(reader, kernel.config.pgid);
+                                            if vcpu.complete_syscall(i64::from(gpid)).is_err() {
+                                                kernel.handle_thread_exit(&mut vcpu);
+                                                return;
+                                            }
+                                        }
+                                        Ok(ForkOutcome::Child(
+                                            writer,
+                                            sig_rx,
+                                            child_parent_sig_tx,
+                                        )) => {
+                                            kernel.fs = handoff_fs;
+                                            let snap = vcpu.snapshot_user_memory();
+                                            let ro_copy = vcpu.ro_shared_copy();
+                                            let mut child_vm = match vcpu.fork_child_vm(KvmConfig {
+                                                ram_size: snap.ram_size,
+                                                ro_shared_region: ro_copy,
+                                            }) {
+                                                Ok(v) => v,
+                                                Err(_) => {
+                                                    writer.notify_exit_and_close(gpid, 9);
+                                                    exit_child_process_now(1);
+                                                }
+                                            };
+                                            if child_vm.restore_user_memory(&snap).is_err() {
+                                                writer.notify_exit_and_close(gpid, 9);
+                                                exit_child_process_now(1);
+                                            }
+                                            let _ = child_vm.set_fs_base(handoff_fs_base);
+                                            kernel.vma.rebind_shared_mappings(&mut child_vm);
+                                            std::mem::forget(worker_handles);
+                                            std::mem::forget(shared_children);
+                                            std::mem::forget(vcpu);
+                                            let handoff_fork_req = hypercage_kernel::ForkRequest {
+                                                child_guest_pid: gpid,
+                                                child_regs: exec_regs,
+                                                child_aarch64_regs: None,
+                                                parent_tid_ptr: 0,
+                                                child_tid_ptr: 0,
+                                                set_child_tid: false,
+                                                clear_child_tid: false,
+                                                clone_parent: false,
+                                                pidfd_ptr: 0,
+                                                clone_newpid: false,
+                                                clone_newuser: false,
+                                                clone_newns: false,
+                                                clone_newnet: false,
+                                                clone_newipc: false,
+                                                clone_newuts: false,
+                                                clone_vfork: false,
+                                            };
+                                            kernel.become_fork_child(&handoff_fork_req);
+                                            let mono_anchor = Instant::now();
+                                            if let Ok(vvar) = child_vm.populate_vvar(
+                                                vvar_addr,
+                                                kernel.config.pid,
+                                                kernel.config.pid,
+                                            ) {
+                                                kernel.set_monotonic_base_at(
+                                                    Duration::new(
+                                                        vvar.mono_sec.max(0) as u64,
+                                                        vvar.mono_nsec.max(0) as u32,
+                                                    ),
+                                                    mono_anchor,
+                                                );
+                                            }
+                                            if kernel.tsc_mode.load(Ordering::Acquire) == 2 {
+                                                child_vm.set_tsc_sigsegv_mode(true);
+                                                child_vm.set_vvar_tsc_valid(vvar_addr, false);
+                                            }
+                                            if child_vm.enter_ring3_with_regs(&exec_regs).is_err() {
+                                                writer.notify_exit_and_close(
+                                                    kernel.parent_ns_pid,
+                                                    9,
+                                                );
+                                                exit_child_process_now(1);
+                                            }
+                                            let _ = execute_vm_loop_inner(
+                                                &mut child_vm,
+                                                &mut kernel,
+                                                vvar_addr,
+                                                Some(writer),
+                                                Some(sig_rx),
+                                                Some(Arc::new(child_parent_sig_tx)),
+                                            );
+                                            exit_child_process_now(0);
+                                        }
+                                        Err(e) => {
+                                            if vcpu.complete_syscall(errno::neg(e)).is_err() {
+                                                kernel.handle_thread_exit(&mut vcpu);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                } else if vcpu.complete_syscall(i64::from(req.child_tid)).is_err() {
                                     kernel.handle_thread_exit(&mut vcpu);
                                     return;
                                 }
@@ -1534,11 +2269,13 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                         }
                     }
                     SyscallOutcome::Fork(req) => {
-                        let fork_res = kernel.fs.with_fork_quiesce(|| {
-                            kernel.vma.with_locked(|| {
-                                vcpu.with_pt_locked(|| {
-                                    kernel.signals.with_actions_locked(|| {
-                                        fork_child_process(req.child_guest_pid)
+                        let fork_res = shared_children.with_locked(|| {
+                            kernel.fs.with_fork_quiesce(|| {
+                                kernel.vma.with_locked(|| {
+                                    vcpu.with_pt_locked(|| {
+                                        kernel.signals.with_actions_locked(|| {
+                                            fork_child_process(req.child_guest_pid)
+                                        })
                                     })
                                 })
                             })
@@ -1621,7 +2358,39 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                             }
                         }
                     }
-                    SyscallOutcome::Execve(_) | SyscallOutcome::SigReturnAarch64(_) => {
+                    SyscallOutcome::Execve(exec_req) => {
+                        if let (Some(gpid), Some(ref gate)) = (waitable_pid, &vfork_gate) {
+                            if exec_req.inline_elf.is_none()
+                                && std::fs::metadata(&exec_req.host_path).is_err()
+                            {
+                                if vcpu.complete_syscall(errno::neg(ENOENT)).is_err() {
+                                    finish_if_waitable(&mut kernel, &mut vcpu, 1 << 8);
+                                    return;
+                                }
+                                continue;
+                            }
+                            let mut handoff_regs = regs;
+                            let syscall_rip = regs.rcx.saturating_sub(2);
+                            handoff_regs.rip = syscall_rip;
+                            handoff_regs.rcx = syscall_rip;
+                            let handoff_fs = kernel.fs.clone();
+                            let handoff_fs_base = vcpu.fs_base();
+                            shared_children.remove_inproc_child(gpid);
+                            kernel.handle_thread_exit(&mut vcpu);
+                            *gate.0.lock().unwrap() = Some(KvmVforkOutcome::HandoffExec(
+                                handoff_regs,
+                                handoff_fs,
+                                handoff_fs_base,
+                            ));
+                            gate.1.notify_all();
+                            return;
+                        }
+                        if vcpu.complete_syscall(errno::neg(ENOSYS)).is_err() {
+                            finish_if_waitable(&mut kernel, &mut vcpu, 1 << 8);
+                            return;
+                        }
+                    }
+                    SyscallOutcome::SigReturnAarch64(_) => {
                         if vcpu.complete_syscall(errno::neg(ENOSYS)).is_err() {
                             kernel.handle_thread_exit(&mut vcpu);
                             return;
@@ -1643,8 +2412,23 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                     }
                     continue;
                 }
+                let rlim_stack = kernel.rlimits.lock().unwrap()
+                    [hypercage_abi::syscall::RLIMIT_STACK as usize]
+                    .rlim_cur;
+                if vector == 14
+                    && kernel
+                        .vma
+                        .handle_growsdown_fault(&mut vcpu, cr2, rlim_stack)
+                {
+                    if vcpu.resume_from_sigreturn(&regs).is_err() {
+                        kernel.handle_thread_exit(&mut vcpu);
+                        return;
+                    }
+                    continue;
+                }
+                let fault_cr2 = if vector == 13 { 0 } else { cr2 };
                 if let Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) =
-                    kernel.try_deliver_fault_signal(&mut vcpu, vector, cr2, error_code, &regs)
+                    kernel.try_deliver_fault_signal(&mut vcpu, vector, fault_cr2, error_code, &regs)
                 {
                     if vcpu.enter_ring3_with_regs(&handler_regs).is_err() {
                         kernel.handle_thread_exit(&mut vcpu);
@@ -1658,9 +2442,47 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                     6 => 4,  // SIGILL
                     _ => 11, // SIGSEGV
                 };
+                if waitable_pid.is_some() {
+                    finish_if_waitable(&mut kernel, &mut vcpu, fault_sig);
+                    return;
+                }
                 kernel.signal_process_exit_signal(fault_sig);
                 kernel.handle_thread_exit(&mut vcpu);
                 return;
+            }
+            Ok(VmExit::Interrupt(regs)) => {
+                match kernel.try_deliver_async_interrupt_signal(&mut vcpu, &regs) {
+                    Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                        if vcpu.enter_ring3_with_regs(&handler_regs).is_err() {
+                            finish_if_waitable(&mut kernel, &mut vcpu, 11);
+                            return;
+                        }
+                    }
+                    Ok(Some(SignalDelivery::Terminate(code))) => {
+                        let sig = code - 128;
+                        if waitable_pid.is_some() {
+                            finish_if_waitable(
+                                &mut kernel,
+                                &mut vcpu,
+                                if sig > 0 && sig <= 64 { sig } else { (code & 0xFF) << 8 },
+                            );
+                            return;
+                        }
+                        if sig > 0 && sig <= 64 {
+                            kernel.signal_process_exit_signal(sig);
+                        } else {
+                            kernel.signal_process_exit(code);
+                        }
+                        kernel.handle_thread_exit(&mut vcpu);
+                        return;
+                    }
+                    _ => {
+                        if vcpu.resume_from_sigreturn(&regs).is_err() {
+                            finish_if_waitable(&mut kernel, &mut vcpu, 11);
+                            return;
+                        }
+                    }
+                }
             }
             Ok(VmExit::Halted) | Err(_) => {
                 kernel.handle_thread_exit(&mut vcpu);
@@ -1742,9 +2564,22 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
         Arc::clone(&kernel.known_child_host_pids),
         kernel.config.uid,
     );
+    let mut epoll_claim_ack: Arc<(Mutex<Option<bool>>, Condvar)> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+    kernel.process_hooks = Some(Arc::new(KvmProcessHooks {
+        children: Arc::clone(&shared_children),
+        parent_sig_tx: parent_sig_tx.clone(),
+        parent_ns_pid: kernel.parent_ns_pid,
+        epoll_claim_ack: Arc::clone(&epoll_claim_ack),
+    }));
+    {
+        let k = vm.kicker();
+        kernel.alarm.set_kicker(Arc::new(move || k.kick()));
+    }
     let mut worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut sig_rx_handle: Option<JoinHandle<()>> = initial_signal_rx
-        .and_then(|rx| spawn_child_signal_receiver(rx, kernel));
+    let mut sig_rx_handle: Option<JoinHandle<()>> = initial_signal_rx.and_then(|rx| {
+        spawn_child_signal_receiver(rx, kernel, vm.kicker(), Arc::clone(&epoll_claim_ack))
+    });
 
     let finish_exit = |code: i32,
                        term_sig: Option<i32>,
@@ -1833,6 +2668,11 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
         match vm.run_until_exit()? {
             VmExit::Syscall(regs) => match kernel.handle_syscall(vm, &regs) {
                 SyscallOutcome::Continue(ret) => {
+                    if regs.rax == hypercage_abi::syscall::SYS_PRCTL {
+                        let tsd = kernel.tsc_mode.load(Ordering::Acquire) == 2;
+                        vm.set_tsc_sigsegv_mode(tsd);
+                        vm.set_vvar_tsc_valid(vvar_addr, !tsd);
+                    }
                     if kernel.futex.is_exiting() {
                         let sig = kernel.exit_group_signal.load(Ordering::Acquire);
                         let group_code = kernel.exit_group_code.load(Ordering::Acquire).max(0);
@@ -1851,6 +2691,67 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
                             vm.enter_ring3_with_regs(&handler_regs)?;
                         }
+                        Ok(Some(SignalDelivery::Stop(stop_sig))) => {
+                            if let Some(ref tx) = parent_sig_tx {
+                                let _ = tx.send_signal(
+                                    KVM_PCTRL_STOP | (stop_sig & 0xFF),
+                                    0,
+                                    kernel.parent_ns_pid,
+                                    None,
+                                );
+                            }
+                            match kernel.signals.wait_for_continue(kernel.tid, || {
+                                kernel.is_timed_out() || kernel.futex.is_exiting()
+                            }) {
+                                Ok(()) => {
+                                    if !kernel.signals.is_ptrace_traced() {
+                                        if let Some(ref tx) = parent_sig_tx {
+                                            let _ = tx.send_signal(
+                                                KVM_PCTRL_CONT,
+                                                0,
+                                                kernel.parent_ns_pid,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                    match kernel.try_deliver_pending_signal(vm, &regs, ret) {
+                                        Ok(Some(SignalDelivery::InvokeHandler {
+                                            handler_regs,
+                                            ..
+                                        })) => {
+                                            vm.enter_ring3_with_regs(&handler_regs)?;
+                                        }
+                                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                                            let sig = code - 128;
+                                            return Ok(finish_exit(
+                                                code,
+                                                (sig > 0 && sig <= 64).then_some(sig),
+                                                vm,
+                                                kernel,
+                                                &mut parent_status_writer,
+                                                &mut sig_rx_handle,
+                                                &shared_children,
+                                                &worker_handles,
+                                            ));
+                                        }
+                                        _ => vm.complete_syscall(ret)?,
+                                    }
+                                }
+                                Err(code) => {
+                                    let sig = code - 128;
+                                    return Ok(finish_exit(
+                                        code,
+                                        (sig > 0 && sig <= 64).then_some(sig),
+                                        vm,
+                                        kernel,
+                                        &mut parent_status_writer,
+                                        &mut sig_rx_handle,
+                                        &shared_children,
+                                        &worker_handles,
+                                    ));
+                                }
+                            }
+                        }
                         Ok(Some(SignalDelivery::Terminate(code))) => {
                             let sig = code - 128;
                             return Ok(finish_exit(
@@ -1868,9 +2769,70 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                     }
                 }
                 SyscallOutcome::SigReturn(restored) => {
-                    match kernel.try_deliver_pending_signal(vm, &restored, restored.rax as i64) {
+                    match kernel.try_deliver_async_interrupt_signal(vm, &restored) {
                         Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
                             vm.enter_ring3_with_regs(&handler_regs)?;
+                        }
+                        Ok(Some(SignalDelivery::Stop(stop_sig))) => {
+                            if let Some(ref tx) = parent_sig_tx {
+                                let _ = tx.send_signal(
+                                    KVM_PCTRL_STOP | (stop_sig & 0xFF),
+                                    0,
+                                    kernel.parent_ns_pid,
+                                    None,
+                                );
+                            }
+                            match kernel.signals.wait_for_continue(kernel.tid, || {
+                                kernel.is_timed_out() || kernel.futex.is_exiting()
+                            }) {
+                                Ok(()) => {
+                                    if !kernel.signals.is_ptrace_traced() {
+                                        if let Some(ref tx) = parent_sig_tx {
+                                            let _ = tx.send_signal(
+                                                KVM_PCTRL_CONT,
+                                                0,
+                                                kernel.parent_ns_pid,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                    match kernel.try_deliver_async_interrupt_signal(vm, &restored) {
+                                        Ok(Some(SignalDelivery::InvokeHandler {
+                                            handler_regs,
+                                            ..
+                                        })) => {
+                                            vm.enter_ring3_with_regs(&handler_regs)?;
+                                        }
+                                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                                            let sig = code - 128;
+                                            return Ok(finish_exit(
+                                                code,
+                                                (sig > 0 && sig <= 64).then_some(sig),
+                                                vm,
+                                                kernel,
+                                                &mut parent_status_writer,
+                                                &mut sig_rx_handle,
+                                                &shared_children,
+                                                &worker_handles,
+                                            ));
+                                        }
+                                        _ => vm.resume_from_sigreturn(&restored)?,
+                                    }
+                                }
+                                Err(code) => {
+                                    let sig = code - 128;
+                                    return Ok(finish_exit(
+                                        code,
+                                        (sig > 0 && sig <= 64).then_some(sig),
+                                        vm,
+                                        kernel,
+                                        &mut parent_status_writer,
+                                        &mut sig_rx_handle,
+                                        &shared_children,
+                                        &worker_handles,
+                                    ));
+                                }
+                            }
                         }
                         Ok(Some(SignalDelivery::Terminate(code))) => {
                             let sig = code - 128;
@@ -1919,6 +2881,11 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                 }
                 SyscallOutcome::CloneThread(req) => {
                     vm.mark_vvar_multithreaded(vvar_addr);
+                    let vfork_gate = if req.clone_vfork {
+                        Some(Arc::new((Mutex::new(None), Condvar::new())))
+                    } else {
+                        None
+                    };
                     match spawn_guest_thread(
                         vm.vcpu0(),
                         kernel,
@@ -1927,18 +2894,198 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         &shared_children,
                         parent_sig_tx.clone(),
                         vvar_addr,
+                        vfork_gate.clone(),
                     ) {
-                        Ok(()) => vm.complete_syscall(i64::from(req.child_tid))?,
+                        Ok(vfork_handle) => {
+                            let mut handoff_exec: Option<(
+                                hypercage_abi::structs::GuestRegs,
+                                hypercage_kernel::JailedFs,
+                                u64,
+                            )> = None;
+                            let mut vfork_finished = false;
+                            if let Some(ref gate) = vfork_gate {
+                                let deadline = Instant::now() + Duration::from_secs(10);
+                                let mut g = gate.0.lock().unwrap();
+                                while g.is_none()
+                                    && !kernel.is_timed_out()
+                                    && !kernel.futex.is_exiting()
+                                {
+                                    let now = Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    let (ng, _) = gate
+                                        .1
+                                        .wait_timeout(g, (deadline - now).min(Duration::from_millis(20)))
+                                        .unwrap();
+                                    g = ng;
+                                }
+                                match g.take() {
+                                    Some(KvmVforkOutcome::HandoffExec(er, hfs, hfsb)) => {
+                                        vfork_finished = true;
+                                        handoff_exec = Some((er, hfs, hfsb));
+                                    }
+                                    Some(KvmVforkOutcome::Exited) => {
+                                        vfork_finished = true;
+                                    }
+                                    None => {}
+                                }
+                            }
+                            // Wait for the vfork worker thread to completely exit and release all
+                            // Rust mutexes / glibc heap locks BEFORE calling `fork()`!
+                            if let Some(vh) = vfork_handle {
+                                if vfork_finished {
+                                    let _ = vh.join();
+                                } else {
+                                    worker_handles.lock().unwrap().push(vh);
+                                }
+                            }
+                            if let Some((exec_regs, handoff_fs, handoff_fs_base)) = handoff_exec {
+                                let gpid = req.waitable_child_pid.unwrap_or(req.child_tid as i32);
+                                let fork_res = shared_children.with_locked(|| {
+                                    kernel.fs.with_fork_quiesce(|| {
+                                        kernel.vma.with_locked(|| {
+                                            vm.with_pt_locked(|| {
+                                                kernel.signals.with_actions_locked(|| {
+                                                    fork_child_process(gpid)
+                                                })
+                                            })
+                                        })
+                                    })
+                                });
+                                match fork_res {
+                                    Ok(ForkOutcome::Parent(reader)) => {
+                                        drop(handoff_fs);
+                                        shared_children.push_child(reader, kernel.config.pgid);
+                                        vm.complete_syscall(i64::from(gpid))?;
+                                    }
+                                    Ok(ForkOutcome::Child(writer, sig_rx, child_parent_sig_tx)) => {
+                                        kernel.fs = handoff_fs;
+                                        let snap = vm.snapshot_user_memory();
+                                        let ro_copy = vm.ro_shared_copy();
+                                        let mut child_vm = match vm.fork_child_vm(KvmConfig {
+                                            ram_size: snap.ram_size,
+                                            ro_shared_region: ro_copy,
+                                        }) {
+                                            Ok(v) => v,
+                                            Err(_) => {
+                                                writer.notify_exit_and_close(gpid, 9);
+                                                exit_child_process_now(1);
+                                            }
+                                        };
+                                        if child_vm.restore_user_memory(&snap).is_err() {
+                                            writer.notify_exit_and_close(gpid, 9);
+                                            exit_child_process_now(1);
+                                        }
+                                        let _ = child_vm.set_fs_base(handoff_fs_base);
+                                        kernel.vma.rebind_shared_mappings(&mut child_vm);
+                                        *vm = child_vm;
+                                        let old_workers = std::mem::replace(
+                                            &mut worker_handles,
+                                            Arc::new(Mutex::new(Vec::new())),
+                                        );
+                                        std::mem::forget(old_workers);
+                                        if let Some(old_sig_h) = sig_rx_handle.take() {
+                                            std::mem::forget(old_sig_h);
+                                        }
+                                        let handoff_fork_req = hypercage_kernel::ForkRequest {
+                                            child_guest_pid: gpid,
+                                            child_regs: exec_regs,
+                                            child_aarch64_regs: None,
+                                            parent_tid_ptr: 0,
+                                            child_tid_ptr: 0,
+                                            set_child_tid: false,
+                                            clear_child_tid: false,
+                                            clone_parent: false,
+                                            pidfd_ptr: 0,
+                                            clone_newpid: false,
+                                            clone_newuser: false,
+                                            clone_newns: false,
+                                            clone_newnet: false,
+                                            clone_newipc: false,
+                                            clone_newuts: false,
+                                            clone_vfork: false,
+                                        };
+                                        kernel.become_fork_child(&handoff_fork_req);
+                                        let old_children = std::mem::replace(
+                                            &mut shared_children,
+                                            SharedChildrenState::new(
+                                                Arc::clone(&kernel.signals),
+                                                Arc::clone(&kernel.futex),
+                                                kernel.fs.event_bus(),
+                                                Arc::clone(&kernel.known_children),
+                                                Arc::clone(&kernel.known_child_host_pids),
+                                                kernel.config.uid,
+                                            ),
+                                        );
+                                        std::mem::forget(old_children);
+                                        if let Some(old_ptx) =
+                                            parent_sig_tx.replace(Arc::new(child_parent_sig_tx))
+                                        {
+                                            std::mem::forget(old_ptx);
+                                        }
+                                        let mono_anchor = Instant::now();
+                                        if let Ok(vvar) = vm.populate_vvar(
+                                            vvar_addr,
+                                            kernel.config.pid,
+                                            kernel.config.pid,
+                                        ) {
+                                            kernel.set_monotonic_base_at(
+                                                Duration::new(
+                                                    vvar.mono_sec.max(0) as u64,
+                                                    vvar.mono_nsec.max(0) as u32,
+                                                ),
+                                                mono_anchor,
+                                            );
+                                        }
+                                        if kernel.tsc_mode.load(Ordering::Acquire) == 2 {
+                                            vm.set_tsc_sigsegv_mode(true);
+                                            vm.set_vvar_tsc_valid(vvar_addr, false);
+                                        }
+                                        epoll_claim_ack =
+                                            Arc::new((Mutex::new(None), Condvar::new()));
+                                        kernel.process_hooks = Some(Arc::new(KvmProcessHooks {
+                                            children: Arc::clone(&shared_children),
+                                            parent_sig_tx: parent_sig_tx.clone(),
+                                            parent_ns_pid: kernel.parent_ns_pid,
+                                            epoll_claim_ack: Arc::clone(&epoll_claim_ack),
+                                        }));
+                                        {
+                                            let k = vm.kicker();
+                                            kernel.alarm.set_kicker(Arc::new(move || k.kick()));
+                                        }
+                                        if vm.enter_ring3_with_regs(&exec_regs).is_err() {
+                                            writer.notify_exit_and_close(kernel.parent_ns_pid, 9);
+                                            exit_child_process_now(1);
+                                        }
+                                        sig_rx_handle = spawn_child_signal_receiver(
+                                            sig_rx,
+                                            kernel,
+                                            vm.kicker(),
+                                            Arc::clone(&epoll_claim_ack),
+                                        );
+                                        parent_status_writer = Some(writer);
+                                    }
+                                    Err(e) => {
+                                        vm.complete_syscall(errno::neg(e))?;
+                                    }
+                                }
+                            } else {
+                                vm.complete_syscall(i64::from(req.child_tid))?;
+                            }
+                        }
                         Err(e) => vm.complete_syscall(errno::neg(e))?,
                     }
                 }
                 SyscallOutcome::Fork(req) => {
-                    let fork_res = kernel.fs.with_fork_quiesce(|| {
-                        kernel.vma.with_locked(|| {
-                            vm.with_pt_locked(|| {
-                                kernel
-                                    .signals
-                                    .with_actions_locked(|| fork_child_process(req.child_guest_pid))
+                    let fork_res = shared_children.with_locked(|| {
+                        kernel.fs.with_fork_quiesce(|| {
+                            kernel.vma.with_locked(|| {
+                                vm.with_pt_locked(|| {
+                                    kernel.signals.with_actions_locked(|| {
+                                        fork_child_process(req.child_guest_pid)
+                                    })
+                                })
                             })
                         })
                     });
@@ -2014,11 +3161,31 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                                 mono_anchor,
                             );
                         }
+                        if kernel.tsc_mode.load(Ordering::Acquire) == 2 {
+                            vm.set_tsc_sigsegv_mode(true);
+                            vm.set_vvar_tsc_valid(vvar_addr, false);
+                        }
+                        epoll_claim_ack = Arc::new((Mutex::new(None), Condvar::new()));
+                        kernel.process_hooks = Some(Arc::new(KvmProcessHooks {
+                            children: Arc::clone(&shared_children),
+                            parent_sig_tx: parent_sig_tx.clone(),
+                            parent_ns_pid: kernel.parent_ns_pid,
+                            epoll_claim_ack: Arc::clone(&epoll_claim_ack),
+                        }));
+                        {
+                            let k = vm.kicker();
+                            kernel.alarm.set_kicker(Arc::new(move || k.kick()));
+                        }
                         if vm.enter_ring3_with_regs(&req.child_regs).is_err() {
                             writer.notify_exit_and_close(kernel.parent_ns_pid, 9);
                             exit_child_process_now(1);
                         }
-                        sig_rx_handle = spawn_child_signal_receiver(sig_rx, kernel);
+                        sig_rx_handle = spawn_child_signal_receiver(
+                            sig_rx,
+                            kernel,
+                            vm.kicker(),
+                            Arc::clone(&epoll_claim_ack),
+                        );
                         parent_status_writer = Some(writer);
                     }
                     Err(e) => {
@@ -2197,6 +3364,19 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                     )?;
                     vvar_addr = loaded.vvar_addr;
                     kernel.apply_execve_image(&loaded, cur_virtual_path, argv);
+                    if kernel.signals.is_ptrace_traced() {
+                        let _ = kernel.signals.queue_to_thread(
+                            kernel.tid,
+                            PendingSignal {
+                                signum: SIGTRAP,
+                                si_code: 0,
+                                si_pid: kernel.config.pid as i32,
+                                si_uid: kernel.config.uid,
+                                si_value: None,
+                                si_sigsys: None,
+                            },
+                        );
+                    }
                     let mono_anchor = Instant::now();
                     let vvar = vm.populate_vvar(vvar_addr, kernel.config.pid, kernel.config.pid)?;
                     kernel.set_monotonic_base_at(
@@ -2263,6 +3443,67 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
                             vm.enter_ring3_with_regs(&handler_regs)?;
                         }
+                        Ok(Some(SignalDelivery::Stop(stop_sig))) => {
+                            if let Some(ref tx) = parent_sig_tx {
+                                let _ = tx.send_signal(
+                                    KVM_PCTRL_STOP | (stop_sig & 0xFF),
+                                    0,
+                                    kernel.parent_ns_pid,
+                                    None,
+                                );
+                            }
+                            match kernel.signals.wait_for_continue(kernel.tid, || {
+                                kernel.is_timed_out() || kernel.futex.is_exiting()
+                            }) {
+                                Ok(()) => {
+                                    if !kernel.signals.is_ptrace_traced() {
+                                        if let Some(ref tx) = parent_sig_tx {
+                                            let _ = tx.send_signal(
+                                                KVM_PCTRL_CONT,
+                                                0,
+                                                kernel.parent_ns_pid,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                    match kernel.try_deliver_pending_signal(vm, &regs, ret) {
+                                        Ok(Some(SignalDelivery::InvokeHandler {
+                                            handler_regs,
+                                            ..
+                                        })) => {
+                                            vm.enter_ring3_with_regs(&handler_regs)?;
+                                        }
+                                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                                            let sig = code - 128;
+                                            return Ok(finish_exit(
+                                                code,
+                                                (sig > 0 && sig <= 64).then_some(sig),
+                                                vm,
+                                                kernel,
+                                                &mut parent_status_writer,
+                                                &mut sig_rx_handle,
+                                                &shared_children,
+                                                &worker_handles,
+                                            ));
+                                        }
+                                        _ => vm.complete_syscall(ret)?,
+                                    }
+                                }
+                                Err(code) => {
+                                    let sig = code - 128;
+                                    return Ok(finish_exit(
+                                        code,
+                                        (sig > 0 && sig <= 64).then_some(sig),
+                                        vm,
+                                        kernel,
+                                        &mut parent_status_writer,
+                                        &mut sig_rx_handle,
+                                        &shared_children,
+                                        &worker_handles,
+                                    ));
+                                }
+                            }
+                        }
                         Ok(Some(SignalDelivery::Terminate(code))) => {
                             let sig = code - 128;
                             return Ok(finish_exit(
@@ -2306,23 +3547,119 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                     vm.resume_from_sigreturn(&regs)?;
                     continue;
                 }
+                let rlim_stack = kernel.rlimits.lock().unwrap()
+                    [hypercage_abi::syscall::RLIMIT_STACK as usize]
+                    .rlim_cur;
+                if vector == 14 && kernel.vma.handle_growsdown_fault(vm, cr2, rlim_stack) {
+                    vm.resume_from_sigreturn(&regs)?;
+                    continue;
+                }
+                let fault_cr2 = if vector == 13 { 0 } else { cr2 };
                 if let Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) =
-                    kernel.try_deliver_fault_signal(vm, vector, cr2, error_code, &regs)
+                    kernel.try_deliver_fault_signal(vm, vector, fault_cr2, error_code, &regs)
                 {
                     vm.enter_ring3_with_regs(&handler_regs)?;
                     continue;
                 }
                 if let Some(writer) = parent_status_writer.take() {
-                    writer.notify_exit_and_close(kernel.parent_ns_pid, 11); // SIGSEGV
+                    let sig = match vector {
+                        0 => 8,  // SIGFPE
+                        3 => 5,  // SIGTRAP
+                        6 => 4,  // SIGILL
+                        _ => 11, // SIGSEGV
+                    };
+                    writer.notify_exit_and_close(kernel.parent_ns_pid, sig);
                     exit_child_process_now(1);
                 }
                 return Err(SandboxError::GuestFault {
                     vector,
                     name,
                     rip,
-                    cr2,
+                    cr2: fault_cr2,
                     error_code,
                 });
+            }
+            VmExit::Interrupt(regs) => {
+                match kernel.try_deliver_async_interrupt_signal(vm, &regs) {
+                    Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                        vm.enter_ring3_with_regs(&handler_regs)?;
+                    }
+                    Ok(Some(SignalDelivery::Stop(stop_sig))) => {
+                        if let Some(ref tx) = parent_sig_tx {
+                            let _ = tx.send_signal(
+                                KVM_PCTRL_STOP | (stop_sig & 0xFF),
+                                0,
+                                kernel.parent_ns_pid,
+                                None,
+                            );
+                        }
+                        match kernel.signals.wait_for_continue(kernel.tid, || {
+                            kernel.is_timed_out() || kernel.futex.is_exiting()
+                        }) {
+                            Ok(()) => {
+                                if !kernel.signals.is_ptrace_traced() {
+                                    if let Some(ref tx) = parent_sig_tx {
+                                        let _ = tx.send_signal(
+                                            KVM_PCTRL_CONT,
+                                            0,
+                                            kernel.parent_ns_pid,
+                                            None,
+                                        );
+                                    }
+                                }
+                                match kernel.try_deliver_async_interrupt_signal(vm, &regs) {
+                                    Ok(Some(SignalDelivery::InvokeHandler {
+                                        handler_regs,
+                                        ..
+                                    })) => {
+                                        vm.enter_ring3_with_regs(&handler_regs)?;
+                                    }
+                                    Ok(Some(SignalDelivery::Terminate(code))) => {
+                                        let sig = code - 128;
+                                        return Ok(finish_exit(
+                                            code,
+                                            (sig > 0 && sig <= 64).then_some(sig),
+                                            vm,
+                                            kernel,
+                                            &mut parent_status_writer,
+                                            &mut sig_rx_handle,
+                                            &shared_children,
+                                            &worker_handles,
+                                        ));
+                                    }
+                                    _ => vm.resume_from_sigreturn(&regs)?,
+                                }
+                            }
+                            Err(code) => {
+                                let sig = code - 128;
+                                return Ok(finish_exit(
+                                    code,
+                                    (sig > 0 && sig <= 64).then_some(sig),
+                                    vm,
+                                    kernel,
+                                    &mut parent_status_writer,
+                                    &mut sig_rx_handle,
+                                    &shared_children,
+                                    &worker_handles,
+                                ));
+                            }
+                        }
+                    }
+                    Ok(Some(SignalDelivery::Terminate(code))) => {
+                        let sig = code - 128;
+                        return Ok(finish_exit(
+                            code,
+                            (sig > 0 && sig <= 64).then_some(sig),
+                            vm,
+                            kernel,
+                            &mut parent_status_writer,
+                            &mut sig_rx_handle,
+                            &shared_children,
+                            &worker_handles,
+                        ));
+                    }
+                    _ => vm.resume_from_sigreturn(&regs)?,
+                }
             }
             VmExit::Halted => {
                 if let Some(writer) = parent_status_writer.take() {

@@ -17,15 +17,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use hypercage_abi::errno::{self, ECHILD, EFAULT, EINVAL, ENOSYS, ESRCH};
+use hypercage_abi::errno::{self, ECHILD, EFAULT, EINVAL, EIO, ENOSYS, EPERM, ESRCH};
 use hypercage_abi::hypervisor::{Aarch64Regs, Arch, HypervisorVcpu, VcpuRegs};
-use hypercage_abi::memory::{GuestMemory, PagePerms};
+use hypercage_abi::memory::{GuestMemory, PagePerms, SharedGuestMemory};
 use hypercage_abi::ratchet::NoopPrivilegeRatchet;
 use hypercage_abi::structs::{GuestRegs, LinuxSigAction, LinuxSigInfo};
 use hypercage_abi::syscall::{
-    CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, FUTEX_BITSET_MATCH_ANY, P_ALL,
-    P_PGID, P_PID, P_PIDFD, RLIMIT_CORE, SIGCHLD, SIGCONT, SI_USER, WCONTINUED, WEXITED, WNOHANG,
-    WNOWAIT, WSTOPPED, WUNTRACED,
+    CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, FUTEX_BITSET_MATCH_ANY,
+    PTRACE_ATTACH, PTRACE_CONT, PTRACE_DETACH, PTRACE_GETEVENTMSG, PTRACE_GETFPREGS,
+    PTRACE_GETREGS, PTRACE_GETREGSET, PTRACE_GETSIGINFO, PTRACE_INTERRUPT, PTRACE_KILL,
+    PTRACE_LISTEN, PTRACE_PEEKDATA, PTRACE_PEEKTEXT, PTRACE_PEEKUSER, PTRACE_POKEDATA,
+    PTRACE_POKETEXT, PTRACE_POKEUSER, PTRACE_SEIZE, PTRACE_SETFPREGS, PTRACE_SETOPTIONS,
+    PTRACE_SETREGS, PTRACE_SETREGSET, PTRACE_SETSIGINFO, PTRACE_SINGLESTEP, PTRACE_SYSCALL, P_ALL,
+    P_PGID, P_PID, P_PIDFD, RLIMIT_CORE, SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTRAP, SI_USER,
+    WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED, WUNTRACED,
 };
 use hypercage_abi::HostFileLockBackend;
 use hypercage_hvf::{DarwinUserX86Vm, HvfConfig, HvfVcpuKicker, HvfVm};
@@ -74,6 +79,58 @@ const CTRL_DESCENDANT: u32 = 19;
 const CTRL_SHM_NATTCH: u32 = 20;
 const CTRL_EXEC_PATH: u32 = 21;
 const CTRL_WRITABLE_OPEN: u32 = 22;
+const CTRL_PTRACE_TRACEME: u32 = 23;
+const CTRL_PTRACE_ATTACH: u32 = 24;
+const CTRL_PTRACE_CONT: u32 = 25;
+const CTRL_PTRACE_DETACH: u32 = 26;
+const CTRL_PTRACE_OP: u32 = 27;
+const CTRL_PTRACE_REPLY: u32 = 28;
+const CTRL_PIPE_WRITE: u32 = 29;
+const CTRL_EPOLL_CLAIM: u32 = 30;
+const CTRL_EPOLL_CLAIM_REPLY: u32 = 31;
+
+fn guest_regs_to_linux_user_regs(r: &GuestRegs, fs_base: u64) -> [u8; 216] {
+    let words: [u64; 27] = [
+        r.r15, r.r14, r.r13, r.r12, r.rbp, r.rbx, r.r11, r.r10, r.r9, r.r8, r.rax, r.rcx, r.rdx,
+        r.rsi, r.rdi, r.rax, // orig_rax
+        r.rip, 0x33,  // cs
+        r.rflags, r.rsp, 0x2b, // ss
+        fs_base, 0, // gs_base
+        0, 0, 0, 0, // ds, es, fs, gs
+    ];
+    let mut out = [0u8; 216];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn apply_linux_user_regs(dst: &mut GuestRegs, raw: &[u8]) {
+    if raw.len() < 216 {
+        return;
+    }
+    let w = |idx: usize| -> u64 {
+        u64::from_le_bytes(raw[idx * 8..(idx + 1) * 8].try_into().unwrap())
+    };
+    dst.r15 = w(0);
+    dst.r14 = w(1);
+    dst.r13 = w(2);
+    dst.r12 = w(3);
+    dst.rbp = w(4);
+    dst.rbx = w(5);
+    dst.r11 = w(6);
+    dst.r10 = w(7);
+    dst.r9 = w(8);
+    dst.r8 = w(9);
+    dst.rax = w(10);
+    dst.rcx = w(11);
+    dst.rdx = w(12);
+    dst.rsi = w(13);
+    dst.rdi = w(14);
+    dst.rip = w(16);
+    dst.rflags = (w(18) & 0x0003_F7FF) | 0x202;
+    dst.rsp = w(19);
+}
 
 fn encode_ctrl(tag: u32, a: u32, b: u32, c: u32) -> [u8; 16] {
     let mut buf = [0u8; 16];
@@ -155,6 +212,10 @@ pub struct ParentCtrlLink {
     futex_ack: (Mutex<Option<u32>>, Condvar),
     requeue_ack: (Mutex<Option<(u32, u32)>>, Condvar),
     signal_ack: (Mutex<Option<u32>>, Condvar),
+    epoll_claim_ack: (Mutex<Option<u32>>, Condvar),
+    stopped_regs: Mutex<Option<(GuestRegs, u64, u32, bool)>>, // (regs, fs_base, stop_sig, modified)
+    shared_mem: Mutex<Option<Arc<dyn SharedGuestMemory>>>,
+    debug_regs: Mutex<[u64; 8]>,
 }
 
 impl ParentCtrlLink {
@@ -194,6 +255,10 @@ impl ParentCtrlLink {
             futex_ack: (Mutex::new(None), Condvar::new()),
             requeue_ack: (Mutex::new(None), Condvar::new()),
             signal_ack: (Mutex::new(None), Condvar::new()),
+            epoll_claim_ack: (Mutex::new(None), Condvar::new()),
+            stopped_regs: Mutex::new(None),
+            shared_mem: Mutex::new(None),
+            debug_regs: Mutex::new([0u64; 8]),
         });
         let link_reader = Arc::clone(&link);
         let mut read_half = sock;
@@ -337,6 +402,69 @@ impl ParentCtrlLink {
                             }
                             children.broadcast_pid_map(a as i32, b as i32);
                         }
+                        CTRL_PTRACE_ATTACH => {
+                            runtime.signals.set_ptrace_traced(true);
+                            if a != 0 {
+                                runtime.queue_incoming_signal(SIGSTOP, b as i32);
+                            }
+                            children.notify_waiters();
+                        }
+                        CTRL_PTRACE_CONT => {
+                            runtime.signals.ptrace_continue(a);
+                            runtime.kicker.kick();
+                            children.notify_waiters();
+                        }
+                        CTRL_PTRACE_DETACH => {
+                            runtime.signals.set_ptrace_traced(false);
+                            if a != 0 {
+                                runtime.queue_incoming_signal(a, b as i32);
+                            }
+                            runtime.kicker.kick();
+                            children.notify_waiters();
+                        }
+                        CTRL_PTRACE_OP => {
+                            let req = u64::from(a);
+                            let len = b as usize;
+                            let is_write = c != 0;
+                            let mut addr_buf = [0u8; 8];
+                            if read_half.read_exact(&mut addr_buf).is_err() {
+                                break;
+                            }
+                            let addr = u64::from_le_bytes(addr_buf);
+                            let mut payload = vec![0u8; if is_write { len.min(4096) } else { 0 }];
+                            if !payload.is_empty() && read_half.read_exact(&mut payload).is_err() {
+                                break;
+                            }
+                            let reply: Result<Vec<u8>, i32> = link_reader
+                                .handle_local_ptrace_op(req, addr, len, is_write, &payload);
+                            if let Ok(mut tx) = link_reader.tx.lock() {
+                                match reply {
+                                    Ok(bytes) => {
+                                        let hdr = encode_ctrl(
+                                            CTRL_PTRACE_REPLY,
+                                            0,
+                                            bytes.len() as u32,
+                                            0,
+                                        );
+                                        let _ = tx.write_all(&hdr);
+                                        if !bytes.is_empty() {
+                                            let _ = tx.write_all(&bytes);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let hdr = encode_ctrl(CTRL_PTRACE_REPLY, err as u32, 0, 0);
+                                        let _ = tx.write_all(&hdr);
+                                    }
+                                }
+                            }
+                        }
+                        CTRL_EPOLL_CLAIM_REPLY => {
+                            let (lock, cv) = &link_reader.epoll_claim_ack;
+                            if let Ok(mut g) = lock.lock() {
+                                *g = Some(a);
+                                cv.notify_all();
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -348,6 +476,41 @@ impl ParentCtrlLink {
         if let Ok(mut f) = self.tx.lock() {
             let _ = f.write_all(&encode_ctrl(tag, a, b, c));
         }
+    }
+
+    pub fn send_pipe_write(&self, pipe_ino: u64) {
+        self.send_raw(
+            CTRL_PIPE_WRITE,
+            pipe_ino as u32,
+            (pipe_ino >> 32) as u32,
+            0,
+        );
+    }
+
+    pub fn send_epoll_claim(&self, pipe_ino: u64) -> Option<bool> {
+        let (lock, cv) = &self.epoll_claim_ack;
+        if let Ok(mut g) = lock.lock() {
+            *g = None;
+        }
+        self.send_raw(
+            CTRL_EPOLL_CLAIM,
+            pipe_ino as u32,
+            (pipe_ino >> 32) as u32,
+            0,
+        );
+        if let Ok(mut g) = lock.lock() {
+            let deadline = Instant::now() + Duration::from_millis(80);
+            while g.is_none() {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (ng, _) = cv.wait_timeout(g, deadline - now).unwrap();
+                g = ng;
+            }
+            return g.take().map(|v| v != 0);
+        }
+        None
     }
 
     pub fn send_signal(&self, signum: u32, sender_pid: i32, target_pgid: u32) {
@@ -513,6 +676,171 @@ impl ParentCtrlLink {
         );
     }
 
+    pub fn send_ptrace_traceme(&self) {
+        self.send_raw(CTRL_PTRACE_TRACEME, 0, 0, 0);
+    }
+
+    pub fn set_shared_mem(&self, mem: Option<Arc<dyn SharedGuestMemory>>) {
+        *self.shared_mem.lock().unwrap() = mem;
+    }
+
+    pub fn set_stopped_regs(&self, state: Option<(GuestRegs, u64, u32)>) {
+        let mut g = self.stopped_regs.lock().unwrap();
+        *g = state.map(|(r, fsb, sig)| (r, fsb, sig, false));
+    }
+
+    pub fn take_modified_stopped_regs(&self) -> Option<GuestRegs> {
+        let mut g = self.stopped_regs.lock().unwrap();
+        let out = match *g {
+            Some((r, _, _, true)) => Some(r),
+            _ => None,
+        };
+        *g = None;
+        out
+    }
+
+    fn handle_local_ptrace_op(
+        &self,
+        req: u64,
+        addr: u64,
+        len: usize,
+        is_write: bool,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, i32> {
+        match req {
+            PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
+                let guard = self.shared_mem.lock().unwrap();
+                let mem = guard.as_ref().ok_or(EIO)?;
+                let mut out = vec![0u8; 8];
+                mem.read_bytes(addr, &mut out).map_err(|_| EIO)?;
+                Ok(out)
+            }
+            PTRACE_POKETEXT | PTRACE_POKEDATA => {
+                let guard = self.shared_mem.lock().unwrap();
+                let mem = guard.as_ref().ok_or(EIO)?;
+                if payload.len() < 8 {
+                    return Err(EIO);
+                }
+                mem.write_bytes(addr, &payload[..8])
+                    .map_err(|_| EIO)?;
+                Ok(Vec::new())
+            }
+            PTRACE_GETREGS => {
+                let g = self.stopped_regs.lock().unwrap();
+                let (regs, fsb, _, _) = g.ok_or(ESRCH)?;
+                Ok(guest_regs_to_linux_user_regs(&regs, fsb).to_vec())
+            }
+            PTRACE_SETREGS => {
+                let mut g = self.stopped_regs.lock().unwrap();
+                let Some((ref mut regs, _, _, ref mut modified)) = *g else {
+                    return Err(ESRCH);
+                };
+                apply_linux_user_regs(regs, payload);
+                *modified = true;
+                Ok(Vec::new())
+            }
+            PTRACE_GETFPREGS => Ok(vec![0u8; len.min(512)]),
+            PTRACE_SETFPREGS => Ok(Vec::new()),
+            PTRACE_GETREGSET => {
+                // NT_PRSTATUS = 1, NT_PRFPREG = 2, NT_X86_XSTATE = 0x202
+                if addr == 1 {
+                    let g = self.stopped_regs.lock().unwrap();
+                    let (regs, fsb, _, _) = g.ok_or(ESRCH)?;
+                    let raw = guest_regs_to_linux_user_regs(&regs, fsb);
+                    let take = raw.len().min(len);
+                    Ok(raw[..take].to_vec())
+                } else if addr == 2 || addr == 0x202 {
+                    Ok(vec![0u8; len.min(2688)])
+                } else {
+                    Err(EINVAL)
+                }
+            }
+            PTRACE_SETREGSET => {
+                if addr == 1 {
+                    let mut g = self.stopped_regs.lock().unwrap();
+                    let Some((ref mut regs, _, _, ref mut modified)) = *g else {
+                        return Err(ESRCH);
+                    };
+                    apply_linux_user_regs(regs, payload);
+                    *modified = true;
+                    Ok(Vec::new())
+                } else if addr == 2 || addr == 0x202 {
+                    Ok(Vec::new())
+                } else {
+                    Err(EINVAL)
+                }
+            }
+            PTRACE_PEEKUSER => {
+                // Linux struct user on x86_64: size 920 bytes, 8-byte aligned.
+                if (addr & 7) != 0 || addr >= 920 {
+                    return Err(EIO);
+                }
+                if addr < 216 {
+                    let g = self.stopped_regs.lock().unwrap();
+                    let (regs, fsb, _, _) = g.ok_or(ESRCH)?;
+                    let raw = guest_regs_to_linux_user_regs(&regs, fsb);
+                    let off = addr as usize;
+                    return Ok(raw[off..off + 8].to_vec());
+                }
+                if (848..912).contains(&addr) {
+                    let idx = ((addr - 848) / 8) as usize;
+                    let val = self.debug_regs.lock().unwrap()[idx];
+                    return Ok(val.to_le_bytes().to_vec());
+                }
+                Ok(0u64.to_le_bytes().to_vec())
+            }
+            PTRACE_POKEUSER => {
+                if !is_write || payload.len() < 8 || (addr & 7) != 0 || addr >= 920 {
+                    return Err(EIO);
+                }
+                let val = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                if addr < 216 {
+                    let mut g = self.stopped_regs.lock().unwrap();
+                    let Some((ref mut regs, fsb, _, ref mut modified)) = *g else {
+                        return Err(ESRCH);
+                    };
+                    let mut raw = guest_regs_to_linux_user_regs(regs, fsb);
+                    let off = addr as usize;
+                    raw[off..off + 8].copy_from_slice(&val.to_le_bytes());
+                    apply_linux_user_regs(regs, &raw);
+                    *modified = true;
+                    return Ok(Vec::new());
+                }
+                if (848..912).contains(&addr) {
+                    let idx = ((addr - 848) / 8) as usize;
+                    // Reject kernel-space breakpoint addresses in DR0..DR3 (ptrace08!).
+                    if idx < 4 && val >= 0x0000_7FFF_FFFF_F000 {
+                        return Err(EINVAL);
+                    }
+                    if idx == 4 || idx == 5 {
+                        return Err(EIO);
+                    }
+                    self.debug_regs.lock().unwrap()[idx] = val;
+                    return Ok(Vec::new());
+                }
+                Err(EIO)
+            }
+            PTRACE_GETSIGINFO => {
+                let g = self.stopped_regs.lock().unwrap();
+                let (_, _, stop_sig, _) = g.ok_or(EINVAL)?;
+                let si = LinuxSigInfo {
+                    si_signo: stop_sig as i32,
+                    si_errno: 0,
+                    si_code: SI_USER,
+                    si_pid: 0,
+                    si_uid: 0,
+                    si_status: 0,
+                    si_addr: None,
+                    si_value: None,
+                    si_sigsys: None,
+                };
+                Ok(si.to_bytes().to_vec())
+            }
+            PTRACE_SETSIGINFO => Ok(Vec::new()),
+            _ => Err(EIO),
+        }
+    }
+
     pub fn clone_tx(&self) -> Option<UnixStream> {
         self.tx.lock().ok().and_then(|s| s.try_clone().ok())
     }
@@ -638,6 +966,77 @@ impl ProcessControlHooks for HvfProcessHooks {
     fn effective_pgid(&self) -> Option<u32> {
         Some(self.local_pgid.load(Ordering::Acquire))
     }
+
+    fn on_ptrace_traceme(&self) {
+        if let Some(ref p) = self.parent_ctrl {
+            p.send_ptrace_traceme();
+        }
+    }
+
+    fn on_ptrace_child(
+        &self,
+        request: u64,
+        pid: i32,
+        addr: u64,
+        data: u64,
+    ) -> Result<i64, i32> {
+        self.children.ptrace_child(request, pid, addr, data, self.self_pid)
+    }
+
+    fn on_ptrace_read(
+        &self,
+        request: u64,
+        pid: i32,
+        addr: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, i32> {
+        self.children.ptrace_read(request, pid, addr, len)
+    }
+
+    fn on_ptrace_write(
+        &self,
+        request: u64,
+        pid: i32,
+        addr: u64,
+        bytes: &[u8],
+    ) -> Result<(), i32> {
+        self.children.ptrace_write(request, pid, addr, bytes)
+    }
+
+    fn on_async_io_signal(&self, owner_pid: i32, owner_type: i32, signum: u32) {
+        if owner_type == 2 || owner_pid < 0 {
+            let pgrp = owner_pid.unsigned_abs();
+            let _ = self.children.kill_pgid(pgrp, signum as i32, self.self_pid);
+            if let Some(ref p) = self.parent_ctrl {
+                p.send_signal(signum, self.self_pid, pgrp);
+            }
+        } else if owner_pid > 0 {
+            if self
+                .children
+                .kill_child(owner_pid, signum as i32, self.self_pid)
+                .is_err()
+            {
+                if let Some(ref p) = self.parent_ctrl {
+                    let _ = p.send_signal_to_pid(signum, self.self_pid, owner_pid);
+                }
+            }
+        }
+    }
+
+    fn on_pipe_write(&self, pipe_ino: u64) {
+        self.children.record_pipe_write(pipe_ino);
+        if let Some(ref p) = self.parent_ctrl {
+            p.send_pipe_write(pipe_ino);
+        }
+    }
+
+    fn try_claim_epoll_exclusive(&self, pipe_ino: u64) -> Option<bool> {
+        if let Some(ref p) = self.parent_ctrl {
+            p.send_epoll_claim(pipe_ino)
+        } else {
+            Some(self.children.try_claim_epoll_exclusive(pipe_ino))
+        }
+    }
 }
 
 /// Container namespace, mount table, capability, and PID-namespace state
@@ -685,6 +1084,8 @@ pub struct HvfForkContainerState {
     pub virt_net_bridge_dir: String,
     pub sysvipc_blob: Vec<u8>,
     pub sysvipc_fd_count: u32,
+    pub growsdown_vmas: Vec<u64>,
+    pub tsc_mode: u32,
 }
 
 impl Default for HvfForkContainerState {
@@ -715,6 +1116,8 @@ impl Default for HvfForkContainerState {
             virt_net_bridge_dir: String::new(),
             sysvipc_blob: Vec::new(),
             sysvipc_fd_count: 0,
+            growsdown_vmas: Vec::new(),
+            tsc_mode: 1,
         }
     }
 }
@@ -999,6 +1402,12 @@ impl HvfForkSnapshot {
         out.extend_from_slice(&(c.sysvipc_blob.len() as u32).to_le_bytes());
         out.extend_from_slice(&c.sysvipc_blob);
         out.extend_from_slice(&c.sysvipc_fd_count.to_le_bytes());
+        out.extend_from_slice(b"M5N0");
+        out.extend_from_slice(&(c.growsdown_vmas.len() as u32).to_le_bytes());
+        for &va in &c.growsdown_vmas {
+            out.extend_from_slice(&va.to_le_bytes());
+        }
+        out.extend_from_slice(&c.tsc_mode.to_le_bytes());
         out
     }
 
@@ -1238,6 +1647,7 @@ impl HvfForkSnapshot {
                     } else {
                         SetgroupsState::Allow
                     },
+                    parent_caps: 0,
                 },
                 cap_effective,
                 cap_permitted,
@@ -1342,6 +1752,22 @@ impl HvfForkSnapshot {
                 } else {
                     0
                 },
+                growsdown_vmas: if cur.len() >= 8 && &cur[..4] == b"M5N0" {
+                    cur = &cur[4..];
+                    let n = read_u32(&mut cur)? as usize;
+                    let mut v = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        v.push(read_u64(&mut cur)?);
+                    }
+                    v
+                } else {
+                    Vec::new()
+                },
+                tsc_mode: if cur.len() >= 4 {
+                    read_u32(&mut cur)?
+                } else {
+                    1
+                },
             }
         } else {
             HvfForkContainerState {
@@ -1399,6 +1825,10 @@ struct RunningHvfChild {
     pgid: u32,
     last_signal: i32,
     stopped_sig: Option<i32>,
+    is_currently_stopped: bool,
+    ptraced: bool,
+    ptrace_options: u64,
+    ptrace_event_msg: u64,
     continued: bool,
     has_execed: bool,
     proc_state: char,
@@ -1407,6 +1837,7 @@ struct RunningHvfChild {
     ctrl_tx: Option<Arc<Mutex<UnixStream>>>,
     futex_ack: Arc<(Mutex<Option<u32>>, Condvar)>,
     requeue_ack: Arc<(Mutex<Option<(u32, u32)>>, Condvar)>,
+    ptrace_reply: Arc<(Mutex<Option<Result<Vec<u8>, i32>>>, Condvar)>,
 }
 
 #[derive(Default)]
@@ -1425,6 +1856,9 @@ pub struct HvfChildrenState {
     cvar: Condvar,
     local_runtime: Mutex<Option<Arc<HvfLocalRuntime>>>,
     parent_ctrl: Mutex<Option<Arc<ParentCtrlLink>>>,
+    /// Cross-process `EPOLLEXCLUSIVE` coordination keyed by shared `pipe_ino`:
+    /// `(write_gen, claimed_gen)`.
+    pipe_epoll_gen: Mutex<std::collections::HashMap<u64, (u64, u64)>>,
 }
 
 impl Drop for HvfChildrenState {
@@ -1485,6 +1919,10 @@ impl HvfChildrenState {
             pgid,
             last_signal: 0,
             stopped_sig: None,
+            is_currently_stopped: false,
+            ptraced: false,
+            ptrace_options: 0,
+            ptrace_event_msg: 0,
             continued: false,
             has_execed: false,
             proc_state: 'R',
@@ -1493,7 +1931,20 @@ impl HvfChildrenState {
             ctrl_tx,
             futex_ack,
             requeue_ack,
+            ptrace_reply: Arc::new((Mutex::new(None), Condvar::new())),
         });
+        self.cvar.notify_all();
+    }
+
+    pub fn remove_inproc_child(&self, guest_pid: i32) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(pos) = g
+            .running
+            .iter()
+            .position(|c| c.guest_pid == guest_pid && c.host_pid == 0)
+        {
+            g.running.remove(pos);
+        }
         self.cvar.notify_all();
     }
 
@@ -1504,6 +1955,26 @@ impl HvfChildrenState {
             g.exited.push((ch.guest_pid, wstatus, ch.pgid));
         }
         self.cvar.notify_all();
+    }
+
+    pub fn record_pipe_write(&self, pipe_ino: u64) {
+        let mut g = self.pipe_epoll_gen.lock().unwrap();
+        let entry = g.entry(pipe_ino).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+    }
+
+    pub fn try_claim_epoll_exclusive(&self, pipe_ino: u64) -> bool {
+        let mut g = self.pipe_epoll_gen.lock().unwrap();
+        let entry = g.entry(pipe_ino).or_insert((0, 0));
+        if entry.0 == 0 {
+            return false;
+        }
+        if entry.1 < entry.0 {
+            entry.1 = entry.1.saturating_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn push_child(
@@ -1517,6 +1988,7 @@ impl HvfChildrenState {
         let ctrl_tx = status_rx.try_clone().ok().map(|s| Arc::new(Mutex::new(s)));
         let futex_ack = Arc::new((Mutex::new(None), Condvar::new()));
         let requeue_ack = Arc::new((Mutex::new(None), Condvar::new()));
+        let ptrace_reply = Arc::new((Mutex::new(None), Condvar::new()));
         {
             let mut g = self.inner.lock().unwrap();
             g.running.push(RunningHvfChild {
@@ -1525,6 +1997,10 @@ impl HvfChildrenState {
                 pgid,
                 last_signal: 0,
                 stopped_sig: None,
+                is_currently_stopped: false,
+                ptraced: false,
+                ptrace_options: 0,
+                ptrace_event_msg: 0,
                 continued: false,
                 has_execed: false,
                 proc_state: 'R',
@@ -1533,6 +2009,7 @@ impl HvfChildrenState {
                 ctrl_tx: ctrl_tx.clone(),
                 futex_ack: Arc::clone(&futex_ack),
                 requeue_ack: Arc::clone(&requeue_ack),
+                ptrace_reply: Arc::clone(&ptrace_reply),
             });
         }
         self.cvar.notify_all();
@@ -1778,6 +2255,28 @@ impl HvfChildrenState {
                             }
                         }
                         CTRL_SIGNAL_ACK => {}
+                        CTRL_PIPE_WRITE => {
+                            let pipe_ino = u64::from(a) | (u64::from(b) << 32);
+                            this.record_pipe_write(pipe_ino);
+                            let p_opt = this.parent_ctrl.lock().unwrap().clone();
+                            if let Some(ref p) = p_opt {
+                                p.send_pipe_write(pipe_ino);
+                            }
+                        }
+                        CTRL_EPOLL_CLAIM => {
+                            let pipe_ino = u64::from(a) | (u64::from(b) << 32);
+                            let won = this.try_claim_epoll_exclusive(pipe_ino);
+                            if let Some(ref tx) = ctrl_tx {
+                                if let Ok(mut s) = tx.lock() {
+                                    let _ = s.write_all(&encode_ctrl(
+                                        CTRL_EPOLL_CLAIM_REPLY,
+                                        u32::from(won),
+                                        0,
+                                        0,
+                                    ));
+                                }
+                            }
+                        }
                         CTRL_EXECED => {
                             let mut g = this.inner.lock().unwrap();
                             if let Some(ch) = g.running.iter_mut().find(|x| x.guest_pid == guest_pid) {
@@ -1910,6 +2409,7 @@ impl HvfChildrenState {
                                     g.running.iter_mut().find(|x| x.guest_pid == guest_pid)
                                 {
                                     ch.stopped_sig = Some(b as i32);
+                                    ch.is_currently_stopped = true;
                                     ch.continued = false;
                                 }
                             }
@@ -1926,6 +2426,7 @@ impl HvfChildrenState {
                                     g.running.iter_mut().find(|x| x.guest_pid == guest_pid)
                                 {
                                     ch.stopped_sig = None;
+                                    ch.is_currently_stopped = false;
                                     ch.continued = true;
                                 }
                             }
@@ -1934,6 +2435,28 @@ impl HvfChildrenState {
                                 r.queue_incoming_signal(SIGCHLD, guest_pid);
                             }
                             this.cvar.notify_all();
+                        }
+                        CTRL_PTRACE_TRACEME => {
+                            let mut g = this.inner.lock().unwrap();
+                            if let Some(ch) =
+                                g.running.iter_mut().find(|x| x.guest_pid == guest_pid)
+                            {
+                                ch.ptraced = true;
+                            }
+                            this.cvar.notify_all();
+                        }
+                        CTRL_PTRACE_REPLY => {
+                            let err = a as i32;
+                            let rlen = b as usize;
+                            let mut body = vec![0u8; rlen.min(4096)];
+                            if !body.is_empty() && rx.read_exact(&mut body).is_err() {
+                                break;
+                            }
+                            let (lock, cv) = &*ptrace_reply;
+                            if let Ok(mut g) = lock.lock() {
+                                *g = Some(if err == 0 { Ok(body) } else { Err(err) });
+                                cv.notify_all();
+                            }
                         }
                         _ => {}
                     }
@@ -1948,6 +2471,12 @@ impl HvfChildrenState {
                     if g.is_none() {
                         *g = Some((0, 0));
                         requeue_ack.1.notify_all();
+                    }
+                }
+                if let Ok(mut g) = ptrace_reply.0.lock() {
+                    if g.is_none() {
+                        *g = Some(Err(ESRCH));
+                        ptrace_reply.1.notify_all();
                     }
                 }
                 if !primary_reaped {
@@ -2496,18 +3025,16 @@ impl HvfChildrenState {
                     return Ok(Some((gp, ws)));
                 }
             }
-            if want_stopped {
-                if let Some(ch) = g
-                    .running
-                    .iter_mut()
-                    .find(|c| c.stopped_sig.is_some() && matches(c.guest_pid, c.pgid))
-                {
-                    let sig = ch.stopped_sig.unwrap();
-                    if !nowait {
-                        ch.stopped_sig = None;
-                    }
-                    return Ok(Some((ch.guest_pid, ((sig & 0xFF) << 8) | 0x7F)));
+            if let Some(ch) = g.running.iter_mut().find(|c| {
+                c.stopped_sig.is_some()
+                    && (want_stopped || c.ptraced)
+                    && matches(c.guest_pid, c.pgid)
+            }) {
+                let sig = ch.stopped_sig.unwrap();
+                if !nowait {
+                    ch.stopped_sig = None;
                 }
+                return Ok(Some((ch.guest_pid, ((sig & 0xFF) << 8) | 0x7F)));
             }
             if want_continued {
                 if let Some(ch) = g
@@ -2539,6 +3066,210 @@ impl HvfChildrenState {
             g = ng;
         }
     }
+
+    pub fn ptrace_child(
+        &self,
+        request: u64,
+        pid: i32,
+        _addr: u64,
+        data: u64,
+        sender_pid: i32,
+    ) -> Result<i64, i32> {
+        let mut g = self.inner.lock().unwrap();
+        let Some(ch) = g.running.iter_mut().find(|c| c.guest_pid == pid) else {
+            return Err(ESRCH);
+        };
+        let Some(tx) = ch.ctrl_tx.clone() else {
+            return Err(ESRCH);
+        };
+        match request {
+            PTRACE_ATTACH | PTRACE_SEIZE => {
+                if ch.ptraced {
+                    return Err(EPERM);
+                }
+                ch.ptraced = true;
+                let send_stop = u32::from(request == PTRACE_ATTACH);
+                drop(g);
+                if let Ok(mut s) = tx.lock() {
+                    let _ = s.write_all(&encode_ctrl(
+                        CTRL_PTRACE_ATTACH,
+                        send_stop,
+                        sender_pid as u32,
+                        0,
+                    ));
+                }
+                Ok(0)
+            }
+            PTRACE_CONT | PTRACE_SYSCALL | PTRACE_SINGLESTEP => {
+                if !ch.ptraced || !ch.is_currently_stopped {
+                    return Err(ESRCH);
+                }
+                ch.stopped_sig = None;
+                ch.is_currently_stopped = false;
+                drop(g);
+                if let Ok(mut s) = tx.lock() {
+                    let _ = s.write_all(&encode_ctrl(
+                        CTRL_PTRACE_CONT,
+                        data as u32,
+                        sender_pid as u32,
+                        0,
+                    ));
+                }
+                Ok(0)
+            }
+            PTRACE_DETACH => {
+                if !ch.ptraced {
+                    return Err(ESRCH);
+                }
+                ch.ptraced = false;
+                ch.stopped_sig = None;
+                ch.is_currently_stopped = false;
+                drop(g);
+                if let Ok(mut s) = tx.lock() {
+                    let _ = s.write_all(&encode_ctrl(
+                        CTRL_PTRACE_DETACH,
+                        data as u32,
+                        sender_pid as u32,
+                        0,
+                    ));
+                }
+                Ok(0)
+            }
+            PTRACE_KILL => {
+                if !ch.ptraced {
+                    return Err(ESRCH);
+                }
+                ch.last_signal = SIGKILL as i32;
+                ch.stopped_sig = None;
+                ch.is_currently_stopped = false;
+                drop(g);
+                if let Ok(mut s) = tx.lock() {
+                    let _ = s.write_all(&encode_ctrl(CTRL_SIGNAL, SIGKILL, sender_pid as u32, 0));
+                }
+                Ok(0)
+            }
+            PTRACE_SETOPTIONS => {
+                if !ch.ptraced || !ch.is_currently_stopped {
+                    return Err(ESRCH);
+                }
+                if (data & !0x001F_FFFF) != 0 {
+                    return Err(EINVAL);
+                }
+                ch.ptrace_options = data;
+                Ok(0)
+            }
+            PTRACE_INTERRUPT => {
+                if !ch.ptraced {
+                    return Err(ESRCH);
+                }
+                drop(g);
+                if let Ok(mut s) = tx.lock() {
+                    let _ = s.write_all(&encode_ctrl(CTRL_SIGNAL, SIGTRAP, sender_pid as u32, 0));
+                }
+                Ok(0)
+            }
+            PTRACE_LISTEN => {
+                if !ch.ptraced {
+                    return Err(ESRCH);
+                }
+                Ok(0)
+            }
+            _ => Err(EIO),
+        }
+    }
+
+    pub fn ptrace_read(
+        &self,
+        request: u64,
+        pid: i32,
+        addr: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, i32> {
+        let (tx, reply_slot, event_msg) = {
+            let g = self.inner.lock().unwrap();
+            let Some(ch) = g.running.iter().find(|c| c.guest_pid == pid) else {
+                return Err(ESRCH);
+            };
+            if !ch.ptraced || !ch.is_currently_stopped {
+                return Err(ESRCH);
+            }
+            if request == PTRACE_GETEVENTMSG {
+                return Ok(ch.ptrace_event_msg.to_le_bytes().to_vec());
+            }
+            let Some(tx) = ch.ctrl_tx.clone() else {
+                return Err(ESRCH);
+            };
+            (tx, Arc::clone(&ch.ptrace_reply), ch.ptrace_event_msg)
+        };
+        let _ = event_msg;
+        {
+            let mut rg = reply_slot.0.lock().unwrap();
+            *rg = None;
+        }
+        if let Ok(mut s) = tx.lock() {
+            let hdr = encode_ctrl(CTRL_PTRACE_OP, request as u32, len as u32, 0);
+            if s.write_all(&hdr).is_err() || s.write_all(&addr.to_le_bytes()).is_err() {
+                return Err(ESRCH);
+            }
+        }
+        let mut rg = reply_slot.0.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rg.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ESRCH);
+            }
+            let (ng, _) = reply_slot.1.wait_timeout(rg, deadline - now).unwrap();
+            rg = ng;
+        }
+        rg.take().unwrap_or(Err(ESRCH))
+    }
+
+    pub fn ptrace_write(
+        &self,
+        request: u64,
+        pid: i32,
+        addr: u64,
+        bytes: &[u8],
+    ) -> Result<(), i32> {
+        let (tx, reply_slot) = {
+            let g = self.inner.lock().unwrap();
+            let Some(ch) = g.running.iter().find(|c| c.guest_pid == pid) else {
+                return Err(ESRCH);
+            };
+            if !ch.ptraced || !ch.is_currently_stopped {
+                return Err(ESRCH);
+            }
+            let Some(tx) = ch.ctrl_tx.clone() else {
+                return Err(ESRCH);
+            };
+            (tx, Arc::clone(&ch.ptrace_reply))
+        };
+        {
+            let mut rg = reply_slot.0.lock().unwrap();
+            *rg = None;
+        }
+        if let Ok(mut s) = tx.lock() {
+            let hdr = encode_ctrl(CTRL_PTRACE_OP, request as u32, bytes.len() as u32, 1);
+            if s.write_all(&hdr).is_err()
+                || s.write_all(&addr.to_le_bytes()).is_err()
+                || (!bytes.is_empty() && s.write_all(bytes).is_err())
+            {
+                return Err(ESRCH);
+            }
+        }
+        let mut rg = reply_slot.0.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rg.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ESRCH);
+            }
+            let (ng, _) = reply_slot.1.wait_timeout(rg, deadline - now).unwrap();
+            rg = ng;
+        }
+        rg.take().unwrap_or(Err(ESRCH)).map(|_| ())
+    }
 }
 
 /// Spawn a Darwin HVF child process via `posix_spawn("--fork-child <fd>")` and
@@ -2553,8 +3284,7 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
     let (child_regs, x86_regs, fs_base, entry_pc, initial_sp) = match req.child_aarch64_regs {
         Some(aregs) => (aregs, None, 0u64, aregs.pc, aregs.sp),
         None if kernel.config.guest_arch == Arch::X86_64 => {
-            let mut xr = req.child_regs;
-            xr.rax = 0;
+            let xr = req.child_regs;
             (
                 Aarch64Regs::default(),
                 Some(xr),
@@ -2775,6 +3505,8 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
             virt_net_bridge_dir,
             sysvipc_blob,
             sysvipc_fd_count: sysvipc_shm_fds.len() as u32,
+            growsdown_vmas: kernel.vma.growsdown_starts(),
+            tsc_mode: kernel.tsc_mode.load(Ordering::Acquire),
         },
     };
 
@@ -3436,6 +4168,13 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
         if snap.vvar_addr != 0 {
             let _ = populate_vcpu_vvar(&mut vcpu, snap.vvar_addr, snap.child_pid, snap.child_pid);
         }
+        for &gd_va in &snap.container.growsdown_vmas {
+            kernel.vma.mark_vma_growsdown(gd_va);
+        }
+        if snap.container.tsc_mode == 2 {
+            kernel.tsc_mode.store(2, Ordering::Release);
+            vcpu.set_tsc_sigsegv(true);
+        }
         if snap.set_child_tid && snap.child_tid_ptr != 0 {
             let _ = vcpu.write_u32(snap.child_tid_ptr, snap.child_pid);
         }
@@ -3469,6 +4208,9 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
             Arc::clone(&runtime),
             Arc::clone(&children),
         );
+        if let Some(ref p) = parent_ctrl {
+            p.set_shared_mem(vcpu.shared_memory());
+        }
 
         vcpu.enter_user_with_regs(&VcpuRegs::X86_64(xregs))
             .map_err(SandboxError::Backend)?;
@@ -3688,6 +4430,9 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
     if snap.vvar_addr != 0 {
         let _ = populate_vcpu_vvar(&mut vcpu, snap.vvar_addr, snap.child_pid, snap.child_pid);
     }
+    for &gd_va in &snap.container.growsdown_vmas {
+        kernel.vma.mark_vma_growsdown(gd_va);
+    }
     if snap.set_child_tid && snap.child_tid_ptr != 0 {
         let _ = vcpu.write_u32(snap.child_tid_ptr, snap.child_pid);
     }
@@ -3714,6 +4459,9 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
     });
     let parent_ctrl =
         ParentCtrlLink::start(status_file, Arc::clone(&runtime), Arc::clone(&children));
+    if let Some(ref p) = parent_ctrl {
+        p.set_shared_mem(vcpu.shared_memory());
+    }
 
     vcpu.enter_user_with_regs(&VcpuRegs::Aarch64(snap.regs))
         .map_err(SandboxError::Backend)?;

@@ -40,6 +40,12 @@ pub trait BackingFile: Send + Sync {
 
     /// Resize the backing file to `size` bytes.
     fn truncate(&self, size: u64) -> FuseResult<()>;
+
+    /// Clone the underlying OS file handle when backed by a host `std::fs::File`.
+    /// Used by `FuseBrokerServer` to transfer passthrough backing fds over `SCM_RIGHTS`.
+    fn dup_backing_file(&self) -> Option<File> {
+        None
+    }
 }
 
 /// Pure `std::fs::File` passthrough backing file (zero `unsafe`, portable across Linux & macOS).
@@ -118,6 +124,11 @@ impl BackingFile for StdBackingFile {
         let f = self.file.lock().unwrap();
         f.set_len(size)?;
         Ok(())
+    }
+
+    fn dup_backing_file(&self) -> Option<File> {
+        let f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        f.try_clone().ok()
     }
 }
 
@@ -354,5 +365,43 @@ impl PassthroughTable {
             .get(&backing_id)
             .map(|e| e.open_refs)
             .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::sync::atomic::AtomicU64;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn dup_backing_file_clones_std_backing_and_returns_none_for_memory() {
+        let mem = MemoryBackingFile::from_bytes(b"in-memory".to_vec());
+        assert!(mem.dup_backing_file().is_none());
+
+        let path = std::env::temp_dir().join(format!(
+            "hypercage-fuse-dup-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, b"backing-payload").unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let backing = StdBackingFile::new(file);
+
+        let mut dup = backing
+            .dup_backing_file()
+            .expect("StdBackingFile must clone underlying host File");
+        let mut buf = Vec::new();
+        dup.seek(SeekFrom::Start(0)).unwrap();
+        dup.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"backing-payload");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -66,7 +66,7 @@ struct OsPipeReader {
     stream: UnixStream,
     peek_buf: Mutex<VecDeque<u8>>,
     eof: AtomicBool,
-    seq: AtomicU64,
+    seq: Arc<AtomicU64>,
     bus: Arc<EventBus>,
 }
 
@@ -110,6 +110,7 @@ struct OsPipeWriter {
     pipe_size: Arc<AtomicU64>,
     cross_process: Arc<AtomicBool>,
     queued: Arc<AtomicU64>,
+    seq: Arc<AtomicU64>,
     stream: UnixStream,
     bus: Arc<EventBus>,
 }
@@ -145,6 +146,7 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
     let pipe_size = Arc::new(AtomicU64::new(PIPE_CAPACITY as u64));
     let cross_process = Arc::new(AtomicBool::new(false));
     let queued = Arc::new(AtomicU64::new(0));
+    let seq = Arc::new(AtomicU64::new(0));
     if let Ok((r_sock, w_sock)) = UnixStream::pair() {
         if r_sock.set_nonblocking(true).is_ok() && w_sock.set_nonblocking(true).is_ok() {
             let reader = PipeReader {
@@ -156,7 +158,7 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
                     stream: r_sock,
                     peek_buf: Mutex::new(VecDeque::new()),
                     eof: AtomicBool::new(false),
-                    seq: AtomicU64::new(0),
+                    seq: Arc::clone(&seq),
                     bus: Arc::clone(&bus),
                 })),
             };
@@ -166,6 +168,7 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
                     pipe_size,
                     cross_process,
                     queued,
+                    seq,
                     stream: w_sock,
                     bus,
                 })),
@@ -261,17 +264,31 @@ impl PipeReader {
     }
 
     pub fn from_os_stream(stream: UnixStream, bus: Arc<EventBus>) -> Self {
+        Self::from_os_stream_with_size(stream, PIPE_CAPACITY as u64, bus)
+    }
+
+    pub fn from_os_stream_with_size(stream: UnixStream, pipe_size: u64, bus: Arc<EventBus>) -> Self {
+        Self::from_os_stream_with_size_and_ino(stream, pipe_size, None, bus)
+    }
+
+    pub fn from_os_stream_with_size_and_ino(
+        stream: UnixStream,
+        pipe_size: u64,
+        ino: Option<u64>,
+        bus: Arc<EventBus>,
+    ) -> Self {
         let _ = stream.set_nonblocking(true);
+        let sz = if pipe_size >= 4096 { pipe_size } else { PIPE_CAPACITY as u64 };
         Self {
             kind: PipeReaderKind::Os(Arc::new(OsPipeReader {
-                ino: alloc_ipc_ino(),
-                pipe_size: Arc::new(AtomicU64::new(PIPE_CAPACITY as u64)),
+                ino: ino.unwrap_or_else(alloc_ipc_ino),
+                pipe_size: Arc::new(AtomicU64::new(sz)),
                 cross_process: Arc::new(AtomicBool::new(true)),
                 queued: Arc::new(AtomicU64::new(0)),
                 stream,
                 peek_buf: Mutex::new(VecDeque::new()),
                 eof: AtomicBool::new(false),
-                seq: AtomicU64::new(0),
+                seq: Arc::new(AtomicU64::new(0)),
                 bus,
             })),
         }
@@ -614,13 +631,28 @@ impl PipeWriter {
     }
 
     pub fn from_os_stream(stream: UnixStream, bus: Arc<EventBus>) -> Self {
+        Self::from_os_stream_with_size(stream, PIPE_CAPACITY as u64, bus)
+    }
+
+    pub fn from_os_stream_with_size(stream: UnixStream, pipe_size: u64, bus: Arc<EventBus>) -> Self {
+        Self::from_os_stream_with_size_and_ino(stream, pipe_size, None, bus)
+    }
+
+    pub fn from_os_stream_with_size_and_ino(
+        stream: UnixStream,
+        pipe_size: u64,
+        ino: Option<u64>,
+        bus: Arc<EventBus>,
+    ) -> Self {
         let _ = stream.set_nonblocking(true);
+        let sz = if pipe_size >= 4096 { pipe_size } else { PIPE_CAPACITY as u64 };
         Self {
             kind: PipeWriterKind::Os(Arc::new(OsPipeWriter {
-                ino: alloc_ipc_ino(),
-                pipe_size: Arc::new(AtomicU64::new(PIPE_CAPACITY as u64)),
+                ino: ino.unwrap_or_else(alloc_ipc_ino),
+                pipe_size: Arc::new(AtomicU64::new(sz)),
                 cross_process: Arc::new(AtomicBool::new(true)),
                 queued: Arc::new(AtomicU64::new(0)),
+                seq: Arc::new(AtomicU64::new(0)),
                 stream,
                 bus,
             })),
@@ -690,6 +722,7 @@ impl PipeWriter {
                     match (&w.stream).write(to_write) {
                         Ok(n) => {
                             w.queued.fetch_add(n as u64, Ordering::AcqRel);
+                            w.seq.fetch_add(1, Ordering::AcqRel);
                             w.bus.notify();
                             return Ok(n);
                         }
@@ -1436,6 +1469,7 @@ struct HostUnixClient {
     listener: Mutex<Option<UnixListener>>,
     dgram: Mutex<Option<UnixDatagram>>,
     inet_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+    seq: AtomicU64,
     bus: Arc<EventBus>,
 }
 
@@ -1592,6 +1626,7 @@ impl UnixSocketEnd {
                 listener: Mutex::new(None),
                 dgram: Mutex::new(None),
                 inet_addrs: None,
+                seq: AtomicU64::new(0),
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
@@ -1623,6 +1658,7 @@ impl UnixSocketEnd {
                 listener: Mutex::new(None),
                 dgram: Mutex::new(None),
                 inet_addrs: None,
+                seq: AtomicU64::new(0),
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
@@ -1646,6 +1682,7 @@ impl UnixSocketEnd {
                 listener: Mutex::new(None),
                 dgram: Mutex::new(Some(dgram)),
                 inet_addrs: None,
+                seq: AtomicU64::new(0),
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
@@ -2013,6 +2050,7 @@ impl UnixSocketEnd {
                 listener: Mutex::new(Some(listener)),
                 dgram: Mutex::new(None),
                 inet_addrs: None,
+                seq: AtomicU64::new(0),
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
@@ -2047,6 +2085,7 @@ impl UnixSocketEnd {
                 listener: Mutex::new(None),
                 dgram: Mutex::new(None),
                 inet_addrs: Some((local_addr, peer_addr)),
+                seq: AtomicU64::new(0),
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
@@ -2062,6 +2101,15 @@ impl UnixSocketEnd {
         match &self.kind {
             UnixSocketKind::HostClient(c) => c.inet_addrs,
             _ => None,
+        }
+    }
+
+    /// Increment the activity sequence counter for a `HostClient` socket so `EPOLLET`
+    /// detects subsequent readiness edges after data is consumed or written.
+    pub fn bump_host_seq(&self) {
+        if let UnixSocketKind::HostClient(c) = &self.kind {
+            c.seq.fetch_add(1, Ordering::Release);
+            c.bus.notify();
         }
     }
 
@@ -2239,7 +2287,13 @@ impl UnixSocketEnd {
                         (&*s).read(out)
                     };
                     match read_res {
-                        Ok(n) => return Ok((n, false)),
+                        Ok(n) => {
+                            if !peek {
+                                c.seq.fetch_add(1, Ordering::Release);
+                                c.bus.notify();
+                            }
+                            return Ok((n, false));
+                        }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(e)
                             if e.kind() == ErrorKind::WouldBlock
@@ -2553,7 +2607,11 @@ impl UnixSocketEnd {
                         (&*s).write(data)
                     };
                     match write_res {
-                        Ok(n) => return Ok(n),
+                        Ok(n) => {
+                            c.seq.fetch_add(1, Ordering::Release);
+                            c.bus.notify();
+                            return Ok(n);
+                        }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(e)
                             if matches!(
@@ -2860,13 +2918,14 @@ impl UnixSocketEnd {
         backend: Option<&Arc<dyn HostFileLockBackend>>,
     ) -> (u32, u64) {
         if let UnixSocketKind::HostClient(c) = &self.kind {
+            let seq = c.seq.load(Ordering::Acquire);
             if let Some(ref s) = *c.stream.lock().unwrap() {
                 let mask = if let Some(bk) = backend {
                     bk.poll_raw_fd(s.as_raw_fd(), POLLIN | POLLOUT)
                 } else {
                     POLLOUT
                 };
-                return (mask, 0);
+                return (mask, seq);
             }
             if let Some(ref l) = *c.listener.lock().unwrap() {
                 let mask = if let Some(bk) = backend {
@@ -2874,7 +2933,7 @@ impl UnixSocketEnd {
                 } else {
                     0
                 };
-                return (mask, 0);
+                return (mask, seq);
             }
             if let Some(ref d) = *c.dgram.lock().unwrap() {
                 let mask = if let Some(bk) = backend {
@@ -2882,9 +2941,9 @@ impl UnixSocketEnd {
                 } else {
                     POLLOUT
                 };
-                return (mask, 0);
+                return (mask, seq);
             }
-            return (POLLOUT | POLLHUP, 0);
+            return (POLLOUT | POLLHUP, seq);
         }
         self.poll_readiness_with_seq()
     }
@@ -3353,6 +3412,7 @@ pub struct EpollInterest {
     pub data: u64,
     pub edge_triggered: bool,
     pub oneshot: bool,
+    pub exclusive: bool,
     pub armed: bool,
     pub last_ready: u32,
     pub last_seq: u64,
@@ -3391,6 +3451,7 @@ impl EpollInstance {
                 data,
                 edge_triggered: (events & EPOLLET) != 0,
                 oneshot,
+                exclusive,
                 armed: true,
                 last_ready: 0,
                 last_seq: u64::MAX,
@@ -3407,6 +3468,9 @@ impl EpollInstance {
         let Some(slot) = inner.interests.get_mut(&fd) else {
             return Err(ENOENT);
         };
+        if slot.exclusive {
+            return Err(EINVAL);
+        }
         slot.events = events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE);
         slot.data = data;
         slot.edge_triggered = (events & EPOLLET) != 0;
@@ -3443,6 +3507,9 @@ impl EpollInstance {
                 }
                 if slot.oneshot {
                     ev |= EPOLLONESHOT;
+                }
+                if slot.exclusive {
+                    ev |= EPOLLEXCLUSIVE;
                 }
                 (fd, ev, slot.data)
             })
@@ -3490,10 +3557,23 @@ impl EpollInstance {
     pub fn scan_ready<F>(
         &self,
         max_events: usize,
-        mut probe: F,
+        probe: F,
     ) -> (Vec<(u32, u64)>, Option<Instant>)
     where
         F: FnMut(i32) -> Option<(u32, u64, Option<Instant>)>,
+    {
+        self.scan_ready_with_exclusive(max_events, probe, |_, _| true)
+    }
+
+    pub fn scan_ready_with_exclusive<F, C>(
+        &self,
+        max_events: usize,
+        mut probe: F,
+        mut claim_exclusive: C,
+    ) -> (Vec<(u32, u64)>, Option<Instant>)
+    where
+        F: FnMut(i32) -> Option<(u32, u64, Option<Instant>)>,
+        C: FnMut(i32, u64) -> bool,
     {
         let mut inner = self.inner.lock().unwrap();
         let all_fds: Vec<i32> = inner.interests.keys().copied().collect();
@@ -3526,12 +3606,19 @@ impl EpollInstance {
             }
             let filter = interest.events | EPOLLERR | EPOLLHUP;
             let matched = raw_ready & filter;
-            let should_fire = if interest.edge_triggered {
+            let mut should_fire = if interest.edge_triggered {
                 let rising = matched & !interest.last_ready;
                 rising != 0 || (matched != 0 && seq != interest.last_seq)
             } else {
                 matched != 0
             };
+            let mut claimed_denied = false;
+            if should_fire && interest.exclusive {
+                should_fire = claim_exclusive(fd, seq);
+                if !should_fire {
+                    claimed_denied = true;
+                }
+            }
 
             if should_fire {
                 if out.len() < max_events {
@@ -3543,7 +3630,7 @@ impl EpollInstance {
                         interest.armed = false;
                     }
                 }
-            } else {
+            } else if !claimed_denied {
                 interest.last_ready = matched;
                 interest.last_seq = seq;
             }
@@ -3563,10 +3650,23 @@ impl EpollInstance {
     pub fn scan_ready_into<F>(
         &self,
         out: &mut [(u32, u64)],
-        mut probe: F,
+        probe: F,
     ) -> (usize, Option<Instant>)
     where
         F: FnMut(i32) -> Option<(u32, u64, Option<Instant>)>,
+    {
+        self.scan_ready_into_with_exclusive(out, probe, |_, _| true)
+    }
+
+    pub fn scan_ready_into_with_exclusive<F, C>(
+        &self,
+        out: &mut [(u32, u64)],
+        mut probe: F,
+        mut claim_exclusive: C,
+    ) -> (usize, Option<Instant>)
+    where
+        F: FnMut(i32) -> Option<(u32, u64, Option<Instant>)>,
+        C: FnMut(i32, u64) -> bool,
     {
         let mut inner = self.inner.lock().unwrap();
         let n_interests = inner.interests.len();
@@ -3619,12 +3719,19 @@ impl EpollInstance {
             }
             let filter = interest.events | EPOLLERR | EPOLLHUP;
             let matched = raw_ready & filter;
-            let should_fire = if interest.edge_triggered {
+            let mut should_fire = if interest.edge_triggered {
                 let rising = matched & !interest.last_ready;
                 rising != 0 || (matched != 0 && seq != interest.last_seq)
             } else {
                 matched != 0
             };
+            let mut claimed_denied = false;
+            if should_fire && interest.exclusive {
+                should_fire = claim_exclusive(fd, seq);
+                if !should_fire {
+                    claimed_denied = true;
+                }
+            }
 
             if should_fire {
                 if out_len < out.len() {
@@ -3637,7 +3744,7 @@ impl EpollInstance {
                         interest.armed = false;
                     }
                 }
-            } else {
+            } else if !claimed_denied {
                 interest.last_ready = matched;
                 interest.last_seq = seq;
             }

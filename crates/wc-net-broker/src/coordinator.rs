@@ -77,6 +77,7 @@ impl Worker {
                 let _ = self.s.shutdown(std::net::Shutdown::Both);
             }))?;
         if (f.op, f.id) != (r.op, r.id) || r.status == i16::MIN {
+            let _ = self.s.shutdown(std::net::Shutdown::Both);
             return Err(71);
         }
         if r.status < 0 {
@@ -114,12 +115,37 @@ impl Broker {
                 new.insert(key, os(Worker::spawn(&self.path, n, i))?);
             }
         }
+        let respawned: Vec<Key> = new.keys().copied().collect();
         self.workers.retain(|&(n, index), _| {
             self.sw
                 .snapshot(n)
                 .is_ok_and(|s| s.iface(index).is_some_and(|i| i.host.is_some()))
         });
         self.workers.extend(new);
+        let to_rebind: Vec<(SocketAddr, Key)> = self
+            .listeners
+            .iter()
+            .filter(|&(_, key)| respawned.contains(key))
+            .map(|(&addr, &key)| (addr, key))
+            .collect();
+        for (addr, key) in to_rebind {
+            if self
+                .call(
+                    key,
+                    &mut Frame {
+                        op: OP_NET_TCP_LISTEN,
+                        data: address(addr).to_vec(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .is_err()
+            {
+                self.listeners.remove(&addr);
+            }
+        }
+        self.listeners
+            .retain(|_, key| self.workers.contains_key(key));
         self.pending.retain(|e, _| self.sw.endpoints.contains(e));
         self.udp.retain(|e, _| self.sw.endpoints.contains(e));
         Ok(())
@@ -187,11 +213,18 @@ impl Broker {
         match f.op {
             OP_NET_NS_CREATE => self.sw.create(n)?,
             OP_NET_NS_DESTROY => {
-                let rules = self.sw.forwards.clone();
-                for r in rules.into_iter().filter(|r| r.netns_id == n) {
-                    self.close_listener(r.host)?
+                let hosts: Vec<SocketAddr> = self
+                    .sw
+                    .forwards
+                    .iter()
+                    .filter(|r| r.netns_id == n)
+                    .map(|r| r.host)
+                    .collect();
+                self.sw.destroy(n)?;
+                for host in hosts {
+                    let _ = self.close_listener(host);
+                    self.listeners.remove(&host);
                 }
-                self.sw.destroy(n)?
             }
             OP_NET_HOST_REFRESH => self.sw.refresh(os(host_darwin::scan())?)?,
             OP_NET_BRIDGE_POLICY if n == 0 => {
@@ -629,7 +662,8 @@ pub fn run() -> io::Result<()> {
                 if let Some(old) = old {
                     b.sw = old
                 }
-                f.status = -(e as i16);
+                let code = i16::try_from(e).ok().filter(|&c| c > 0).unwrap_or(5);
+                f.status = -code;
                 f.data.clear();
                 None
             }

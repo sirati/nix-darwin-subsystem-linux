@@ -29,7 +29,11 @@ fn fix(packet: &mut [u8], v6: Option<(Ipv6Addr, Ipv6Addr)>) {
 }
 /// IPv6 pair gives source and destination of the reply.
 pub fn echo_reply(request: &[u8], v6: Option<(Ipv6Addr, Ipv6Addr)>) -> Option<Vec<u8>> {
-    if request.len() < 8 || request[1] != 0 || request[0] != if v6.is_some() { 128 } else { 8 } {
+    if request.len() < 8
+        || (v6.is_some() && u32::try_from(request.len()).is_err())
+        || request[1] != 0
+        || request[0] != if v6.is_some() { 128 } else { 8 }
+    {
         return None;
     }
     let mut p = request.to_vec();
@@ -39,7 +43,13 @@ pub fn echo_reply(request: &[u8], v6: Option<(Ipv6Addr, Ipv6Addr)>) -> Option<Ve
 }
 pub fn normalize_darwin(packet: &[u8], id: u16, raw: bool) -> Option<Vec<u8>> {
     let h = usize::from(*packet.first()? & 15) * 4;
-    if packet[0] >> 4 != 4 || h < 20 || packet.len() < h + 8 || packet[9] != 1 || packet[h] != 0 {
+    if packet[0] >> 4 != 4
+        || h < 20
+        || packet.len() < h + 8
+        || packet[9] != 1
+        || packet[h] != 0
+        || packet[h + 1] != 0
+    {
         return None;
     }
     let mut p = packet.to_vec();

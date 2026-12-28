@@ -158,6 +158,6 @@ pub use transport::{
     RoundTripSnapshot,
 };
 pub use vfs::{
-    DirEntry, FuseBroker, FuseMountTable, FuseVfs, FuseVfsConfig, NegotiatedSession,
-    OpenDirHandle, OpenFileHandle,
+    compose_symlink_path, DirEntry, FuseBroker, FuseMountTable, FuseVfs, FuseVfsConfig,
+    LookupOutcome, NegotiatedSession, OpenDirHandle, OpenFileHandle, MAXSYMLINKS,
 };

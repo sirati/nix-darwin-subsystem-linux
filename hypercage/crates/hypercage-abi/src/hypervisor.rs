@@ -224,6 +224,20 @@ pub trait HypervisorVcpu: GuestMemory {
 
     /// Commit a syscall return value (`RAX` on x86_64, `X0` on AArch64) and prepare for resume.
     fn complete_syscall(&mut self, ret: i64) -> Result<(), String>;
+
+    /// Configure `prctl(PR_SET_TSC)` enforcement (`true` = `PR_TSC_SIGSEGV`, `false` = `PR_TSC_ENABLE`).
+    fn set_tsc_sigsegv(&mut self, _enabled: bool) {}
+
+    /// Optionally populate the Ring-3 `vvar` page with calibrated TSC parameters for fast
+    /// coherent vDSO/syscall `clock_gettime`. Returns `None` to fall back to generic `vvar`.
+    fn populate_vvar_page(
+        &mut self,
+        _vvar_addr: u64,
+        _pid: u32,
+        _tid: u32,
+    ) -> Option<crate::vdso::VvarData> {
+        None
+    }
 }
 
 /// Multi-vCPU hypervisor VM backend capable of spawning additional 1:1 vCPUs

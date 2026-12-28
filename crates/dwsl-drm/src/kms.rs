@@ -2086,7 +2086,7 @@ impl DrmCore {
             .map(|m| m.vrefresh as u64)
             .filter(|&r| r > 0)
             .unwrap_or(DEFAULT_REFRESH_HZ);
-        let period_ns = 1_000_000_000u64 / refresh;
+        let period_ns = (1_000_000_000u64 / refresh).max(1);
         let elapsed = now.saturating_sub(self.epoch_mono_ns);
         let time_seq = (elapsed / period_ns) as u32;
         let seq = if advance {
@@ -2254,10 +2254,23 @@ impl DrmCore {
         if width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT {
             return Err(libc::EINVAL);
         }
+        if flags & !(DRM_MODE_FB_INTERLACED | DRM_MODE_FB_MODIFIERS) != 0 {
+            return Err(libc::EINVAL);
+        }
         let (bpp, depth) = format_bpp_depth(fourcc).ok_or(libc::EINVAL)?;
         if plane_gem_ids[0] == 0 || pitches[0] == 0 {
             return Err(libc::EINVAL);
         }
+        let min_row_bytes = u64::from(width)
+            .checked_mul(u64::from(bpp.div_ceil(8)))
+            .ok_or(libc::EINVAL)?;
+        if u64::from(pitches[0]) < min_row_bytes {
+            return Err(libc::EINVAL);
+        }
+        let plane0_end = u64::from(pitches[0])
+            .checked_mul(u64::from(height))
+            .and_then(|sz| u64::from(offsets[0]).checked_add(sz))
+            .ok_or(libc::EINVAL)?;
         let modifier = if flags & DRM_MODE_FB_MODIFIERS != 0 {
             for i in 0..4 {
                 if plane_gem_ids[i] != 0
@@ -2272,6 +2285,34 @@ impl DrmCore {
             DRM_FORMAT_MOD_LINEAR
         };
         let backing = self.gems.get(plane_gem_ids[0]).ok_or(libc::ENOENT)?.backing.clone();
+        if let GemBacking::Dumb(ref dumb) = backing
+            && plane0_end > dumb.size
+        {
+            return Err(libc::EINVAL);
+        }
+        // Validate secondary plane pitch/offset arithmetic (and dumb backing size).
+        for i in 1..4 {
+            if plane_gem_ids[i] != 0 {
+                if pitches[i] == 0 {
+                    return Err(libc::EINVAL);
+                }
+                let plane_h = if fourcc == DRM_FORMAT_NV12 {
+                    u64::from(height).div_ceil(2)
+                } else {
+                    u64::from(height)
+                };
+                let plane_end = u64::from(pitches[i])
+                    .checked_mul(plane_h)
+                    .and_then(|sz| u64::from(offsets[i]).checked_add(sz))
+                    .ok_or(libc::EINVAL)?;
+                let obj = self.gems.get(plane_gem_ids[i]).ok_or(libc::ENOENT)?;
+                if let GemBacking::Dumb(ref dumb) = obj.backing
+                    && plane_end > dumb.size
+                {
+                    return Err(libc::EINVAL);
+                }
+            }
+        }
         // Add ref for each distinct non-zero plane gem_id.
         let mut refd = Vec::new();
         for &gid in &plane_gem_ids {
@@ -2309,6 +2350,14 @@ impl DrmCore {
         Ok(fb_id)
     }
 
+    pub fn remove_fb_for_file(&mut self, fh: u64, fb_id: u32) -> Result<(), i32> {
+        let entry = self.fbs.get(&fb_id).ok_or(libc::ENOENT)?;
+        if entry.owner_fh != fh || entry.closed {
+            return Err(libc::ENOENT);
+        }
+        self.remove_fb(fb_id)
+    }
+
     pub fn remove_fb(&mut self, fb_id: u32) -> Result<(), i32> {
         let entry = self.fbs.remove(&fb_id).ok_or(libc::ENOENT)?;
         for out in &mut self.outputs {
@@ -2325,6 +2374,14 @@ impl DrmCore {
         Ok(())
     }
 
+    pub fn close_fb_for_file(&mut self, fh: u64, fb_id: u32) -> Result<(), i32> {
+        let entry = self.fbs.get(&fb_id).ok_or(libc::ENOENT)?;
+        if entry.owner_fh != fh || entry.closed {
+            return Err(libc::ENOENT);
+        }
+        self.close_fb(fb_id)
+    }
+
     pub fn close_fb(&mut self, fb_id: u32) -> Result<(), i32> {
         let in_use = self
             .outputs
@@ -2332,10 +2389,27 @@ impl DrmCore {
             .any(|o| o.primary.fb_id == fb_id || o.cursor.fb_id == fb_id);
         if in_use {
             let entry = self.fbs.get_mut(&fb_id).ok_or(libc::ENOENT)?;
+            if entry.closed {
+                return Err(libc::ENOENT);
+            }
             entry.closed = true;
             Ok(())
         } else {
             self.remove_fb(fb_id)
+        }
+    }
+
+    /// Release any `legacy_cursor_gem_id` held on an output that has switched
+    /// to an atomic cursor FB or cleared its cursor.
+    pub fn release_legacy_cursor_gem(&mut self, output_idx: usize) {
+        if let Some(out) = self.outputs.get_mut(output_idx) {
+            let old = out.legacy_cursor_gem_id;
+            if old != 0 {
+                out.legacy_cursor_gem_id = 0;
+                out.legacy_cursor_w = 0;
+                out.legacy_cursor_h = 0;
+                self.gems.release(old);
+            }
         }
     }
 

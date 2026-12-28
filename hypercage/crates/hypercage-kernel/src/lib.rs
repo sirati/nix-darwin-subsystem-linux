@@ -392,6 +392,14 @@ pub struct CloneThreadRequest {
     pub child_tid_ptr: u64,
     pub set_child_tid: bool,
     pub clear_child_tid: bool,
+    /// True when `CLONE_VFORK` was requested: parent pauses until child exits or `execve()`s.
+    pub clone_vfork: bool,
+    /// True when `CLONE_FS` was requested (shared root/cwd/umask with parent).
+    pub clone_fs: bool,
+    /// True when `CLONE_FILES` was requested (shared FD table with parent).
+    pub clone_files: bool,
+    /// True when `CLONE_SIGHAND` was requested (shared signal dispositions with parent).
+    pub clone_sighand: bool,
 }
 
 /// Optional VMM-side hooks for cross-process coordination on hosts where forked children
@@ -473,6 +481,58 @@ pub trait ProcessControlHooks: Send + Sync {
     fn effective_pgid(&self) -> Option<u32> {
         None
     }
+
+    /// Notify parent VMM that this child called `ptrace(PTRACE_TRACEME)`.
+    fn on_ptrace_traceme(&self) {}
+
+    /// Execute a `ptrace(2)` control operation (`ATTACH`/`SEIZE`/`DETACH`/`CONT`/`KILL`/
+    /// `SYSCALL`/`SINGLESTEP`/`SETOPTIONS`) targeting child `pid`.
+    fn on_ptrace_child(
+        &self,
+        _request: u64,
+        _pid: i32,
+        _addr: u64,
+        _data: u64,
+    ) -> Result<i64, i32> {
+        Err(hypercage_abi::errno::ESRCH)
+    }
+
+    /// Read bytes from a stopped tracee (`PTRACE_PEEKDATA`/`PEEKTEXT`/`PEEKUSER`/`GETREGS`/
+    /// `GETREGSET`/`GETSIGINFO`/`GETEVENTMSG`).
+    fn on_ptrace_read(
+        &self,
+        _request: u64,
+        _pid: i32,
+        _addr: u64,
+        _len: usize,
+    ) -> Result<Vec<u8>, i32> {
+        Err(hypercage_abi::errno::ESRCH)
+    }
+
+    /// Write bytes into a stopped tracee (`PTRACE_POKEDATA`/`POKETEXT`/`POKEUSER`/`SETREGS`/
+    /// `SETREGSET`).
+    fn on_ptrace_write(
+        &self,
+        _request: u64,
+        _pid: i32,
+        _addr: u64,
+        _bytes: &[u8],
+    ) -> Result<(), i32> {
+        Err(hypercage_abi::errno::ESRCH)
+    }
+
+    /// Deliver an `O_ASYNC` (`F_SETOWN` / `F_SETSIG`) signal across forked processes (`fcntl31`).
+    fn on_async_io_signal(&self, _owner_pid: i32, _owner_type: i32, _signum: u32) {}
+
+    /// Notify parent/coordinator that data was written to `pipe_ino` (`EPOLLEXCLUSIVE` generation).
+    fn on_pipe_write(&self, _pipe_ino: u64) {}
+
+    /// Coordinate cross-process `EPOLLEXCLUSIVE` wakeup for `pipe_ino` (`epoll_wait16`).
+    /// Returns `Some(true)` if this waiter won the exclusive wakeup, `Some(false)` if another
+    /// waiter already claimed the current write generation, or `None` to use local state.
+    fn try_claim_epoll_exclusive(&self, _pipe_ino: u64) -> Option<bool> {
+        None
+    }
 }
 
 /// Result of dispatching a single Ring-3 guest syscall.
@@ -534,10 +594,12 @@ impl AuditStats {
 pub struct PosixTimer {
     pub clockid: i32,
     pub signum: u32,
+    pub sigev_notify: i32,
+    pub sigev_value: u64,
     pub value_ns: u64,
     pub interval_ns: u64,
     pub armed_at: Option<Instant>,
-    pub overrun: i32,
+    pub overrun: Arc<AtomicI32>,
 }
 
 /// Host-side userspace syscall translator for a Ring-3 guest thread (sharing
@@ -981,11 +1043,31 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         &self,
         child_pid: i32,
         clear_child_tid: u64,
+        clone_fs: bool,
+        clone_files: bool,
+        clone_sighand: bool,
         ratchet: R2,
     ) -> GuestKernel<R2> {
         let mut child = self.clone_for_thread(child_pid as u32, clear_child_tid, ratchet);
+        if !clone_files {
+            child.fs = self.fs.clone_for_vfork(clone_fs);
+        }
+        if !clone_fs {
+            child.umask = Arc::new(AtomicU32::new(self.umask.load(Ordering::Acquire)));
+        }
+        if !clone_sighand {
+            // `clone_for_thread` registered `child_pid` on the parent's `SignalState`; remove
+            // it before detaching `child.signals` so parent `/proc/self/task` (`st_nlink`) never
+            // leaks the waitable child's TID after exit (Chromium `IsSingleThreaded`).
+            self.signals.unregister_thread(child_pid as u32);
+            child.signals = Arc::new(
+                self.signals
+                    .fork_child(child_pid as u32, child.fs.event_bus()),
+            );
+        }
         child.config.ppid = self.config.pid;
         child.config.pid = child_pid as u32;
+        child.tsc_mode = Arc::new(AtomicU32::new(self.tsc_mode.load(Ordering::Acquire)));
         child.process_hooks = None;
         child.exit_group_code = Arc::new(AtomicI32::new(-1));
         child.exit_group_signal = Arc::new(AtomicI32::new(0));
@@ -1248,6 +1330,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.clear_child_tid = 0;
         self.robust_list_head = 0;
         self.temp_sigmask_override = None;
+        self.tsc_mode.store(1, Ordering::Release);
         self.signals.reset_for_exec();
     }
 
@@ -1284,7 +1367,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         let mut user_ns_copy = self.user_ns.lock().unwrap().clone();
         let child_in_user_ns = req.clone_newuser || self.in_user_ns.load(Ordering::Acquire);
         if req.clone_newuser {
-            user_ns_copy.enter_user_ns();
+            user_ns_copy.enter_user_ns_with_parent_caps(self.cap_effective);
             // Linux `create_user_ns` grants a full virtual capability set inside the new
             // user namespace while outer host VMM capabilities remain strictly dropped.
             let full_caps = (1u64 << (CAP_LAST_CAP + 1)) - 1;

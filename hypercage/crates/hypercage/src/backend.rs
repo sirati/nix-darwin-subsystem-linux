@@ -447,6 +447,19 @@ where
                         prep.exec_memfd_seals.map(|s| (s, prep.elf_bytes.clone())),
                     );
                     kernel.apply_execve_image(&loaded, prep.virtual_path, prep.argv);
+                    if kernel.signals.is_ptrace_traced() {
+                        let _ = kernel.signals.queue_to_thread(
+                            kernel.tid,
+                            hypercage_kernel::PendingSignal {
+                                signum: hypercage_abi::syscall::SIGTRAP,
+                                si_code: 0,
+                                si_pid: kernel.config.pid as i32,
+                                si_uid: kernel.config.uid,
+                                si_value: None,
+                                si_sigsys: None,
+                            },
+                        );
+                    }
                     vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
                         .map_err(SandboxError::Backend)?;
                 }
@@ -496,6 +509,9 @@ pub(crate) fn populate_vcpu_vvar<V: HypervisorVcpu>(
     pid: u32,
     tid: u32,
 ) -> Result<VvarData, SandboxError> {
+    if let Some(vvar) = vcpu.populate_vvar_page(vvar_addr, pid, tid) {
+        return Ok(vvar);
+    }
     let real = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -724,6 +740,7 @@ pub(crate) fn run_hvf_aarch64_loop_internal<R: PrivilegeRatchet + Send + 'static
         parent_ctrl.as_ref(),
         true,
         false,
+        None,
     );
     // Signal peer threads to stop and join them cleanly before VM drops.
     let exit_code = match &res {
@@ -750,6 +767,7 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
     parent_ctrl: Option<&Arc<ParentCtrlLink>>,
     is_main_thread: bool,
     is_waitable_child: bool,
+    vfork_handed_off: Option<&Arc<AtomicBool>>,
 ) -> Result<i32, SandboxError> {
     loop {
         if is_main_thread {
@@ -795,19 +813,31 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                                 hypercage_abi::syscall::SIGCONT,
                                             );
                                         }
-                                        if let Ok(Some(SignalDelivery::InvokeAarch64Handler {
-                                            handler_regs,
-                                            ..
-                                        })) = kernel.try_deliver_pending_signal_aarch64(
+                                        match kernel.try_deliver_pending_signal_aarch64(
                                             vcpu, aregs, ret,
                                         ) {
-                                            vcpu.enter_user_with_regs(
-                                                &hypercage_abi::hypervisor::VcpuRegs::Aarch64(
-                                                    handler_regs,
-                                                ),
-                                            )
-                                            .map_err(SandboxError::Backend)?;
-                                            continue;
+                                            Ok(Some(SignalDelivery::InvokeAarch64Handler {
+                                                handler_regs,
+                                                ..
+                                            })) => {
+                                                vcpu.enter_user_with_regs(
+                                                    &hypercage_abi::hypervisor::VcpuRegs::Aarch64(
+                                                        handler_regs,
+                                                    ),
+                                                )
+                                                .map_err(SandboxError::Backend)?;
+                                                continue;
+                                            }
+                                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                                if code > 128 {
+                                                    kernel.signal_process_exit_signal(code - 128);
+                                                } else if !is_waitable_child {
+                                                    kernel.signal_process_exit(code);
+                                                }
+                                                kernel.handle_thread_exit(vcpu);
+                                                return Ok(code);
+                                            }
+                                            _ => {}
                                         }
                                     }
                                     Err(code) => {
@@ -909,6 +939,9 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                         kernel.clone_for_waitable_vm_child(
                             gpid,
                             clear_ctid,
+                            req.clone_fs,
+                            req.clone_files,
+                            req.clone_sighand,
                             NoopPrivilegeRatchet::default(),
                         )
                     } else {
@@ -925,6 +958,15 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     let child_runtime = Arc::clone(runtime);
                     let child_parent_ctrl = parent_ctrl.cloned();
                     let mut child_vvar = *vvar_addr;
+                    let vfork_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>> =
+                        if req.clone_vfork {
+                            Some(Arc::new((Mutex::new(false), std::sync::Condvar::new())))
+                        } else {
+                            None
+                        };
+                    let child_vfork_gate = vfork_gate.clone();
+                    let child_handed_off = Arc::new(AtomicBool::new(false));
+                    let child_handed_off_clone = Arc::clone(&child_handed_off);
                     match std::thread::Builder::new()
                         .name(format!("hl-vcpu-{}", req.child_tid))
                         .spawn(move || {
@@ -932,6 +974,10 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 child_kernel.signals.unregister_thread(child_kernel.tid);
                                 if let Some(gpid) = waitable_pid {
                                     child_children.finish_inproc_child(gpid, 1 << 8);
+                                }
+                                if let Some(ref gate) = child_vfork_gate {
+                                    *gate.0.lock().unwrap() = true;
+                                    gate.1.notify_all();
                                 }
                                 return;
                             };
@@ -952,25 +998,47 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                     child_parent_ctrl.as_ref(),
                                     false,
                                     waitable_pid.is_some(),
+                                    Some(&child_handed_off_clone),
                                 )
                             } else {
                                 Ok(1)
                             };
                             if let Some(gpid) = waitable_pid {
-                                let code = child_res.unwrap_or(1);
-                                let term_sig = child_kernel
-                                    .exit_group_signal
-                                    .load(Ordering::Acquire);
-                                let wstatus = if term_sig > 0 {
-                                    term_sig & 0x7F
-                                } else {
-                                    (code & 0xFF) << 8
-                                };
-                                child_children.finish_inproc_child(gpid, wstatus);
+                                if !child_handed_off_clone.load(Ordering::Acquire) {
+                                    let code = child_res.unwrap_or(1);
+                                    let term_sig = child_kernel
+                                        .exit_group_signal
+                                        .load(Ordering::Acquire);
+                                    let wstatus = if term_sig > 0 {
+                                        term_sig & 0x7F
+                                    } else {
+                                        (code & 0xFF) << 8
+                                    };
+                                    child_children.finish_inproc_child(gpid, wstatus);
+                                }
+                            }
+                            if let Some(ref gate) = child_vfork_gate {
+                                *gate.0.lock().unwrap() = true;
+                                gate.1.notify_all();
                             }
                         }) {
                         Ok(handle) => {
                             worker_handles.lock().unwrap().push(handle);
+                            if let Some(ref gate) = vfork_gate {
+                                let deadline = Instant::now() + Duration::from_secs(10);
+                                let mut done = gate.0.lock().unwrap();
+                                while !*done && !kernel.is_timed_out() && !kernel.futex.is_exiting() {
+                                    let now = Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    let (g, _) = gate
+                                        .1
+                                        .wait_timeout(done, (deadline - now).min(Duration::from_millis(20)))
+                                        .unwrap();
+                                    done = g;
+                                }
+                            }
                             vcpu.complete_syscall(i64::from(req.child_tid))
                                 .map_err(SandboxError::Backend)?;
                         }
@@ -1123,6 +1191,53 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
                 }
                 SyscallOutcome::Execve(req) => {
+                    if is_waitable_child && req.macho.is_none() {
+                        if let Err(e) = prepare_execve_elf(kernel, config, Arch::Aarch64, req.clone()) {
+                            vcpu.complete_syscall(hypercage_abi::errno::neg(e))
+                                .map_err(SandboxError::Backend)?;
+                            continue;
+                        }
+                        if let hypercage_abi::hypervisor::VcpuRegs::Aarch64(aregs) = vregs {
+                            let mut exec_aregs = aregs;
+                            exec_aregs.pc = aregs.pc.saturating_sub(4);
+                            let gpid = kernel.config.pid as i32;
+                            let fork_req = hypercage_kernel::ForkRequest {
+                                child_guest_pid: gpid,
+                                child_regs: hypercage_abi::structs::GuestRegs::default(),
+                                child_aarch64_regs: Some(exec_aregs),
+                                parent_tid_ptr: 0,
+                                child_tid_ptr: 0,
+                                set_child_tid: false,
+                                clear_child_tid: false,
+                                clone_parent: false,
+                                pidfd_ptr: 0,
+                                clone_newpid: false,
+                                clone_newuser: false,
+                                clone_newns: false,
+                                clone_newnet: false,
+                                clone_newipc: false,
+                                clone_newuts: false,
+                                clone_vfork: false,
+                            };
+                            children.remove_inproc_child(gpid);
+                            match spawn_hvf_fork_child(vcpu, kernel, &fork_req, *vvar_addr, children)
+                            {
+                                Ok(_) => {
+                                    if let Some(flag) = vfork_handed_off {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                    kernel.handle_thread_exit(vcpu);
+                                    return Ok(0);
+                                }
+                                Err(e) => {
+                                    children.push_inproc_child(gpid, kernel.config.pgid);
+                                    vcpu.complete_syscall(hypercage_abi::errno::neg(e))
+                                        .map_err(SandboxError::Backend)?;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     if req.macho.is_some() {
                         if let Some(cfg) = config {
                             let host_cwd = kernel
@@ -1198,6 +1313,19 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                         prep.exec_memfd_seals.map(|s| (s, prep.elf_bytes.clone())),
                     );
                     kernel.apply_execve_image(&loaded, prep.virtual_path, prep.argv);
+                    if kernel.signals.is_ptrace_traced() {
+                        let _ = kernel.signals.queue_to_thread(
+                            kernel.tid,
+                            hypercage_kernel::PendingSignal {
+                                signum: hypercage_abi::syscall::SIGTRAP,
+                                si_code: 0,
+                                si_pid: kernel.config.pid as i32,
+                                si_uid: kernel.config.uid,
+                                si_value: None,
+                                si_sigsys: None,
+                            },
+                        );
+                    }
                     vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
                         .map_err(SandboxError::Backend)?;
                 }
@@ -1215,7 +1343,19 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 fault_addr,
                 error_code,
             } => {
+                let rlim_stack = kernel.rlimits.lock().unwrap()
+                    [hypercage_abi::syscall::RLIMIT_STACK as usize]
+                    .rlim_cur;
                 if let Some(fault_regs) = vcpu.read_fault_regs(pc) {
+                    if matches!(vector, 0x24 | 0x25)
+                        && kernel.vma.handle_growsdown_fault(vcpu, fault_addr, rlim_stack)
+                    {
+                        vcpu.enter_user_with_regs(
+                            &hypercage_abi::hypervisor::VcpuRegs::Aarch64(fault_regs),
+                        )
+                        .map_err(SandboxError::Backend)?;
+                        continue;
+                    }
                     match kernel.try_deliver_fault_signal_aarch64(
                         vcpu,
                         vector,
@@ -1351,6 +1491,7 @@ pub(crate) fn run_darwin_x86_loop_internal<R: PrivilegeRatchet + Send + 'static>
         parent_ctrl.as_ref(),
         true,
         false,
+        None,
     );
     let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *worker_handles.lock().unwrap());
     for h in handles {
@@ -1371,6 +1512,7 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
     parent_ctrl: Option<&Arc<ParentCtrlLink>>,
     is_main_thread: bool,
     is_waitable_child: bool,
+    vfork_handed_off: Option<&Arc<AtomicBool>>,
 ) -> Result<i32, SandboxError> {
     loop {
         if kernel.is_timed_out() {
@@ -1386,6 +1528,9 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
         match vcpu.run_until_exit().map_err(SandboxError::Backend)? {
             HypervisorExit::Syscall(vregs) => match kernel.handle_vcpu_syscall(vcpu, &vregs) {
                 SyscallOutcome::Continue(ret) => {
+                    if vregs.raw_syscall_nr() == hypercage_abi::syscall::SYS_PRCTL {
+                        vcpu.set_tsc_sigsegv(kernel.tsc_mode.load(Ordering::Acquire) == 2);
+                    }
                     if !is_waitable_child && kernel.futex.is_exiting() {
                         kernel.handle_thread_exit(vcpu);
                         return Ok(kernel.exit_group_code.load(Ordering::Acquire).max(0));
@@ -1400,34 +1545,69 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 continue;
                             }
                             Ok(Some(SignalDelivery::Stop(stop_sig))) => {
+                                let mut stop_regs = *xregs;
+                                stop_regs.rax = ret as u64;
                                 if let Some(p) = parent_ctrl {
+                                    p.set_stopped_regs(Some((stop_regs, vcpu.fs_base(), stop_sig)));
                                     p.send_stop(kernel.parent_ns_pid, stop_sig);
                                 }
                                 match kernel.signals.wait_for_continue(kernel.tid, || {
                                     kernel.is_timed_out() || kernel.futex.is_exiting()
                                 }) {
                                     Ok(()) => {
+                                        let mod_regs = parent_ctrl
+                                            .and_then(|p| p.take_modified_stopped_regs());
                                         if let Some(p) = parent_ctrl {
-                                            p.send_cont(
-                                                kernel.parent_ns_pid,
-                                                hypercage_abi::syscall::SIGCONT,
-                                            );
+                                            if !kernel.signals.is_ptrace_traced() {
+                                                p.send_cont(
+                                                    kernel.parent_ns_pid,
+                                                    hypercage_abi::syscall::SIGCONT,
+                                                );
+                                            }
                                         }
-                                        if let Ok(Some(SignalDelivery::InvokeHandler {
-                                            handler_regs,
-                                            ..
-                                        })) = kernel.try_deliver_pending_signal(vcpu, xregs, ret)
-                                        {
-                                            vcpu.enter_user_with_regs(
-                                                &hypercage_abi::hypervisor::VcpuRegs::X86_64(
-                                                    handler_regs,
-                                                ),
-                                            )
-                                            .map_err(SandboxError::Backend)?;
-                                            continue;
+                                        let base_regs = mod_regs.unwrap_or(*xregs);
+                                        let base_ret = mod_regs.map_or(ret, |r| r.rax as i64);
+                                        match kernel.try_deliver_pending_signal(
+                                            vcpu,
+                                            &base_regs,
+                                            base_ret,
+                                        ) {
+                                            Ok(Some(SignalDelivery::InvokeHandler {
+                                                handler_regs,
+                                                ..
+                                            })) => {
+                                                vcpu.enter_user_with_regs(
+                                                    &hypercage_abi::hypervisor::VcpuRegs::X86_64(
+                                                        handler_regs,
+                                                    ),
+                                                )
+                                                .map_err(SandboxError::Backend)?;
+                                                continue;
+                                            }
+                                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                                if code > 128 {
+                                                    kernel.signal_process_exit_signal(code - 128);
+                                                } else if !is_waitable_child {
+                                                    kernel.signal_process_exit(code);
+                                                }
+                                                kernel.handle_thread_exit(vcpu);
+                                                return Ok(code);
+                                            }
+                                            _ => {
+                                                if let Some(mr) = mod_regs {
+                                                    vcpu.enter_user_with_regs(
+                                                        &hypercage_abi::hypervisor::VcpuRegs::X86_64(mr),
+                                                    )
+                                                    .map_err(SandboxError::Backend)?;
+                                                    continue;
+                                                }
+                                            }
                                         }
                                     }
                                     Err(code) => {
+                                        if let Some(p) = parent_ctrl {
+                                            p.set_stopped_regs(None);
+                                        }
                                         if code > 128 {
                                             kernel.signal_process_exit_signal(code - 128);
                                         } else if !is_waitable_child {
@@ -1471,12 +1651,75 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     return Ok(code);
                 }
                 SyscallOutcome::SigReturn(xregs) => {
-                    match kernel.try_deliver_pending_signal(vcpu, &xregs, xregs.rax as i64) {
+                    match kernel.try_deliver_async_interrupt_signal(vcpu, &xregs) {
                         Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
                             vcpu.enter_user_with_regs(
                                 &hypercage_abi::hypervisor::VcpuRegs::X86_64(handler_regs),
                             )
                             .map_err(SandboxError::Backend)?;
+                        }
+                        Ok(Some(SignalDelivery::Stop(stop_sig))) => {
+                            if let Some(p) = parent_ctrl {
+                                p.set_stopped_regs(Some((xregs, vcpu.fs_base(), stop_sig)));
+                                p.send_stop(kernel.parent_ns_pid, stop_sig);
+                            }
+                            match kernel.signals.wait_for_continue(kernel.tid, || {
+                                kernel.is_timed_out() || kernel.futex.is_exiting()
+                            }) {
+                                Ok(()) => {
+                                    let mod_regs = parent_ctrl
+                                        .and_then(|p| p.take_modified_stopped_regs());
+                                    if let Some(p) = parent_ctrl {
+                                        if !kernel.signals.is_ptrace_traced() {
+                                            p.send_cont(
+                                                kernel.parent_ns_pid,
+                                                hypercage_abi::syscall::SIGCONT,
+                                            );
+                                        }
+                                    }
+                                    let base_regs = mod_regs.unwrap_or(xregs);
+                                    match kernel.try_deliver_async_interrupt_signal(vcpu, &base_regs)
+                                    {
+                                        Ok(Some(SignalDelivery::InvokeHandler {
+                                            handler_regs,
+                                            ..
+                                        })) => {
+                                            vcpu.enter_user_with_regs(
+                                                &hypercage_abi::hypervisor::VcpuRegs::X86_64(
+                                                    handler_regs,
+                                                ),
+                                            )
+                                            .map_err(SandboxError::Backend)?;
+                                        }
+                                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                                            if code > 128 {
+                                                kernel.signal_process_exit_signal(code - 128);
+                                            } else if !is_waitable_child {
+                                                kernel.signal_process_exit(code);
+                                            }
+                                            kernel.handle_thread_exit(vcpu);
+                                            return Ok(code);
+                                        }
+                                        _ => {
+                                            vcpu.enter_user_with_regs(
+                                                &hypercage_abi::hypervisor::VcpuRegs::X86_64(
+                                                    base_regs,
+                                                ),
+                                            )
+                                            .map_err(SandboxError::Backend)?;
+                                        }
+                                    }
+                                }
+                                Err(code) => {
+                                    if code > 128 {
+                                        kernel.signal_process_exit_signal(code - 128);
+                                    } else if !is_waitable_child {
+                                        kernel.signal_process_exit(code);
+                                    }
+                                    kernel.handle_thread_exit(vcpu);
+                                    return Ok(code);
+                                }
+                            }
                         }
                         Ok(Some(SignalDelivery::Terminate(code))) => {
                             if code > 128 {
@@ -1515,6 +1758,9 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                         kernel.clone_for_waitable_vm_child(
                             gpid,
                             clear_ctid,
+                            req.clone_fs,
+                            req.clone_files,
+                            req.clone_sighand,
                             NoopPrivilegeRatchet::default(),
                         )
                     } else {
@@ -1543,6 +1789,15 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     let child_runtime = Arc::clone(runtime);
                     let child_parent_ctrl = parent_ctrl.cloned();
                     let mut child_vvar = *vvar_addr;
+                    let vfork_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>> =
+                        if req.clone_vfork {
+                            Some(Arc::new((Mutex::new(false), std::sync::Condvar::new())))
+                        } else {
+                            None
+                        };
+                    let child_vfork_gate = vfork_gate.clone();
+                    let child_handed_off = Arc::new(AtomicBool::new(false));
+                    let child_handed_off_clone = Arc::clone(&child_handed_off);
                     match std::thread::Builder::new()
                         .name(format!("darwin-x86-vcpu-{}", req.child_tid))
                         .spawn(move || {
@@ -1550,6 +1805,10 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 child_kernel.signals.unregister_thread(child_kernel.tid);
                                 if let Some(gpid) = waitable_pid {
                                     child_children.finish_inproc_child(gpid, 1 << 8);
+                                }
+                                if let Some(ref gate) = child_vfork_gate {
+                                    *gate.0.lock().unwrap() = true;
+                                    gate.1.notify_all();
                                 }
                                 return;
                             };
@@ -1572,6 +1831,7 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                     child_parent_ctrl.as_ref(),
                                     false,
                                     waitable_pid.is_some(),
+                                    Some(&child_handed_off_clone),
                                 ) {
                                     Ok(code) => code,
                                     Err(e) => {
@@ -1586,20 +1846,41 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 1
                             };
                             if let Some(gpid) = waitable_pid {
-                                let code = child_code;
-                                let term_sig = child_kernel
-                                    .exit_group_signal
-                                    .load(Ordering::Acquire);
-                                let wstatus = if term_sig > 0 {
-                                    term_sig & 0x7F
-                                } else {
-                                    (code & 0xFF) << 8
-                                };
-                                child_children.finish_inproc_child(gpid, wstatus);
+                                if !child_handed_off_clone.load(Ordering::Acquire) {
+                                    let code = child_code;
+                                    let term_sig = child_kernel
+                                        .exit_group_signal
+                                        .load(Ordering::Acquire);
+                                    let wstatus = if term_sig > 0 {
+                                        term_sig & 0x7F
+                                    } else {
+                                        (code & 0xFF) << 8
+                                    };
+                                    child_children.finish_inproc_child(gpid, wstatus);
+                                }
+                            }
+                            if let Some(ref gate) = child_vfork_gate {
+                                *gate.0.lock().unwrap() = true;
+                                gate.1.notify_all();
                             }
                         }) {
                         Ok(handle) => {
                             worker_handles.lock().unwrap().push(handle);
+                            if let Some(ref gate) = vfork_gate {
+                                let deadline = Instant::now() + Duration::from_secs(10);
+                                let mut done = gate.0.lock().unwrap();
+                                while !*done && !kernel.is_timed_out() && !kernel.futex.is_exiting() {
+                                    let now = Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    let (g, _) = gate
+                                        .1
+                                        .wait_timeout(done, (deadline - now).min(Duration::from_millis(20)))
+                                        .unwrap();
+                                    done = g;
+                                }
+                            }
                             vcpu.complete_syscall(i64::from(req.child_tid))
                                 .map_err(SandboxError::Backend)?;
                         }
@@ -1722,34 +2003,69 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 continue;
                             }
                             Ok(Some(SignalDelivery::Stop(stop_sig))) => {
+                                let mut stop_regs = *xregs;
+                                stop_regs.rax = ret as u64;
                                 if let Some(p) = parent_ctrl {
+                                    p.set_stopped_regs(Some((stop_regs, vcpu.fs_base(), stop_sig)));
                                     p.send_stop(kernel.parent_ns_pid, stop_sig);
                                 }
                                 match kernel.signals.wait_for_continue(kernel.tid, || {
                                     kernel.is_timed_out() || kernel.futex.is_exiting()
                                 }) {
                                     Ok(()) => {
+                                        let mod_regs = parent_ctrl
+                                            .and_then(|p| p.take_modified_stopped_regs());
                                         if let Some(p) = parent_ctrl {
-                                            p.send_cont(
-                                                kernel.parent_ns_pid,
-                                                hypercage_abi::syscall::SIGCONT,
-                                            );
+                                            if !kernel.signals.is_ptrace_traced() {
+                                                p.send_cont(
+                                                    kernel.parent_ns_pid,
+                                                    hypercage_abi::syscall::SIGCONT,
+                                                );
+                                            }
                                         }
-                                        if let Ok(Some(SignalDelivery::InvokeHandler {
-                                            handler_regs,
-                                            ..
-                                        })) = kernel.try_deliver_pending_signal(vcpu, xregs, ret)
-                                        {
-                                            vcpu.enter_user_with_regs(
-                                                &hypercage_abi::hypervisor::VcpuRegs::X86_64(
-                                                    handler_regs,
-                                                ),
-                                            )
-                                            .map_err(SandboxError::Backend)?;
-                                            continue;
+                                        let base_regs = mod_regs.unwrap_or(*xregs);
+                                        let base_ret = mod_regs.map_or(ret, |r| r.rax as i64);
+                                        match kernel.try_deliver_pending_signal(
+                                            vcpu,
+                                            &base_regs,
+                                            base_ret,
+                                        ) {
+                                            Ok(Some(SignalDelivery::InvokeHandler {
+                                                handler_regs,
+                                                ..
+                                            })) => {
+                                                vcpu.enter_user_with_regs(
+                                                    &hypercage_abi::hypervisor::VcpuRegs::X86_64(
+                                                        handler_regs,
+                                                    ),
+                                                )
+                                                .map_err(SandboxError::Backend)?;
+                                                continue;
+                                            }
+                                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                                if code > 128 {
+                                                    kernel.signal_process_exit_signal(code - 128);
+                                                } else if !is_waitable_child {
+                                                    kernel.signal_process_exit(code);
+                                                }
+                                                kernel.handle_thread_exit(vcpu);
+                                                return Ok(code);
+                                            }
+                                            _ => {
+                                                if let Some(mr) = mod_regs {
+                                                    vcpu.enter_user_with_regs(
+                                                        &hypercage_abi::hypervisor::VcpuRegs::X86_64(mr),
+                                                    )
+                                                    .map_err(SandboxError::Backend)?;
+                                                    continue;
+                                                }
+                                            }
                                         }
                                     }
                                     Err(code) => {
+                                        if let Some(p) = parent_ctrl {
+                                            p.set_stopped_regs(None);
+                                        }
                                         if code > 128 {
                                             kernel.signal_process_exit_signal(code - 128);
                                         } else if !is_waitable_child {
@@ -1805,6 +2121,55 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
                 }
                 SyscallOutcome::Execve(req) => {
+                    if is_waitable_child && req.macho.is_none() {
+                        if let Err(e) = prepare_execve_elf(kernel, config, Arch::X86_64, req.clone()) {
+                            vcpu.complete_syscall(hypercage_abi::errno::neg(e))
+                                .map_err(SandboxError::Backend)?;
+                            continue;
+                        }
+                        if let hypercage_abi::hypervisor::VcpuRegs::X86_64(xregs) = vregs {
+                            let mut exec_regs = xregs;
+                            let syscall_rip = xregs.rcx.saturating_sub(2);
+                            exec_regs.rip = syscall_rip;
+                            exec_regs.rcx = syscall_rip;
+                            let gpid = kernel.config.pid as i32;
+                            let fork_req = hypercage_kernel::ForkRequest {
+                                child_guest_pid: gpid,
+                                child_regs: exec_regs,
+                                child_aarch64_regs: None,
+                                parent_tid_ptr: 0,
+                                child_tid_ptr: 0,
+                                set_child_tid: false,
+                                clear_child_tid: false,
+                                clone_parent: false,
+                                pidfd_ptr: 0,
+                                clone_newpid: false,
+                                clone_newuser: false,
+                                clone_newns: false,
+                                clone_newnet: false,
+                                clone_newipc: false,
+                                clone_newuts: false,
+                                clone_vfork: false,
+                            };
+                            children.remove_inproc_child(gpid);
+                            match spawn_hvf_fork_child(vcpu, kernel, &fork_req, *vvar_addr, children)
+                            {
+                                Ok(_) => {
+                                    if let Some(flag) = vfork_handed_off {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                    kernel.handle_thread_exit(vcpu);
+                                    return Ok(0);
+                                }
+                                Err(e) => {
+                                    children.push_inproc_child(gpid, kernel.config.pgid);
+                                    vcpu.complete_syscall(hypercage_abi::errno::neg(e))
+                                        .map_err(SandboxError::Backend)?;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     if req.macho.is_some() {
                         if let Some(cfg) = config {
                             let host_cwd = kernel
@@ -1891,6 +2256,20 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     if let Some(p) = parent_ctrl {
                         p.send_execed();
                     }
+                    vcpu.set_tsc_sigsegv(false);
+                    if kernel.signals.is_ptrace_traced() {
+                        let _ = kernel.signals.queue_to_thread(
+                            kernel.tid,
+                            hypercage_kernel::PendingSignal {
+                                signum: hypercage_abi::syscall::SIGTRAP,
+                                si_code: 0,
+                                si_pid: kernel.config.pid as i32,
+                                si_uid: kernel.config.uid,
+                                si_value: None,
+                                si_sigsys: None,
+                            },
+                        );
+                    }
                     vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
                         .map_err(SandboxError::Backend)?;
                 }
@@ -1926,6 +2305,19 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 } else {
                     error_code
                 };
+                let rlim_stack = kernel.rlimits.lock().unwrap()
+                    [hypercage_abi::syscall::RLIMIT_STACK as usize]
+                    .rlim_cur;
+                if effective_vec == 14
+                    && kernel.vma.handle_growsdown_fault(vcpu, fault_addr, rlim_stack)
+                {
+                    let fault_regs = vcpu.read_last_regs();
+                    vcpu.enter_user_with_regs(
+                        &hypercage_abi::hypervisor::VcpuRegs::X86_64(fault_regs),
+                    )
+                    .map_err(SandboxError::Backend)?;
+                    continue;
+                }
                 let fault_regs = vcpu.read_last_regs();
                 match kernel.try_deliver_fault_signal(
                     vcpu,
@@ -1996,33 +2388,62 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                         }
                         Ok(Some(SignalDelivery::Stop(stop_sig))) => {
                             if let Some(p) = parent_ctrl {
+                                p.set_stopped_regs(Some((*xregs, vcpu.fs_base(), stop_sig)));
                                 p.send_stop(kernel.parent_ns_pid, stop_sig);
                             }
                             match kernel.signals.wait_for_continue(kernel.tid, || {
                                 kernel.is_timed_out() || kernel.futex.is_exiting()
                             }) {
                                 Ok(()) => {
+                                    let mod_regs = parent_ctrl
+                                        .and_then(|p| p.take_modified_stopped_regs());
                                     if let Some(p) = parent_ctrl {
-                                        p.send_cont(
-                                            kernel.parent_ns_pid,
-                                            hypercage_abi::syscall::SIGCONT,
-                                        );
+                                        if !kernel.signals.is_ptrace_traced() {
+                                            p.send_cont(
+                                                kernel.parent_ns_pid,
+                                                hypercage_abi::syscall::SIGCONT,
+                                            );
+                                        }
                                     }
-                                    if let Ok(Some(SignalDelivery::InvokeHandler {
-                                        handler_regs,
-                                        ..
-                                    })) = kernel.try_deliver_async_interrupt_signal(vcpu, xregs)
+                                    let base_regs = mod_regs.unwrap_or(*xregs);
+                                    match kernel.try_deliver_async_interrupt_signal(vcpu, &base_regs)
                                     {
-                                        vcpu.enter_user_with_regs(
-                                            &hypercage_abi::hypervisor::VcpuRegs::X86_64(
-                                                handler_regs,
-                                            ),
-                                        )
-                                        .map_err(SandboxError::Backend)?;
-                                        continue;
+                                        Ok(Some(SignalDelivery::InvokeHandler {
+                                            handler_regs,
+                                            ..
+                                        })) => {
+                                            vcpu.enter_user_with_regs(
+                                                &hypercage_abi::hypervisor::VcpuRegs::X86_64(
+                                                    handler_regs,
+                                                ),
+                                            )
+                                            .map_err(SandboxError::Backend)?;
+                                            continue;
+                                        }
+                                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                                            if code > 128 {
+                                                kernel.signal_process_exit_signal(code - 128);
+                                            } else if !is_waitable_child {
+                                                kernel.signal_process_exit(code);
+                                            }
+                                            kernel.handle_thread_exit(vcpu);
+                                            return Ok(code);
+                                        }
+                                        _ => {
+                                            if let Some(mr) = mod_regs {
+                                                vcpu.enter_user_with_regs(
+                                                    &hypercage_abi::hypervisor::VcpuRegs::X86_64(mr),
+                                                )
+                                                .map_err(SandboxError::Backend)?;
+                                                continue;
+                                            }
+                                        }
                                     }
                                 }
                                 Err(code) => {
+                                    if let Some(p) = parent_ctrl {
+                                        p.set_stopped_regs(None);
+                                    }
                                     if code > 128 {
                                         kernel.signal_process_exit_signal(code - 128);
                                     } else if !is_waitable_child {

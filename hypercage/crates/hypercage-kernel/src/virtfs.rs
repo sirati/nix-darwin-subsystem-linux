@@ -52,6 +52,9 @@ pub struct UserNsState {
     pub uid_map: Option<Vec<IdMapExtent>>,
     pub gid_map: Option<Vec<IdMapExtent>>,
     pub setgroups: SetgroupsState,
+    /// Capabilities held in the parent user namespace when `enter_user_ns` was called
+    /// (Linux `user_namespaces(7)` checks `CAP_SETUID`/`CAP_SETGID` in the parent userns).
+    pub parent_caps: u64,
 }
 
 impl Default for UserNsState {
@@ -77,14 +80,23 @@ impl UserNsState {
             uid_map: None,
             gid_map: None,
             setgroups: SetgroupsState::Allow,
+            parent_caps: 0,
         }
     }
 
-    /// Transition into a fresh child user namespace (`unshare(CLONE_NEWUSER)`).
+    /// Transition into a fresh child user namespace (`unshare(CLONE_NEWUSER)`),
+    /// assuming an unprivileged parent user namespace (`parent_caps = 0`).
     pub fn enter_user_ns(&mut self) {
+        self.enter_user_ns_with_parent_caps(0);
+    }
+
+    /// Transition into a fresh child user namespace (`unshare(CLONE_NEWUSER)`),
+    /// recording the caller's pre-transition parent-namespace effective capabilities.
+    pub fn enter_user_ns_with_parent_caps(&mut self, parent_cap_effective: u64) {
         self.outer_uid = self.euid;
         self.outer_gid = self.egid;
         self.active = true;
+        self.parent_caps = parent_cap_effective;
         self.uid_map = None;
         self.gid_map = None;
         self.setgroups = SetgroupsState::Allow;
@@ -202,12 +214,12 @@ impl UserNsState {
         }
     }
 
-    pub fn write_uid_map(&mut self, data: &[u8], cap_effective: u64) -> Result<usize, i32> {
+    pub fn write_uid_map(&mut self, data: &[u8], _cap_effective: u64) -> Result<usize, i32> {
         if !self.active || self.uid_map.is_some() {
             return Err(EPERM);
         }
         let extents = Self::parse_id_map(data)?;
-        let has_cap_setuid = (cap_effective & (1u64 << CAP_SETUID)) != 0;
+        let has_cap_setuid = (self.parent_caps & (1u64 << CAP_SETUID)) != 0;
         if !has_cap_setuid {
             if extents.len() != 1 || extents[0].length != 1 || extents[0].outside_id != self.outer_uid {
                 return Err(EPERM);
@@ -222,11 +234,11 @@ impl UserNsState {
         Ok(data.len())
     }
 
-    pub fn write_gid_map(&mut self, data: &[u8], cap_effective: u64) -> Result<usize, i32> {
+    pub fn write_gid_map(&mut self, data: &[u8], _cap_effective: u64) -> Result<usize, i32> {
         if !self.active || self.gid_map.is_some() {
             return Err(EPERM);
         }
-        let has_cap_setgid = (cap_effective & (1u64 << CAP_SETGID)) != 0;
+        let has_cap_setgid = (self.parent_caps & (1u64 << CAP_SETGID)) != 0;
         if !has_cap_setgid && self.setgroups != SetgroupsState::Deny {
             return Err(EPERM);
         }
@@ -2304,7 +2316,7 @@ fn render_cpuinfo() -> String {
              vendor_id\t: HyperCage\n\
              cpu family\t: 6\n\
              model\t\t: 1\n\
-             model name\t: HyperCage Virtual x86_64 CPU\n\
+             model name\t: QEMU Virtual CPU (HyperCage x86_64)\n\
              stepping\t: 0\n\
              cpu MHz\t\t: 3000.000\n\
              cache size\t: 16384 KB\n\
@@ -2316,7 +2328,7 @@ fn render_cpuinfo() -> String {
              fpu_exception\t: yes\n\
              cpuid level\t: 13\n\
              wp\t\t: yes\n\
-             flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm constant_tsc rep_good nopl cpuid pni pclmulqdq ssse3 cx16 sse4_1 sse4_2 popcnt aes\n\
+             flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm constant_tsc rep_good nopl cpuid pni pclmulqdq ssse3 cx16 sse4_1 sse4_2 popcnt aes hypervisor\n\
              address sizes\t: 48 bits physical, 48 bits virtual\n\n"
         ));
     }

@@ -26,14 +26,24 @@ fn empty() -> NetSnapshot {
         routes: vec![],
     }
 }
+pub(crate) fn v4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix.min(32))
+    }
+}
+pub(crate) fn v6_mask(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix.min(128))
+    }
+}
 fn network(ip: IpAddr, p: u8) -> IpAddr {
     match ip {
-        IpAddr::V4(a) => {
-            IpAddr::V4((u32::from(a) & u32::MAX.checked_shl(32 - p as u32).unwrap_or(0)).into())
-        }
-        IpAddr::V6(a) => {
-            IpAddr::V6((u128::from(a) & u128::MAX.checked_shl(128 - p as u32).unwrap_or(0)).into())
-        }
+        IpAddr::V4(a) => IpAddr::V4((u32::from(a) & v4_mask(p)).into()),
+        IpAddr::V6(a) => IpAddr::V6((u128::from(a) & v6_mask(p)).into()),
     }
 }
 impl Switch {
@@ -100,6 +110,7 @@ impl Switch {
                     .find(|i| i.kind == IfaceKind::HostNic)
                     .map(|i| i.index)
             });
+        let mut host_ids = self.host_ids.clone();
         let mut map = BTreeMap::new();
         for i in &mut host.interfaces {
             let raw = i.index;
@@ -111,8 +122,8 @@ impl Switch {
                 if self.mode == NetPolicyMode::AndroidVirtual && Some(raw) == primary {
                     i.name = "eth0".into()
                 }
-                let next = self.host_ids.len() as u32 + 2;
-                let idx = *self.host_ids.entry(raw).or_insert(next);
+                let next = host_ids.len() as u32 + 2;
+                let idx = *host_ids.entry(raw).or_insert(next);
                 if idx >= 1024 {
                     return Err(28);
                 }
@@ -129,6 +140,7 @@ impl Switch {
             }
         });
         let root = self.spaces.get_mut(&0).ok_or(2)?;
+        self.host_ids = host_ids;
         root.interfaces.retain(|i| i.index >= 1024);
         root.routes.retain(|r| r.index >= 1024);
         if host.iface(1).is_none() {
@@ -415,7 +427,12 @@ impl Switch {
                     .iter_mut()
                     .find(|i| i.index == index)
                     .ok_or(19)?;
-                let exists = i.addresses().any(|x| x.0 == *a);
+                let removed_prefixes: Vec<u8> = i
+                    .addresses()
+                    .filter(|x| x.0 == *a)
+                    .map(|x| x.1)
+                    .collect();
+                let exists = !removed_prefixes.is_empty();
                 if m.op == 21 && !exists {
                     return Err(99);
                 }
@@ -447,8 +464,18 @@ impl Switch {
                     if flags & 0x200 == 0 && !space.routes.contains(&r) {
                         space.routes.push(r)
                     }
-                } else if !i.addresses().any(|(a, p, _)| p == r.prefix && r.matches(a)) {
-                    space.routes.retain(|x| x != &r)
+                }
+                for old_p in removed_prefixes {
+                    let old_r = RouteEntry {
+                        dst: network(*a, old_p),
+                        prefix: old_p,
+                        index,
+                        gateway: None,
+                        metric: 0,
+                    };
+                    if !i.addresses().any(|(addr, pref, _)| pref == old_r.prefix && old_r.matches(addr)) {
+                        space.routes.retain(|x| x != &old_r);
+                    }
                 }
             }
             Body::Route(r) if matches!(m.op, 24 | 25) => {
@@ -481,10 +508,16 @@ impl Switch {
         };
         let space = self.spaces.get_mut(&target).ok_or(2)?;
         if let Some(n) = &l.name {
-            // Renaming an internal bridge must not drop its isolation.
+            // Renaming an internal bridge (explicit or implicit by namespace)
+            // must not drop its isolation by adopting an external policy name.
             if i.kind == IfaceKind::Bridge
+                && !i.name.is_empty()
                 && i.name != *n
-                && self.bridge_policies.get(&i.name) == Some(&true)
+                && self
+                    .bridge_policies
+                    .get(&i.name)
+                    .copied()
+                    .unwrap_or(target != 0)
             {
                 i.internal = true;
             }

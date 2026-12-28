@@ -187,10 +187,15 @@ struct cap_data {
     uint32_t inheritable;
 };
 
+struct userns_ids {
+    uid_t uid;
+    gid_t gid;
+};
+
 static int userns_probe_child(void *arg) {
-    (void)arg;
-    uid_t uid = 1000;
-    gid_t gid = 1000;
+    const struct userns_ids *ids = (const struct userns_ids *)arg;
+    uid_t uid = ids->uid;
+    gid_t gid = ids->gid;
     char buf[64];
 
     if (write_file_str("/proc/self/setgroups", "deny") != 0) _exit(11);
@@ -287,7 +292,8 @@ int main(void) {
 
     // 5. HC-2: Chromium CanCreateProcessInNewUserNS() clone + maps + /proc/self/task + capset + unshare.
     static char stack[65536];
-    pid_t pid = clone(userns_probe_child, stack + sizeof(stack), CLONE_NEWUSER | SIGCHLD, NULL);
+    struct userns_ids ids = { .uid = getuid(), .gid = getgid() };
+    pid_t pid = clone(userns_probe_child, stack + sizeof(stack), CLONE_NEWUSER | SIGCHLD, &ids);
     if (pid <= 0) {
         fprintf(stderr, "FAIL: clone(CLONE_NEWUSER) errno=%d\n", errno);
         return 13;

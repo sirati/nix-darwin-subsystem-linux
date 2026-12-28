@@ -371,3 +371,92 @@ fn private_bind_reserves_and_releases_port() {
         h.call(OP_NET_CLOSE, &assigned);
     }
 }
+
+#[test]
+fn recv_rejects_excess_and_truncated_rights_without_leaking_fds() {
+    let send_many = |count: usize| {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let (sent, mut peer) = UnixStream::pair().unwrap();
+        let frame_bytes = Frame::default().encode().unwrap();
+        let raw_fds = vec![sent.as_raw_fd(); count];
+        let mut iov = libc::iovec {
+            iov_base: frame_bytes.as_ptr().cast_mut().cast(),
+            iov_len: frame_bytes.len(),
+        };
+        let payload_len = (raw_fds.len() * size_of::<i32>()) as u32;
+        // SAFETY: CMSG_SPACE computes aligned control buffer length for `count` fds.
+        let space = unsafe { libc::CMSG_SPACE(payload_len) } as usize;
+        let mut ctrl = vec![0usize; space.div_ceil(size_of::<usize>())];
+        // SAFETY: msghdr and control buffer are initialized and live across sendmsg.
+        let rc = unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = ctrl.as_mut_ptr().cast();
+            msg.msg_controllen = space as _;
+            let h = libc::CMSG_FIRSTHDR(&msg);
+            (*h).cmsg_level = libc::SOL_SOCKET;
+            (*h).cmsg_type = libc::SCM_RIGHTS;
+            (*h).cmsg_len = libc::CMSG_LEN(payload_len) as _;
+            let dst = libc::CMSG_DATA(h).cast::<i32>();
+            for (i, &fd) in raw_fds.iter().enumerate() {
+                std::ptr::write_unaligned(dst.add(i), fd);
+            }
+            libc::sendmsg(tx.as_raw_fd(), &msg, 0)
+        };
+        assert_eq!(rc as usize, frame_bytes.len());
+        drop(sent);
+        let err = recv(&rx).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        // Every delivered copy of `sent` must have been closed; a leak would yield WouldBlock.
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    };
+    send_many(2);
+    send_many(24);
+}
+
+#[test]
+fn linux_error_always_returns_positive_errno() {
+    use wc_net_broker::worker::linux_error;
+    assert_eq!(linux_error(&std::io::Error::from_raw_os_error(0)), 5);
+    assert_eq!(linux_error(&std::io::Error::from_raw_os_error(-1)), 5);
+    assert_eq!(linux_error(&std::io::Error::from_raw_os_error(i32::MIN)), 5);
+    assert_eq!(linux_error(&std::io::Error::from_raw_os_error(100_000)), 5);
+    assert_eq!(linux_error(&std::io::Error::from_raw_os_error(22)), 22);
+}
+
+#[test]
+fn destroying_root_namespace_fails_without_breaking_existing_forwards() {
+    let h = Harness::new();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = l.local_addr().unwrap();
+    drop(l);
+    let dst = address("127.0.0.1:80".parse().unwrap());
+    let rule = [address(host), dst].concat();
+    h.call(OP_NET_TCP_LISTEN, &dst);
+    h.call(OP_NET_PORT_FWD_ADD, &rule);
+
+    // Attempt to destroy root namespace 0 (forbidden: EPERM = -1).
+    send(
+        &h.0,
+        &Frame {
+            op: OP_NET_NS_DESTROY,
+            ns: 0,
+            id: 2,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(recv(&h.0).unwrap().0.status, -1);
+
+    // Forward in ns 123 must still work cleanly and tear down on ns destroy.
+    let mut client = TcpStream::connect(host).unwrap();
+    client.write_all(b"ok").unwrap();
+    let mut accepted = TcpStream::from(h.call(OP_NET_TCP_ACCEPT, &dst).1.unwrap());
+    let mut buf = [0; 2];
+    accepted.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ok");
+    h.call(OP_NET_NS_DESTROY, &[]);
+}

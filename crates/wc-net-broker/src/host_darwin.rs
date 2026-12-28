@@ -201,6 +201,12 @@ pub fn scan() -> io::Result<NetSnapshot> {
             {
                 return Err(io::Error::last_os_error());
             }
+            if n == 0 {
+                return Ok(NetSnapshot {
+                    interfaces: map.into_values().collect(),
+                    routes: vec![],
+                });
+            }
             let mut buf = vec![0u8; n];
             if libc::sysctl(
                 mib.as_mut_ptr(),
@@ -211,9 +217,10 @@ pub fn scan() -> io::Result<NetSnapshot> {
                 0,
             ) == 0
             {
+                let used = n.min(buf.len());
                 return Ok(NetSnapshot {
                     interfaces: map.into_values().collect(),
-                    routes: parse_routes(&buf[..n])?,
+                    routes: parse_routes(&buf[..used])?,
                 });
             }
             let e = io::Error::last_os_error();

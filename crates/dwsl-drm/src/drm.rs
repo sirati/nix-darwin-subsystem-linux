@@ -1103,6 +1103,14 @@ impl<R: FdResolver> DrmNode<R> {
                     if req_type & DRM_VBLANK_SIGNAL != 0 {
                         return Err(libc::EINVAL);
                     }
+                    let valid_vblank_bits = DRM_VBLANK_TYPES_MASK
+                        | DRM_VBLANK_HIGH_CRTC_MASK
+                        | DRM_VBLANK_EVENT
+                        | DRM_VBLANK_NEXTONMISS
+                        | DRM_VBLANK_SECONDARY;
+                    if req_type & !valid_vblank_bits != 0 {
+                        return Err(libc::EINVAL);
+                    }
                     let crtc_idx = if req_type & DRM_VBLANK_HIGH_CRTC_MASK != 0 {
                         ((req_type & DRM_VBLANK_HIGH_CRTC_MASK) >> DRM_VBLANK_HIGH_CRTC_SHIFT)
                             as usize
@@ -1124,7 +1132,9 @@ impl<R: FdResolver> DrmNode<R> {
                     } else {
                         req_seq
                     };
-                    if target > core.last_vblank_seq {
+                    // Advance global vblank sequence by at most 1 so an untrusted
+                    // client passing req_seq = u32::MAX cannot poison last_vblank_seq.
+                    if target == cur_seq.wrapping_add(1) && target > core.last_vblank_seq {
                         core.last_vblank_seq = target;
                     }
                     if req_type & DRM_VBLANK_EVENT != 0 {
@@ -1508,6 +1518,9 @@ impl<R: FdResolver> DrmNode<R> {
                     if !core.is_master(fh) {
                         return Err(libc::EACCES);
                     }
+                    if core.output_index_by_connector(conn_id).is_none() {
+                        return Err(libc::ENOENT);
+                    }
                     let mut cand = core.outputs.clone();
                     let idx = core.apply_prop(&mut cand, conn_id, prop_id, value)?;
                     core.outputs = cand;
@@ -1529,9 +1542,22 @@ impl<R: FdResolver> DrmNode<R> {
                     let value = read_u64(d, 0);
                     let prop_id = read_u32(d, 8);
                     let obj_id = read_u32(d, 12);
+                    let obj_type = read_u32(d, 16);
                     let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
                     if !core.is_master(fh) {
                         return Err(libc::EACCES);
+                    }
+                    let actual_type = if core.output_index_by_connector(obj_id).is_some() {
+                        kms::DRM_MODE_OBJECT_CONNECTOR
+                    } else if core.output_index_by_crtc(obj_id).is_some() {
+                        kms::DRM_MODE_OBJECT_CRTC
+                    } else if core.output_index_by_plane(obj_id).is_some() {
+                        kms::DRM_MODE_OBJECT_PLANE
+                    } else {
+                        return Err(libc::ENOENT);
+                    };
+                    if obj_type != kms::DRM_MODE_OBJECT_ANY && obj_type != actual_type {
+                        return Err(libc::ENOENT);
                     }
                     let old_mode_ids: Vec<u32> = core.outputs.iter().map(|o| o.crtc.mode_id).collect();
                     let mut cand = core.outputs.clone();
@@ -1804,7 +1830,7 @@ impl<R: FdResolver> DrmNode<R> {
                 fixed(a, data, RMFB_SIZE, true, |d| {
                     let fb_id = read_u32(d, 0);
                     let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
-                    core.remove_fb(fb_id)?;
+                    core.remove_fb_for_file(fh, fb_id)?;
                     Ok(d.to_vec())
                 })
             }
@@ -1818,7 +1844,7 @@ impl<R: FdResolver> DrmNode<R> {
                         return Err(libc::EINVAL);
                     }
                     let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
-                    core.close_fb(fb_id)?;
+                    core.close_fb_for_file(fh, fb_id)?;
                     Ok(d.to_vec())
                 })
             }
@@ -1882,6 +1908,9 @@ impl<R: FdResolver> DrmNode<R> {
                     if crtc_id != 0 && crtc_id != expected_crtc {
                         return Err(libc::ENOENT);
                     }
+                    if fb_id != 0 && crtc_id == 0 {
+                        return Err(libc::EINVAL);
+                    }
                     if fb_id != 0 && !core.fbs.contains_key(&fb_id) {
                         return Err(libc::ENOENT);
                     }
@@ -1904,6 +1933,9 @@ impl<R: FdResolver> DrmNode<R> {
                         plane.src_y = src_y;
                         plane.src_w = src_w;
                         plane.src_h = src_h;
+                    }
+                    if !is_primary {
+                        core.release_legacy_cursor_gem(idx);
                     }
                     let (vseq, _, _, _) = core.vblank_now_for(idx, false);
                     let commit = core.record_commit_for(idx, vseq, false);
@@ -1939,31 +1971,41 @@ impl<R: FdResolver> DrmNode<R> {
                         return Err(libc::EACCES);
                     }
                     let idx = core.output_index_by_crtc(crtc_id).ok_or(libc::ENOENT)?;
-                    let output = &mut core.outputs[idx];
+                    if flags & DRM_MODE_CURSOR_BO != 0 && handle != 0 {
+                        if width == 0 || height == 0 || width > kms::MAX_WIDTH || height > kms::MAX_HEIGHT {
+                            return Err(libc::EINVAL);
+                        }
+                        let gem_id = *file.gem_handles.get(&handle).ok_or(libc::ENOENT)?;
+                        if !core.gems.add_ref(gem_id) {
+                            return Err(libc::ENOENT);
+                        }
+                        let old_gem_id = core.outputs[idx].legacy_cursor_gem_id;
+                        let output = &mut core.outputs[idx];
+                        output.legacy_cursor_gem_id = gem_id;
+                        output.legacy_cursor_w = width;
+                        output.legacy_cursor_h = height;
+                        output.cursor.fb_id = 0;
+                        output.cursor.crtc_id = crtc_id;
+                        output.cursor.crtc_w = width;
+                        output.cursor.crtc_h = height;
+                        if old_gem_id != 0 {
+                            core.gems.release(old_gem_id);
+                        }
+                    } else if flags & DRM_MODE_CURSOR_BO != 0 {
+                        core.release_legacy_cursor_gem(idx);
+                        let output = &mut core.outputs[idx];
+                        output.cursor.fb_id = 0;
+                        output.cursor.crtc_id = 0;
+                    }
                     if flags & DRM_MODE_CURSOR_MOVE != 0 {
+                        let output = &mut core.outputs[idx];
                         output.cursor.crtc_x = x;
                         output.cursor.crtc_y = y;
                     }
-                    if flags & DRM_MODE_CURSOR_BO != 0 {
-                        if handle == 0 {
-                            output.legacy_cursor_gem_id = 0;
-                            output.legacy_cursor_w = 0;
-                            output.legacy_cursor_h = 0;
-                            output.cursor.fb_id = 0;
-                            output.cursor.crtc_id = 0;
-                        } else {
-                            let gem_id = *file.gem_handles.get(&handle).ok_or(libc::ENOENT)?;
-                            output.legacy_cursor_gem_id = gem_id;
-                            output.legacy_cursor_w = width;
-                            output.legacy_cursor_h = height;
-                            output.cursor.crtc_id = crtc_id;
-                            output.cursor.crtc_w = width;
-                            output.cursor.crtc_h = height;
-                        }
-                        if nr == DRM_MODE_CURSOR2 {
-                            output.cursor_hot_x = read_i32(d, 28);
-                            output.cursor_hot_y = read_i32(d, 32);
-                        }
+                    if flags & DRM_MODE_CURSOR_BO != 0 && nr == DRM_MODE_CURSOR2 {
+                        let output = &mut core.outputs[idx];
+                        output.cursor_hot_x = read_i32(d, 28);
+                        output.cursor_hot_y = read_i32(d, 32);
                     }
                     let (vseq, _, _, _) = core.vblank_now_for(idx, false);
                     let commit = core.record_commit_for(idx, vseq, false);
@@ -1986,6 +2028,16 @@ impl<R: FdResolver> DrmNode<R> {
                     let flags = read_u32(d, 8);
                     let user_data = read_u64(d, 16);
                     if flags & !DRM_MODE_PAGE_FLIP_FLAGS != 0 {
+                        return Err(libc::EINVAL);
+                    }
+                    // DRM_CAP_ASYNC_PAGE_FLIP == 0 and DRM_CAP_PAGE_FLIP_TARGET == 0:
+                    // reject async and target-sequence page-flip flags per Linux DRM ABI.
+                    if flags
+                        & (kms::DRM_MODE_PAGE_FLIP_ASYNC
+                            | kms::DRM_MODE_PAGE_FLIP_TARGET_ABSOLUTE
+                            | kms::DRM_MODE_PAGE_FLIP_TARGET_RELATIVE)
+                        != 0
+                    {
                         return Err(libc::EINVAL);
                     }
                     let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
@@ -2173,6 +2225,9 @@ impl<R: FdResolver> DrmNode<R> {
                 if mode.hdisplay == 0 || mode.vdisplay == 0 {
                     return IoctlReply::Error(libc::EINVAL);
                 }
+                if x > u16::MAX as u32 || y > u16::MAX as u32 {
+                    return IoctlReply::Error(libc::EINVAL);
+                }
                 let blob_id = core.alloc_obj_id();
                 core.blobs.insert(
                     blob_id,
@@ -2224,6 +2279,11 @@ impl<R: FdResolver> DrmNode<R> {
         if reserved != 0 || (flags & !DRM_MODE_ATOMIC_FLAGS) != 0 {
             return IoctlReply::Error(libc::EINVAL);
         }
+        // DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP == 0, and Linux DRM also forbids
+        // combining DRM_MODE_ATOMIC_ALLOW_MODESET with DRM_MODE_PAGE_FLIP_ASYNC.
+        if flags & kms::DRM_MODE_PAGE_FLIP_ASYNC != 0 {
+            return IoctlReply::Error(libc::EINVAL);
+        }
         if (flags & DRM_MODE_ATOMIC_TEST_ONLY != 0) && (flags & DRM_MODE_PAGE_FLIP_EVENT != 0) {
             return IoctlReply::Error(libc::EINVAL);
         }
@@ -2265,20 +2325,20 @@ impl<R: FdResolver> DrmNode<R> {
 
         // Round 3 -> fetch props[] and prop_values[].
         let stage3_len = stage2_len + total_props * 12;
-        if total_props > 0 && data.len() != stage3_len {
-            if props_ptr == 0 || prop_values_ptr == 0 {
+        if data.len() != stage3_len {
+            if total_props > 0 && (props_ptr == 0 || prop_values_ptr == 0) {
                 return IoctlReply::Error(libc::EFAULT);
             }
-            return IoctlReply::Retry {
-                input: vec![
-                    whole,
-                    IoVec { base: objs_ptr, len: (count_objs * 4) as u64 },
-                    IoVec { base: count_props_ptr, len: (count_objs * 4) as u64 },
-                    IoVec { base: props_ptr, len: (total_props * 4) as u64 },
-                    IoVec { base: prop_values_ptr, len: (total_props * 8) as u64 },
-                ],
-                output: vec![whole],
-            };
+            let mut input = vec![whole];
+            if count_objs > 0 {
+                input.push(IoVec { base: objs_ptr, len: (count_objs * 4) as u64 });
+                input.push(IoVec { base: count_props_ptr, len: (count_objs * 4) as u64 });
+            }
+            if total_props > 0 {
+                input.push(IoVec { base: props_ptr, len: (total_props * 4) as u64 });
+                input.push(IoVec { base: prop_values_ptr, len: (total_props * 8) as u64 });
+            }
+            return IoctlReply::Retry { input, output: vec![whole] };
         }
         if a.out_size as usize != ATOMIC_SIZE {
             return IoctlReply::Retry { input: vec![whole], output: vec![whole] };
@@ -2360,7 +2420,13 @@ impl<R: FdResolver> DrmNode<R> {
             }
 
             // Commit candidate state atomically.
+            let old_cursor_fbs: Vec<u32> = core.outputs.iter().map(|o| o.cursor.fb_id).collect();
             core.outputs = cand;
+            for (i, &old_cfb) in old_cursor_fbs.iter().enumerate() {
+                if core.outputs[i].cursor.fb_id != 0 && core.outputs[i].cursor.fb_id != old_cfb {
+                    core.release_legacy_cursor_gem(i);
+                }
+            }
             for old_id in old_mode_id {
                 core.cleanup_detached_blob(old_id);
             }
@@ -4679,5 +4745,204 @@ mod tests {
             // Known-unsupported syncobj probes must not spam `logged` warnings.
             assert!(s.dev.logged.is_empty(), "unexpected logged ioctls: {:?}", s.dev.logged);
         }
+    }
+
+    #[test]
+    fn high_vrefresh_mode_blob_does_not_divide_by_zero() {
+        let (mut s, fh) = opened_primary(Table(HashMap::new()), 100);
+        assert_eq!(set_client_cap(&mut s, 100, fh, DRM_CLIENT_CAP_ATOMIC, 1), 0);
+        let mut mode = DrmModeInfo::new(1280, 800, 60, false);
+        mode.vrefresh = u32::MAX; // 1e9 / u32::MAX == 0 without clamp
+        let mut cb = vec![0u8; CREATE_BLOB_SIZE];
+        write_u64(&mut cb, 0, 0x9000);
+        write_u32(&mut cb, 8, MODEINFO_SIZE as u32);
+        let mut mcb = UserMem::new(0x8000, cb);
+        mcb.regions.push((0x9000, mode.to_bytes().to_vec()));
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_CREATEPROPBLOB, 0, &mut mcb).0, 0);
+        let blob_id = u32_at(mcb.st(), 12);
+
+        let rc = run_atomic(
+            &mut s,
+            100,
+            fh,
+            DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
+            0x42,
+            &[
+                (CONNECTOR_ID, &[(PROP_CRTC_ID, CRTC_ID as u64)]),
+                (CRTC_ID, &[(PROP_ACTIVE, 1), (PROP_MODE_ID, blob_id as u64)]),
+            ],
+        );
+        assert_eq!(rc, 0);
+    }
+
+    #[test]
+    fn async_atomic_and_page_flip_flags_are_rejected_and_fb_ownership_is_enforced() {
+        const IOCTL_MODE_CLOSEFB: u32 = drm_ioc(3, DRM_MODE_CLOSEFB, CLOSEFB_SIZE as u32);
+        const IOCTL_MODE_SETPLANE: u32 = drm_ioc(3, DRM_MODE_SETPLANE, SET_PLANE_SIZE as u32);
+        const IOCTL_MODE_CURSOR: u32 = drm_ioc(3, DRM_MODE_CURSOR, CURSOR_SIZE as u32);
+
+        let (mut s, fh1) = opened_primary(Table(HashMap::new()), 100);
+        assert_eq!(set_client_cap(&mut s, 100, fh1, DRM_CLIENT_CAP_ATOMIC, 1), 0);
+
+        // Open a second non-master client on the same primary node.
+        let r = s.handle(&req(FUSE_OPEN, 200, 101, &OpenIn::default().to_bytes())).unwrap();
+        let fh2 = crate::cuse::OpenOut::parse(&r[16..]).unwrap().fh;
+
+        // Create a 64x64 dumb buffer on fh1 and register an FB.
+        let mut cd = vec![0u8; CREATE_DUMB_SIZE];
+        write_u32(&mut cd, 0, 64);
+        write_u32(&mut cd, 4, 64);
+        write_u32(&mut cd, 8, 32);
+        let mut mcd = UserMem::new(0x8000, cd);
+        assert_eq!(drive(&mut s, 100, fh1, IOCTL_MODE_CREATE_DUMB, 0, &mut mcd).0, 0);
+        let handle = u32_at(mcd.st(), 16);
+        let pitch = u32_at(mcd.st(), 20);
+
+        // ADDFB2 with too-small pitch or dumb-buffer overflow must fail with EINVAL.
+        let mut bad_fb = vec![0u8; FB_CMD2_SIZE];
+        write_u32(&mut bad_fb, 4, 64);
+        write_u32(&mut bad_fb, 8, 64);
+        write_u32(&mut bad_fb, 12, DRM_FORMAT_XRGB8888);
+        write_u32(&mut bad_fb, 20, handle);
+        write_u32(&mut bad_fb, 36, 64); // < 64 * 4
+        let mut m_bad = UserMem::new(0x8000, bad_fb.clone());
+        assert_eq!(drive(&mut s, 100, fh1, IOCTL_MODE_ADDFB2, 0, &mut m_bad).0, -libc::EINVAL);
+
+        // Oversized dimensions exceeding dumb buffer size must fail with EINVAL.
+        write_u32(&mut bad_fb, 4, 128);
+        write_u32(&mut bad_fb, 8, 128);
+        write_u32(&mut bad_fb, 36, 128 * 4);
+        let mut m_over = UserMem::new(0x8000, bad_fb);
+        assert_eq!(drive(&mut s, 100, fh1, IOCTL_MODE_ADDFB2, 0, &mut m_over).0, -libc::EINVAL);
+
+        // Valid FB created by fh1.
+        let fb_id = add_linear_fb2(&mut s, 100, fh1, (64, 64), DRM_FORMAT_XRGB8888, handle, pitch);
+
+        // fh2 (non-owner) cannot RMFB or CLOSEFB fh1's framebuffer.
+        let mut rm = vec![0u8; RMFB_SIZE];
+        write_u32(&mut rm, 0, fb_id);
+        let mut m_rm = UserMem::new(0x8000, rm);
+        assert_eq!(drive(&mut s, 101, fh2, IOCTL_MODE_RMFB, 0, &mut m_rm).0, -libc::ENOENT);
+
+        let mut cf = vec![0u8; CLOSEFB_SIZE];
+        write_u32(&mut cf, 0, fb_id);
+        let mut m_cf = UserMem::new(0x8000, cf.clone());
+        assert_eq!(drive(&mut s, 101, fh2, IOCTL_MODE_CLOSEFB, 0, &mut m_cf).0, -libc::ENOENT);
+
+        // Atomic async page flip and modeset+async must both be rejected with EINVAL.
+        assert_eq!(
+            run_atomic(&mut s, 100, fh1, kms::DRM_MODE_PAGE_FLIP_ASYNC, 0, &[]),
+            -libc::EINVAL
+        );
+        assert_eq!(
+            run_atomic(
+                &mut s,
+                100,
+                fh1,
+                DRM_MODE_ATOMIC_ALLOW_MODESET | kms::DRM_MODE_PAGE_FLIP_ASYNC,
+                0,
+                &[],
+            ),
+            -libc::EINVAL
+        );
+
+        // Activate CRTC with fb_id via atomic modeset.
+        let mode = DrmModeInfo::new(640, 480, 60, false);
+        let mut cb = vec![0u8; CREATE_BLOB_SIZE];
+        write_u64(&mut cb, 0, 0x9000);
+        write_u32(&mut cb, 8, MODEINFO_SIZE as u32);
+        let mut mcb = UserMem::new(0x8000, cb);
+        mcb.regions.push((0x9000, mode.to_bytes().to_vec()));
+        assert_eq!(drive(&mut s, 100, fh1, IOCTL_MODE_CREATEPROPBLOB, 0, &mut mcb).0, 0);
+        let blob_id = u32_at(mcb.st(), 12);
+        assert_eq!(
+            run_atomic(
+                &mut s,
+                100,
+                fh1,
+                DRM_MODE_ATOMIC_ALLOW_MODESET,
+                0,
+                &[
+                    (CONNECTOR_ID, &[(PROP_CRTC_ID, CRTC_ID as u64)]),
+                    (CRTC_ID, &[(PROP_ACTIVE, 1), (PROP_MODE_ID, blob_id as u64)]),
+                    (
+                        PRIMARY_PLANE_ID,
+                        &[
+                            (PROP_CRTC_ID, CRTC_ID as u64),
+                            (PROP_FB_ID, fb_id as u64),
+                            (PROP_SRC_W, 64u64 << 16),
+                            (PROP_SRC_H, 64u64 << 16),
+                            (PROP_CRTC_W, 64),
+                            (PROP_CRTC_H, 64),
+                        ],
+                    ),
+                ],
+            ),
+            0
+        );
+
+        // Legacy PAGE_FLIP with ASYNC or TARGET_* must be rejected with EINVAL.
+        for bad_flag in [
+            kms::DRM_MODE_PAGE_FLIP_ASYNC,
+            kms::DRM_MODE_PAGE_FLIP_TARGET_ABSOLUTE,
+            kms::DRM_MODE_PAGE_FLIP_TARGET_RELATIVE,
+        ] {
+            let mut pf = vec![0u8; PAGE_FLIP_SIZE];
+            write_u32(&mut pf, 0, CRTC_ID);
+            write_u32(&mut pf, 4, fb_id);
+            write_u32(&mut pf, 8, bad_flag);
+            let mut mpf = UserMem::new(0x8000, pf);
+            assert_eq!(drive(&mut s, 100, fh1, IOCTL_MODE_PAGE_FLIP, 0, &mut mpf).0, -libc::EINVAL);
+        }
+
+        // Double CLOSEFB on an in-use FB: first succeeds, second returns ENOENT.
+        let mut m_cf1 = UserMem::new(0x8000, cf.clone());
+        assert_eq!(drive(&mut s, 100, fh1, IOCTL_MODE_CLOSEFB, 0, &mut m_cf1).0, 0);
+        let mut m_cf2 = UserMem::new(0x8000, cf);
+        assert_eq!(drive(&mut s, 100, fh1, IOCTL_MODE_CLOSEFB, 0, &mut m_cf2).0, -libc::ENOENT);
+
+        // SETPLANE with fb_id != 0 and crtc_id == 0 must fail with EINVAL.
+        let mut sp = vec![0u8; SET_PLANE_SIZE];
+        write_u32(&mut sp, 0, PRIMARY_PLANE_ID);
+        write_u32(&mut sp, 4, 0);
+        write_u32(&mut sp, 8, fb_id);
+        let mut msp = UserMem::new(0x8000, sp);
+        assert_eq!(drive(&mut s, 100, fh1, IOCTL_MODE_SETPLANE, 0, &mut msp).0, -libc::EINVAL);
+
+        // WAIT_VBLANK with req_seq = u32::MAX must not poison global last_vblank_seq.
+        let mut vb = vec![0u8; 24];
+        write_u32(&mut vb, 0, kms::DRM_VBLANK_ABSOLUTE);
+        write_u32(&mut vb, 4, u32::MAX);
+        let mut mvb = UserMem::new(0x8000, vb);
+        assert_eq!(drive(&mut s, 101, fh2, IOCTL_WAIT_VBLANK, 0, &mut mvb).0, 0);
+        let mut gs = vec![0u8; CRTC_GET_SEQ_SIZE];
+        write_u32(&mut gs, 0, CRTC_ID);
+        let mut mgs = UserMem::new(0x8000, gs);
+        assert_eq!(drive(&mut s, 100, fh1, IOCTL_CRTC_GET_SEQ, 0, &mut mgs).0, 0);
+        let seq = u64_at(mgs.st(), 8);
+        assert!(seq < u32::MAX as u64, "WAIT_VBLANK poisoned last_vblank_seq to {seq}");
+
+        // Legacy CURSOR holds a GEM ref until cleared even after client destroys handle.
+        let mut cur = vec![0u8; CURSOR_SIZE];
+        write_u32(&mut cur, 0, kms::DRM_MODE_CURSOR_BO);
+        write_u32(&mut cur, 4, CRTC_ID);
+        write_u32(&mut cur, 16, 64);
+        write_u32(&mut cur, 20, 64);
+        write_u32(&mut cur, 24, handle);
+        let mut mcur = UserMem::new(0x8000, cur);
+        assert_eq!(drive(&mut s, 100, fh1, IOCTL_MODE_CURSOR, 0, &mut mcur).0, 0);
+        let gem_id = s.dev.files[&fh1].gem_handles[&handle];
+        // Destroy the client's dumb handle; cursor should still pin gem_id in core.gems.
+        let mut dd = vec![0u8; DESTROY_DUMB_SIZE];
+        write_u32(&mut dd, 0, handle);
+        let mut mdd = UserMem::new(0x8000, dd);
+        assert_eq!(drive(&mut s, 100, fh1, IOCTL_MODE_DESTROY_DUMB, 0, &mut mdd).0, 0);
+        assert!(s.dev.shared().0.lock().unwrap().gems.get(gem_id).is_some());
+        // Clear cursor BO -> releases cursor's ref.
+        let mut cur_clear = vec![0u8; CURSOR_SIZE];
+        write_u32(&mut cur_clear, 0, kms::DRM_MODE_CURSOR_BO);
+        write_u32(&mut cur_clear, 4, CRTC_ID);
+        let mut mcur_clear = UserMem::new(0x8000, cur_clear);
+        assert_eq!(drive(&mut s, 100, fh1, IOCTL_MODE_CURSOR, 0, &mut mcur_clear).0, 0);
     }
 }

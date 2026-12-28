@@ -281,7 +281,13 @@ pub struct RawTimespec {
 }
 
 pub const F_DUPFD_CLOEXEC: i32 = 1030;
+#[cfg(target_os = "linux")]
+pub const SYS_GETTID: i64 = 186;
 pub const SYS_FUTEX: i64 = 202;
+#[cfg(target_os = "linux")]
+pub const SYS_TGKILL: i64 = 234;
+#[cfg(target_os = "linux")]
+pub const SIGUSR2: i32 = 12;
 pub const FUTEX_WAKE_BITSET: i32 = 10;
 pub const FUTEX_WAIT_BITSET: i32 = 9;
 pub const FUTEX_REQUEUE: i32 = 3;
@@ -292,6 +298,12 @@ extern "C" {
     pub fn close(fd: i32) -> i32;
     pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     pub fn ioctl(fd: i32, request: u64, ...) -> i32;
+    #[cfg(target_os = "linux")]
+    pub fn getpid() -> i32;
+    #[cfg(target_os = "linux")]
+    pub fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    #[cfg(target_os = "linux")]
+    pub fn siginterrupt(sig: i32, flag: i32) -> i32;
     pub fn mmap(
         addr: *mut u8,
         length: usize,

@@ -566,8 +566,13 @@ impl<D: Device> Server<D> {
         }
         // Extensions (security contexts etc.) follow the argument; CUSE has
         // none, but skip them from the end if a kernel ever sends any.
-        let ext = hdr.total_extlen as usize * 8;
-        let body = msg.get(InHeader::SIZE..msg.len().saturating_sub(ext)).unwrap_or(&[]);
+        let ext = (hdr.total_extlen as usize).saturating_mul(8);
+        let Some(body_end) = msg.len().checked_sub(ext) else {
+            return Some(errno_reply(unique, libc::EINVAL));
+        };
+        let Some(body) = msg.get(InHeader::SIZE..body_end) else {
+            return Some(errno_reply(unique, libc::EINVAL));
+        };
         match hdr.opcode {
             CUSE_INIT => Some(self.init(unique, body)),
             _ if self.minor.is_none() => Some(errno_reply(unique, libc::EIO)),
@@ -599,7 +604,8 @@ impl<D: Device> Server<D> {
             FUSE_READ => {
                 let Some(a) = ReadIn::parse(body) else { return Some(errno_reply(unique, libc::EINVAL)) };
                 Some(match self.dev.read(&hdr, &a) {
-                    Ok(data) => ok_reply(unique, &data),
+                    Ok(data) if data.len() <= a.size as usize => ok_reply(unique, &data),
+                    Ok(_) => errno_reply(unique, libc::EIO),
                     Err(e) => errno_reply(unique, e),
                 })
             }
@@ -1047,5 +1053,16 @@ pub(crate) mod tests {
         let (stop, opened) = t.join().unwrap();
         assert!(matches!(stop, Stop::Closed));
         assert_eq!(opened, vec![77]);
+    }
+
+    #[test]
+    fn malformed_total_extlen_returns_einval() {
+        let mut s = server();
+        assert!(s.handle(&init_req(1, 45)).is_some());
+        let mut m = req(FUSE_OPEN, 2, 1, &OpenIn::default().to_bytes());
+        // Set total_extlen (offset 36, u16) to a value larger than message length.
+        m[36..38].copy_from_slice(&100u16.to_ne_bytes());
+        let r = s.handle(&m).unwrap();
+        assert_eq!(OutHeader::parse(&r).unwrap().error, -libc::EINVAL);
     }
 }

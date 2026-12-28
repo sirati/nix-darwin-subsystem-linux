@@ -50,6 +50,7 @@ mod imp {
 
     // Verified Darwin x86_64 signal numbers and sigaction flags.
     const SIGILL: i32 = 4;
+    const SIGTRAP: i32 = 5;
     const SIGBUS: i32 = 10;
     const SIGSEGV: i32 = 11;
     const SIGSYS: i32 = 12;
@@ -145,6 +146,100 @@ mod imp {
         fn sigaltstack(ss: *const StackT, oss: *mut StackT) -> i32;
         fn pthread_self() -> usize;
         fn pthread_kill(thread: usize, sig: i32) -> i32;
+        fn sysctlbyname(
+            name: *const u8,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> i32;
+        fn clock_gettime(clk_id: i32, tp: *mut DarwinTimespec) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    struct DarwinTimespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    const DARWIN_CLOCK_REALTIME: i32 = 0;
+    const DARWIN_CLOCK_MONOTONIC: i32 = 6;
+
+    #[inline]
+    fn read_host_rdtsc() -> u64 {
+        let lo: u32;
+        let hi: u32;
+        // SAFETY: Unprivileged `rdtsc` instruction on x86_64.
+        unsafe {
+            core::arch::asm!(
+                "rdtsc",
+                out("eax") lo,
+                out("edx") hi,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        (u64::from(hi) << 32) | u64::from(lo)
+    }
+
+    fn read_host_tsc_khz() -> u64 {
+        let mut freq_hz: u64 = 0;
+        let mut sz = core::mem::size_of::<u64>();
+        // SAFETY: `machdep.tsc.frequency\0` is a static NUL-terminated sysctl name and
+        // `freq_hz`/`sz` are valid stack outputs.
+        let rc = unsafe {
+            sysctlbyname(
+                b"machdep.tsc.frequency\0".as_ptr(),
+                (&mut freq_hz as *mut u64).cast(),
+                &mut sz,
+                core::ptr::null(),
+                0,
+            )
+        };
+        if rc == 0 && freq_hz >= 1_000_000 {
+            return freq_hz / 1000;
+        }
+        // Fallback 4 ms calibration if sysctl is unavailable.
+        let mut t0 = DarwinTimespec::default();
+        let mut t1 = DarwinTimespec::default();
+        // SAFETY: `t0`/`t1` are valid stack `DarwinTimespec` structs.
+        unsafe {
+            clock_gettime(DARWIN_CLOCK_MONOTONIC, &mut t0);
+        }
+        let c0 = read_host_rdtsc();
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        let c1 = read_host_rdtsc();
+        // SAFETY: `t1` is a valid stack `DarwinTimespec`.
+        unsafe {
+            clock_gettime(DARWIN_CLOCK_MONOTONIC, &mut t1);
+        }
+        let dt_ns = (t1.tv_sec - t0.tv_sec) * 1_000_000_000 + (t1.tv_nsec - t0.tv_nsec);
+        if dt_ns > 0 && c1 > c0 {
+            (((c1 - c0) as u128 * 1_000_000u128) / (dt_ns as u128)) as u64
+        } else {
+            2_500_000
+        }
+    }
+
+    #[inline]
+    fn rip_is_rdtsc(rip: u64, ram_base: u64, ram_end: u64) -> bool {
+        if rip < ram_base || rip.saturating_add(2) > ram_end {
+            return false;
+        }
+        // SAFETY: `[rip, rip+2)` lies inside mapped `ArenaRam` (executable page).
+        let b0 = unsafe { *(rip as *const u8) };
+        let b1 = unsafe { *((rip + 1) as *const u8) };
+        if b0 == 0x0F && b1 == 0x31 {
+            return true; // RDTSC
+        }
+        if b0 == 0x0F && b1 == 0x01 && rip.saturating_add(3) <= ram_end {
+            // SAFETY: `rip+2` lies inside `ArenaRam`.
+            let b2 = unsafe { *((rip + 2) as *const u8) };
+            if b2 == 0xF9 {
+                return true; // RDTSCP
+            }
+        }
+        false
     }
 
     #[repr(C)]
@@ -158,7 +253,7 @@ mod imp {
 
     /// Fixed-size async-signal-safe registry mapping guest worker `pthread_self()`
     /// to its active `TrapChannel`.
-    const MAX_SLOTS: usize = 64;
+    const MAX_SLOTS: usize = 256;
     static SLOT_THREADS: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
     static SLOT_CHANNELS: [AtomicPtr<TrapChannel>; MAX_SLOTS] =
         [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_SLOTS];
@@ -173,6 +268,7 @@ mod imp {
         fs_base: AtomicU64,
         guest_tid: Arc<AtomicU64>,
         in_guest: AtomicBool,
+        tsc_sigsegv: AtomicBool,
         abort_requested: AtomicBool,
         initial_boot: AtomicBool,
         host_exit_rsp: AtomicU64,
@@ -316,14 +412,33 @@ mod imp {
         }
 
         // Asynchronous vCPU kick (`SIGUSR2`): only trap into the VMM when the worker
-        // is actually executing guest Ring-3 code (`in_guest == true`). A kick that
-        // races with a syscall/fault trap or teardown is harmlessly ignored.
+        // is actually executing guest Ring-3 code (`ss.rip` inside `ArenaRam` and `in_guest == true`).
+        // A kick racing with `_sigtramp` or teardown leaves `in_guest` untouched and returns safely.
         if sig == SIGUSR2 {
+            let ram_base = ch.ram_va_base;
+            let ram_end = ram_base.saturating_add(ch.ram_len);
+            if ss.rip < ram_base || ss.rip >= ram_end {
+                return;
+            }
             if !ch.in_guest.swap(false, Ordering::AcqRel) {
                 return;
             }
         } else {
             ch.in_guest.store(false, Ordering::Release);
+        }
+
+        // Fast-path in-handler single-step inspection for `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)`:
+        // keep RFLAGS.TF set while `tsc_sigsegv` is active and trap `rdtsc`/`rdtscp` as SIGSEGV
+        // BEFORE execution with zero binary patching and zero VMM pipe overhead on other insns.
+        if sig == SIGTRAP && ch.tsc_sigsegv.load(Ordering::Acquire) {
+            let ram_base = ch.ram_va_base;
+            let ram_end = ram_base.saturating_add(ch.ram_len);
+            if !rip_is_rdtsc(ss.rip, ram_base, ram_end) {
+                ss.rflags |= 0x100;
+                ch.in_guest.store(true, Ordering::Release);
+                return;
+            }
+            ss.rflags &= !0x100;
         }
 
         let mut captured = GuestRegs {
@@ -344,7 +459,11 @@ mod imp {
             r14: ss.r14,
             r15: ss.r15,
             rip: ss.rip,
-            rflags: ss.rflags,
+            rflags: if ch.tsc_sigsegv.load(Ordering::Acquire) {
+                ss.rflags & !0x100
+            } else {
+                ss.rflags
+            },
         };
 
         // Fast-path in-handler `%fs:` (0x64 prefix) TLS emulation on macOS x86_64:
@@ -435,53 +554,117 @@ mod imp {
         } else {
             let vec = match sig {
                 SIGILL => 6u8,   // #UD
+                SIGTRAP => {
+                    if ch.tsc_sigsegv.load(Ordering::Acquire) {
+                        14u8 // PR_TSC_SIGSEGV -> SIGSEGV
+                    } else {
+                        3u8 // #BP / SIGTRAP
+                    }
+                }
                 SIGSEGV => 14u8, // #PF
                 SIGBUS => 17u8,  // #AC / SIGBUS
                 _ => 14u8,
             };
             ch.fault_vector.store(vec, Ordering::Release);
-            ch.fault_error.store(u64::from(mc.es.err), Ordering::Release);
-            ch.fault_addr.store(mc.es.faultvaddr, Ordering::Release);
+            ch.fault_error.store(
+                if sig == SIGTRAP && ch.tsc_sigsegv.load(Ordering::Acquire) {
+                    0
+                } else {
+                    u64::from(mc.es.err)
+                },
+                Ordering::Release,
+            );
+            ch.fault_addr.store(
+                if sig == SIGTRAP && ch.tsc_sigsegv.load(Ordering::Acquire) {
+                    ss.rip
+                } else {
+                    mc.es.faultvaddr
+                },
+                Ordering::Release,
+            );
             EV_FAULT
         };
         write_byte_nosig(ch.to_vmm_wr, ev);
 
-        let cmd = read_byte_nosig(ch.from_vmm_rd);
-        match cmd {
-            CMD_RESUME_RET => {
-                // SAFETY: VMM finished writing the syscall return value before sending `CMD_RESUME_RET`.
-                let updated = unsafe { *ch.regs.get() };
-                ss.rax = updated.rax;
-                ch.in_guest.store(true, Ordering::Release);
+        loop {
+            let cmd = read_byte_nosig(ch.from_vmm_rd);
+            match cmd {
+                CMD_RESUME_RET => {
+                    // SAFETY: VMM finished writing the syscall return value before sending `CMD_RESUME_RET`.
+                    let updated = unsafe { *ch.regs.get() };
+                    ss.rax = updated.rax;
+                }
+                CMD_SET_REGS => {
+                    // SAFETY: VMM finished writing the full register state before sending `CMD_SET_REGS`.
+                    let updated = unsafe { *ch.regs.get() };
+                    ss.rax = updated.rax;
+                    ss.rbx = updated.rbx;
+                    ss.rcx = updated.rcx;
+                    ss.rdx = updated.rdx;
+                    ss.rsi = updated.rsi;
+                    ss.rdi = updated.rdi;
+                    ss.rsp = updated.rsp;
+                    ss.rbp = updated.rbp;
+                    ss.r8 = updated.r8;
+                    ss.r9 = updated.r9;
+                    ss.r10 = updated.r10;
+                    ss.r11 = updated.r11;
+                    ss.r12 = updated.r12;
+                    ss.r13 = updated.r13;
+                    ss.r14 = updated.r14;
+                    ss.r15 = updated.r15;
+                    ss.rip = updated.rip;
+                    ss.rflags = updated.rflags;
+                }
+                _ => {
+                    // Clean unwind back to the host worker thread stack on exit/teardown.
+                    ss.rflags &= !0x100;
+                    ss.rip = ch.host_exit_rip.load(Ordering::Acquire);
+                    ss.rsp = ch.host_exit_rsp.load(Ordering::Acquire);
+                    return;
+                }
             }
-            CMD_SET_REGS => {
-                // SAFETY: VMM finished writing the full register state before sending `CMD_SET_REGS`.
-                let updated = unsafe { *ch.regs.get() };
-                ss.rax = updated.rax;
-                ss.rbx = updated.rbx;
-                ss.rcx = updated.rcx;
-                ss.rdx = updated.rdx;
-                ss.rsi = updated.rsi;
-                ss.rdi = updated.rdi;
-                ss.rsp = updated.rsp;
-                ss.rbp = updated.rbp;
-                ss.r8 = updated.r8;
-                ss.r9 = updated.r9;
-                ss.r10 = updated.r10;
-                ss.r11 = updated.r11;
-                ss.r12 = updated.r12;
-                ss.r13 = updated.r13;
-                ss.r14 = updated.r14;
-                ss.r15 = updated.r15;
-                ss.rip = updated.rip;
-                ss.rflags = updated.rflags;
-                ch.in_guest.store(true, Ordering::Release);
+            if ch.tsc_sigsegv.load(Ordering::Acquire) {
+                let ram_base = ch.ram_va_base;
+                let ram_end = ram_base.saturating_add(ch.ram_len);
+                if rip_is_rdtsc(ss.rip, ram_base, ram_end) {
+                    ss.rflags &= !0x100;
+                    let fault_regs = GuestRegs {
+                        rax: ss.rax,
+                        rbx: ss.rbx,
+                        rcx: ss.rcx,
+                        rdx: ss.rdx,
+                        rsi: ss.rsi,
+                        rdi: ss.rdi,
+                        rsp: ss.rsp,
+                        rbp: ss.rbp,
+                        r8: ss.r8,
+                        r9: ss.r9,
+                        r10: ss.r10,
+                        r11: ss.r11,
+                        r12: ss.r12,
+                        r13: ss.r13,
+                        r14: ss.r14,
+                        r15: ss.r15,
+                        rip: ss.rip,
+                        rflags: ss.rflags,
+                    };
+                    // SAFETY: Exclusive write to `ch.regs` before notifying the VMM.
+                    unsafe {
+                        *ch.regs.get() = fault_regs;
+                    }
+                    ch.fault_vector.store(14, Ordering::Release);
+                    ch.fault_error.store(0, Ordering::Release);
+                    ch.fault_addr.store(ss.rip, Ordering::Release);
+                    write_byte_nosig(ch.to_vmm_wr, EV_FAULT);
+                    continue;
+                }
+                ss.rflags |= 0x100;
+            } else {
+                ss.rflags &= !0x100;
             }
-            _ => {
-                // Clean unwind back to the host worker thread stack on exit/teardown.
-                ss.rip = ch.host_exit_rip.load(Ordering::Acquire);
-                ss.rsp = ch.host_exit_rsp.load(Ordering::Acquire);
-            }
+            ch.in_guest.store(true, Ordering::Release);
+            return;
         }
     }
 
@@ -492,7 +675,7 @@ mod imp {
                 sa_mask: 1u32 << ((SIGUSR2 - 1) as u32),
                 sa_flags: SA_SIGINFO | SA_ONSTACK,
             };
-            for sig in [SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGUSR2] {
+            for sig in [SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGUSR2] {
                 // SAFETY: `sa` points to a valid `SigAction` referencing `darwin_trap_handler`.
                 unsafe {
                     let _ = sigaction(sig, &sa, core::ptr::null_mut());
@@ -572,7 +755,11 @@ mod imp {
 
     impl ArenaRam {
         fn new(ram_size: u64) -> Result<Self, HvfError> {
-            let aligned = ((ram_size.clamp(MIN_RAM_SIZE, MAX_RAM_SIZE)) + PAGE_SIZE - 1)
+            // Reserve at least 512 MiB of demand-paged anonymous VA space (zero RSS for
+            // untouched pages) so multi-threaded workloads (e.g. 30+ 8 MiB glibc pthread stacks)
+            // never hit synthetic VA exhaustion under `--ram-mb 256`.
+            let va_size = ram_size.max(512 * 1024 * 1024);
+            let aligned = ((va_size.clamp(MIN_RAM_SIZE, MAX_RAM_SIZE)) + PAGE_SIZE - 1)
                 & !(PAGE_SIZE - 1);
             // Try fixed allocation at `DARWIN_USER_VA_BASE` first; fall back to hint if busy.
             // SAFETY: Anonymous private mapping with no file descriptor.
@@ -898,6 +1085,7 @@ mod imp {
     pub struct DarwinUserX86VmInner {
         ram: Arc<ArenaRam>,
         next_vcpu_id: Arc<AtomicU32>,
+        vvar: Arc<std::sync::Mutex<Option<(u64, hypercage_abi::vdso::VvarData)>>>,
     }
 
     impl DarwinUserX86VmInner {
@@ -907,6 +1095,7 @@ mod imp {
             Ok(Self {
                 ram,
                 next_vcpu_id: Arc::new(AtomicU32::new(0)),
+                vvar: Arc::new(std::sync::Mutex::new(None)),
             })
         }
 
@@ -939,6 +1128,7 @@ mod imp {
                 fs_base: AtomicU64::new(0),
                 guest_tid: Arc::new(AtomicU64::new(0)),
                 in_guest: AtomicBool::new(false),
+                tsc_sigsegv: AtomicBool::new(false),
                 abort_requested: AtomicBool::new(false),
                 initial_boot: AtomicBool::new(true),
                 host_exit_rsp: AtomicU64::new(0),
@@ -952,6 +1142,7 @@ mod imp {
                 vcpu_id,
                 ram: Arc::clone(&self.ram),
                 next_vcpu_id: Arc::clone(&self.next_vcpu_id),
+                vvar: Arc::clone(&self.vvar),
                 to_vmm_rd: to_vmm[0],
                 to_vmm_wr: to_vmm[1],
                 from_vmm_rd: from_vmm[0],
@@ -970,6 +1161,7 @@ mod imp {
         vcpu_id: u32,
         ram: Arc<ArenaRam>,
         next_vcpu_id: Arc<AtomicU32>,
+        vvar: Arc<std::sync::Mutex<Option<(u64, hypercage_abi::vdso::VvarData)>>>,
         to_vmm_rd: i32,
         to_vmm_wr: i32,
         from_vmm_rd: i32,
@@ -1107,6 +1299,26 @@ mod imp {
 
         fn fs_base(&self) -> u64 {
             self.channel.fs_base.load(Ordering::Acquire)
+        }
+
+        fn read_vvar_clock(&self, clk_id: i32) -> Option<(i64, i64)> {
+            let (_, vvar) = (*self.vvar.lock().unwrap())?;
+            if (vvar.flags & hypercage_abi::vdso::VVAR_FLAG_TSC_VALID) == 0 {
+                return None;
+            }
+            let (base_sec, base_nsec) = match clk_id {
+                0 | 5 => (vvar.real_sec, vvar.real_nsec),
+                1 | 4 | 6 | 7 => (vvar.mono_sec, vvar.mono_nsec),
+                _ => return None,
+            };
+            let tsc = read_host_rdtsc();
+            let delta_tsc = tsc.saturating_sub(vvar.base_tsc);
+            let delta_ns =
+                ((u128::from(delta_tsc) * u128::from(vvar.tsc_mult)) >> vvar.tsc_shift) as u64;
+            let total_ns = (base_nsec.max(0) as u64).saturating_add(delta_ns);
+            let sec = base_sec.saturating_add((total_ns / 1_000_000_000) as i64);
+            let nsec = (total_ns % 1_000_000_000) as i64;
+            Some((sec, nsec))
         }
     }
 
@@ -1262,7 +1474,71 @@ mod imp {
             DarwinUserX86VmInner {
                 ram: Arc::clone(&self.ram),
                 next_vcpu_id: Arc::clone(&self.next_vcpu_id),
+                vvar: Arc::clone(&self.vvar),
             }
+        }
+
+        pub fn set_tsc_sigsegv(&mut self, enabled: bool) {
+            self.channel.tsc_sigsegv.store(enabled, Ordering::Release);
+            let mut g = self.vvar.lock().unwrap();
+            if let Some((vvar_addr, ref mut vvar)) = *g {
+                if enabled {
+                    vvar.flags &= !hypercage_abi::vdso::VVAR_FLAG_TSC_VALID;
+                } else if vvar.tsc_mult > 0 {
+                    vvar.flags |= hypercage_abi::vdso::VVAR_FLAG_TSC_VALID;
+                }
+                if vvar_addr != 0 {
+                    let _ = self.ram.protect(vvar_addr, PAGE_SIZE, PagePerms::USER_RW);
+                    let _ = self.ram.write_bytes(vvar_addr, &vvar.to_page());
+                    let _ = self.ram.protect(vvar_addr, PAGE_SIZE, PagePerms::USER_RO);
+                }
+            }
+        }
+
+        pub fn populate_vvar_page(
+            &mut self,
+            vvar_addr: u64,
+            pid: u32,
+            tid: u32,
+        ) -> Option<hypercage_abi::vdso::VvarData> {
+            let tsc_khz = read_host_tsc_khz();
+            let (tsc_mult, tsc_shift) = hypercage_abi::vdso::VvarData::mult_shift_from_khz(tsc_khz);
+            let mut mono = DarwinTimespec::default();
+            let mut real = DarwinTimespec::default();
+            // SAFETY: Valid stack `DarwinTimespec` outputs.
+            unsafe {
+                clock_gettime(DARWIN_CLOCK_MONOTONIC, &mut mono);
+                clock_gettime(DARWIN_CLOCK_REALTIME, &mut real);
+            }
+            let base_tsc = read_host_rdtsc();
+            let tsc_disabled = self.channel.tsc_sigsegv.load(Ordering::Acquire);
+            let flags = if tsc_mult > 0 && !tsc_disabled {
+                hypercage_abi::vdso::VVAR_FLAG_TSC_VALID
+            } else {
+                0
+            };
+            let vvar = hypercage_abi::vdso::VvarData {
+                seq: 2,
+                pid,
+                tid,
+                cpu_id: self.vcpu_id,
+                node_id: 0,
+                tsc_shift,
+                tsc_mult,
+                flags,
+                base_tsc,
+                mono_sec: mono.tv_sec,
+                mono_nsec: mono.tv_nsec,
+                real_sec: real.tv_sec,
+                real_nsec: real.tv_nsec,
+            };
+            if vvar_addr != 0 {
+                let _ = self.ram.protect(vvar_addr, PAGE_SIZE, PagePerms::USER_RW);
+                let _ = self.ram.write_bytes(vvar_addr, &vvar.to_page());
+                let _ = self.ram.protect(vvar_addr, PAGE_SIZE, PagePerms::USER_RO);
+            }
+            *self.vvar.lock().unwrap() = Some((vvar_addr, vvar));
+            Some(vvar)
         }
 
         pub fn read_last_regs(&self) -> GuestRegs {
@@ -1527,6 +1803,18 @@ impl GuestMemory for DarwinUserX86Vcpu {
             0
         }
     }
+
+    fn read_vvar_clock(&self, clk_id: i32) -> Option<(i64, i64)> {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            self.inner.read_vvar_clock(clk_id)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            let _ = clk_id;
+            None
+        }
+    }
 }
 
 impl HypervisorVcpu for DarwinUserX86Vcpu {
@@ -1589,6 +1877,34 @@ impl HypervisorVcpu for DarwinUserX86Vcpu {
         #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
         {
             Err(HvfError::UnsupportedPlatform.to_string())
+        }
+    }
+
+    fn set_tsc_sigsegv(&mut self, enabled: bool) {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            self.inner.set_tsc_sigsegv(enabled);
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            let _ = enabled;
+        }
+    }
+
+    fn populate_vvar_page(
+        &mut self,
+        vvar_addr: u64,
+        pid: u32,
+        tid: u32,
+    ) -> Option<hypercage_abi::vdso::VvarData> {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            self.inner.populate_vvar_page(vvar_addr, pid, tid)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            let _ = (vvar_addr, pid, tid);
+            None
         }
     }
 }

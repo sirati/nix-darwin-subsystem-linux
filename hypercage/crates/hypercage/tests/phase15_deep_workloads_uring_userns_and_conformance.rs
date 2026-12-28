@@ -1766,13 +1766,18 @@ int main(void) {
         die("getxattr after remove must fail ENODATA");
     close(xfd);
 
-    // 2. Raw splice/tee remain blocked by security boundary (-ENOSYS); IORING_OP_SPLICE works under --allow-io-uring
+    // 2. Pure-safe splice/tee pipe transfer + SPLICE_F_NONBLOCK EAGAIN on empty pipe
     int pa[2], pb[2];
     if (pipe(pa) != 0 || pipe(pb) != 0) die("pipes");
-    if (splice(pa[0], NULL, pb[1], NULL, 4, 0) >= 0 || errno != ENOSYS)
-        die("raw splice must remain blocked with ENOSYS");
-    if (tee(pa[0], pb[1], 4, 0) >= 0 || errno != ENOSYS)
-        die("raw tee must remain blocked with ENOSYS");
+    if (splice(pa[0], NULL, pb[1], NULL, 4, SPLICE_F_NONBLOCK) >= 0 || errno != EAGAIN)
+        die("nonblocking splice on empty pipe must fail EAGAIN");
+    if (write(pa[1], "SPLT", 4) != 4) die("write splice pipe");
+    if (tee(pa[0], pb[1], 4, SPLICE_F_NONBLOCK) != 4) die("tee pipe->pipe");
+    char tbuf[8] = {0};
+    if (read(pb[0], tbuf, 4) != 4 || memcmp(tbuf, "SPLT", 4) != 0) die("read tee result");
+    if (splice(pa[0], NULL, pb[1], NULL, 4, SPLICE_F_NONBLOCK) != 4) die("splice pipe->pipe");
+    memset(tbuf, 0, sizeof(tbuf));
+    if (read(pb[0], tbuf, 4) != 4 || memcmp(tbuf, "SPLT", 4) != 0) die("read splice result");
     close(pa[0]); close(pa[1]); close(pb[0]); close(pb[1]);
 
     // 3. SA_RESETHAND preserving SA_SIGINFO (sigaction01)

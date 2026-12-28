@@ -16,7 +16,7 @@ pub mod trampoline;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hypercage_abi::hypervisor::{Arch, HypervisorBackend, HypervisorExit, HypervisorVcpu, VcpuRegs};
@@ -129,8 +129,75 @@ pub enum VmExit {
         error_code: u64,
         regs: GuestRegs,
     },
+    /// Guest was asynchronously interrupted in Ring 3 (e.g. timer/signal kick via `KVM_EXIT_INTR`).
+    Interrupt(GuestRegs),
     /// Guest halted or shut down.
     Halted,
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn kvm_kick_sigusr2_handler(_sig: i32) {}
+
+fn install_kvm_kick_signal_handler() {
+    #[cfg(target_os = "linux")]
+    {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            // SAFETY: `kvm_kick_sigusr2_handler` is an async-signal-safe empty `extern "C"` handler;
+            // `siginterrupt(SIGUSR2, 1)` clears `SA_RESTART` so `ioctl(KVM_RUN)` returns `EINTR`.
+            unsafe {
+                crate::kvm_sys::signal(crate::kvm_sys::SIGUSR2, kvm_kick_sigusr2_handler);
+                crate::kvm_sys::siginterrupt(crate::kvm_sys::SIGUSR2, 1);
+            }
+        });
+    }
+}
+
+struct KvmKickState {
+    vcpu_tid: AtomicI32,
+    interrupt_pending: AtomicBool,
+    run_ptr: Mutex<Option<usize>>,
+}
+
+/// Thread-safe handle to asynchronously interrupt a running [`KvmVcpu`] out of `KVM_RUN`.
+#[derive(Clone)]
+pub struct KvmVcpuKicker {
+    state: Arc<KvmKickState>,
+}
+
+impl KvmVcpuKicker {
+    /// Request that the associated vCPU exit `KVM_RUN` promptly to deliver async signals/timers.
+    pub fn kick(&self) {
+        self.state.interrupt_pending.store(true, Ordering::Release);
+        {
+            let guard = self.state.run_ptr.lock().unwrap();
+            if let Some(ptr) = *guard {
+                // SAFETY: Holding `run_ptr` guarantees `KvmVcpu` has not yet unmapped `vcpu_run`;
+                // `KvmRun::immediate_exit` is a single `u8` flag designed for cross-thread writes.
+                unsafe {
+                    let run = ptr as *mut KvmRun;
+                    core::ptr::write_volatile(&mut (*run).immediate_exit, 1);
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let tid = self.state.vcpu_tid.load(Ordering::Acquire);
+            if tid > 0 {
+                // SAFETY: `getpid()` and `SYS_TGKILL` with `SIGUSR2` (handled by our no-op handler)
+                // safely interrupt the vCPU thread's `KVM_RUN` ioctl with `EINTR`.
+                unsafe {
+                    let pid = crate::kvm_sys::getpid();
+                    let _ = crate::kvm_sys::syscall(
+                        crate::kvm_sys::SYS_TGKILL,
+                        pid as i64,
+                        tid as i64,
+                        crate::kvm_sys::SIGUSR2 as i64,
+                    );
+                }
+            }
+        }
+    }
 }
 
 struct MmapRegion {
@@ -1443,6 +1510,12 @@ impl KvmVmShared {
             });
         }
 
+        install_kvm_kick_signal_handler();
+        let kick_state = Arc::new(KvmKickState {
+            vcpu_tid: AtomicI32::new(0),
+            interrupt_pending: AtomicBool::new(false),
+            run_ptr: Mutex::new(Some(vcpu_run.ptr as usize)),
+        });
         let seen_pt_generation = self.pt_generation.load(Ordering::Acquire);
         Ok(KvmVcpu {
             vcpu_run,
@@ -1453,6 +1526,7 @@ impl KvmVmShared {
             last_regs: KvmRegs::default(),
             sregs_dirty: false,
             seen_pt_generation,
+            kick_state,
         })
     }
 }
@@ -1471,6 +1545,15 @@ pub struct KvmVcpu {
     last_regs: KvmRegs,
     sregs_dirty: bool,
     seen_pt_generation: u64,
+    kick_state: Arc<KvmKickState>,
+}
+
+impl Drop for KvmVcpu {
+    fn drop(&mut self) {
+        self.kick_state.vcpu_tid.store(0, Ordering::Release);
+        // Clear `run_ptr` under the mutex BEFORE `self.vcpu_run` drops and unmaps `KvmRun`.
+        *self.kick_state.run_ptr.lock().unwrap() = None;
+    }
 }
 
 // SAFETY: `KvmVcpu` owns its `vcpu_run` and `vcpu_fd` exclusively and shares `KvmVmShared`
@@ -1480,6 +1563,12 @@ unsafe impl Send for KvmVcpu {}
 impl KvmVcpu {
     pub fn vcpu_id(&self) -> u32 {
         self.vcpu_id
+    }
+
+    pub fn kicker(&self) -> KvmVcpuKicker {
+        KvmVcpuKicker {
+            state: Arc::clone(&self.kick_state),
+        }
     }
 
     pub fn sync_regs_enabled(&self) -> bool {
@@ -1583,6 +1672,39 @@ impl KvmVcpu {
         if let Some(ref mut vvar) = *guard {
             if (vvar.flags & VVAR_FLAG_MULTITHREADED) == 0 {
                 vvar.flags |= VVAR_FLAG_MULTITHREADED;
+                let _ = self.shared.ram.write_bytes(vvar_addr, &vvar.to_page());
+            }
+        }
+    }
+
+    /// Enable or disable `CR4.TSD` (`PR_TSC_SIGSEGV`) on this vCPU so Ring-3 `RDTSC`/`RDTSCP`
+    /// traps with `#GP(0)` -> `SIGSEGV`, and mirror `VVAR_FLAG_TSC_VALID` when `vvar_addr != 0`.
+    pub fn set_tsc_sigsegv_mode(&mut self, enabled: bool) {
+        const CR4_TSD: u64 = 1 << 2;
+        let next = if enabled {
+            self.sregs.cr4 | CR4_TSD
+        } else {
+            self.sregs.cr4 & !CR4_TSD
+        };
+        if next != self.sregs.cr4 {
+            self.sregs.cr4 = next;
+            self.sregs_dirty = true;
+        }
+    }
+
+    pub fn set_vvar_tsc_valid(&self, vvar_addr: u64, enabled: bool) {
+        if vvar_addr == 0 {
+            return;
+        }
+        let mut guard = self.shared.vvar.lock().unwrap();
+        if let Some(ref mut vvar) = *guard {
+            let next_flags = if enabled && vvar.tsc_mult > 0 {
+                vvar.flags | VVAR_FLAG_TSC_VALID
+            } else {
+                vvar.flags & !VVAR_FLAG_TSC_VALID
+            };
+            if next_flags != vvar.flags {
+                vvar.flags = next_flags;
                 let _ = self.shared.ram.write_bytes(vvar_addr, &vvar.to_page());
             }
         }
@@ -1899,15 +2021,41 @@ impl KvmVcpu {
         Ok(())
     }
 
-    /// Execute the vCPU natively until a Ring-3 `syscall`, CPU fault, or halt occurs.
+    /// Execute the vCPU natively until a Ring-3 `syscall`, CPU fault, interrupt, or halt occurs.
     pub fn run_until_exit(&mut self) -> Result<VmExit, KvmError> {
         self.flush_sregs_if_dirty()?;
+        #[cfg(target_os = "linux")]
+        // SAFETY: `SYS_GETTID` takes no arguments and returns the calling thread's kernel TID.
+        let my_tid = unsafe { crate::kvm_sys::syscall(crate::kvm_sys::SYS_GETTID) as i32 };
+        #[cfg(not(target_os = "linux"))]
+        let my_tid = 0i32;
         loop {
+            self.kick_state.vcpu_tid.store(my_tid, Ordering::Release);
+            if self.kick_state.interrupt_pending.load(Ordering::Acquire) {
+                // SAFETY: `self.vcpu_run.ptr` points to our exclusively owned `KvmRun` mapping.
+                unsafe {
+                    core::ptr::write_volatile(
+                        &mut (*(self.vcpu_run.ptr as *mut KvmRun)).immediate_exit,
+                        1,
+                    );
+                }
+            }
             // SAFETY: `self.vcpu_fd` is a configured KVM vCPU with mapped `kvm_run` page.
             let rc = unsafe { ioctl(self.vcpu_fd.0, KVM_RUN, 0u64) };
+            self.kick_state.vcpu_tid.store(0, Ordering::Release);
+            // SAFETY: `self.vcpu_run.ptr` points to our exclusively owned `KvmRun` mapping.
+            unsafe {
+                core::ptr::write_volatile(
+                    &mut (*(self.vcpu_run.ptr as *mut KvmRun)).immediate_exit,
+                    0,
+                );
+            }
             if rc < 0 {
                 let err = last_errno();
                 if err == hypercage_abi::errno::EINTR {
+                    if let Some(intr_exit) = self.try_take_ring3_interrupt() {
+                        return Ok(intr_exit);
+                    }
                     continue;
                 }
                 return Err(KvmError::IoctlFailed {
@@ -2011,7 +2159,12 @@ impl KvmVcpu {
                         regs: fault_regs,
                     });
                 }
-                KVM_EXIT_INTR => continue,
+                KVM_EXIT_INTR => {
+                    if let Some(intr_exit) = self.try_take_ring3_interrupt() {
+                        return Ok(intr_exit);
+                    }
+                    continue;
+                }
                 KVM_EXIT_HLT | KVM_EXIT_SHUTDOWN => return Ok(VmExit::Halted),
                 KVM_EXIT_FAIL_ENTRY => {
                     // SAFETY: `exit_reason == KVM_EXIT_FAIL_ENTRY` guarantees `fail_entry` is active.
@@ -2053,6 +2206,34 @@ impl KvmVcpu {
                 }
             }
         }
+    }
+
+    fn try_take_ring3_interrupt(&mut self) -> Option<VmExit> {
+        if !self
+            .kick_state
+            .interrupt_pending
+            .swap(false, Ordering::AcqRel)
+        {
+            return None;
+        }
+        let mut sregs = KvmSregs::default();
+        // SAFETY: `self.vcpu_fd` is a valid KVM vCPU and `sregs` is a writable stack output.
+        let src = unsafe { ioctl(self.vcpu_fd.0, KVM_GET_SREGS, &mut sregs as *mut KvmSregs) };
+        if src < 0 || (sregs.cs.selector & 3) != 3 {
+            // Interrupted while in Ring-0 trampoline (will exit via `KVM_EXIT_IO` immediately).
+            return None;
+        }
+        let mut regs = KvmRegs::default();
+        // SAFETY: `self.vcpu_fd` is a valid KVM vCPU and `regs` is a writable stack output.
+        let rrc = unsafe { ioctl(self.vcpu_fd.0, KVM_GET_REGS, &mut regs as *mut KvmRegs) };
+        if rrc < 0 {
+            return None;
+        }
+        self.last_regs = regs;
+        // Restore Ring-0 `self.sregs` before the next trampoline entry (`enter_ring3_with_regs`
+        // or `resume_from_sigreturn`) so `CS=0x08` invariant holds across all `VmExit` variants.
+        self.sregs_dirty = true;
+        Some(VmExit::Interrupt(to_guest_regs(&regs)))
     }
 
     /// Duplicate this VM's already-open `/dev/kvm` file descriptor and create a fresh
@@ -2631,12 +2812,17 @@ impl HypervisorVcpu for KvmVcpu {
                 fault_addr: cr2,
                 error_code,
             }),
+            VmExit::Interrupt(r) => Ok(HypervisorExit::Interrupted(VcpuRegs::X86_64(r))),
             VmExit::Halted => Ok(HypervisorExit::Halted),
         }
     }
 
     fn complete_syscall(&mut self, ret: i64) -> Result<(), String> {
         KvmVcpu::complete_syscall(self, ret).map_err(|e| e.to_string())
+    }
+
+    fn set_tsc_sigsegv(&mut self, enabled: bool) {
+        self.set_tsc_sigsegv_mode(enabled);
     }
 }
 
@@ -2906,6 +3092,10 @@ impl KvmVm {
         &mut self.vcpu0
     }
 
+    pub fn kicker(&self) -> KvmVcpuKicker {
+        self.vcpu0.kicker()
+    }
+
     /// Spawn a new hardware vCPU sharing this VM's guest RAM and 4-level W^X page tables.
     pub fn spawn_vcpu(&self) -> Result<KvmVcpu, KvmError> {
         self.vcpu0.spawn_vcpu()
@@ -2946,6 +3136,14 @@ impl KvmVm {
 
     pub fn mark_vvar_multithreaded(&self, vvar_addr: u64) {
         self.vcpu0.mark_vvar_multithreaded(vvar_addr);
+    }
+
+    pub fn set_tsc_sigsegv_mode(&mut self, enabled: bool) {
+        self.vcpu0.set_tsc_sigsegv_mode(enabled);
+    }
+
+    pub fn set_vvar_tsc_valid(&self, vvar_addr: u64, enabled: bool) {
+        self.vcpu0.set_vvar_tsc_valid(vvar_addr, enabled);
     }
 
     pub fn with_pt_locked<R>(&self, f: impl FnOnce() -> R) -> R {

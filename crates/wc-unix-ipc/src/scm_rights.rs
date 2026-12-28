@@ -136,6 +136,9 @@ pub fn recv_with_fds(
             let pidfd = false;
             if (*hdr).cmsg_level == libc::SOL_SOCKET && (kind == libc::SCM_RIGHTS || pidfd) {
                 let bytes = declared.min(remaining) - header_len;
+                if !bytes.is_multiple_of(size_of::<RawFd>()) {
+                    truncated = true;
+                }
                 let src = libc::CMSG_DATA(hdr).cast::<RawFd>();
                 for i in 0..bytes / size_of::<RawFd>() {
                     let raw = ptr::read_unaligned(src.add(i));

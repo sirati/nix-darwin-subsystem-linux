@@ -542,7 +542,41 @@ pub const SIGTSTP: u32 = 20;
 pub const SIGTTIN: u32 = 21;
 pub const SIGTTOU: u32 = 22;
 pub const SIGURG: u32 = 23;
+pub const SIGVTALRM: u32 = 26;
+pub const SIGPROF: u32 = 27;
 pub const SIGWINCH: u32 = 28;
+pub const SIGIO: u32 = 29;
+
+pub const MAP_GROWSDOWN: u64 = 0x0100;
+pub const O_ASYNC: i32 = 0o20000;
+
+// Linux ptrace(2) request codes
+pub const PTRACE_TRACEME: u64 = 0;
+pub const PTRACE_PEEKTEXT: u64 = 1;
+pub const PTRACE_PEEKDATA: u64 = 2;
+pub const PTRACE_PEEKUSER: u64 = 3;
+pub const PTRACE_POKETEXT: u64 = 4;
+pub const PTRACE_POKEDATA: u64 = 5;
+pub const PTRACE_POKEUSER: u64 = 6;
+pub const PTRACE_CONT: u64 = 7;
+pub const PTRACE_KILL: u64 = 8;
+pub const PTRACE_SINGLESTEP: u64 = 9;
+pub const PTRACE_GETREGS: u64 = 12;
+pub const PTRACE_SETREGS: u64 = 13;
+pub const PTRACE_GETFPREGS: u64 = 14;
+pub const PTRACE_SETFPREGS: u64 = 15;
+pub const PTRACE_ATTACH: u64 = 16;
+pub const PTRACE_DETACH: u64 = 17;
+pub const PTRACE_SYSCALL: u64 = 24;
+pub const PTRACE_SETOPTIONS: u64 = 0x4200;
+pub const PTRACE_GETEVENTMSG: u64 = 0x4201;
+pub const PTRACE_GETSIGINFO: u64 = 0x4202;
+pub const PTRACE_SETSIGINFO: u64 = 0x4203;
+pub const PTRACE_GETREGSET: u64 = 0x4204;
+pub const PTRACE_SETREGSET: u64 = 0x4205;
+pub const PTRACE_SEIZE: u64 = 0x4206;
+pub const PTRACE_INTERRUPT: u64 = 0x4207;
+pub const PTRACE_LISTEN: u64 = 0x4208;
 
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
@@ -559,6 +593,7 @@ pub const SA_RESETHAND: u64 = 0x8000_0000;
 
 pub const SI_USER: i32 = 0;
 pub const SI_QUEUE: i32 = -1;
+pub const SI_TIMER: i32 = -2;
 pub const SI_TKILL: i32 = -6;
 pub const SEGV_MAPERR: i32 = 1;
 pub const SEGV_ACCERR: i32 = 2;

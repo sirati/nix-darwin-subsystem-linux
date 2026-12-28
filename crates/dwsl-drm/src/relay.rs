@@ -442,10 +442,14 @@ impl Registration {
                 let mut c = libc::CMSG_FIRSTHDR(&msg);
                 while !c.is_null() {
                     if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                        let k = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / 4;
-                        let p = libc::CMSG_DATA(c) as *const i32;
-                        for i in 0..k {
-                            self.fds.push_back(OwnedFd::from_raw_fd(p.add(i).read_unaligned()));
+                        let base = libc::CMSG_LEN(0) as usize;
+                        let len = (*c).cmsg_len as usize;
+                        if len >= base {
+                            let k = (len - base) / 4;
+                            let p = libc::CMSG_DATA(c) as *const i32;
+                            for i in 0..k {
+                                self.fds.push_back(OwnedFd::from_raw_fd(p.add(i).read_unaligned()));
+                            }
                         }
                     }
                     c = libc::CMSG_NXTHDR(&msg, c);

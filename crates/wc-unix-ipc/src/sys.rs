@@ -21,7 +21,11 @@ pub fn monotonic_nanos() -> io::Result<u64> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+    let secs = u64::try_from(ts.tv_sec).map_err(|_| io::ErrorKind::InvalidData)?;
+    let nanos = u64::try_from(ts.tv_nsec).map_err(|_| io::ErrorKind::InvalidData)?;
+    secs.checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(nanos))
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 /// Anonymous, close-on-exec storage. The name is diagnostic only on Linux.

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hypercage_abi::errno::{
-    self, E2BIG, EACCES, EAFNOSUPPORT, EAGAIN, EBADF, EBUSY, EFAULT, EFBIG, EINTR, EINVAL,
+    self, E2BIG, EACCES, EAFNOSUPPORT, EAGAIN, EBADF, EBUSY, EFAULT, EFBIG, EINTR, EINVAL, EIO,
     ENAMETOOLONG, ENODEV, ENOENT, ENOMEM, ENOPROTOOPT, ENOSPC, ENOSYS, ENOTSOCK, ENOTTY, ENXIO,
     EOPNOTSUPP, EPERM, EPIPE, ERANGE, ESPIPE, ESRCH, ETIMEDOUT,
 };
@@ -45,7 +45,13 @@ use hypercage_abi::syscall::{
     PR_GET_TIMERSLACK, PR_GET_TSC, PR_SET_CHILD_SUBREAPER,
     PR_SET_DUMPABLE, PR_SET_NAME,
     PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, PR_SET_SECCOMP, PR_SET_SECUREBITS, PR_SET_TIMERSLACK,
-    PR_SET_TSC, PR_SET_VMA, PR_SET_VMA_ANON_NAME, RLIMIT_AS, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE,
+    PR_SET_TSC, PR_SET_VMA, PR_SET_VMA_ANON_NAME, PTRACE_ATTACH, PTRACE_CONT, PTRACE_DETACH,
+    PTRACE_GETEVENTMSG, PTRACE_GETFPREGS, PTRACE_GETREGS, PTRACE_GETREGSET, PTRACE_GETSIGINFO,
+    PTRACE_INTERRUPT, PTRACE_KILL, PTRACE_LISTEN, PTRACE_PEEKDATA, PTRACE_PEEKTEXT,
+    PTRACE_PEEKUSER, PTRACE_POKEDATA, PTRACE_POKETEXT, PTRACE_POKEUSER, PTRACE_SEIZE,
+    PTRACE_SETFPREGS, PTRACE_SETOPTIONS, PTRACE_SETREGS, PTRACE_SETREGSET, PTRACE_SETSIGINFO,
+    PTRACE_SINGLESTEP, PTRACE_SYSCALL, PTRACE_TRACEME, RLIMIT_AS, RLIMIT_CPU, RLIMIT_DATA,
+    RLIMIT_FSIZE,
     RLIMIT_NOFILE,
     RLIMIT_SIGPENDING, RLIM_NLIMITS, RUSAGE_CHILDREN, RUSAGE_SELF, RUSAGE_THREAD, RWF_APPEND,
     RWF_DSYNC, RWF_HIPRI, RWF_NOAPPEND, RWF_NOWAIT, RWF_SYNC, SCM_CREDENTIALS, SCM_RIGHTS,
@@ -54,7 +60,7 @@ use hypercage_abi::syscall::{
     SECCOMP_MODE_STRICT, SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ALLOW, SECCOMP_RET_DATA,
     SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG,
     SECCOMP_RET_TRAP, SECCOMP_SET_MODE_FILTER, SECCOMP_SET_MODE_STRICT, SIGKILL, SIGPIPE,
-    SIGSTOP, SIGSYS, SIGXFSZ, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, SIOCGIFINDEX, SI_TKILL,
+    SIGSTOP, SIGSYS, SIGXFSZ, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, SIOCGIFINDEX, SI_TIMER, SI_TKILL,
     SI_USER, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
     SOL_SOCKET,
     SO_PASSCRED, SO_PEERCRED, SS_DISABLE, SS_ONSTACK, STATX_ATTR_MOUNT_ROOT, SYS_ACCEPT, SYS_ACCEPT4, SYS_ACCESS,
@@ -86,7 +92,7 @@ use hypercage_abi::syscall::{
     SYS_OPENAT2, SYS_OPEN_BY_HANDLE_AT, SYS_PAUSE,
     SYS_PERSONALITY, SYS_PIDFD_OPEN, SYS_PIDFD_SEND_SIGNAL, SYS_PIPE, SYS_PIPE2, SYS_PIVOT_ROOT, SYS_PKEY_ALLOC,
     SYS_PKEY_FREE, SYS_PKEY_MPROTECT, SYS_POLL, SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PREADV,
-    SYS_PREADV2, SYS_PRLIMIT64, SYS_PSELECT6, SYS_PWRITE64, SYS_PWRITEV, SYS_PWRITEV2, SYS_READ,
+    SYS_PREADV2, SYS_PRLIMIT64, SYS_PSELECT6, SYS_PTRACE, SYS_PWRITE64, SYS_PWRITEV, SYS_PWRITEV2, SYS_READ,
     SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMMSG, SYS_RECVMSG,
     SYS_REMAP_FILE_PAGES, SYS_REMOVEXATTR, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2,
     SYS_REQUEST_KEY, SYS_RMDIR,
@@ -1622,7 +1628,7 @@ fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
             let tid = args[0] as i32;
             let timers = kernel.posix_timers.lock().unwrap();
             match timers.get(&tid) {
-                Some(t) => SyscallOutcome::Continue(i64::from(t.overrun)),
+                Some(t) => SyscallOutcome::Continue(i64::from(t.overrun.load(Ordering::Acquire))),
                 None => SyscallOutcome::Continue(errno::neg(EINVAL)),
             }
         }
@@ -1630,6 +1636,7 @@ fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
             let tid = args[0] as i32;
             let mut timers = kernel.posix_timers.lock().unwrap();
             if timers.remove(&tid).is_some() {
+                kernel.alarm.cancel_posix_timer(tid);
                 SyscallOutcome::Continue(0)
             } else {
                 SyscallOutcome::Continue(errno::neg(EINVAL))
@@ -2191,6 +2198,20 @@ fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
 
         // === Co-Permission Dropping (Monotonic Privilege Narrowing) ===
         SYS_PRCTL => SyscallOutcome::Continue(sys_prctl(kernel, mem, args)),
+        SYS_PTRACE => {
+            if !kernel.config.allow_container_bpf_keyring {
+                kernel.stats.record_denied(SYS_PTRACE);
+                return SyscallOutcome::Continue(errno::neg(ENOSYS));
+            }
+            SyscallOutcome::Continue(sys_ptrace(
+                kernel,
+                mem,
+                args[0],
+                args[1] as i32,
+                args[2],
+                args[3],
+            ))
+        }
         SYS_CAPGET => SyscallOutcome::Continue(sys_capget(kernel, mem, args[0], args[1])),
         SYS_CAPSET => SyscallOutcome::Continue(sys_capset(kernel, mem, args[0], args[1])),
         SYS_LANDLOCK_CREATE_RULESET => SyscallOutcome::Continue(sys_landlock_create_ruleset(
@@ -2628,24 +2649,28 @@ fn sys_clone_or_fork<R: PrivilegeRatchet>(
             child_tid_ptr: ctid_ptr,
             set_child_tid: (clone_flags & CLONE_CHILD_SETTID) != 0,
             clear_child_tid: (clone_flags & CLONE_CHILD_CLEARTID) != 0,
+            clone_vfork: false,
+            clone_fs: true,
+            clone_files: true,
+            clone_sighand: true,
         });
     }
     // Route waitable in-VM children to a shared-VM vCPU thread:
-    // 1. `clone(CLONE_VM | CLONE_FS, child_stack != 0)` (e.g. Chromium `ChrootToSafeEmptyDir`
-    //    `CLONE_VM | CLONE_FS | CLONE_VFORK | CLONE_UNTRACED | SIGCHLD`): the child explicitly
-    //    shares `fs` (`chroot`/`chdir`) with the parent and exits without `execve()`.
-    // 2. AArch64 `clone(CLONE_VM | CLONE_SIGHAND)` without `CLONE_VFORK` (e.g. `clone02`).
-    // Note: glibc `posix_spawn` uses `CLONE_VM | CLONE_VFORK` (without `CLONE_FS`) and calls
-    // `execve()`, so it stays on the isolated forked child VM path below.
+    // 1. `clone(CLONE_VM | CLONE_FS, child_stack != 0)` (e.g. Chromium `ChrootToSafeEmptyDir`).
+    // 2. `clone(CLONE_VM | CLONE_VFORK, child_stack != 0)` (e.g. `clone05` & glibc `posix_spawn`):
+    //    child shares parent's address space until it exits or calls `execve()`, pausing the parent.
+    // 3. `clone(CLONE_VM | CLONE_SIGHAND)` without `CLONE_VFORK` (e.g. `clone02`).
     const CLONE_SIGHAND: u64 = 0x0000_0800;
     const CLONE_VFORK: u64 = 0x0000_4000;
     let is_shared_fs_vm_child =
         (clone_flags & (CLONE_VM | CLONE_FS)) == (CLONE_VM | CLONE_FS) && child_stack != 0;
+    let is_vm_vfork_child =
+        (clone_flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK) && child_stack != 0;
     let is_sighand_vm_child = (clone_flags & CLONE_VM) != 0
         && (clone_flags & CLONE_SIGHAND) != 0
         && (clone_flags & CLONE_VFORK) == 0
         && child_stack != 0;
-    if is_shared_fs_vm_child || is_sighand_vm_child {
+    if is_shared_fs_vm_child || is_vm_vfork_child || is_sighand_vm_child {
         let child_pid = kernel.next_child_pid.fetch_add(1, Ordering::SeqCst);
         let mut child_regs = *regs;
         child_regs.rax = 0;
@@ -2668,6 +2693,10 @@ fn sys_clone_or_fork<R: PrivilegeRatchet>(
             child_tid_ptr: ctid_ptr,
             set_child_tid: (clone_flags & CLONE_CHILD_SETTID) != 0,
             clear_child_tid: (clone_flags & CLONE_CHILD_CLEARTID) != 0,
+            clone_vfork: (clone_flags & CLONE_VFORK) != 0,
+            clone_fs: (clone_flags & CLONE_FS) != 0,
+            clone_files: (clone_flags & CLONE_FILES) != 0,
+            clone_sighand: (clone_flags & CLONE_SIGHAND) != 0,
         });
     }
     let child_pid = kernel.next_child_pid.fetch_add(1, Ordering::SeqCst);
@@ -3034,6 +3063,11 @@ fn sys_read<M: GuestMemory, R: PrivilegeRatchet>(
         heap_buf.resize(len, 0);
         &mut heap_buf
     };
+    let _sleep_guard = if kernel.fs.is_blocking_ipc_fd(fd) {
+        Some(SleepStateGuard::enter(&kernel.process_hooks))
+    } else {
+        None
+    };
     let tid = kernel.tid;
     let sigmask = kernel.sigmask;
     let futex = Arc::clone(&kernel.futex);
@@ -3093,6 +3127,11 @@ fn sys_write<M: GuestMemory, R: PrivilegeRatchet>(
             write_len = (fsize_lim - cur_off).min(write_len as u64) as usize;
         }
     }
+    let _sleep_guard = if kernel.fs.is_blocking_ipc_fd(fd) {
+        Some(SleepStateGuard::enter(&kernel.process_hooks))
+    } else {
+        None
+    };
     let tid = kernel.tid;
     let sigmask = kernel.sigmask;
     let futex = Arc::clone(&kernel.futex);
@@ -3103,7 +3142,43 @@ fn sys_write<M: GuestMemory, R: PrivilegeRatchet>(
             futex.is_exiting() || signals.has_unblocked_pending(tid, sigmask)
         })
     {
-        Ok(n) => n as i64,
+        Ok(n) => {
+            if n > 0 {
+                if let Some(ino) = kernel.fs.pipe_ino(fd) {
+                    if let Some(ref hooks) = kernel.process_hooks {
+                        hooks.on_pipe_write(ino);
+                    }
+                }
+                let async_targets = kernel.fs.collect_async_io_signals_for_write(fd);
+                let self_pid = kernel.config.pid as i32;
+                let self_pgid = kernel.config.pgid as i32;
+                let self_uid = kernel.user_ns.lock().unwrap().euid;
+                for (owner_pid, owner_type, signum) in async_targets {
+                    let targets_self = (owner_type == 1 && owner_pid == self_pid)
+                        || (owner_type == 0 && owner_pid == self_pid)
+                        || (owner_type == 2 && owner_pid == self_pgid)
+                        || (owner_pid < 0 && owner_pid.unsigned_abs() == self_pgid as u32);
+                    if targets_self {
+                        kernel.signals.queue_to_process(PendingSignal {
+                            signum,
+                            si_code: 1, // POLL_IN
+                            si_pid: self_pid,
+                            si_uid: self_uid,
+                            si_value: None,
+                            si_sigsys: None,
+                        });
+                    }
+                    if (!targets_self || owner_type == 2 || owner_pid < 0)
+                        && kernel.process_hooks.is_some()
+                    {
+                        if let Some(ref hooks) = kernel.process_hooks {
+                            hooks.on_async_io_signal(owner_pid, owner_type, signum);
+                        }
+                    }
+                }
+            }
+            n as i64
+        }
         Err(e) => {
             if e == EPIPE {
                 let _ = kernel.signals.queue_to_thread(
@@ -3538,7 +3613,12 @@ fn sys_splice<M: GuestMemory, R: PrivilegeRatchet>(
     } else {
         None
     };
-    match kernel.fs.splice_fds(
+    let tid = kernel.tid;
+    let sigmask = kernel.sigmask;
+    let futex = Arc::clone(&kernel.futex);
+    let signals = Arc::clone(&kernel.signals);
+    let deadline = kernel.execution_deadline;
+    match kernel.fs.splice_fds_interruptible(
         fd_in,
         in_off,
         fd_out,
@@ -3546,6 +3626,11 @@ fn sys_splice<M: GuestMemory, R: PrivilegeRatchet>(
         len.min(MAX_IO_CHUNK as u64) as usize,
         flags,
         kernel.cap_effective,
+        || {
+            futex.is_exiting()
+                || deadline.is_some_and(|dl| Instant::now() >= dl)
+                || signals.has_unblocked_pending(tid, sigmask)
+        },
     ) {
         Ok((n, new_in, new_out)) => {
             if off_in_ptr != 0 {
@@ -5995,6 +6080,7 @@ fn sys_rt_sigtimedwait<M: GuestMemory, R: PrivilegeRatchet>(
         None
     };
 
+    let _sleep_guard = SleepStateGuard::enter(&kernel.process_hooks);
     let bus = kernel.fs.event_bus();
     loop {
         let gen = bus.snapshot();
@@ -6746,6 +6832,7 @@ fn sys_select<M: GuestMemory, R: PrivilegeRatchet>(
         }
     }
 
+    let _sleep_guard = SleepStateGuard::enter(&kernel.process_hooks);
     let bus = kernel.fs.event_bus();
     loop {
         let gen = bus.snapshot();
@@ -6825,7 +6912,7 @@ fn sys_select<M: GuestMemory, R: PrivilegeRatchet>(
             }
         }
         let now = Instant::now();
-        let poll_cap = now + Duration::from_millis(8);
+        let poll_cap = now + Duration::from_millis(2);
         #[cfg(target_os = "macos")]
         let guard = Duration::from_millis(12);
         #[cfg(not(target_os = "macos"))]
@@ -6922,6 +7009,7 @@ fn sys_poll_inner<M: GuestMemory, R: PrivilegeRatchet>(
         pfds.push(p);
     }
 
+    let _sleep_guard = SleepStateGuard::enter(&kernel.process_hooks);
     let bus = kernel.fs.event_bus();
     loop {
         let gen = bus.snapshot();
@@ -6985,7 +7073,7 @@ fn sys_poll_inner<M: GuestMemory, R: PrivilegeRatchet>(
             }
         }
         let now = Instant::now();
-        let poll_cap = now + Duration::from_millis(8);
+        let poll_cap = now + Duration::from_millis(2);
         #[cfg(target_os = "macos")]
         let guard = Duration::from_millis(12);
         #[cfg(not(target_os = "macos"))]
@@ -7129,20 +7217,46 @@ fn epoll_pwait_with_deadline<M: GuestMemory, R: PrivilegeRatchet>(
     loop {
         let gen = bus.snapshot();
         let (ready_len, heap_ready, earliest_timer) = if max_ev <= stack_events.len() {
-            let (n, et) = ep.scan_ready_into(&mut stack_events[..max_ev], |fd| {
-                kernel
-                    .fs
-                    .poll_fd_readiness_with_seq(fd, kernel.tid)
-                    .map(|(m, seq, dl)| (poll_to_epoll(m), seq, dl))
-            });
+            let (n, et) = ep.scan_ready_into_with_exclusive(
+                &mut stack_events[..max_ev],
+                |fd| {
+                    kernel
+                        .fs
+                        .poll_fd_readiness_with_seq(fd, kernel.tid)
+                        .map(|(m, seq, dl)| (poll_to_epoll(m), seq, dl))
+                },
+                |fd, seq| {
+                    if let Some(ino) = kernel.fs.pipe_ino(fd) {
+                        if let Some(ref hooks) = kernel.process_hooks {
+                            if let Some(won) = hooks.try_claim_epoll_exclusive(ino) {
+                                return won;
+                            }
+                        }
+                    }
+                    kernel.fs.claim_epoll_exclusive(fd, seq)
+                },
+            );
             (n, None, et)
         } else {
-            let (vec, et) = ep.scan_ready(max_ev, |fd| {
-                kernel
-                    .fs
-                    .poll_fd_readiness_with_seq(fd, kernel.tid)
-                    .map(|(m, seq, dl)| (poll_to_epoll(m), seq, dl))
-            });
+            let (vec, et) = ep.scan_ready_with_exclusive(
+                max_ev,
+                |fd| {
+                    kernel
+                        .fs
+                        .poll_fd_readiness_with_seq(fd, kernel.tid)
+                        .map(|(m, seq, dl)| (poll_to_epoll(m), seq, dl))
+                },
+                |fd, seq| {
+                    if let Some(ino) = kernel.fs.pipe_ino(fd) {
+                        if let Some(ref hooks) = kernel.process_hooks {
+                            if let Some(won) = hooks.try_claim_epoll_exclusive(ino) {
+                                return won;
+                            }
+                        }
+                    }
+                    kernel.fs.claim_epoll_exclusive(fd, seq)
+                },
+            );
             (vec.len(), Some(vec), et)
         };
 
@@ -7186,7 +7300,7 @@ fn epoll_pwait_with_deadline<M: GuestMemory, R: PrivilegeRatchet>(
             }
         }
         let now = Instant::now();
-        let poll_cap = now + Duration::from_millis(8);
+        let poll_cap = now + Duration::from_millis(2);
         #[cfg(target_os = "macos")]
         let guard = Duration::from_millis(12);
         #[cfg(not(target_os = "macos"))]
@@ -7947,6 +8061,7 @@ fn sys_set_uts_field<M: GuestMemory, R: PrivilegeRatchet>(
     if is_hostname {
         *kernel.uts_nodename.lock().unwrap() = s;
     } else {
+        kernel.fs.set_virtual_domainname(&s);
         *kernel.uts_domainname.lock().unwrap() = s;
     }
     0
@@ -8000,7 +8115,11 @@ fn sys_unshare<R: PrivilegeRatchet>(kernel: &mut GuestKernel<R>, flags: u64) -> 
         // Creating a user namespace grants virtual container namespace capabilities inside
         // the guest sandbox while keeping outer host VMM capabilities/Landlock/seccomp strictly dropped!
         kernel.in_user_ns.store(true, Ordering::Release);
-        kernel.user_ns.lock().unwrap().enter_user_ns();
+        kernel
+            .user_ns
+            .lock()
+            .unwrap()
+            .enter_user_ns_with_parent_caps(kernel.cap_effective);
         let full_caps = (1u64 << (CAP_LAST_CAP + 1)) - 1;
         kernel.cap_effective = full_caps;
         kernel.cap_permitted = full_caps;
@@ -8157,9 +8276,15 @@ fn sys_mount<M: GuestMemory, R: PrivilegeRatchet>(
     data_addr: u64,
 ) -> i64 {
     let has_fuse = kernel.fs.fuse_broker().is_some();
+    let container_root =
+        kernel.config.allow_container_bpf_keyring && kernel.user_ns.lock().unwrap().euid == 0;
     let has_ns_priv = (kernel.cap_effective & (1u64 << CAP_SYS_ADMIN)) != 0
-        || kernel.in_user_ns.load(Ordering::Acquire);
+        || kernel.in_user_ns.load(Ordering::Acquire)
+        || container_root;
     if !has_fuse && !has_ns_priv {
+        if kernel.config.allow_container_bpf_keyring {
+            return errno::neg(EPERM);
+        }
         kernel.stats.record_denied(SYS_MOUNT);
         return errno::neg(ENOSYS);
     }
@@ -8241,9 +8366,15 @@ fn sys_umount2<M: GuestMemory, R: PrivilegeRatchet>(
     flags: i32,
 ) -> i64 {
     let has_fuse = kernel.fs.fuse_broker().is_some();
+    let container_root =
+        kernel.config.allow_container_bpf_keyring && kernel.user_ns.lock().unwrap().euid == 0;
     let has_ns_priv = (kernel.cap_effective & (1u64 << CAP_SYS_ADMIN)) != 0
-        || kernel.in_user_ns.load(Ordering::Acquire);
+        || kernel.in_user_ns.load(Ordering::Acquire)
+        || container_root;
     if !has_fuse && !has_ns_priv {
+        if kernel.config.allow_container_bpf_keyring {
+            return errno::neg(EPERM);
+        }
         kernel.stats.record_denied(SYS_UMOUNT2);
         return errno::neg(ENOSYS);
     }
@@ -10196,13 +10327,16 @@ fn sys_timer_create<M: GuestMemory, R: PrivilegeRatchet>(
         return errno::neg(EFAULT);
     }
     let mut signum = 14u32; // SIGALRM default
+    let mut sigev_notify = 0i32; // SIGEV_SIGNAL
+    let mut sigev_value = 0u64;
     if sevp_addr != 0 {
         let mut raw = [0u8; 32];
         if mem.read_bytes(sevp_addr, &mut raw).is_err() {
             return errno::neg(EFAULT);
         }
+        sigev_value = u64::from_le_bytes(raw[0..8].try_into().unwrap());
         let sigev_signo = i32::from_le_bytes(raw[8..12].try_into().unwrap());
-        let sigev_notify = i32::from_le_bytes(raw[12..16].try_into().unwrap());
+        sigev_notify = i32::from_le_bytes(raw[12..16].try_into().unwrap());
         if !matches!(sigev_notify, 0 | 1 | 2 | 4) {
             return errno::neg(EINVAL);
         }
@@ -10222,10 +10356,12 @@ fn sys_timer_create<M: GuestMemory, R: PrivilegeRatchet>(
         PosixTimer {
             clockid,
             signum,
+            sigev_notify,
+            sigev_value,
             value_ns: 0,
             interval_ns: 0,
             armed_at: None,
-            overrun: 0,
+            overrun: Arc::new(std::sync::atomic::AtomicI32::new(0)),
         },
     );
     0
@@ -10261,7 +10397,7 @@ fn sys_timer_settime<M: GuestMemory, R: PrivilegeRatchet>(
         return errno::neg(EINVAL);
     }
     if new_addr == 0 {
-        return errno::neg(EFAULT);
+        return errno::neg(EINVAL);
     }
     let mut raw_new = [0u8; LinuxItimerspec::SIZE];
     if mem.read_bytes(new_addr, &mut raw_new).is_err() {
@@ -10276,41 +10412,94 @@ fn sys_timer_settime<M: GuestMemory, R: PrivilegeRatchet>(
         Ok(d) => d,
         Err(e) => return errno::neg(e),
     };
-    let mut timers = kernel.posix_timers.lock().unwrap();
-    let Some(t) = timers.get_mut(&timerid) else {
-        return errno::neg(EINVAL);
-    };
-    if old_addr != 0 {
-        let rem = posix_timer_remaining_ns(t);
-        let old = LinuxItimerspec {
-            it_interval: LinuxTimespec {
-                tv_sec: (t.interval_ns / 1_000_000_000) as i64,
-                tv_nsec: (t.interval_ns % 1_000_000_000) as i64,
-            },
-            it_value: LinuxTimespec {
-                tv_sec: (rem / 1_000_000_000) as i64,
-                tv_nsec: (rem % 1_000_000_000) as i64,
-            },
+    let (signum, sigev_notify, sigev_value, overrun_arc, immediate_fire, next_delay) = {
+        let mut timers = kernel.posix_timers.lock().unwrap();
+        let Some(t) = timers.get_mut(&timerid) else {
+            return errno::neg(EINVAL);
         };
-        if mem.write_bytes(old_addr, &old.to_bytes()).is_err() {
-            return errno::neg(EFAULT);
+        if old_addr != 0 {
+            let rem = posix_timer_remaining_ns(t);
+            let old = LinuxItimerspec {
+                it_interval: LinuxTimespec {
+                    tv_sec: (t.interval_ns / 1_000_000_000) as i64,
+                    tv_nsec: (t.interval_ns % 1_000_000_000) as i64,
+                },
+                it_value: LinuxTimespec {
+                    tv_sec: (rem / 1_000_000_000) as i64,
+                    tv_nsec: (rem % 1_000_000_000) as i64,
+                },
+            };
+            if mem.write_bytes(old_addr, &old.to_bytes()).is_err() {
+                return errno::neg(EFAULT);
+            }
         }
-    }
-    let rel_ns = if (flags & TIMER_ABSTIME) != 0 && !val_dur.is_zero() {
-        let now = if t.clockid == CLOCK_REALTIME {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
+        t.overrun.store(0, Ordering::Release);
+        let interval_ns = int_dur.as_nanos().min(u64::MAX as u128) as u64;
+        if val_dur.is_zero() {
+            t.value_ns = 0;
+            t.interval_ns = interval_ns;
+            t.armed_at = None;
+            (t.signum, t.sigev_notify, t.sigev_value, Arc::clone(&t.overrun), false, None)
+        } else if (flags & TIMER_ABSTIME) != 0 {
+            let now = match t.clockid {
+                CLOCK_REALTIME => SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default(),
+                2 | 3 => kernel.start_instant.elapsed(), // CLOCK_PROCESS/THREAD_CPUTIME_ID
+                _ => kernel.monotonic_now(),
+            };
+            if val_dur <= now {
+                let past_ns = now.saturating_sub(val_dur).as_nanos();
+                if interval_ns > 0 {
+                    let ov = (past_ns / u128::from(interval_ns)).min(i32::MAX as u128) as i32;
+                    t.overrun.store(ov, Ordering::Release);
+                }
+                t.value_ns = interval_ns;
+                t.interval_ns = interval_ns;
+                t.armed_at = if interval_ns > 0 { Some(Instant::now()) } else { None };
+                let nd = if interval_ns > 0 {
+                    Some(int_dur.max(Duration::from_millis(1)))
+                } else {
+                    None
+                };
+                (t.signum, t.sigev_notify, t.sigev_value, Arc::clone(&t.overrun), true, nd)
+            } else {
+                let rem = val_dur.saturating_sub(now);
+                t.value_ns = rem.as_nanos().min(u64::MAX as u128) as u64;
+                t.interval_ns = interval_ns;
+                t.armed_at = Some(Instant::now());
+                (t.signum, t.sigev_notify, t.sigev_value, Arc::clone(&t.overrun), false, Some(rem))
+            }
         } else {
-            kernel.monotonic_now()
-        };
-        val_dur.saturating_sub(now).as_nanos() as u64
-    } else {
-        val_dur.as_nanos() as u64
+            t.value_ns = val_dur.as_nanos().min(u64::MAX as u128) as u64;
+            t.interval_ns = interval_ns;
+            t.armed_at = Some(Instant::now());
+            (t.signum, t.sigev_notify, t.sigev_value, Arc::clone(&t.overrun), false, Some(val_dur))
+        }
     };
-    t.value_ns = rel_ns;
-    t.interval_ns = int_dur.as_nanos() as u64;
-    t.armed_at = if rel_ns > 0 { Some(Instant::now()) } else { None };
+    if sigev_notify != 1 {
+        if immediate_fire {
+            kernel.signals.queue_to_process(PendingSignal {
+                signum,
+                si_code: SI_TIMER,
+                si_pid: 0,
+                si_uid: 0,
+                si_value: Some(sigev_value),
+                si_sigsys: None,
+            });
+            kernel.alarm.kick_now();
+        }
+        kernel.alarm.set_posix_timer(
+            timerid,
+            next_delay,
+            int_dur,
+            signum,
+            sigev_value,
+            overrun_arc,
+        );
+    } else {
+        kernel.alarm.cancel_posix_timer(timerid);
+    }
     0
 }
 
@@ -11273,6 +11462,11 @@ fn sys_msgsnd<M: GuestMemory, R: PrivilegeRatchet>(
     let uns = kernel.user_ns.lock().unwrap();
     let (uid, gid) = (uns.euid, uns.egid);
     drop(uns);
+    let _sleep_guard = if (msgflg & crate::sysvipc::IPC_NOWAIT) == 0 {
+        Some(SleepStateGuard::enter(&kernel.process_hooks))
+    } else {
+        None
+    };
     match kernel.sysvipc.msgsnd(
         msqid,
         mtype,
@@ -11309,6 +11503,11 @@ fn sys_msgrcv<M: GuestMemory, R: PrivilegeRatchet>(
     let uns = kernel.user_ns.lock().unwrap();
     let (uid, gid) = (uns.euid, uns.egid);
     drop(uns);
+    let _sleep_guard = if (msgflg & crate::sysvipc::IPC_NOWAIT) == 0 {
+        Some(SleepStateGuard::enter(&kernel.process_hooks))
+    } else {
+        None
+    };
     match kernel.sysvipc.msgrcv(
         msqid,
         sz,
@@ -11422,6 +11621,12 @@ fn sys_semtimedop<M: GuestMemory, R: PrivilegeRatchet>(
     let uns = kernel.user_ns.lock().unwrap();
     let (uid, gid) = (uns.euid, uns.egid);
     drop(uns);
+    let may_block = ops.iter().any(|&(_, _, flg)| (flg as i32 & crate::sysvipc::IPC_NOWAIT) == 0);
+    let _sleep_guard = if may_block {
+        Some(SleepStateGuard::enter(&kernel.process_hooks))
+    } else {
+        None
+    };
     match kernel.sysvipc.semtimedop(
         semid,
         &ops,
@@ -11763,6 +11968,11 @@ fn sys_mq_timedsend<M: GuestMemory, R: PrivilegeRatchet>(
     if msg_len > 0 && (msg_ptr == 0 || mem.read_bytes(msg_ptr, &mut data).is_err()) {
         return errno::neg(EFAULT);
     }
+    let _sleep_guard = if !nonblock {
+        Some(SleepStateGuard::enter(&kernel.process_hooks))
+    } else {
+        None
+    };
     match q.send(
         data,
         msg_prio,
@@ -11815,6 +12025,11 @@ fn sys_mq_timedreceive<M: GuestMemory, R: PrivilegeRatchet>(
     let deadline = match parse_abs_realtime_deadline(mem, abs_timeout_addr) {
         Ok(d) => d,
         Err(e) => return errno::neg(e),
+    };
+    let _sleep_guard = if !nonblock {
+        Some(SleepStateGuard::enter(&kernel.process_hooks))
+    } else {
+        None
     };
     match q.receive(
         msg_len,
@@ -12137,6 +12352,11 @@ fn sys_vmsplice<M: GuestMemory, R: PrivilegeRatchet>(
         Err(e) => return errno::neg(e),
     };
     let nonblock = (flags & SPLICE_F_NONBLOCK) != 0;
+    let _sleep_guard = if !nonblock {
+        Some(SleepStateGuard::enter(&kernel.process_hooks))
+    } else {
+        None
+    };
     let mut total: usize = 0;
     if is_write_end {
         for iov in iovs {
@@ -12150,8 +12370,7 @@ fn sys_vmsplice<M: GuestMemory, R: PrivilegeRatchet>(
             }
             let mut off = 0usize;
             while off < buf.len() {
-                let nb = nonblock || total > 0;
-                match kernel.fs.pipe_vmsplice_write(fd, &buf[off..], nb) {
+                match kernel.fs.pipe_vmsplice_write(fd, &buf[off..], true) {
                     Ok(0) => break,
                     Ok(n) => {
                         off += n;
@@ -12389,4 +12608,264 @@ fn sys_clock_adjtime<M: GuestMemory, R: PrivilegeRatchet>(
         return errno::neg(if clk_id < 0 { ENODEV } else { EOPNOTSUPP });
     }
     sys_adjtimex(kernel, mem, txc_addr)
+}
+
+fn sys_ptrace<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &mut M,
+    request: u64,
+    pid: i32,
+    addr: u64,
+    data: u64,
+) -> i64 {
+    match request {
+        PTRACE_TRACEME => {
+            if kernel.signals.is_ptrace_traced() {
+                return errno::neg(EPERM);
+            }
+            kernel.signals.set_ptrace_traced(true);
+            if let Some(ref hooks) = kernel.process_hooks {
+                hooks.on_ptrace_traceme();
+            }
+            0
+        }
+        PTRACE_ATTACH | PTRACE_SEIZE => {
+            if pid == kernel.config.pid as i32 {
+                return errno::neg(EPERM);
+            }
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            if pid == 1 && (kernel.cap_effective & (1u64 << 19)) == 0 {
+                // CAP_SYS_PTRACE (19) required to attach to init (PID 1).
+                return errno::neg(EPERM);
+            }
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_child(request, pid, addr, data) {
+                Ok(v) => v,
+                Err(e) => errno::neg(e),
+            }
+        }
+        PTRACE_CONT | PTRACE_DETACH | PTRACE_SYSCALL | PTRACE_SINGLESTEP => {
+            if data > 64 {
+                return errno::neg(EIO);
+            }
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_child(request, pid, addr, data) {
+                Ok(v) => v,
+                Err(e) => errno::neg(e),
+            }
+        }
+        PTRACE_KILL | PTRACE_SETOPTIONS | PTRACE_INTERRUPT | PTRACE_LISTEN => {
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_child(request, pid, addr, data) {
+                Ok(v) => v,
+                Err(e) => errno::neg(e),
+            }
+        }
+        PTRACE_PEEKTEXT | PTRACE_PEEKDATA | PTRACE_PEEKUSER => {
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            if data == 0 {
+                return errno::neg(EFAULT);
+            }
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_read(request, pid, addr, 8) {
+                Ok(bytes) => {
+                    if bytes.len() < 8 || mem.write_bytes(data, &bytes[..8]).is_err() {
+                        errno::neg(EFAULT)
+                    } else {
+                        0
+                    }
+                }
+                Err(e) => errno::neg(e),
+            }
+        }
+        PTRACE_POKETEXT | PTRACE_POKEDATA | PTRACE_POKEUSER => {
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_write(request, pid, addr, &data.to_le_bytes()) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        PTRACE_GETREGS | PTRACE_GETFPREGS => {
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            if data == 0 {
+                return errno::neg(EFAULT);
+            }
+            let len = if request == PTRACE_GETREGS { 216 } else { 512 };
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_read(request, pid, addr, len) {
+                Ok(bytes) => {
+                    if mem.write_bytes(data, &bytes).is_err() {
+                        errno::neg(EFAULT)
+                    } else {
+                        0
+                    }
+                }
+                Err(e) => errno::neg(e),
+            }
+        }
+        PTRACE_SETREGS | PTRACE_SETFPREGS => {
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            if data == 0 {
+                return errno::neg(EFAULT);
+            }
+            let len = if request == PTRACE_SETREGS { 216 } else { 512 };
+            let mut buf = vec![0u8; len];
+            if mem.read_bytes(data, &mut buf).is_err() {
+                return errno::neg(EFAULT);
+            }
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_write(request, pid, addr, &buf) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        PTRACE_GETREGSET => {
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            if data == 0 {
+                return errno::neg(EFAULT);
+            }
+            let mut iov = [0u8; 16];
+            if mem.read_bytes(data, &mut iov).is_err() {
+                return errno::neg(EFAULT);
+            }
+            let iov_base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+            let iov_len = u64::from_le_bytes(iov[8..16].try_into().unwrap()) as usize;
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_read(request, pid, addr, iov_len.min(4096)) {
+                Ok(bytes) => {
+                    let take = bytes.len().min(iov_len);
+                    if take > 0 && mem.write_bytes(iov_base, &bytes[..take]).is_err() {
+                        return errno::neg(EFAULT);
+                    }
+                    if mem.write_u64(data + 8, take as u64).is_err() {
+                        return errno::neg(EFAULT);
+                    }
+                    0
+                }
+                Err(e) => errno::neg(e),
+            }
+        }
+        PTRACE_SETREGSET => {
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            if data == 0 {
+                return errno::neg(EFAULT);
+            }
+            let mut iov = [0u8; 16];
+            if mem.read_bytes(data, &mut iov).is_err() {
+                return errno::neg(EFAULT);
+            }
+            let iov_base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+            let iov_len = (u64::from_le_bytes(iov[8..16].try_into().unwrap()) as usize).min(4096);
+            let mut buf = vec![0u8; iov_len];
+            if iov_len > 0 && mem.read_bytes(iov_base, &mut buf).is_err() {
+                return errno::neg(EFAULT);
+            }
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_write(request, pid, addr, &buf) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        PTRACE_GETSIGINFO => {
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            if data == 0 {
+                return errno::neg(EFAULT);
+            }
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_read(request, pid, 0, LinuxSigInfo::SIZE) {
+                Ok(bytes) => {
+                    if mem.write_bytes(data, &bytes).is_err() {
+                        errno::neg(EFAULT)
+                    } else {
+                        0
+                    }
+                }
+                Err(e) => errno::neg(e),
+            }
+        }
+        PTRACE_SETSIGINFO => {
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            if data == 0 {
+                return errno::neg(EFAULT);
+            }
+            let mut buf = [0u8; LinuxSigInfo::SIZE];
+            if mem.read_bytes(data, &mut buf).is_err() {
+                return errno::neg(EFAULT);
+            }
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_write(request, pid, 0, &buf) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        PTRACE_GETEVENTMSG => {
+            if pid <= 0 {
+                return errno::neg(ESRCH);
+            }
+            if data == 0 {
+                return errno::neg(EFAULT);
+            }
+            let Some(ref hooks) = kernel.process_hooks else {
+                return errno::neg(ESRCH);
+            };
+            match hooks.on_ptrace_read(request, pid, 0, 8) {
+                Ok(bytes) => {
+                    if bytes.len() < 8 || mem.write_bytes(data, &bytes[..8]).is_err() {
+                        errno::neg(EFAULT)
+                    } else {
+                        0
+                    }
+                }
+                Err(e) => errno::neg(e),
+            }
+        }
+        _ => errno::neg(EIO),
+    }
 }

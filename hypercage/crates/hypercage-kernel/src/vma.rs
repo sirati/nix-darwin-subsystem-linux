@@ -164,6 +164,8 @@ struct VmaRegion {
     wx_jit_dual: bool,
     /// True when `MADV_WIPEONFORK` is set on this private VMA (zeroed in child on `fork()`).
     wipe_on_fork: bool,
+    /// True when mapped with `MAP_GROWSDOWN` (auto-expands downward on page fault up to guard gap).
+    growsdown: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +219,7 @@ impl MemoryManager {
                         needs_zero: false,
                         wx_jit_dual: false,
                         wipe_on_fork: false,
+                        growsdown: false,
                     },
                 );
             }
@@ -307,6 +310,7 @@ impl MemoryManager {
                     needs_zero: false,
                     wx_jit_dual: false,
                     wipe_on_fork: false,
+                    growsdown: false,
                 },
             );
         } else if new_mapped_end < self.brk_mapped_end {
@@ -324,6 +328,7 @@ impl MemoryManager {
                         needs_zero: false,
                         wx_jit_dual: false,
                         wipe_on_fork: false,
+                        growsdown: false,
                     },
                 );
             } else {
@@ -540,6 +545,7 @@ impl MemoryManager {
                 needs_zero: false,
                 wx_jit_dual,
                 wipe_on_fork: false,
+                growsdown: (flags & 0x0100) != 0,
             },
         );
         Some(target as i64)
@@ -753,6 +759,7 @@ impl MemoryManager {
                 needs_zero: is_lazy_prot_none,
                 wx_jit_dual,
                 wipe_on_fork: false,
+                growsdown: (flags & 0x0100) != 0,
             },
         );
         target as i64
@@ -1363,6 +1370,7 @@ impl MemoryManager {
                 needs_zero: orig.needs_zero,
                 wx_jit_dual: orig.wx_jit_dual,
                 wipe_on_fork: orig.wipe_on_fork,
+                growsdown: orig.growsdown,
             },
         );
         target as i64
@@ -1538,6 +1546,63 @@ impl MemoryManager {
             }
         }
         mem.map_pages(page_va, PAGE_SIZE, perms).is_ok()
+    }
+
+    /// Expand a `MAP_GROWSDOWN` VMA downward to cover `fault_addr` on page fault,
+    /// enforcing Linux's 1 MiB (`256 * PAGE_SIZE`) stack guard gap above any lower VMA
+    /// and `RLIMIT_STACK`.
+    pub fn handle_growsdown_fault<M: GuestMemory>(
+        &mut self,
+        mem: &mut M,
+        fault_addr: u64,
+        rlimit_stack: u64,
+    ) -> bool {
+        const GROWSDOWN_GUARD_GAP: u64 = 256 * PAGE_SIZE;
+        let fault_page = fault_addr & !(PAGE_SIZE - 1);
+        let floor = mem.user_va_base().max(0x10000);
+        if fault_page < floor {
+            return false;
+        }
+        // If `fault_page` already lies inside an existing VMA, this is a permission fault.
+        if let Some((&s, r)) = self.vmas.range(..=fault_page).next_back() {
+            if fault_page < s.saturating_add(r.len) {
+                return false;
+            }
+        }
+        let Some((&vma_start, vma_ref)) = self.vmas.range((fault_page + 1)..).next() else {
+            return false;
+        };
+        if !vma_ref.growsdown || vma_start <= fault_page {
+            return false;
+        }
+        let vma_end = vma_start.saturating_add(vma_ref.len);
+        let new_len = vma_end.saturating_sub(fault_page);
+        if rlimit_stack != u64::MAX && new_len > rlimit_stack {
+            return false;
+        }
+        if let Some((&prev_start, prev)) = self.vmas.range(..fault_page).next_back() {
+            let prev_end = prev_start.saturating_add(prev.len);
+            if !prev.growsdown && fault_page < prev_end.saturating_add(GROWSDOWN_GUARD_GAP) {
+                return false;
+            }
+        }
+        let grow_len = vma_start - fault_page;
+        let perms = vma_ref.perms;
+        if mem.map_pages(fault_page, grow_len, PagePerms::USER_RW).is_err() {
+            return false;
+        }
+        if mem.zero_bytes(fault_page, grow_len as usize).is_err() {
+            let _ = mem.unmap_pages(fault_page, grow_len);
+            return false;
+        }
+        if perms != PagePerms::USER_RW && mem.map_pages(fault_page, grow_len, perms).is_err() {
+            let _ = mem.unmap_pages(fault_page, grow_len);
+            return false;
+        }
+        let mut region = self.vmas.remove(&vma_start).unwrap();
+        region.len = new_len;
+        self.vmas.insert(fault_page, region);
+        true
     }
 
     fn drop_committed_wx_range(&mut self, start: u64, end: u64) {
@@ -1827,6 +1892,7 @@ impl MemoryManager {
             && a.needs_zero == b.needs_zero
             && a.wx_jit_dual == b.wx_jit_dual
             && a.wipe_on_fork == b.wipe_on_fork
+            && a.growsdown == b.growsdown
             && a.shared_backing.is_none()
             && b.shared_backing.is_none()
             && a.label == b.label
@@ -1892,6 +1958,7 @@ impl MemoryManager {
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
                         wipe_on_fork: r.wipe_on_fork,
+                        growsdown: r.growsdown,
                     },
                 );
             }
@@ -1913,6 +1980,7 @@ impl MemoryManager {
                     needs_zero: r.needs_zero,
                     wx_jit_dual: r.wx_jit_dual,
                     wipe_on_fork: flag,
+                    growsdown: r.growsdown,
                 },
             );
             if e > end {
@@ -1931,6 +1999,7 @@ impl MemoryManager {
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
                         wipe_on_fork: r.wipe_on_fork,
+                        growsdown: r.growsdown,
                     },
                 );
             }
@@ -2108,6 +2177,7 @@ impl MemoryManager {
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
                         wipe_on_fork: r.wipe_on_fork,
+                        growsdown: r.growsdown,
                     },
                 );
             }
@@ -2127,6 +2197,7 @@ impl MemoryManager {
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
                         wipe_on_fork: r.wipe_on_fork,
+                        growsdown: r.growsdown,
                     },
                 );
             }
@@ -2167,6 +2238,7 @@ impl MemoryManager {
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
                         wipe_on_fork: r.wipe_on_fork,
+                        growsdown: r.growsdown,
                     },
                 );
             }
@@ -2188,6 +2260,7 @@ impl MemoryManager {
                     needs_zero: if clear_needs_zero { false } else { r.needs_zero },
                     wx_jit_dual,
                     wipe_on_fork: r.wipe_on_fork,
+                    growsdown: r.growsdown,
                 },
             );
             if e > end {
@@ -2206,6 +2279,7 @@ impl MemoryManager {
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
                         wipe_on_fork: r.wipe_on_fork,
+                        growsdown: r.growsdown,
                     },
                 );
             }
@@ -2221,6 +2295,7 @@ impl MemoryManager {
                     needs_zero: false,
                     wx_jit_dual,
                     wipe_on_fork: false,
+                    growsdown: false,
                 },
             );
         }
@@ -2500,6 +2575,35 @@ impl SharedMemoryManager {
             .handle_wx_page_fault(mem, cr2, error_code)
     }
 
+    pub fn handle_growsdown_fault<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        fault_addr: u64,
+        rlimit_stack: u64,
+    ) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .handle_growsdown_fault(mem, fault_addr, rlimit_stack)
+    }
+
+    pub fn mark_vma_growsdown(&self, start: u64) {
+        if let Some(r) = self.inner.lock().unwrap().vmas.get_mut(&start) {
+            r.growsdown = true;
+        }
+    }
+
+    pub fn growsdown_starts(&self) -> Vec<u64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .vmas
+            .iter()
+            .filter(|(_, r)| r.growsdown)
+            .map(|(&s, _)| s)
+            .collect()
+    }
+
     /// Snapshot `(brk_start, brk_current, mmap_top, Vec<(start, len, perms, wipe_on_fork)>)`
     /// for cross-process Darwin `posix_spawn("--fork-child")` RAM reconstruction.
     pub fn snapshot_vmas(&self) -> (u64, u64, u64, Vec<(u64, u64, PagePerms, bool)>) {
@@ -2577,6 +2681,7 @@ impl SharedMemoryManager {
                     needs_zero: false,
                     wx_jit_dual: false,
                     wipe_on_fork: false,
+                    growsdown: false,
                 },
             );
         }
@@ -2671,6 +2776,7 @@ impl SharedMemoryManager {
                     needs_zero: false,
                     wx_jit_dual: false,
                     wipe_on_fork: orig.wipe_on_fork,
+                    growsdown: orig.growsdown,
                 },
             );
         }
@@ -2691,6 +2797,7 @@ impl SharedMemoryManager {
                     needs_zero: false,
                     wx_jit_dual: false,
                     wipe_on_fork: orig.wipe_on_fork,
+                    growsdown: orig.growsdown,
                 },
             );
         }
@@ -2737,6 +2844,7 @@ impl SharedMemoryManager {
                 needs_zero: false,
                 wx_jit_dual: false,
                 wipe_on_fork: false,
+                growsdown: false,
             },
         );
         0

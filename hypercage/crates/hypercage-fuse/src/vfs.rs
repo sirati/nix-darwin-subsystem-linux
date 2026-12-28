@@ -11,14 +11,15 @@
 //! 7. `FUSE_OVER_IO_URING` (`COMMIT_AND_FETCH` + `FUSE_URING_ZERO_COPY`) when registered,
 //!    with transparent fallback to classic `/dev/fuse`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::abi::{
     decode_dirent_records, decode_direntplus_records, FuseAttr, FuseAttrOut, FuseCapabilities,
-    FuseCreateIn, FuseEntryOut, FuseFlushIn, FuseForgetIn, FuseFsyncIn, FuseGetattrIn, FuseInitIn,
+    FuseCreateIn, FuseEntryOut, FuseFlushIn, FuseForgetIn, FuseFsyncIn, FuseGetattrIn,
+    FuseGetxattrIn, FuseGetxattrOut, FuseInitIn,
     FuseInitOut, FuseLseekIn, FuseLseekOut, FuseMkdirIn, FuseOpcode, FuseOpenAtomicIn,
     FuseOpenAtomicOut, FuseOpenIn, FuseOpenOut, FuseReadIn, FuseReleaseIn, FuseRename2In,
     FuseRenameIn, FuseSetattrIn, FuseStatfsOut, FuseSyncfsIn, FuseWriteIn, FuseWriteOut,
@@ -42,6 +43,49 @@ pub const O_CREAT: u32 = 0o100;
 pub const O_EXCL: u32 = 0o200;
 /// Linux x86_64 `O_DIRECT` flag (bypasses in-VMM read page cache when `FUSE_NO_OPEN_SUPPORT` is active).
 pub const O_DIRECT: u32 = 0o40000;
+/// Maximum symlink traversal depth (`MAXSYMLINKS` on Linux) before returning `ELOOP`.
+pub const MAXSYMLINKS: usize = 40;
+
+const S_IFMT: u32 = 0o170000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFLNK: u32 = 0o120000;
+
+/// Outcome of stepping path resolution inside a single [`FuseVfs`] mount.
+#[derive(Debug, Clone)]
+pub enum LookupOutcome {
+    /// Path resolved to a concrete entry inside this mount.
+    Found(FuseEntryOut),
+    /// Traversal encountered an absolute symlink (`target` starts with `'/'`) while
+    /// running in cross-mount mode ([`FuseVfs::lookup_path_step`]).
+    /// Callers with a mount table should combine `target`, `remaining`, and
+    /// `trailing_slash` via [`compose_symlink_path`], re-resolve the mountpoint,
+    /// and continue with `hops_used`.
+    AbsoluteSymlink {
+        target: String,
+        remaining: Vec<String>,
+        trailing_slash: bool,
+        hops_used: usize,
+    },
+}
+
+/// Compose a full guest path after encountering an absolute symlink target,
+/// preserving any unconsumed `remaining` components and `trailing_slash`.
+pub fn compose_symlink_path(target: &str, remaining: &[String], trailing_slash: bool) -> String {
+    let mut out = target.trim_end_matches('/').to_owned();
+    if out.is_empty() {
+        out.push('/');
+    }
+    for seg in remaining {
+        if !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
 
 /// Configuration for a [`FuseVfs`] session.
 #[derive(Debug, Clone)]
@@ -135,6 +179,13 @@ impl OpenFileHandle {
 
     pub fn backing_id(&self) -> Option<i32> {
         self.passthrough.as_ref().map(|(id, _)| *id)
+    }
+
+    /// Clone the underlying host `std::fs::File` for a passthrough handle.
+    pub fn dup_backing_file(&self) -> Option<std::fs::File> {
+        self.passthrough
+            .as_ref()
+            .and_then(|(_, backing)| backing.dup_backing_file())
     }
 
     pub fn is_direct_io(&self) -> bool {
@@ -446,30 +497,135 @@ impl FuseVfs {
         }
     }
 
-    /// Resolve an absolute or relative path from `FUSE_ROOT_ID`.
-    pub fn lookup_path(&self, path: &str) -> FuseResult<FuseEntryOut> {
-        let trimmed = path.trim_matches('/');
-        if trimmed.is_empty() {
-            let attr = self.getattr(FUSE_ROOT_ID, None)?;
-            return Ok(FuseEntryOut {
-                nodeid: FUSE_ROOT_ID,
-                generation: 0,
-                entry_valid: 0,
-                attr_valid: 0,
-                entry_valid_nsec: 0,
-                attr_valid_nsec: 0,
-                attr,
-            });
+    fn root_entry(&self) -> FuseResult<FuseEntryOut> {
+        let attr = self.getattr(FUSE_ROOT_ID, None)?;
+        Ok(FuseEntryOut {
+            nodeid: FUSE_ROOT_ID,
+            generation: 0,
+            entry_valid: 0,
+            attr_valid: 0,
+            entry_valid_nsec: 0,
+            attr_valid_nsec: 0,
+            attr,
+        })
+    }
+
+    fn lookup_path_inner(
+        &self,
+        path: &str,
+        follow_final: bool,
+        cross_mount_abs: bool,
+        hops_in: usize,
+    ) -> FuseResult<LookupOutcome> {
+        let mut require_dir = path.len() > 1 && path.ends_with('/');
+        let mut queue: VecDeque<String> = path
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .map(str::to_owned)
+            .collect();
+
+        if queue.is_empty() {
+            return Ok(LookupOutcome::Found(self.root_entry()?));
         }
 
-        let mut current = FUSE_ROOT_ID;
-        let mut last_entry = None;
-        for component in trimmed.split('/').filter(|c| !c.is_empty() && *c != ".") {
-            let entry = self.lookup(current, component)?;
-            current = entry.nodeid;
+        let mut current_ino = FUSE_ROOT_ID;
+        let mut parents: Vec<(u64, FuseEntryOut)> = Vec::new();
+        let mut last_entry: Option<FuseEntryOut> = None;
+        let mut symlink_hops: usize = hops_in;
+
+        while let Some(component) = queue.pop_front() {
+            if component == ".." {
+                if let Some((parent_ino, _)) = parents.pop() {
+                    current_ino = parent_ino;
+                    last_entry = parents.last().map(|(_, e)| *e);
+                } else {
+                    current_ino = FUSE_ROOT_ID;
+                    last_entry = None;
+                }
+                continue;
+            }
+
+            let entry = self.lookup(current_ino, &component)?;
+            let is_final = queue.is_empty();
+            let file_type = entry.attr.mode & S_IFMT;
+
+            if file_type == S_IFLNK && (!is_final || follow_final || require_dir) {
+                symlink_hops += 1;
+                if symlink_hops > MAXSYMLINKS {
+                    return Err(FuseError::Errno(errno::ELOOP));
+                }
+                let target = self.readlink(entry.nodeid)?;
+                if target.is_empty() {
+                    return Err(FuseError::Errno(errno::ENOENT));
+                }
+                if is_final && target.len() > 1 && target.ends_with('/') {
+                    require_dir = true;
+                }
+                if target.starts_with('/') {
+                    if cross_mount_abs {
+                        return Ok(LookupOutcome::AbsoluteSymlink {
+                            target,
+                            remaining: queue.into_iter().collect(),
+                            trailing_slash: require_dir,
+                            hops_used: symlink_hops,
+                        });
+                    }
+                    current_ino = FUSE_ROOT_ID;
+                    parents.clear();
+                    last_entry = None;
+                }
+                let target_comps: Vec<String> = target
+                    .split('/')
+                    .filter(|c| !c.is_empty() && *c != ".")
+                    .map(str::to_owned)
+                    .collect();
+                for seg in target_comps.into_iter().rev() {
+                    queue.push_front(seg);
+                }
+                continue;
+            }
+
+            if (!is_final || require_dir) && file_type != S_IFDIR {
+                return Err(FuseError::Errno(errno::ENOTDIR));
+            }
+
+            parents.push((current_ino, entry));
+            current_ino = entry.nodeid;
             last_entry = Some(entry);
         }
-        last_entry.ok_or(FuseError::Errno(errno::ENOENT))
+
+        let resolved = match last_entry {
+            Some(entry) => entry,
+            None => self.root_entry()?,
+        };
+        Ok(LookupOutcome::Found(resolved))
+    }
+
+    /// Resolve a path relative to `FUSE_ROOT_ID` in cross-mount mode, yielding
+    /// [`LookupOutcome::AbsoluteSymlink`] whenever an absolute symlink target is
+    /// encountered so a multi-mount broker can re-resolve the mountpoint cleanly.
+    pub fn lookup_path_step(
+        &self,
+        path: &str,
+        follow_final: bool,
+        hops_in: usize,
+    ) -> FuseResult<LookupOutcome> {
+        self.lookup_path_inner(path, follow_final, true, hops_in)
+    }
+
+    /// Resolve a path from `FUSE_ROOT_ID`, traversing intermediate symlinks and
+    /// optionally following a final symlink (`follow_final`) with a [`MAXSYMLINKS`]
+    /// (`40`) loop guard.
+    pub fn lookup_path_opts(&self, path: &str, follow_final: bool) -> FuseResult<FuseEntryOut> {
+        match self.lookup_path_inner(path, follow_final, false, 0)? {
+            LookupOutcome::Found(entry) => Ok(entry),
+            LookupOutcome::AbsoluteSymlink { .. } => Err(FuseError::Errno(errno::ELOOP)),
+        }
+    }
+
+    /// Resolve an absolute or relative path from `FUSE_ROOT_ID`, following symlinks.
+    pub fn lookup_path(&self, path: &str) -> FuseResult<FuseEntryOut> {
+        self.lookup_path_opts(path, true)
     }
 
     // -----------------------------------------------------------------------
@@ -1300,6 +1456,52 @@ impl FuseVfs {
         Ok(target)
     }
 
+    /// Read an extended attribute (`FUSE_GETXATTR`).
+    ///
+    /// When `size == 0`, returns `(required_len, Vec::new())`.
+    /// When `size > 0`, returns `(bytes.len() as u32, bytes)` or `ERANGE` if the
+    /// reply exceeds `size`.
+    pub fn getxattr(&self, ino: u64, name: &str, size: u32) -> FuseResult<(u32, Vec<u8>)> {
+        let _ = self.require_session()?;
+        let req = FuseGetxattrIn { size, padding: 0 };
+        let mut payload = Vec::with_capacity(FuseGetxattrIn::SIZE + name.len() + 1);
+        req.encode_into(&mut payload);
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+
+        let reply = self.submit_raw(FuseOpcode::Getxattr, ino, payload)?;
+        if size == 0 {
+            let out = FuseGetxattrOut::decode(&reply)?;
+            Ok((out.size, Vec::new()))
+        } else if reply.len() > size as usize {
+            Err(FuseError::Errno(errno::ERANGE))
+        } else {
+            Ok((reply.len() as u32, reply))
+        }
+    }
+
+    /// List extended attribute names (`FUSE_LISTXATTR`).
+    ///
+    /// When `size == 0`, returns `(required_len, Vec::new())`.
+    /// When `size > 0`, returns `(bytes.len() as u32, bytes)` (NUL-separated names)
+    /// or `ERANGE` if the reply exceeds `size`.
+    pub fn listxattr(&self, ino: u64, size: u32) -> FuseResult<(u32, Vec<u8>)> {
+        let _ = self.require_session()?;
+        let req = FuseGetxattrIn { size, padding: 0 };
+        let mut payload = Vec::with_capacity(FuseGetxattrIn::SIZE);
+        req.encode_into(&mut payload);
+
+        let reply = self.submit_raw(FuseOpcode::Listxattr, ino, payload)?;
+        if size == 0 {
+            let out = FuseGetxattrOut::decode(&reply)?;
+            Ok((out.size, Vec::new()))
+        } else if reply.len() > size as usize {
+            Err(FuseError::Errno(errno::ERANGE))
+        } else {
+            Ok((reply.len() as u32, reply))
+        }
+    }
+
     /// Query filesystem statistics (`FUSE_STATFS`).
     pub fn statfs(&self, ino: u64) -> FuseResult<FuseStatfsOut> {
         let _ = self.require_session()?;
@@ -1513,19 +1715,535 @@ impl FuseBroker {
         self.table.resolve(full_path)
     }
 
+    /// Resolve `full_path` across all mounts with cross-mount/submount absolute
+    /// symlink traversal and shared [`MAXSYMLINKS`] (`40`) loop protection.
+    pub fn lookup_path_opts(
+        &self,
+        full_path: &str,
+        follow_final: bool,
+    ) -> FuseResult<(Arc<FuseVfs>, FuseEntryOut)> {
+        let mut cur_path = full_path.to_owned();
+        let mut hops = 0usize;
+        loop {
+            let trailing_slash = cur_path.len() > 1 && cur_path.ends_with('/');
+            let (vfs, mut rel) = self
+                .table
+                .resolve(&cur_path)
+                .ok_or(FuseError::Errno(errno::ENOENT))?;
+            if trailing_slash && rel != "/" && !rel.ends_with('/') {
+                rel.push('/');
+            }
+            match vfs.lookup_path_step(&rel, follow_final, hops)? {
+                LookupOutcome::Found(entry) => return Ok((vfs, entry)),
+                LookupOutcome::AbsoluteSymlink {
+                    target,
+                    remaining,
+                    trailing_slash,
+                    hops_used,
+                } => {
+                    hops = hops_used;
+                    cur_path = compose_symlink_path(&target, &remaining, trailing_slash);
+                }
+            }
+        }
+    }
+
     /// Resolve `full_path` across all mounts and execute `lookup_path` on the target [`FuseVfs`].
     pub fn lookup_path(&self, full_path: &str) -> FuseResult<(Arc<FuseVfs>, FuseEntryOut)> {
-        let (vfs, rel) = self
-            .table
-            .resolve(full_path)
-            .ok_or(FuseError::Errno(errno::ENOENT))?;
-        let entry = vfs.lookup_path(&rel)?;
-        Ok((vfs, entry))
+        self.lookup_path_opts(full_path, true)
     }
 
     /// Signal daemon death for `mountpoint`, immediately waking all concurrent client threads
     /// with `ENOTCONN` (`FuseError::Aborted`).
     pub fn notify_daemon_crashed(&self, mountpoint: &str) -> bool {
         self.table.abort_mount(mountpoint)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::thread;
+
+    use crate::abi::{FuseInHeader, FuseOutHeader, FUSE_INIT_EXT};
+
+    const S_IFREG: u32 = 0o100000;
+
+    #[derive(Clone)]
+    enum MockNode {
+        Dir {
+            attr: FuseAttr,
+            children: BTreeMap<String, u64>,
+        },
+        File {
+            attr: FuseAttr,
+            xattrs: BTreeMap<String, Vec<u8>>,
+        },
+        Symlink {
+            attr: FuseAttr,
+            target: String,
+            xattrs: BTreeMap<String, Vec<u8>>,
+        },
+    }
+
+    impl MockNode {
+        fn attr(&self) -> FuseAttr {
+            match self {
+                Self::Dir { attr, .. } | Self::File { attr, .. } | Self::Symlink { attr, .. } => {
+                    *attr
+                }
+            }
+        }
+
+        fn xattrs(&self) -> Option<&BTreeMap<String, Vec<u8>>> {
+            match self {
+                Self::File { xattrs, .. } | Self::Symlink { xattrs, .. } => Some(xattrs),
+                Self::Dir { .. } => None,
+            }
+        }
+    }
+
+    fn dir_attr(ino: u64) -> FuseAttr {
+        FuseAttr {
+            ino,
+            size: 4096,
+            mode: S_IFDIR | 0o755,
+            nlink: 2,
+            ..Default::default()
+        }
+    }
+
+    fn file_attr(ino: u64, size: u64) -> FuseAttr {
+        FuseAttr {
+            ino,
+            size,
+            mode: S_IFREG | 0o644,
+            nlink: 1,
+            ..Default::default()
+        }
+    }
+
+    fn link_attr(ino: u64) -> FuseAttr {
+        FuseAttr {
+            ino,
+            size: 16,
+            mode: S_IFLNK | 0o777,
+            nlink: 1,
+            ..Default::default()
+        }
+    }
+
+    fn make_reply(unique: u64, error: i32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(FuseOutHeader::SIZE + body.len());
+        FuseOutHeader {
+            len: (FuseOutHeader::SIZE + body.len()) as u32,
+            error,
+            unique,
+        }
+        .encode_into(&mut out);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn spawn_mock_vfs(nodes: BTreeMap<u64, MockNode>) -> (Arc<FuseVfs>, thread::JoinHandle<()>) {
+        let transport = Arc::new(FuseTransport::new());
+        let vfs = Arc::new(FuseVfs::with_defaults(Arc::clone(&transport)));
+        let t_daemon = Arc::clone(&transport);
+        let handle = thread::spawn(move || {
+            while let Ok(pkt) = t_daemon.dev_read_vec() {
+                let hdr = FuseInHeader::decode(&pkt[..FuseInHeader::SIZE]).unwrap();
+                let body = &pkt[FuseInHeader::SIZE..];
+                let reply = match FuseOpcode::from_u32(hdr.opcode) {
+                    Some(FuseOpcode::Init) => {
+                        let (flags, flags2) = FuseCapabilities(FUSE_INIT_EXT).to_wire();
+                        let out = FuseInitOut {
+                            major: FUSE_KERNEL_VERSION,
+                            minor: FUSE_KERNEL_MINOR_VERSION,
+                            max_readahead: 128 * 1024,
+                            flags,
+                            max_background: 16,
+                            congestion_threshold: 12,
+                            max_write: 128 * 1024,
+                            time_gran: 1,
+                            max_pages: 32,
+                            map_alignment: 0,
+                            flags2,
+                            max_stack_depth: 2,
+                            request_timeout: 0,
+                            unused: [0; 11],
+                        };
+                        make_reply(hdr.unique, 0, &out.to_bytes())
+                    }
+                    Some(FuseOpcode::Getattr) => match nodes.get(&hdr.nodeid) {
+                        Some(node) => {
+                            let out = FuseAttrOut {
+                                attr_valid: 0,
+                                attr_valid_nsec: 0,
+                                dummy: 0,
+                                attr: node.attr(),
+                            };
+                            make_reply(hdr.unique, 0, &out.to_bytes())
+                        }
+                        None => make_reply(hdr.unique, -errno::ENOENT, &[]),
+                    },
+                    Some(FuseOpcode::Lookup) => {
+                        let name = std::str::from_utf8(body)
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        match nodes.get(&hdr.nodeid) {
+                            Some(MockNode::Dir { children, .. }) => match children.get(name) {
+                                Some(&child_ino) => {
+                                    let attr = nodes[&child_ino].attr();
+                                    let out = FuseEntryOut {
+                                        nodeid: child_ino,
+                                        generation: 1,
+                                        entry_valid: 0,
+                                        attr_valid: 0,
+                                        entry_valid_nsec: 0,
+                                        attr_valid_nsec: 0,
+                                        attr,
+                                    };
+                                    make_reply(hdr.unique, 0, &out.to_bytes())
+                                }
+                                None => make_reply(hdr.unique, -errno::ENOENT, &[]),
+                            },
+                            Some(_) => make_reply(hdr.unique, -errno::ENOTDIR, &[]),
+                            None => make_reply(hdr.unique, -errno::ENOENT, &[]),
+                        }
+                    }
+                    Some(FuseOpcode::Readlink) => match nodes.get(&hdr.nodeid) {
+                        Some(MockNode::Symlink { target, .. }) => {
+                            make_reply(hdr.unique, 0, target.as_bytes())
+                        }
+                        _ => make_reply(hdr.unique, -errno::EINVAL, &[]),
+                    },
+                    Some(FuseOpcode::Getxattr) => {
+                        let req = FuseGetxattrIn::decode(body).unwrap();
+                        let name = std::str::from_utf8(&body[FuseGetxattrIn::SIZE..])
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        match nodes
+                            .get(&hdr.nodeid)
+                            .and_then(|n| n.xattrs())
+                            .and_then(|m| m.get(name))
+                        {
+                            Some(val) => {
+                                if req.size == 0 {
+                                    let mut b = Vec::new();
+                                    FuseGetxattrOut {
+                                        size: val.len() as u32,
+                                        padding: 0,
+                                    }
+                                    .encode_into(&mut b);
+                                    make_reply(hdr.unique, 0, &b)
+                                } else if (req.size as usize) < val.len() {
+                                    make_reply(hdr.unique, -errno::ERANGE, &[])
+                                } else {
+                                    make_reply(hdr.unique, 0, val)
+                                }
+                            }
+                            None => make_reply(hdr.unique, -errno::ENODATA, &[]),
+                        }
+                    }
+                    Some(FuseOpcode::Listxattr) => {
+                        let req = FuseGetxattrIn::decode(body).unwrap();
+                        let mut names = Vec::new();
+                        if let Some(m) = nodes.get(&hdr.nodeid).and_then(|n| n.xattrs()) {
+                            for k in m.keys() {
+                                names.extend_from_slice(k.as_bytes());
+                                names.push(0);
+                            }
+                        }
+                        if req.size == 0 {
+                            let mut b = Vec::new();
+                            FuseGetxattrOut {
+                                size: names.len() as u32,
+                                padding: 0,
+                            }
+                            .encode_into(&mut b);
+                            make_reply(hdr.unique, 0, &b)
+                        } else if (req.size as usize) < names.len() {
+                            make_reply(hdr.unique, -errno::ERANGE, &[])
+                        } else {
+                            make_reply(hdr.unique, 0, &names)
+                        }
+                    }
+                    Some(FuseOpcode::Destroy) => {
+                        let _ = t_daemon.dev_write(&make_reply(hdr.unique, 0, &[]));
+                        break;
+                    }
+                    _ => make_reply(hdr.unique, -errno::ENOSYS, &[]),
+                };
+                if t_daemon.dev_write(&reply).is_err() {
+                    break;
+                }
+            }
+        });
+        vfs.init().unwrap();
+        (vfs, handle)
+    }
+
+    #[test]
+    fn lookup_path_opts_symlinks_dotdot_trailing_slash_and_eloop() {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            FUSE_ROOT_ID,
+            MockNode::Dir {
+                attr: dir_attr(FUSE_ROOT_ID),
+                children: BTreeMap::from([
+                    ("dir".into(), 2),
+                    ("link_dir".into(), 3),
+                    ("loop_a".into(), 4),
+                    ("loop_b".into(), 5),
+                ]),
+            },
+        );
+        nodes.insert(
+            2,
+            MockNode::Dir {
+                attr: dir_attr(2),
+                children: BTreeMap::from([
+                    ("file.txt".into(), 10),
+                    ("rel_link".into(), 11),
+                    ("abs_link".into(), 12),
+                ]),
+            },
+        );
+        nodes.insert(
+            3,
+            MockNode::Symlink {
+                attr: link_attr(3),
+                target: "dir".into(),
+                xattrs: BTreeMap::new(),
+            },
+        );
+        nodes.insert(
+            4,
+            MockNode::Symlink {
+                attr: link_attr(4),
+                target: "/loop_b".into(),
+                xattrs: BTreeMap::new(),
+            },
+        );
+        nodes.insert(
+            5,
+            MockNode::Symlink {
+                attr: link_attr(5),
+                target: "/loop_a".into(),
+                xattrs: BTreeMap::new(),
+            },
+        );
+        nodes.insert(
+            10,
+            MockNode::File {
+                attr: file_attr(10, 42),
+                xattrs: BTreeMap::from([
+                    ("security.selinux".into(), b"u:object_r:system_file:s0\0".to_vec()),
+                    ("user.tag".into(), b"v1".to_vec()),
+                ]),
+            },
+        );
+        nodes.insert(
+            11,
+            MockNode::Symlink {
+                attr: link_attr(11),
+                target: "../dir/file.txt".into(),
+                xattrs: BTreeMap::new(),
+            },
+        );
+        nodes.insert(
+            12,
+            MockNode::Symlink {
+                attr: link_attr(12),
+                target: "/dir/file.txt".into(),
+                xattrs: BTreeMap::new(),
+            },
+        );
+
+        let (vfs, handle) = spawn_mock_vfs(nodes);
+
+        // Intermediate symlink + .. resolution.
+        let e = vfs.lookup_path_opts("/link_dir/rel_link", true).unwrap();
+        assert_eq!(e.nodeid, 10);
+        assert_eq!(e.attr.size, 42);
+
+        // Non-following lookup stops at the final symlink itself.
+        let l = vfs.lookup_path_opts("/link_dir/rel_link", false).unwrap();
+        assert_eq!(l.nodeid, 11);
+        assert_eq!(l.attr.mode & S_IFMT, S_IFLNK);
+
+        // Absolute symlink inside single FuseVfs.
+        let a = vfs.lookup_path_opts("/dir/abs_link", true).unwrap();
+        assert_eq!(a.nodeid, 10);
+
+        // Trailing slash on symlink-to-dir follows even when follow_final == false.
+        let ld = vfs.lookup_path_opts("/link_dir/", false).unwrap();
+        assert_eq!(ld.nodeid, 2);
+
+        // Trailing slash on regular file (or symlink to regular file) returns ENOTDIR.
+        assert_eq!(
+            vfs.lookup_path_opts("/dir/file.txt/", true).unwrap_err(),
+            FuseError::Errno(errno::ENOTDIR)
+        );
+        assert_eq!(
+            vfs.lookup_path_opts("/dir/abs_link/", false).unwrap_err(),
+            FuseError::Errno(errno::ENOTDIR)
+        );
+
+        // Symlink loop hits MAXSYMLINKS (40) -> ELOOP.
+        assert_eq!(
+            vfs.lookup_path_opts("/loop_a", true).unwrap_err(),
+            FuseError::Errno(errno::ELOOP)
+        );
+
+        // getxattr & listxattr: size == 0 queries required length, size > 0 returns bytes or ERANGE.
+        let (sz, empty) = vfs.getxattr(10, "user.tag", 0).unwrap();
+        assert_eq!(sz, 2);
+        assert!(empty.is_empty());
+        let (sz2, val) = vfs.getxattr(10, "user.tag", 16).unwrap();
+        assert_eq!(sz2, 2);
+        assert_eq!(val, b"v1");
+        assert_eq!(
+            vfs.getxattr(10, "user.tag", 1).unwrap_err(),
+            FuseError::Errno(errno::ERANGE)
+        );
+        assert_eq!(
+            vfs.getxattr(10, "user.missing", 16).unwrap_err(),
+            FuseError::Errno(errno::ENODATA)
+        );
+
+        let (lsz, lempty) = vfs.listxattr(10, 0).unwrap();
+        assert!(lsz > 0);
+        assert!(lempty.is_empty());
+        let (lsz2, lbytes) = vfs.listxattr(10, lsz).unwrap();
+        assert_eq!(lsz2, lsz);
+        assert_eq!(lbytes, b"security.selinux\0user.tag\0");
+        assert_eq!(
+            vfs.listxattr(10, 4).unwrap_err(),
+            FuseError::Errno(errno::ERANGE)
+        );
+
+        vfs.destroy().unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn broker_lookup_resolves_submount_and_cross_mount_absolute_symlinks() {
+        // /system mount: /system/bin/sh -> /system/bin/toybox, /system/bin/cross -> /vendor/bin/bar,
+        // /system/bin/xloop -> /vendor/bin/yloop.
+        let mut sys_nodes = BTreeMap::new();
+        sys_nodes.insert(
+            FUSE_ROOT_ID,
+            MockNode::Dir {
+                attr: dir_attr(FUSE_ROOT_ID),
+                children: BTreeMap::from([("bin".into(), 2)]),
+            },
+        );
+        sys_nodes.insert(
+            2,
+            MockNode::Dir {
+                attr: dir_attr(2),
+                children: BTreeMap::from([
+                    ("toybox".into(), 10),
+                    ("sh".into(), 11),
+                    ("cross".into(), 12),
+                    ("xloop".into(), 13),
+                ]),
+            },
+        );
+        sys_nodes.insert(
+            10,
+            MockNode::File {
+                attr: file_attr(10, 1234),
+                xattrs: BTreeMap::new(),
+            },
+        );
+        sys_nodes.insert(
+            11,
+            MockNode::Symlink {
+                attr: link_attr(11),
+                target: "/system/bin/toybox".into(),
+                xattrs: BTreeMap::new(),
+            },
+        );
+        sys_nodes.insert(
+            12,
+            MockNode::Symlink {
+                attr: link_attr(12),
+                target: "/vendor/bin/bar".into(),
+                xattrs: BTreeMap::new(),
+            },
+        );
+        sys_nodes.insert(
+            13,
+            MockNode::Symlink {
+                attr: link_attr(13),
+                target: "/vendor/bin/yloop".into(),
+                xattrs: BTreeMap::new(),
+            },
+        );
+
+        // /vendor mount: /vendor/bin/bar (file), /vendor/bin/yloop -> /system/bin/xloop.
+        let mut vend_nodes = BTreeMap::new();
+        vend_nodes.insert(
+            FUSE_ROOT_ID,
+            MockNode::Dir {
+                attr: dir_attr(FUSE_ROOT_ID),
+                children: BTreeMap::from([("bin".into(), 2)]),
+            },
+        );
+        vend_nodes.insert(
+            2,
+            MockNode::Dir {
+                attr: dir_attr(2),
+                children: BTreeMap::from([("bar".into(), 20), ("yloop".into(), 21)]),
+            },
+        );
+        vend_nodes.insert(
+            20,
+            MockNode::File {
+                attr: file_attr(20, 5678),
+                xattrs: BTreeMap::new(),
+            },
+        );
+        vend_nodes.insert(
+            21,
+            MockNode::Symlink {
+                attr: link_attr(21),
+                target: "/system/bin/xloop".into(),
+                xattrs: BTreeMap::new(),
+            },
+        );
+
+        let (sys_vfs, sys_h) = spawn_mock_vfs(sys_nodes);
+        let (vend_vfs, vend_h) = spawn_mock_vfs(vend_nodes);
+
+        let broker = FuseBroker::new();
+        broker.mount("/system", Arc::clone(&sys_vfs)).unwrap();
+        broker.mount("/vendor", Arc::clone(&vend_vfs)).unwrap();
+
+        // Absolute symlink targeting the same non-root submount (/system/bin/toybox).
+        let (vfs1, e1) = broker.lookup_path_opts("/system/bin/sh", true).unwrap();
+        assert!(Arc::ptr_eq(&vfs1, &sys_vfs));
+        assert_eq!(e1.nodeid, 10);
+        assert_eq!(e1.attr.size, 1234);
+
+        // Absolute symlink crossing from /system into /vendor.
+        let (vfs2, e2) = broker.lookup_path_opts("/system/bin/cross", true).unwrap();
+        assert!(Arc::ptr_eq(&vfs2, &vend_vfs));
+        assert_eq!(e2.nodeid, 20);
+        assert_eq!(e2.attr.size, 5678);
+
+        // Cross-mount symlink loop terminates cleanly with ELOOP at MAXSYMLINKS.
+        assert_eq!(
+            broker.lookup_path_opts("/system/bin/xloop", true).unwrap_err(),
+            FuseError::Errno(errno::ELOOP)
+        );
+
+        sys_vfs.destroy().unwrap();
+        vend_vfs.destroy().unwrap();
+        sys_h.join().unwrap();
+        vend_h.join().unwrap();
     }
 }

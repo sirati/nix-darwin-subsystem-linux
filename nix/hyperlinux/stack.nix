@@ -786,6 +786,47 @@ let
       cat "$out"
     '';
   };
+  fuseOpenat2Check = pkgs.stdenv.mkDerivation {
+    pname = "hl-fuse-openat2-check"; version = "0.1.0";
+    src = import ./source.nix;
+    patches = runtimeInputs.patches;
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    buildPhase = ''
+      python3 - <<'PYCODE'
+      from pathlib import Path
+      fs = Path('src/syscall_fs.c').read_text()
+      o0 = fs.index('/* Linux SYS_openat2 (437):')
+      o1 = fs.index('/* A guest slot can refer to unrelated special files', o0)
+      Path('wave93-openat2.inc').write_text(fs[o0:o1])
+
+      fu = Path('src/hl_fuse_uring.c').read_text()
+      f0 = fu.index('static int fuse_normalize_abs_path(')
+      f1 = fu.index('static void hl_fuse_invalidate_mount_cache(', f0)
+      Path('wave93-fuse-prefix.inc').write_text(fu[f0:f1])
+
+      # Structural assertions for Wave 93 FUSE hooks across patched C sources.
+      assert 'dup2(cloned_rx, host_fd)' in fu
+      assert 'FUSE_RPC_VFS_GETXATTR' in fu
+      assert 'FUSE_RPC_VFS_LISTXATTR' in fu
+      assert 'int hl_fuse_export_exec_fd(' in fu
+      assert 'hl_fuse_has_exact_mount(abs_target)' in fu
+      ex = Path('src/syscall_exec.c').read_text()
+      assert 'exec_try_open_fuse(guest_path, 1' in ex
+      assert 'exec_try_open_fuse(interp_start, 1' in ex
+      assert 'exec_try_open_fuse(elf_info.interp_path, 0' in ex
+      vfs = Path('src/vfs.c').read_text()
+      assert 'size_t hl_vfs_best_mount_prefix_len(' in vfs
+      PYCODE
+      cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I. -I${./.} \
+        ${./fuse-openat2-check.c} -o fuse-openat2-check
+      ./fuse-openat2-check > "$TMPDIR/fuse-openat2-result"
+    '';
+    installPhase = ''
+      cp "$TMPDIR/fuse-openat2-result" "$out"
+      cat "$out"
+    '';
+  };
   hvmapGuardCheck = t.stdenv.mkDerivation {
     pname = "hl-hvmap-guard-check"; version = "0.1.0";
     dontUnpack = true; dontStrip = true;
@@ -1220,7 +1261,7 @@ PLIST
     '';
   };
 in {
-  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck chromium36bitIpaCheck mremapDontunmapCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu appleGpuKsystemstats androidIme;
+  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck chromium36bitIpaCheck mremapDontunmapCheck fuseOpenat2Check hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu appleGpuKsystemstats androidIme;
   inherit hl backend hostTools kosmickrisp session macosPipewire compositor firefox chromium copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
   darwinRcodesign = native.rcodesign;
   darwin-subsystem-linux-podman = podmanContainer.podmanLauncher;

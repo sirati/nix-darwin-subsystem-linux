@@ -414,3 +414,151 @@ fn system_view_multi_nic_dumps_survive_bridge_teardown() {
     let routes = sw.snapshot(0).unwrap().read("/proc/net/route").unwrap();
     assert!(routes.contains("utun4") && routes.contains("en1"));
 }
+
+#[test]
+fn out_of_range_prefix_and_extreme_errno_do_not_panic() {
+    let mut iface = NetIface::new(2, "eth0".into(), IfaceKind::HostNic);
+    iface.v4.push(Ipv4AddrEntry {
+        addr: "10.0.0.2".parse().unwrap(),
+        prefix: 64,
+        flags: 128,
+    });
+    let snap = NetSnapshot {
+        interfaces: vec![iface],
+        routes: vec![RouteEntry {
+            dst: ip("10.0.0.0"),
+            prefix: 99,
+            gateway: None,
+            index: 2,
+            metric: 1,
+        }],
+    };
+    let table = snap.read("/proc/net/route").unwrap();
+    assert!(table.contains("FFFFFFFF"));
+    let mut req = [0; 40];
+    req[..4].copy_from_slice(b"eth0");
+    assert_eq!(&snap.ioctl(0x891b, &req).unwrap()[20..24], &[255; 4]);
+
+    let m = decode(&frame(RTM_GETLINK, 1, 7, &[0; 4])).unwrap().remove(0);
+    let reply = ack(&m, i32::MIN);
+    assert_eq!(reply.len(), 36);
+
+    // Non-zero ICMP code on echo reply must be rejected.
+    let mut bad_icmp = vec![0u8; 28];
+    bad_icmp[0] = 0x45;
+    bad_icmp[9] = 1;
+    bad_icmp[20] = 0; // echo reply type
+    bad_icmp[21] = 1; // invalid non-zero code
+    assert!(normalize_darwin(&bad_icmp, 1, false).is_none());
+}
+
+#[test]
+fn renaming_private_namespace_bridge_to_external_policy_name_preserves_isolation() {
+    let mut sw = setup(NetPolicyMode::ContainedVirtual);
+    sw.set_bridge_policy("podman0".into(), false);
+    sw.create(1).unwrap();
+    // Create a private bridge inside ns 1 (implicitly internal because bn != 0).
+    apply(
+        &mut sw,
+        1,
+        RTM_NEWLINK,
+        &encode_link(&Link {
+            name: Some("privbr".into()),
+            kind: Some(IfaceKind::Bridge),
+            ..Default::default()
+        }),
+    );
+    apply(&mut sw, 1, RTM_NEWADDR, &encode_address(1024, ip("10.77.0.1"), 24, 128));
+    apply(
+        &mut sw,
+        1,
+        RTM_NEWLINK,
+        &encode_link(&Link {
+            name: Some("v0".into()),
+            kind: Some(IfaceKind::Veth),
+            master: Some(1024),
+            peer: Some(Box::new(link("v1"))),
+            ..Default::default()
+        }),
+    );
+    apply(&mut sw, 1, RTM_NEWADDR, &encode_address(1026, ip("10.77.0.2"), 24, 128));
+    apply(
+        &mut sw,
+        1,
+        RTM_NEWROUTE,
+        &encode_route(&RouteEntry {
+            gateway: Some(ip("10.77.0.1")),
+            ..route("0.0.0.0", 0, 1026, 5)
+        }),
+    );
+    assert_eq!(sw.path(1, ip("1.1.1.1")), Err(101));
+
+    // Attempt to bypass isolation by renaming the private bridge to "podman0".
+    apply(
+        &mut sw,
+        1,
+        RTM_SETLINK,
+        &encode_link(&Link {
+            index: 1024,
+            name: Some("podman0".into()),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(sw.path(1, ip("1.1.1.1")), Err(101));
+}
+
+#[test]
+fn replacing_address_prefix_removes_stale_connected_route() {
+    let mut sw = topology();
+    assert!(
+        sw.snapshot(1)
+            .unwrap()
+            .routes
+            .iter()
+            .any(|r| r.dst == ip("10.89.0.0") && r.prefix == 24 && r.gateway.is_none())
+    );
+    // Replace 10.89.0.2/24 with 10.89.0.2/25 without NLM_F_EXCL.
+    let msg = decode(&frame(
+        RTM_NEWADDR,
+        5,
+        1,
+        &encode_address(1026, ip("10.89.0.2"), 25, 128),
+    ))
+    .unwrap()
+    .remove(0);
+    sw.mutate(1, &msg, &BTreeMap::new()).unwrap();
+    let routes = &sw.snapshot(1).unwrap().routes;
+    assert!(
+        !routes
+            .iter()
+            .any(|r| r.dst == ip("10.89.0.0") && r.prefix == 24 && r.gateway.is_none()),
+        "stale /24 connected route must be removed when prefix changes to /25"
+    );
+    assert!(
+        routes
+            .iter()
+            .any(|r| r.dst == ip("10.89.0.0") && r.prefix == 25 && r.gateway.is_none())
+    );
+}
+
+#[test]
+fn refresh_capacity_error_is_atomic() {
+    let mut sw = Switch::new(NetPolicyMode::ContainedVirtual);
+    let too_many: Vec<_> = (10..1040u32)
+        .map(|idx| NetIface::new(idx, format!("eth{idx}"), IfaceKind::HostNic))
+        .collect();
+    assert_eq!(
+        sw.refresh(NetSnapshot {
+            interfaces: too_many,
+            routes: vec![],
+        }),
+        Err(28)
+    );
+    // Subsequent valid refresh must still assign index 2 (not leaked past 1024).
+    sw.refresh(NetSnapshot {
+        interfaces: vec![NetIface::new(42, "en0".into(), IfaceKind::HostNic)],
+        routes: vec![],
+    })
+    .unwrap();
+    assert_eq!(sw.snapshot(0).unwrap().iface(2).unwrap().host, Some(42));
+}

@@ -114,10 +114,7 @@ impl NetSnapshot {
                             } else {
                                 Ipv4Addr::UNSPECIFIED
                             };
-                            let mask = u32::MAX
-                                .checked_shl(32 - r.prefix as u32)
-                                .unwrap_or(0)
-                                .swap_bytes();
+                            let mask = v4_mask(r.prefix).swap_bytes();
                             writeln!(
                                 out,
                                 "{}\t{:08X}\t{:08X}\t{flags:04X}\t0\t0\t{}\t{mask:08X}\t0\t0\t0",
@@ -188,7 +185,7 @@ impl NetSnapshot {
             }
             0x8915 | 0x8919 | 0x891b => {
                 let a = i.v4.first().ok_or(99)?;
-                let mask = u32::MAX.checked_shl(32 - a.prefix as u32).unwrap_or(0);
+                let mask = v4_mask(a.prefix);
                 b[16] = 2;
                 b[20..24].copy_from_slice(
                     &match op {

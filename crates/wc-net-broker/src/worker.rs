@@ -95,7 +95,7 @@ fn internet(index: u32, a: SocketAddr, op: u16, status: &mut i16) -> io::Result<
                 check(libc::listen(fd, 128))?
             }
         } else if let Err(e) = check(libc::connect(fd, ptr, len)) {
-            if e.raw_os_error() != Some(libc::EINPROGRESS) {
+            if !matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR)) {
                 return Err(e);
             }
             *status = CONNECTING;
@@ -148,7 +148,11 @@ pub fn linux_error(e: &io::Error) -> i16 {
         io::ErrorKind::AddrNotAvailable => 99,
         io::ErrorKind::NetworkUnreachable => 101,
         io::ErrorKind::PermissionDenied => 13,
-        _ => e.raw_os_error().unwrap_or(5) as i16,
+        _ => e
+            .raw_os_error()
+            .and_then(|c| i16::try_from(c).ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(5),
     }
 }
 fn host_request(

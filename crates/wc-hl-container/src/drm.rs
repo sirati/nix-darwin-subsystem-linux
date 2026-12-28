@@ -504,6 +504,22 @@ struct FbValidationMeta {
     backing: GemBacking,
 }
 
+struct ModeBlobMeta {
+    owner_fh: u64,
+    dims: (u32, u32),
+}
+
+fn decode_signed_crtc_coord(val: u64) -> Result<i32, i32> {
+    let signed = val as i64;
+    if (i32::MIN as i64..=i32::MAX as i64).contains(&signed) {
+        Ok(signed as i32)
+    } else if val <= u32::MAX as u64 {
+        Ok(val as u32 as i32)
+    } else {
+        Err(-libc::EINVAL)
+    }
+}
+
 /// Container-wide virtual DRM/KMS broker hosted inside `wc-hl-manager`.
 pub struct DrmBroker {
     shared: SharedDrm,
@@ -511,7 +527,7 @@ pub struct DrmBroker {
     opens: BTreeMap<u64, DrmOpenEntry>,
     fh_atomic: HashMap<u64, bool>,
     fb_meta: HashMap<u32, FbValidationMeta>,
-    mode_blobs: HashMap<u32, (u32, u32)>,
+    mode_blobs: HashMap<u32, ModeBlobMeta>,
     wake_pipes: Arc<Mutex<HashMap<u64, RawFd>>>,
     backings: Arc<Mutex<BackingStore>>,
     resolver_token: Arc<Mutex<Option<Token>>>,
@@ -627,6 +643,7 @@ impl DrmBroker {
         self.opens.remove(&fh);
         self.fh_atomic.remove(&fh);
         self.fb_meta.retain(|_, meta| meta.owner_fh != fh);
+        self.mode_blobs.retain(|_, meta| meta.owner_fh != fh);
         self.node.release(fh);
         self.prune_dead_backings();
     }
@@ -1397,9 +1414,9 @@ impl DrmBroker {
                     if val == 0 {
                         crtc_mode_override.insert(obj_id, None);
                     } else if let Ok(bid) = u32::try_from(val)
-                        && let Some(&dims) = self.mode_blobs.get(&bid)
+                        && let Some(meta) = self.mode_blobs.get(&bid)
                     {
-                        crtc_mode_override.insert(obj_id, Some(dims));
+                        crtc_mode_override.insert(obj_id, Some(meta.dims));
                     }
                 } else if outputs
                     .iter()
@@ -1426,10 +1443,10 @@ impl DrmBroker {
                             pu.src_h = Some(u32::try_from(val).map_err(|_| -libc::EINVAL)?);
                         }
                         PROP_CRTC_X => {
-                            pu.crtc_x = Some(i32::try_from(val as i64).map_err(|_| -libc::EINVAL)?);
+                            pu.crtc_x = Some(decode_signed_crtc_coord(val)?);
                         }
                         PROP_CRTC_Y => {
-                            pu.crtc_y = Some(i32::try_from(val as i64).map_err(|_| -libc::EINVAL)?);
+                            pu.crtc_y = Some(decode_signed_crtc_coord(val)?);
                         }
                         PROP_CRTC_W => {
                             pu.crtc_w = Some(u32::try_from(val).map_err(|_| -libc::EINVAL)?);
@@ -1587,8 +1604,13 @@ impl DrmBroker {
                         && in_data.len() >= 16 + 68
                         && let Some(mode) = DrmModeInfo::from_bytes(&in_data[16..16 + 68])
                     {
-                        self.mode_blobs
-                            .insert(blob_id, (u32::from(mode.hdisplay), u32::from(mode.vdisplay)));
+                        self.mode_blobs.insert(
+                            blob_id,
+                            ModeBlobMeta {
+                                owner_fh: fh,
+                                dims: (u32::from(mode.hdisplay), u32::from(mode.vdisplay)),
+                            },
+                        );
                     }
                 }
             }
@@ -2373,5 +2395,169 @@ mod tests {
             run_atomic(&mut broker, &mut mem, fb_nofd_id, 1280, 800, 0, 1280, 800),
             Err(-libc::EINVAL)
         );
+    }
+
+    #[test]
+    fn atomic_accepts_unsigned_u32_negative_crtc_coords_and_cleans_up_mode_blobs_on_close() {
+        use dwsl_drm::kms::{
+            CREATE_BLOB_SIZE, CREATE_DUMB_SIZE, CRTC_ID, CURSOR_PLANE_ID,
+            DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_MODE_ATOMIC_TEST_ONLY, DRM_MODE_CREATE_DUMB,
+        };
+
+        assert_eq!(decode_signed_crtc_coord((-16i32) as i64 as u64), Ok(-16));
+        assert_eq!(decode_signed_crtc_coord((-16i32) as u32 as u64), Ok(-16));
+        assert_eq!(decode_signed_crtc_coord(42u64), Ok(42));
+        assert_eq!(decode_signed_crtc_coord(0x1_0000_0000u64), Err(-libc::EINVAL));
+
+        let mut broker = DrmBroker::new();
+        let (fh1, _w1, _t1) = broker.open(DrmNodeKind::Primary, 0, 1).unwrap();
+        let (fh2, _w2, _t2) = broker.open(DrmNodeKind::Primary, 0, 2).unwrap();
+        let mut mem = TestMem::new();
+
+        // Enable universal planes + atomic on fh1 and create a dumb cursor FB (64x64 ARGB8888).
+        for cap_id in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut cap = [0u8; 16];
+            cap[0..8].copy_from_slice(&cap_id.to_ne_bytes());
+            cap[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let cap_addr = mem.alloc(cap.to_vec());
+            assert_eq!(
+                drive_broker_ioctl(
+                    &mut broker,
+                    &mut mem,
+                    fh1,
+                    drm_ioc(1, DRM_SET_CLIENT_CAP, 16),
+                    cap_addr,
+                    &[],
+                    None,
+                ),
+                Ok(0)
+            );
+        }
+
+        let mut dumb = [0u8; CREATE_DUMB_SIZE];
+        dumb[0..4].copy_from_slice(&64u32.to_ne_bytes());
+        dumb[4..8].copy_from_slice(&64u32.to_ne_bytes());
+        dumb[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        let dumb_addr = mem.alloc(dumb.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh1,
+                drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+                dumb_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+        let handle = u32::from_ne_bytes(mem.read(dumb_addr + 16, 4).try_into().unwrap());
+        let pitch = u32::from_ne_bytes(mem.read(dumb_addr + 20, 4).try_into().unwrap());
+
+        let mut fb2 = [0u8; FB_CMD2_SIZE];
+        fb2[4..8].copy_from_slice(&64u32.to_ne_bytes());
+        fb2[8..12].copy_from_slice(&64u32.to_ne_bytes());
+        fb2[12..16].copy_from_slice(&DRM_FORMAT_ARGB8888.to_ne_bytes());
+        fb2[20..24].copy_from_slice(&handle.to_ne_bytes());
+        fb2[36..40].copy_from_slice(&pitch.to_ne_bytes());
+        let fb2_addr = mem.alloc(fb2.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh1,
+                drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+                fb2_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+        let cursor_fb_id = u32::from_ne_bytes(mem.read(fb2_addr, 4).try_into().unwrap());
+
+        // Atomic TEST_ONLY placing the cursor plane at (-12, -8) encoded as unsigned u32.
+        let objs = [CURSOR_PLANE_ID];
+        let counts = [6u32];
+        let props = [
+            PROP_FB_ID,
+            PROP_CRTC_ID,
+            PROP_CRTC_X,
+            PROP_CRTC_Y,
+            PROP_CRTC_W,
+            PROP_CRTC_H,
+        ];
+        let vals = [
+            u64::from(cursor_fb_id),
+            u64::from(CRTC_ID),
+            u64::from((-12i32) as u32),
+            u64::from((-8i32) as u32),
+            64u64,
+            64u64,
+        ];
+        let objs_addr = mem.alloc(objs.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let counts_addr = mem.alloc(counts.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let props_addr = mem.alloc(props.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let vals_addr = mem.alloc(vals.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let mut atom = [0u8; ATOMIC_SIZE];
+        atom[0..4].copy_from_slice(&DRM_MODE_ATOMIC_TEST_ONLY.to_ne_bytes());
+        atom[4..8].copy_from_slice(&(objs.len() as u32).to_ne_bytes());
+        atom[8..16].copy_from_slice(&objs_addr.to_ne_bytes());
+        atom[16..24].copy_from_slice(&counts_addr.to_ne_bytes());
+        atom[24..32].copy_from_slice(&props_addr.to_ne_bytes());
+        atom[32..40].copy_from_slice(&vals_addr.to_ne_bytes());
+        let atom_addr = mem.alloc(atom.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh1,
+                drm_ioc(3, DRM_MODE_ATOMIC, ATOMIC_SIZE as u32),
+                atom_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+
+        // Create mode blobs on both fh1 and fh2, then close fh1 and verify only fh1's blob is reclaimed.
+        let mode = DrmModeInfo::new(1280, 800, 60, true);
+        let mode_addr = mem.alloc(mode.to_bytes().to_vec());
+
+        let mut mk_blob = |broker: &mut DrmBroker, fh: u64| -> u32 {
+            let mut req = [0u8; CREATE_BLOB_SIZE];
+            req[0..8].copy_from_slice(&mode_addr.to_ne_bytes());
+            req[8..12].copy_from_slice(&68u32.to_ne_bytes());
+            let req_addr = mem.alloc(req.to_vec());
+            assert_eq!(
+                drive_broker_ioctl(
+                    broker,
+                    &mut mem,
+                    fh,
+                    drm_ioc(3, DRM_MODE_CREATEPROPBLOB, CREATE_BLOB_SIZE as u32),
+                    req_addr,
+                    &[],
+                    None,
+                ),
+                Ok(0)
+            );
+            u32::from_ne_bytes(mem.read(req_addr + 12, 4).try_into().unwrap())
+        };
+        let blob1 = mk_blob(&mut broker, fh1);
+        let blob2 = mk_blob(&mut broker, fh2);
+        assert!(broker.mode_blobs.contains_key(&blob1));
+        assert!(broker.mode_blobs.contains_key(&blob2));
+
+        broker.close(fh1).unwrap();
+        assert!(
+            !broker.mode_blobs.contains_key(&blob1),
+            "closing fh1 must reclaim mode_blobs owned by fh1"
+        );
+        assert!(
+            broker.mode_blobs.contains_key(&blob2),
+            "closing fh1 must preserve mode_blobs owned by fh2"
+        );
+
+        broker.close(fh2).unwrap();
+        assert!(broker.mode_blobs.is_empty());
     }
 }
