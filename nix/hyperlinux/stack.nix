@@ -746,6 +746,46 @@ let
       cat "$out"
     '';
   };
+  mremapDontunmapCheck = pkgs.stdenv.mkDerivation {
+    pname = "hl-mremap-dontunmap-check"; version = "0.1.0";
+    src = import ./source.nix;
+    patches = runtimeInputs.patches;
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    buildPhase = ''
+      python3 - <<'PYCODE'
+      from pathlib import Path
+      g = Path('src/guest.c').read_text()
+      r0 = g.index('static int regions_mergeable(')
+      r1 = g.index('void guest_region_clear(', r0)
+      s0 = g.index('/* ---------- Sparse high-VA VMA tracking ---------- */')
+      s1 = g.index('/* ---------- End sparse high-VA VMA tracking ---------- */', s0)
+      e0 = g.index('int guest_extend_page_tables(')
+      e1 = g.index('static void shared_tlbi(', e0)
+      i0 = g.index('int guest_split_block(')
+      i1 = g.index('/* ---------- Kernel VA (TTBR1) page table helpers ---------- */', i0)
+      u0 = g.index('int guest_update_perms(')
+      u1 = g.index('int guest_bind_high_va_l3_slots(', u0)
+      c0 = g.index('int guest_map_high_va_commit(')
+      c1 = g.index('/* A high-VA unmap must preserve any private nonidentity backing. */', c0)
+      Path('mremap-guest.inc').write_text(
+          g[r0:r1] + '\n' + g[s0:s1] + '\n' + g[e0:e1] + '\n' +
+          g[i0:i1] + '\n' + g[u0:u1] + '\n' + g[c0:c1]
+      )
+      sc = Path('src/syscall.c').read_text()
+      m0 = sc.index('#define LINUX_MREMAP_MAYMOVE')
+      m1 = sc.index('/* Linux SYS_syslog (klogctl) emulation', m0)
+      Path('mremap-syscall.inc').write_text(sc[m0:m1])
+      PYCODE
+      cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I. -I${./.} \
+        ${./mremap-dontunmap-check.c} -o mremap-dontunmap-check
+      ./mremap-dontunmap-check > "$TMPDIR/mremap-result"
+    '';
+    installPhase = ''
+      cp "$TMPDIR/mremap-result" "$out"
+      cat "$out"
+    '';
+  };
   hvmapGuardCheck = t.stdenv.mkDerivation {
     pname = "hl-hvmap-guard-check"; version = "0.1.0";
     dontUnpack = true; dontStrip = true;
@@ -1180,7 +1220,7 @@ PLIST
     '';
   };
 in {
-  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck chromium36bitIpaCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu appleGpuKsystemstats androidIme;
+  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck chromium36bitIpaCheck mremapDontunmapCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu appleGpuKsystemstats androidIme;
   inherit hl backend hostTools kosmickrisp session macosPipewire compositor firefox chromium copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
   darwinRcodesign = native.rcodesign;
   darwin-subsystem-linux-podman = podmanContainer.podmanLauncher;

@@ -1176,6 +1176,11 @@ pub(crate) struct JailedFsCore {
     /// When the current binary was executed from a sealed `memfd` (`crun`/`runc` self-clone),
     /// remember its seal mask and bytes so `open("/proc/self/exe")` returns a sealed `MemFd`.
     exec_memfd: Option<(u32, Arc<Mutex<Vec<u8>>>)>,
+    /// Canonical host paths of currently executing binaries (for Linux `ETXTBSY` enforcement).
+    active_exec_paths: std::collections::BTreeSet<PathBuf>,
+    /// Synthetic file handle table for `name_to_handle_at` / `open_by_handle_at`.
+    file_handles: BTreeMap<u64, PathBuf>,
+    next_file_handle_id: u64,
 }
 
 impl Drop for JailedFsCore {
@@ -1355,6 +1360,9 @@ impl JailedFsCore {
             mount_gen: 0,
             inotify_forward: None,
             exec_memfd: None,
+            active_exec_paths: std::collections::BTreeSet::new(),
+            file_handles: BTreeMap::new(),
+            next_file_handle_id: 1,
         })
     }
 
@@ -2607,6 +2615,44 @@ impl JailedFsCore {
             if wants_write {
                 return Err(EISDIR);
             }
+            let can_bypass_dac =
+                proc_snap.euid == 0 || (proc_snap.cap_effective & (1u64 << 1)) != 0;
+            if !can_bypass_dac {
+                if let Ok(meta) = std::fs::metadata(&host_path) {
+                    let (owner_uid, owner_gid) = self
+                        .virt_owners
+                        .get(&vpath)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            let u = if self.root_owner_uid == Some(meta.uid()) {
+                                proc_snap.uid
+                            } else {
+                                meta.uid()
+                            };
+                            let g = if self.root_owner_gid == Some(meta.gid()) {
+                                proc_snap.gid
+                            } else {
+                                meta.gid()
+                            };
+                            (u, g)
+                        });
+                    let mode = self
+                        .virt_modes
+                        .get(&vpath)
+                        .copied()
+                        .unwrap_or_else(|| meta.mode());
+                    let allowed = if proc_snap.euid == owner_uid {
+                        (mode & 0o400) != 0
+                    } else if proc_snap.egid == owner_gid || proc_snap.groups.contains(&owner_gid) {
+                        (mode & 0o040) != 0
+                    } else {
+                        (mode & 0o004) != 0
+                    };
+                    if !allowed {
+                        return Err(EACCES);
+                    }
+                }
+            }
             self.check_landlock(&vpath, LANDLOCK_ACCESS_FS_READ_DIR)?;
             return self.alloc_fd(
                 FdEntry::Directory {
@@ -2637,6 +2683,12 @@ impl JailedFsCore {
 
         if (wants_write || wants_create || wants_trunc) && !mount_writable {
             return Err(EROFS);
+        }
+        if wants_write {
+            let canon = std::fs::canonicalize(&host_path).unwrap_or_else(|_| host_path.clone());
+            if self.active_exec_paths.contains(&canon) {
+                return Err(hypercage_abi::errno::ETXTBSY);
+            }
         }
 
         let existed_before = host_path.exists();
@@ -5119,6 +5171,7 @@ impl JailedFsCore {
                     ProcWritableKind::NetIpv4ConfDefaultTag => 166,
                     ProcWritableKind::VmDropCaches => 170,
                     ProcWritableKind::LeaseBreakTime => 171,
+                    ProcWritableKind::Msgmni => 183,
                 };
                 Ok(LinuxStat {
                     st_dev: 4,
@@ -5722,7 +5775,19 @@ impl JailedFsCore {
                 .virt_owners
                 .get(&vpath)
                 .copied()
-                .unwrap_or((0, 0));
+                .unwrap_or_else(|| {
+                    let u = if self.root_owner_uid == Some(meta.uid()) {
+                        proc_snap.uid
+                    } else {
+                        meta.uid()
+                    };
+                    let g = if self.root_owner_gid == Some(meta.gid()) {
+                        proc_snap.gid
+                    } else {
+                        meta.gid()
+                    };
+                    (u, g)
+                });
             let mode = self
                 .virt_modes
                 .get(&vpath)
@@ -6607,6 +6672,11 @@ impl JailedFsCore {
             Err(e) => return Err(errno::from_io_error(&e)),
         }
         let _ = std::fs::set_permissions(&host_path, Permissions::from_mode(final_mode));
+        let (euid, egid) = {
+            let u = self.virt.user_ns.lock().unwrap();
+            (u.euid, u.egid)
+        };
+        self.virt_owners.insert(vpath.clone(), (euid, egid));
         self.emit_inotify(&vpath, IN_CREATE | IN_ISDIR, 0);
         Ok(())
     }
@@ -10065,6 +10135,212 @@ impl JailedFs {
         }
     }
 
+    /// Record a canonical host executable path as active (so `open(O_WRONLY)` returns `ETXTBSY`).
+    pub fn register_exec_path(&mut self, host_path: &Path) {
+        let canon = std::fs::canonicalize(host_path).unwrap_or_else(|_| host_path.to_path_buf());
+        self.inner.lock().unwrap().active_exec_paths.insert(canon);
+    }
+
+    /// Replace active executable paths (used on `execve`).
+    pub fn set_exec_path(&mut self, host_path: &Path) {
+        let canon = std::fs::canonicalize(host_path).unwrap_or_else(|_| host_path.to_path_buf());
+        let mut core = self.inner.lock().unwrap();
+        core.active_exec_paths.clear();
+        core.active_exec_paths.insert(canon);
+    }
+
+    /// Check whether any open guest FD currently holds `host_path` open for writing (`ETXTBSY`).
+    pub fn has_open_writable_host_path(&self, host_path: &Path) -> bool {
+        let canon = std::fs::canonicalize(host_path).unwrap_or_else(|_| host_path.to_path_buf());
+        let core = self.inner.lock().unwrap();
+        core.fds.values().any(|slot| match &slot.entry {
+            FdEntry::RegularFile {
+                host_path: hp,
+                writable: true,
+                ..
+            } => {
+                let hc = std::fs::canonicalize(hp).unwrap_or_else(|_| hp.clone());
+                hc == canon
+            }
+            _ => false,
+        })
+    }
+
+    /// If `fd` is an open writable regular file, return its host path (for cross-process `ETXTBSY`).
+    pub fn writable_regular_file_host_path(&self, fd: i32) -> Option<PathBuf> {
+        let core = self.inner.lock().unwrap();
+        match &core.fds.get(&fd)?.entry {
+            FdEntry::RegularFile {
+                host_path,
+                writable: true,
+                ..
+            } => Some(host_path.clone()),
+            _ => None,
+        }
+    }
+
+    /// Return current `/proc/sys/kernel/msgmni` limit (default 32000).
+    pub fn msgmni_limit(&self) -> usize {
+        let v = self.inner.lock().unwrap().virt.msgmni;
+        if v == 0 {
+            crate::sysvipc::MSGMNI as usize
+        } else {
+            v as usize
+        }
+    }
+
+    /// Classify `fd` for `vmsplice`: `Ok(true)` = PipeWrite, `Ok(false)` = PipeRead,
+    /// `Err(EBADF)` = invalid or non-pipe FD (Linux `do_vmsplice` returns `EBADF` for non-pipes).
+    pub fn vmsplice_pipe_direction(&self, fd: i32) -> Result<bool, i32> {
+        let core = self.inner.lock().unwrap();
+        let slot = core.fds.get(&fd).ok_or(EBADF)?;
+        match &slot.entry {
+            FdEntry::PipeWrite(_) => Ok(true),
+            FdEntry::PipeRead(_) => Ok(false),
+            _ => Err(EBADF),
+        }
+    }
+
+    pub fn pipe_vmsplice_write(&self, fd: i32, data: &[u8], nonblocking: bool) -> Result<usize, i32> {
+        let (writer, fd_nb) = {
+            let core = self.inner.lock().unwrap();
+            let slot = core.fds.get(&fd).ok_or(EBADF)?;
+            let nb = (slot.status_flags & O_NONBLOCK) != 0;
+            match &slot.entry {
+                FdEntry::PipeWrite(w) => (w.try_clone(), nb),
+                _ => return Err(EBADF),
+            }
+        };
+        writer.write(data, nonblocking || fd_nb)
+    }
+
+    pub fn pipe_vmsplice_read(&self, fd: i32, buf: &mut [u8], nonblocking: bool) -> Result<usize, i32> {
+        let (reader, fd_nb) = {
+            let core = self.inner.lock().unwrap();
+            let slot = core.fds.get(&fd).ok_or(EBADF)?;
+            let nb = (slot.status_flags & O_NONBLOCK) != 0;
+            match &slot.entry {
+                FdEntry::PipeRead(r) => (r.try_clone(), nb),
+                _ => return Err(EBADF),
+            }
+        };
+        reader.read(buf, nonblocking || fd_nb)
+    }
+
+    /// Pure-safe `name_to_handle_at` resolution returning `(handle_id, mount_id)`.
+    pub fn name_to_handle_at(
+        &mut self,
+        dirfd: i32,
+        raw_path: &str,
+        flags: i32,
+        proc_snap: &ProcSnapshot,
+    ) -> Result<(u64, i32), i32> {
+        const AT_EMPTY_PATH: i32 = 0x1000;
+        const AT_SYMLINK_FOLLOW: i32 = 0x400;
+        const AT_HANDLE_FID: i32 = 0x200;
+        const AT_HANDLE_CONNECTABLE: i32 = 0x002;
+        const AT_HANDLE_MNT_ID_UNIQUE: i32 = 0x001;
+        let allowed = AT_EMPTY_PATH
+            | AT_SYMLINK_FOLLOW
+            | AT_HANDLE_FID
+            | AT_HANDLE_CONNECTABLE
+            | AT_HANDLE_MNT_ID_UNIQUE;
+        if (flags & !allowed) != 0 {
+            return Err(EINVAL);
+        }
+        // Linux rejects combining AT_HANDLE_CONNECTABLE with AT_HANDLE_FID or AT_EMPTY_PATH.
+        if (flags & AT_HANDLE_CONNECTABLE) != 0
+            && (flags & (AT_HANDLE_FID | AT_EMPTY_PATH)) != 0
+        {
+            return Err(EINVAL);
+        }
+        let mut core = self.inner.lock().unwrap();
+        let vpath = if raw_path.is_empty() {
+            if (flags & AT_EMPTY_PATH) == 0 {
+                return Err(ENOENT);
+            }
+            if dirfd == AT_FDCWD {
+                core.cwd.clone()
+            } else {
+                match core.fds.get(&dirfd).map(|s| &s.entry) {
+                    Some(FdEntry::RegularFile { virtual_path, .. })
+                    | Some(FdEntry::Directory { virtual_path, .. })
+                    | Some(FdEntry::PathOnly { virtual_path, .. })
+                    | Some(FdEntry::TmpfsFile { virtual_path, .. })
+                    | Some(FdEntry::TmpfsDirectory { virtual_path, .. })
+                    | Some(FdEntry::FuseFile { virtual_path, .. })
+                    | Some(FdEntry::FuseDirectory { virtual_path, .. }) => virtual_path.clone(),
+                    Some(FdEntry::VirtualReadOnly { .. })
+                    | Some(FdEntry::VirtualProcWritable { .. })
+                    | Some(FdEntry::VirtualDirectory { .. }) => {
+                        return Err(EOPNOTSUPP);
+                    }
+                    Some(_) => return Err(EOPNOTSUPP),
+                    None => return Err(EBADF),
+                }
+            }
+        } else {
+            let nofollow = (flags & AT_SYMLINK_FOLLOW) == 0;
+            let base = if raw_path.starts_with('/') {
+                PathBuf::from("/")
+            } else if dirfd == AT_FDCWD {
+                core.cwd.clone()
+            } else {
+                match core.fds.get(&dirfd).map(|s| &s.entry) {
+                    Some(FdEntry::Directory { virtual_path, .. })
+                    | Some(FdEntry::PathOnly { virtual_path, .. })
+                    | Some(FdEntry::TmpfsDirectory { virtual_path, .. })
+                    | Some(FdEntry::FuseDirectory { virtual_path, .. }) => virtual_path.clone(),
+                    Some(_) => return Err(ENOTDIR),
+                    None => return Err(EBADF),
+                }
+            };
+            let vp = core.resolve_virtual_walk(
+                &base,
+                raw_path,
+                nofollow,
+                Path::new("/"),
+                None,
+                false,
+                false,
+                Some(proc_snap),
+            )?;
+            if vp.starts_with("/proc") || vp.starts_with("/sys") {
+                if (flags & AT_HANDLE_FID) != 0 {
+                    // AT_HANDLE_FID allows non-exportable filesystems on Linux 6.5+
+                } else {
+                    return Err(EOPNOTSUPP);
+                }
+            }
+            vp
+        };
+        if core.resolve_tmpfs_mount(&vpath).is_none()
+            && !vpath.starts_with("/proc")
+            && !vpath.starts_with("/sys")
+        {
+            let (_vp, hp, _) = core.resolve_vpath(&vpath, (flags & AT_SYMLINK_FOLLOW) == 0)?;
+            let meta = if (flags & AT_SYMLINK_FOLLOW) == 0 {
+                std::fs::symlink_metadata(&hp)
+            } else {
+                std::fs::metadata(&hp)
+            }
+            .map_err(|e| errno::from_io_error(&e))?;
+            // AT_HANDLE_CONNECTABLE cannot be used on symlinks or non-connectable nodes
+            if (flags & AT_HANDLE_CONNECTABLE) != 0 && meta.file_type().is_symlink() {
+                return Err(EINVAL);
+            }
+        }
+        let hid = core.next_file_handle_id;
+        core.next_file_handle_id = core.next_file_handle_id.wrapping_add(1).max(1);
+        core.file_handles.insert(hid, vpath);
+        Ok((hid, 1))
+    }
+
+    /// Pure-safe `open_by_handle_at` lookup returning the recorded virtual path.
+    pub fn lookup_file_handle(&self, handle_id: u64) -> Option<PathBuf> {
+        self.inner.lock().unwrap().file_handles.get(&handle_id).cloned()
+    }
+
     pub fn alloc_netlink_fd(&mut self, protocol: i32, status_flags: i32) -> Result<i32, i32> {
         let mut core = self.inner.lock().unwrap();
         core.alloc_fd(
@@ -10982,6 +11258,21 @@ impl JailedFs {
         Ok(())
     }
 
+    pub fn replace_fd_with_virt_socket(
+        &self,
+        fd: i32,
+        sock_id: hypercage_net::VirtSockId,
+        nonblocking: bool,
+    ) -> Result<(), i32> {
+        let mut g = self.inner.lock().unwrap();
+        let old_slot = g.fds.get_mut(&fd).ok_or(EBADF)?;
+        old_slot.entry = FdEntry::VirtSocket {
+            sock_id: Arc::new(sock_id),
+            nonblocking,
+        };
+        Ok(())
+    }
+
     /// Export inheritable guest FDs for cross-process Darwin `posix_spawn("--fork-child")`
     /// (`SCM_RIGHTS` transfer of real OS pipes and open host files).
     pub fn export_fork_fd_specs(&self) -> (Vec<ForkFdSpec>, Vec<i32>) {
@@ -11249,6 +11540,19 @@ impl JailedFs {
                         scm_index: None,
                     });
                 }
+                FdEntry::PosixMq { queue, flags } => {
+                    let (maxmsg, msgsize) = queue.maxmsg_and_msgsize();
+                    specs.push(ForkFdSpec {
+                        guest_fd,
+                        kind: ForkFdKind::PosixMq,
+                        cloexec: slot.cloexec,
+                        status_flags: *flags,
+                        writable: (*flags & O_NONBLOCK) != 0,
+                        vpath: format!("{maxmsg}:{msgsize}"),
+                        hpath: String::new(),
+                        scm_index: None,
+                    });
+                }
                 _ => {}
             }
         }
@@ -11470,15 +11774,17 @@ impl JailedFs {
                             Some(std::net::SocketAddr::V6(_)) => hypercage_net::SockDomain::Inet6,
                             _ => hypercage_net::SockDomain::Inet,
                         };
-                        if let Ok(sid) = net.router.lock().unwrap().socket(
-                            net.ns_id,
-                            domain,
-                            hypercage_net::SockType::Stream,
-                            0,
-                        ) {
+                        let sock_res = {
+                            let mut router = net.router.lock().unwrap();
+                            router.socket(net.ns_id, domain, hypercage_net::SockType::Stream, 0)
+                        };
+                        if let Ok(sid) = sock_res {
                             if let Some(addr) = listen_addr {
-                                let _ = net.router.lock().unwrap().bind(sid, addr);
-                                let _ = net.router.lock().unwrap().listen(sid, 128);
+                                {
+                                    let mut router = net.router.lock().unwrap();
+                                    let _ = router.bind(sid, addr);
+                                    let _ = router.listen(sid, 128);
+                                }
                                 if let Some(idx) = spec.scm_index.map(|i| i as usize) {
                                     if let Some(f) = file_slots.get_mut(idx).and_then(Option::take) {
                                         let listener = std::os::unix::net::UnixListener::from(
@@ -11507,6 +11813,21 @@ impl JailedFs {
                         Arc::clone(&bus),
                     ));
                     FdEntry::PidFd(pfd)
+                }
+                ForkFdKind::PosixMq => {
+                    let mut parts = spec.vpath.split(':');
+                    let maxmsg = parts
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(10);
+                    let msgsize = parts
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(8192);
+                    FdEntry::PosixMq {
+                        queue: crate::sysvipc::PosixMqQueue::new(maxmsg, msgsize),
+                        flags: spec.status_flags,
+                    }
                 }
             };
             let sflags = if spec.kind == ForkFdKind::MemFd {
@@ -12480,6 +12801,7 @@ pub enum ForkFdKind {
     PidFd = 18,
     Directory = 19,
     PathOnly = 20,
+    PosixMq = 21,
 }
 
 impl ForkFdKind {
@@ -12506,9 +12828,21 @@ impl ForkFdKind {
             18 => Some(Self::PidFd),
             19 => Some(Self::Directory),
             20 => Some(Self::PathOnly),
+            21 => Some(Self::PosixMq),
             _ => None,
         }
     }
+}
+
+/// Compute a stable 64-bit FNV-1a hash of a canonicalized host path for cross-process `ETXTBSY`.
+pub fn fnv1a_path_hash(path: &Path) -> u64 {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in canon.to_string_lossy().as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
 }
 
 /// Serializable bind mount record transferred across Darwin `posix_spawn("--fork-child")`.

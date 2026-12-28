@@ -71,6 +71,9 @@ const CTRL_ADOPT_CHILD: u32 = 16;
 const CTRL_ADOPT_EXIT: u32 = 17;
 const CTRL_MOUNT_GEN: u32 = 18;
 const CTRL_DESCENDANT: u32 = 19;
+const CTRL_SHM_NATTCH: u32 = 20;
+const CTRL_EXEC_PATH: u32 = 21;
+const CTRL_WRITABLE_OPEN: u32 = 22;
 
 fn encode_ctrl(tag: u32, a: u32, b: u32, c: u32) -> [u8; 16] {
     let mut buf = [0u8; 16];
@@ -124,6 +127,7 @@ pub struct HvfLocalRuntime {
     pub lock_backend: Option<Arc<dyn HostFileLockBackend>>,
     pub fs: Option<hypercage_kernel::JailedFs>,
     pub child_wstatus: Option<Arc<Mutex<std::collections::BTreeMap<i32, i32>>>>,
+    pub sysvipc: Option<Arc<hypercage_kernel::sysvipc::SysvIpcState>>,
 }
 
 impl HvfLocalRuntime {
@@ -487,6 +491,28 @@ impl ParentCtrlLink {
         self.send_raw(CTRL_DESCENDANT, host_pid as u32, guest_pid as u32, pgid);
     }
 
+    pub fn send_shm_nattch(&self, shmid: i32, delta: i32, pid: i32) {
+        self.send_raw(CTRL_SHM_NATTCH, shmid as u32, delta as u32, pid as u32);
+    }
+
+    pub fn send_exec_path(&self, path_hash: u64) {
+        self.send_raw(
+            CTRL_EXEC_PATH,
+            path_hash as u32,
+            (path_hash >> 32) as u32,
+            0,
+        );
+    }
+
+    pub fn send_writable_open(&self, path_hash: u64, delta: i32) {
+        self.send_raw(
+            CTRL_WRITABLE_OPEN,
+            path_hash as u32,
+            (path_hash >> 32) as u32,
+            if delta > 0 { 1 } else { 0 },
+        );
+    }
+
     pub fn clone_tx(&self) -> Option<UnixStream> {
         self.tx.lock().ok().and_then(|s| s.try_clone().ok())
     }
@@ -579,6 +605,32 @@ impl ProcessControlHooks for HvfProcessHooks {
         self.children.has_child_pgid(pgid)
     }
 
+    fn on_shm_nattch_change(&self, shmid: i32, delta: i32) {
+        if let Some(ref p) = self.parent_ctrl {
+            p.send_shm_nattch(shmid, delta, 0);
+        }
+    }
+
+    fn on_exec_path(&self, path_hash: u64) {
+        if let Some(ref p) = self.parent_ctrl {
+            p.send_exec_path(path_hash);
+        }
+    }
+
+    fn on_writable_file_open(&self, path_hash: u64, delta: i32) {
+        if let Some(ref p) = self.parent_ctrl {
+            p.send_writable_open(path_hash, delta);
+        }
+    }
+
+    fn is_remote_exec_path(&self, path_hash: u64) -> bool {
+        self.children.has_remote_exec_path(path_hash)
+    }
+
+    fn has_remote_writable_path(&self, path_hash: u64) -> bool {
+        self.children.has_remote_writable_path(path_hash)
+    }
+
     fn effective_ppid(&self) -> Option<u32> {
         Some(self.local_ppid.load(Ordering::Acquire))
     }
@@ -631,6 +683,8 @@ pub struct HvfForkContainerState {
     pub has_ancestor_ctrl: bool,
     pub virt_net_enabled: bool,
     pub virt_net_bridge_dir: String,
+    pub sysvipc_blob: Vec<u8>,
+    pub sysvipc_fd_count: u32,
 }
 
 impl Default for HvfForkContainerState {
@@ -659,6 +713,8 @@ impl Default for HvfForkContainerState {
             has_ancestor_ctrl: false,
             virt_net_enabled: false,
             virt_net_bridge_dir: String::new(),
+            sysvipc_blob: Vec::new(),
+            sysvipc_fd_count: 0,
         }
     }
 }
@@ -939,6 +995,10 @@ impl HvfForkSnapshot {
         out.extend_from_slice(b"M5L0");
         out.push(u8::from(c.virt_net_enabled));
         write_str(&mut out, &c.virt_net_bridge_dir);
+        out.extend_from_slice(b"M5M0");
+        out.extend_from_slice(&(c.sysvipc_blob.len() as u32).to_le_bytes());
+        out.extend_from_slice(&c.sysvipc_blob);
+        out.extend_from_slice(&c.sysvipc_fd_count.to_le_bytes());
         out
     }
 
@@ -1265,6 +1325,23 @@ impl HvfForkSnapshot {
                 } else {
                     String::new()
                 },
+                sysvipc_blob: if cur.len() >= 8 && &cur[..4] == b"M5M0" {
+                    cur = &cur[4..];
+                    let blen = read_u32(&mut cur)? as usize;
+                    if cur.len() < blen {
+                        return Err(EINVAL);
+                    }
+                    let b = cur[..blen].to_vec();
+                    cur = &cur[blen..];
+                    b
+                } else {
+                    Vec::new()
+                },
+                sysvipc_fd_count: if cur.len() >= 4 {
+                    read_u32(&mut cur)?
+                } else {
+                    0
+                },
             }
         } else {
             HvfForkContainerState {
@@ -1325,6 +1402,8 @@ struct RunningHvfChild {
     continued: bool,
     has_execed: bool,
     proc_state: char,
+    exec_path_hash: u64,
+    writable_path_hashes: std::collections::BTreeMap<u64, u32>,
     ctrl_tx: Option<Arc<Mutex<UnixStream>>>,
     futex_ack: Arc<(Mutex<Option<u32>>, Condvar)>,
     requeue_ack: Arc<(Mutex<Option<(u32, u32)>>, Condvar)>,
@@ -1409,6 +1488,8 @@ impl HvfChildrenState {
             continued: false,
             has_execed: false,
             proc_state: 'R',
+            exec_path_hash: 0,
+            writable_path_hashes: std::collections::BTreeMap::new(),
             ctrl_tx,
             futex_ack,
             requeue_ack,
@@ -1447,6 +1528,8 @@ impl HvfChildrenState {
                 continued: false,
                 has_execed: false,
                 proc_state: 'R',
+                exec_path_hash: 0,
+                writable_path_hashes: std::collections::BTreeMap::new(),
                 ctrl_tx: ctrl_tx.clone(),
                 futex_ack: Arc::clone(&futex_ack),
                 requeue_ack: Arc::clone(&requeue_ack),
@@ -1555,6 +1638,51 @@ impl HvfChildrenState {
                             let p_opt = this.parent_ctrl.lock().unwrap().clone();
                             if let Some(ref p) = p_opt {
                                 p.send_descendant(d_host, d_guest, d_pgid);
+                            }
+                        }
+                        CTRL_SHM_NATTCH => {
+                            let shmid = a as i32;
+                            let delta = b as i32;
+                            let pid = c as i32;
+                            let rt = this.local_runtime.lock().unwrap().clone();
+                            if let Some(ref r) = rt {
+                                if let Some(ref ipc) = r.sysvipc {
+                                    ipc.shm_adjust_nattch(shmid, i64::from(delta), pid);
+                                }
+                            }
+                            let p_opt = this.parent_ctrl.lock().unwrap().clone();
+                            if let Some(ref p) = p_opt {
+                                p.send_shm_nattch(shmid, delta, pid);
+                            }
+                        }
+                        CTRL_EXEC_PATH => {
+                            let path_hash = u64::from(a) | (u64::from(b) << 32);
+                            if let Ok(mut g) = this.inner.lock() {
+                                if let Some(ch) =
+                                    g.running.iter_mut().find(|c| c.guest_pid == guest_pid)
+                                {
+                                    ch.exec_path_hash = path_hash;
+                                }
+                            }
+                        }
+                        CTRL_WRITABLE_OPEN => {
+                            let path_hash = u64::from(a) | (u64::from(b) << 32);
+                            let open = c != 0;
+                            if let Ok(mut g) = this.inner.lock() {
+                                if let Some(ch) =
+                                    g.running.iter_mut().find(|c| c.guest_pid == guest_pid)
+                                {
+                                    if open {
+                                        *ch.writable_path_hashes.entry(path_hash).or_insert(0) += 1;
+                                    } else if let Some(cnt) =
+                                        ch.writable_path_hashes.get_mut(&path_hash)
+                                    {
+                                        *cnt = cnt.saturating_sub(1);
+                                        if *cnt == 0 {
+                                            ch.writable_path_hashes.remove(&path_hash);
+                                        }
+                                    }
+                                }
                             }
                         }
                         CTRL_MOUNT_GEN => {
@@ -1892,9 +2020,50 @@ impl HvfChildrenState {
             .any(|c| c.guest_pid == guest_pid && c.has_execed)
     }
 
+    /// Block the parent of a `vfork()` / `clone(CLONE_VFORK)` child until the child
+    /// either calls `execve()` or exits (bounded by timeout to avoid deadlocks).
+    pub fn wait_for_vfork_release(&self, guest_pid: i32, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            let still_blocking = g
+                .running
+                .iter()
+                .any(|c| c.guest_pid == guest_pid && !c.has_execed);
+            if !still_blocking {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let wait_for = (deadline - now).min(Duration::from_millis(20));
+            let (ng, _) = self.cvar.wait_timeout(g, wait_for).unwrap();
+            g = ng;
+        }
+    }
+
     pub fn has_child_pgid(&self, pgid: u32) -> bool {
         let g = self.inner.lock().unwrap();
         g.running.iter().any(|c| c.pgid == pgid)
+    }
+
+    pub fn has_remote_exec_path(&self, path_hash: u64) -> bool {
+        if path_hash == 0 {
+            return false;
+        }
+        let g = self.inner.lock().unwrap();
+        g.running.iter().any(|c| c.exec_path_hash == path_hash)
+    }
+
+    pub fn has_remote_writable_path(&self, path_hash: u64) -> bool {
+        if path_hash == 0 {
+            return false;
+        }
+        let g = self.inner.lock().unwrap();
+        g.running
+            .iter()
+            .any(|c| c.writable_path_hashes.get(&path_hash).copied().unwrap_or(0) > 0)
     }
 
     pub fn child_proc_state(&self, guest_pid: i32) -> Option<char> {
@@ -2141,6 +2310,33 @@ impl HvfChildrenState {
     pub fn kill_child(&self, guest_pid: i32, signum: i32, sender_pid: i32) -> Result<(), i32> {
         let mut g = self.inner.lock().unwrap();
         if let Some(ch) = g.running.iter_mut().find(|c| c.guest_pid == guest_pid) {
+            if ch.host_pid == 0 && ch.ctrl_tx.is_none() {
+                if signum == 0 {
+                    return Ok(());
+                }
+                if ch.last_signal != 9 {
+                    ch.last_signal = signum;
+                }
+                drop(g);
+                if let Some(ref rt) = *self.local_runtime.lock().unwrap() {
+                    let _ = rt.signals.queue_to_thread(
+                        guest_pid as u32,
+                        PendingSignal {
+                            signum: signum as u32,
+                            si_code: SI_USER,
+                            si_pid: sender_pid,
+                            si_uid: rt.uid,
+                            si_value: None,
+                            si_sigsys: None,
+                        },
+                    );
+                    rt.event_bus.notify();
+                    rt.futex.notify_signals();
+                    rt.kicker.kick();
+                }
+                self.cvar.notify_all();
+                return Ok(());
+            }
             let res = Self::deliver_signal_to_child(ch, signum, sender_pid, 0);
             self.cvar.notify_all();
             return res;
@@ -2430,6 +2626,19 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
         }
     }
     let (fd_specs, guest_raw_fds) = kernel.fs.export_fork_fd_specs();
+    let (sysvipc_blob, sysvipc_shm_fds) = if req.clone_newipc {
+        (Vec::new(), Vec::new())
+    } else {
+        for shmid in kernel.sysvipc.shm_attached_ids() {
+            kernel
+                .sysvipc
+                .shm_adjust_nattch(shmid, 1, kernel.config.pid as i32);
+            if let Some(ref p) = *children.parent_ctrl.lock().unwrap() {
+                p.send_shm_nattch(shmid, 1, kernel.config.pid as i32);
+            }
+        }
+        kernel.sysvipc.export_fork_snapshot()
+    };
     let (bind_mounts, tmpfs_mounts) = kernel.fs.export_fork_mounts();
     let sigactions = kernel.signals.snapshot_actions();
     let new_pid_ns = req.clone_newpid || kernel.pid_ns_for_children.load(Ordering::Acquire);
@@ -2564,6 +2773,8 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
             has_ancestor_ctrl: ancestor_ctrl_stream.is_some(),
             virt_net_enabled,
             virt_net_bridge_dir,
+            sysvipc_blob,
+            sysvipc_fd_count: sysvipc_shm_fds.len() as u32,
         },
     };
 
@@ -2577,7 +2788,7 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
     let (status_rx, status_tx) = UnixStream::pair().map_err(|e| errno::from_io_error(&e))?;
 
     let mut transfer_fds: Vec<i32> =
-        Vec::with_capacity(3 + guest_raw_fds.len() + shared_vma_fds.len());
+        Vec::with_capacity(3 + guest_raw_fds.len() + shared_vma_fds.len() + sysvipc_shm_fds.len());
     transfer_fds.push(snap_rx.as_raw_fd());
     transfer_fds.push(status_tx.as_raw_fd());
     if let Some(ref anc) = ancestor_ctrl_stream {
@@ -2585,6 +2796,7 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
     }
     transfer_fds.extend_from_slice(&guest_raw_fds);
     transfer_fds.extend_from_slice(&shared_vma_fds);
+    transfer_fds.extend_from_slice(&sysvipc_shm_fds);
 
     let first_batch = transfer_fds.len().min(64);
     let hdr = ForkBootstrapHeader {
@@ -2674,6 +2886,9 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
     for (sib_hp, sib_gp) in existing_siblings {
         children.send_pid_map_to_child(req.child_guest_pid, sib_hp, sib_gp);
     }
+    if req.clone_vfork {
+        children.wait_for_vfork_release(req.child_guest_pid, Duration::from_secs(10));
+    }
     Ok(req.child_guest_pid)
 }
 
@@ -2724,6 +2939,8 @@ pub fn handle_hvf_wait4<M: GuestMemory, R: hypercage_abi::ratchet::PrivilegeRatc
             if !is_stop_or_cont {
                 kernel.known_children.lock().unwrap().remove(&gpid);
                 kernel.known_child_host_pids.lock().unwrap().remove(&gpid);
+                kernel.child_utime_ticks.fetch_add(1, Ordering::AcqRel);
+                kernel.child_stime_ticks.fetch_add(1, Ordering::AcqRel);
             }
             if req.wstatus_ptr != 0 && mem.write_u32(req.wstatus_ptr, wstatus as u32).is_err() {
                 return errno::neg(EFAULT);
@@ -3013,6 +3230,17 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
         } else {
             None
         };
+    let sysvipc_shm_files: Vec<Option<File>> = if snap.container.sysvipc_fd_count > 0
+        && files.len() >= snap.container.sysvipc_fd_count as usize
+    {
+        files
+            .split_off(files.len() - snap.container.sysvipc_fd_count as usize)
+            .into_iter()
+            .map(Some)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let shared_vma_files: Vec<File> =
         if !snap.container.shared_vmas.is_empty() && files.len() >= snap.container.shared_vmas.len()
         {
@@ -3134,6 +3362,11 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
         )?;
         let pid_base = (((std::process::id() as i32) & 0x3FFF) * 64) + 100_000;
         kernel.next_child_pid.store(pid_base, Ordering::Release);
+        if !snap.container.sysvipc_blob.is_empty() {
+            kernel
+                .sysvipc
+                .import_fork_snapshot(&snap.container.sysvipc_blob, sysvipc_shm_files);
+        }
         kernel.signals.restore_actions(&snap.sigactions);
         kernel.vma.set_brk_current(snap.brk_current);
         for (sv, file) in snap
@@ -3225,6 +3458,7 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
             lock_backend: kernel.config.host_lock_backend.clone(),
             fs: Some(kernel.fs.clone()),
             child_wstatus: Some(Arc::clone(&kernel.known_child_wstatus)),
+            sysvipc: Some(Arc::clone(&kernel.sysvipc)),
         });
         let anc_reader = ancestor_ctrl_file
             .as_ref()
@@ -3262,6 +3496,9 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
             snap.child_pid as i32
         };
         if let Some(ref p) = parent_ctrl {
+            for shmid in kernel.sysvipc.shm_attached_ids() {
+                p.send_shm_nattch(shmid, -1, report_pid);
+            }
             p.send_exit(report_pid, wstatus);
         }
         if let Some(ref mut anc) = ancestor_ctrl_file {
@@ -3381,6 +3618,11 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
     kernel
         .next_child_pid
         .store(pid_base, Ordering::Release);
+    if !snap.container.sysvipc_blob.is_empty() {
+        kernel
+            .sysvipc
+            .import_fork_snapshot(&snap.container.sysvipc_blob, sysvipc_shm_files);
+    }
     kernel.signals.restore_actions(&snap.sigactions);
     kernel.vma.set_brk_current(snap.brk_current);
     for (sv, file) in snap
@@ -3468,6 +3710,7 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
         lock_backend: kernel.config.host_lock_backend.clone(),
         fs: Some(kernel.fs.clone()),
         child_wstatus: Some(Arc::clone(&kernel.known_child_wstatus)),
+        sysvipc: Some(Arc::clone(&kernel.sysvipc)),
     });
     let parent_ctrl =
         ParentCtrlLink::start(status_file, Arc::clone(&runtime), Arc::clone(&children));
@@ -3497,6 +3740,9 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
         snap.child_pid as i32
     };
     if let Some(ref p) = parent_ctrl {
+        for shmid in kernel.sysvipc.shm_attached_ids() {
+            p.send_shm_nattch(shmid, -1, report_pid);
+        }
         p.send_exit(report_pid, wstatus);
     }
     if let Some(ref mut anc) = ancestor_ctrl_file {
@@ -3631,6 +3877,7 @@ mod tests {
             lock_backend: None,
             fs: None,
             child_wstatus: None,
+            sysvipc: None,
         });
         let p_children = HvfChildrenState::new();
         p_children.attach_runtime(Arc::clone(&p_rt), None);
@@ -3655,6 +3902,7 @@ mod tests {
             lock_backend: None,
             fs: None,
             child_wstatus: None,
+            sysvipc: None,
         });
         let c_children = HvfChildrenState::new();
         let parent_ctrl = ParentCtrlLink::start(status_file, Arc::clone(&c_rt), Arc::clone(&c_children))

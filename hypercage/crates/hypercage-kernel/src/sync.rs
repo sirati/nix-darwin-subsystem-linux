@@ -100,7 +100,7 @@ impl EventBus {
     /// `nanosleep`, `poll`, `epoll_wait`, and `select` wake within a few microseconds.
     pub fn wait_until_precise(&self, since: u64, deadline: Instant) {
         #[cfg(target_os = "macos")]
-        const SPIN_GUARD: Duration = Duration::from_millis(6);
+        const SPIN_GUARD: Duration = Duration::from_millis(10);
         #[cfg(not(target_os = "macos"))]
         const SPIN_GUARD: Duration = Duration::from_millis(3);
         if self.epoch.load(Ordering::Acquire) != since {
@@ -128,13 +128,14 @@ impl EventBus {
                         return;
                     }
                     spins = spins.wrapping_add(1);
+                    #[cfg(not(target_os = "macos"))]
                     if (spins & 63) == 0
                         && deadline.saturating_duration_since(cur) > Duration::from_micros(200)
                     {
                         std::thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
+                        continue;
                     }
+                    std::hint::spin_loop();
                 }
             }
         }
@@ -358,7 +359,7 @@ impl FutexTable {
                     }
                     let rem = dl - now;
                     #[cfg(target_os = "macos")]
-                    const SPIN_GUARD: Duration = Duration::from_millis(6);
+                    const SPIN_GUARD: Duration = Duration::from_millis(10);
                     #[cfg(not(target_os = "macos"))]
                     const SPIN_GUARD: Duration = Duration::from_millis(0);
                     if !SPIN_GUARD.is_zero() && rem <= SPIN_GUARD {
@@ -379,6 +380,9 @@ impl FutexTable {
                             if *waiter.woken.lock().unwrap() {
                                 return 0;
                             }
+                            #[cfg(target_os = "macos")]
+                            std::hint::spin_loop();
+                            #[cfg(not(target_os = "macos"))]
                             std::thread::yield_now();
                         }
                         self.remove_waiter(uaddr, &waiter);

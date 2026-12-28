@@ -311,6 +311,7 @@ pub struct ForkRequest {
     pub clone_newnet: bool,
     pub clone_newipc: bool,
     pub clone_newuts: bool,
+    pub clone_vfork: bool,
 }
 
 /// Request returned by `GuestKernel` when the guest invokes `execve`.
@@ -440,6 +441,26 @@ pub trait ProcessControlHooks: Send + Sync {
 
     /// Returns `true` if any running child currently belongs to process group `pgid`.
     fn has_child_pgid(&self, _pgid: u32) -> bool {
+        false
+    }
+
+    /// Notify parent VMM of a SysV SHM `nattch` delta (`+1` attach, `-1` detach) across Darwin fork.
+    fn on_shm_nattch_change(&self, _shmid: i32, _delta: i32) {}
+
+    /// Notify parent VMM that this child executed the binary identified by `path_hash` (`ETXTBSY`).
+    fn on_exec_path(&self, _path_hash: u64) {}
+
+    /// Notify parent VMM that this child opened (`delta = 1`) or closed (`delta = -1`)
+    /// a writable regular file identified by `path_hash` (`ETXTBSY`).
+    fn on_writable_file_open(&self, _path_hash: u64, _delta: i32) {}
+
+    /// Returns `true` if any running child is currently executing `path_hash` (`ETXTBSY`).
+    fn is_remote_exec_path(&self, _path_hash: u64) -> bool {
+        false
+    }
+
+    /// Returns `true` if any running child holds `path_hash` open for writing (`ETXTBSY`).
+    fn has_remote_writable_path(&self, _path_hash: u64) -> bool {
         false
     }
 
@@ -615,6 +636,9 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     /// Tracked forked child guest PIDs -> host PID (for authentic `/proc/<child>/stat` state).
     pub known_child_host_pids: Arc<Mutex<BTreeMap<i32, i32>>>,
     pub start_instant: Instant,
+    /// Accumulated reaped child user/system ticks (10ms units) for `times(2)`.
+    pub child_utime_ticks: Arc<AtomicU64>,
+    pub child_stime_ticks: Arc<AtomicU64>,
     /// Host `CLOCK_MONOTONIC` duration captured at `start_instant` (synchronized with vDSO `vvar`).
     pub mono_base: Duration,
     /// Optional wall-clock execution deadline for timeout enforcement.
@@ -691,6 +715,18 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         }
         if let Some(ref bridge) = config.container_proc_bridge {
             fs.set_container_proc_bridge(Arc::clone(bridge));
+        }
+        if !config.exe_path.is_empty() {
+            let exe_host = if config.root_dir == std::path::Path::new("/") {
+                PathBuf::from(&config.exe_path)
+            } else {
+                config
+                    .root_dir
+                    .join(config.exe_path.trim_start_matches('/'))
+            };
+            if exe_host.exists() {
+                fs.register_exec_path(&exe_host);
+            }
         }
         let android = Arc::new(Mutex::new(
             hypercage_android::AndroidDeviceRegistry::new(),
@@ -828,6 +864,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             known_child_wstatus: Arc::new(Mutex::new(BTreeMap::new())),
             known_child_host_pids: Arc::new(Mutex::new(BTreeMap::new())),
             start_instant: Instant::now(),
+            child_utime_ticks: Arc::new(AtomicU64::new(0)),
+            child_stime_ticks: Arc::new(AtomicU64::new(0)),
             mono_base: Duration::ZERO,
             execution_deadline: None,
             bpf: Arc::new(Mutex::new(hypercage_container::BpfSubsystem::new())),
@@ -918,6 +956,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             known_child_wstatus: Arc::clone(&self.known_child_wstatus),
             known_child_host_pids: Arc::clone(&self.known_child_host_pids),
             start_instant: self.start_instant,
+            child_utime_ticks: Arc::clone(&self.child_utime_ticks),
+            child_stime_ticks: Arc::clone(&self.child_stime_ticks),
             mono_base: self.mono_base,
             execution_deadline: self.execution_deadline,
             bpf: Arc::clone(&self.bpf),
@@ -946,6 +986,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         let mut child = self.clone_for_thread(child_pid as u32, clear_child_tid, ratchet);
         child.config.ppid = self.config.pid;
         child.config.pid = child_pid as u32;
+        child.process_hooks = None;
         child.exit_group_code = Arc::new(AtomicI32::new(-1));
         child.exit_group_signal = Arc::new(AtomicI32::new(0));
         child

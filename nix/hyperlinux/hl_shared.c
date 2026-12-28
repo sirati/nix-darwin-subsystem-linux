@@ -1765,6 +1765,86 @@ int hl_wc_materialize_cow_range(guest_t *g, uint64_t lo, uint64_t len) {
     return 0;
 }
 
+int hl_wc_copy_cow_range(guest_t *g, uint64_t src_va, uint64_t len, void *dst) {
+    if (!len) return 0;
+    if (len > UINT64_MAX - src_va) return -1;
+    uint8_t *out = (uint8_t *)dst;
+    uint64_t cur = src_va;
+    uint64_t end = src_va + len;
+    while (cur < end) {
+        owner *o = NULL;
+        const void *src = NULL;
+        uint64_t chunk = end - cur;
+        int is_non_cow = 0;
+
+        pthread_rwlock_rdlock(&lock);
+        view *v = view_find_locked(cur);
+        if (v) {
+            if (!v->is_cow) {
+                is_non_cow = 1;
+            } else {
+                o = v->o;
+                uint64_t avail = v->end - cur;
+                if (avail < chunk) chunk = avail;
+                src = (const char *)o->map.base + o->map.data_offset +
+                      v->offset + (cur - v->va);
+                atomic_fetch_add_explicit(&o->pins, 1, memory_order_relaxed);
+            }
+        } else {
+            size_t idx = view_lower_bound_end_locked(cur);
+            if (idx < view_len && view_arr[idx]->va < end) {
+                uint64_t gap = view_arr[idx]->va - cur;
+                if (gap < chunk) chunk = gap;
+            }
+        }
+        pthread_rwlock_unlock(&lock);
+
+        if (is_non_cow) return -1;
+        if (o) {
+            int copy_rc = hl_wc_copy(out, src, (size_t)chunk);
+            pthread_rwlock_wrlock(&lock);
+            owner_unpin_locked(o);
+            pthread_rwlock_unlock(&lock);
+            if (copy_rc < 0) return -1;
+        } else {
+            uint64_t rem = chunk;
+            uint64_t pva = cur;
+            uint8_t *pout = out;
+            while (rem > 0) {
+                if (pva >= g->ipa_base && (pva - g->ipa_base) < g->guest_size) {
+                    uint64_t poff = pva - g->ipa_base;
+                    uint64_t step = g->guest_size - poff;
+                    if (step > rem) step = rem;
+                    memcpy(pout, (const uint8_t *)g->host_base + poff, (size_t)step);
+                    pva += step;
+                    pout += step;
+                    rem -= step;
+                } else {
+                    uint64_t avail = 0;
+                    void *sp = guest_private_backing_ptr(g, pva, &avail);
+                    if (!sp || avail == 0) {
+                        uint64_t step = 4096 - (pva & 4095ULL);
+                        if (step > rem) step = rem;
+                        memset(pout, 0, (size_t)step);
+                        pva += step;
+                        pout += step;
+                        rem -= step;
+                    } else {
+                        uint64_t step = avail < rem ? avail : rem;
+                        memcpy(pout, sp, (size_t)step);
+                        pva += step;
+                        pout += step;
+                        rem -= step;
+                    }
+                }
+            }
+        }
+        cur += chunk;
+        out += chunk;
+    }
+    return 0;
+}
+
 int hl_wc_cow_prepare_write(guest_t *g, uint64_t va, uint64_t len) {
     if (!len || len - 1 > UINT64_MAX - va) return -1;
     uint64_t start = va & ~4095ULL;

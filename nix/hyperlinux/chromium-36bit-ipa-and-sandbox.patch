@@ -1127,10 +1127,17 @@ index 0ba66ac..e064b0d 100644
              if (hl_vfs_mode() == HL_FS_ROOTED) {
                  char guestpath[LINUX_PATH_MAX];
 diff --git a/src/syscall.c b/src/syscall.c
-index 25cc555..5207256 100644
 --- a/src/syscall.c
 +++ b/src/syscall.c
-@@ -852,8 +852,24 @@ static uint64_t find_free_gap_topdown(const guest_t *g, uint64_t length,
+@@ -68,6 +68,7 @@
+ #include <sched.h>
+ #include <signal.h>
+ #include <stdatomic.h>
++#include <libkern/OSCacheControl.h>
+ 
+ /* ---------- Thread-safety locks ---------- */
+ 
+@@ -852,8 +853,24 @@ static uint64_t find_free_gap_topdown(co
  static uint64_t guest_total_mapped_bytes(const guest_t *g) {
      uint64_t total = 0;
      for (int i = 0; i < g->nregions; i++) {
@@ -1157,7 +1164,7 @@ index 25cc555..5207256 100644
          if (end > start) {
              uint64_t len = end - start;
              if (UINT64_MAX - total < len) return UINT64_MAX;
-@@ -1002,12 +1018,135 @@ static void zero_mapped_low_va_range(guest_t *g, uint64_t off, uint64_t len,
+@@ -1002,12 +1019,135 @@ static void zero_mapped_low_va_range(gue
      }
  }
  
@@ -1297,7 +1304,7 @@ index 25cc555..5207256 100644
  static int64_t sys_mmap_high_va(guest_t *g, uint64_t va, uint64_t length,
                                  int prot, int flags, int host_fd, int64_t offset) {
      int is_anon = (flags & LINUX_MAP_ANONYMOUS) != 0;
-@@ -1026,21 +1165,88 @@ static int64_t sys_mmap_high_va(guest_t *g, uint64_t va, uint64_t length,
+@@ -1026,21 +1166,90 @@ static int64_t sys_mmap_high_va(guest_t
                   (unsigned long long)offset, guest_path);
      }
  
@@ -1386,6 +1393,8 @@ index 25cc555..5207256 100644
 +                ssize_t nr = private_file_read(host_fd, ptr, chunk,
 +                                               offset + (int64_t)(lo - va));
 +                if (nr < 0) return linux_errno();
++                if (prot & LINUX_PROT_EXEC)
++                    sys_icache_invalidate(ptr, (size_t)chunk);
 +            }
 +        }
 +        g->need_tlbi = 1;
@@ -1396,7 +1405,7 @@ index 25cc555..5207256 100644
      uint64_t va_block_start = va & ~(BLOCK_2MB - 1);
      uint64_t va_block_end   = (va + length + BLOCK_2MB - 1) & ~(BLOCK_2MB - 1);
  
-@@ -1501,8 +1707,13 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+@@ -1501,8 +1710,13 @@ static int64_t sys_mmap(guest_t *g, uint
           * back to read-only private guest RAM copy (anonymous VM backing, zero
           * host file COW pages) when not requesting PROT_WRITE. */
          if ((sr != -LINUX_ENODEV && sr != -LINUX_ENOMEM) || (prot & LINUX_PROT_WRITE)) {
@@ -1412,7 +1421,7 @@ index 25cc555..5207256 100644
              return sr;
          }
      }
-@@ -1514,8 +1725,13 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+@@ -1514,8 +1728,13 @@ static int64_t sys_mmap(guest_t *g, uint
           * read-only or read-exec (never HV_MEMORY_WRITE, SPTM-safe), Stage-1
           * stays RO/RX, and first write copies into private guest RAM. */
          int64_t cr = hl_wc_mmap_cow(g, addr, length, prot, flags, fd, offset);
@@ -1427,7 +1436,7 @@ index 25cc555..5207256 100644
      }
      /* Keep one native identity through every metadata read and pread. A
       * guest close/dup2 must not redirect any part of this mapping to a
-@@ -1620,7 +1836,9 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+@@ -1620,7 +1839,9 @@ static int64_t sys_mmap(guest_t *g, uint
              /* sys_mmap_high_va modifies page tables, regions, and
               * overflow segments — thread-safe because the caller
               * (syscall_dispatch) holds mmap_lock around sys_mmap. */
@@ -1438,7 +1447,7 @@ index 25cc555..5207256 100644
                  return -LINUX_EEXIST;
              if (hl_wc_unmap(g, addr, length) < 0) return -LINUX_ENOMEM;
              return sys_mmap_high_va(g, addr, length, prot, flags, host_fd, offset);
-@@ -1758,6 +1976,34 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+@@ -1758,6 +1979,34 @@ static int64_t sys_mmap(guest_t *g, uint
               * the cached bump cursor), and clamp low-4GB hints (e.g. Android
               * ART's 0x12c00000 heap probe) into [MMAP_RX_INITIAL_END, 4GB) so
               * 32-bit compressed-OOP mappings succeed on the first try. */
@@ -1473,7 +1482,7 @@ index 25cc555..5207256 100644
              result_off = UINT64_MAX;
              if (addr == 0 && g->tango_mmap_base != 0) {
                  result_off = find_free_gap_topdown(g, length,
-@@ -1800,6 +2046,20 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+@@ -1800,6 +2049,20 @@ static int64_t sys_mmap(guest_t *g, uint
                      }
                  }
              }
@@ -1494,7 +1503,16 @@ index 25cc555..5207256 100644
              if (result_off == UINT64_MAX) {
                  if (hl_verbose)
                      fprintf(stderr, "hl: mmap: RW address space exhausted "
-@@ -1926,15 +2186,23 @@ static int64_t sys_madvise(guest_t *g, uint64_t addr, uint64_t len, int advice)
+@@ -1897,6 +2160,8 @@ static int64_t sys_mmap(guest_t *g, uint
+         ssize_t nr = private_file_read(host_fd, (uint8_t *)g->host_base + result_off,
+                            length, offset);
+         if (nr < 0) return linux_errno();
++        if (prot & LINUX_PROT_EXEC)
++            sys_icache_invalidate((uint8_t *)g->host_base + result_off, (size_t)length);
+     }
+ 
+     /* Record the new region. Normalize flags for tracking. */
+@@ -1926,15 +2191,23 @@ static int64_t sys_madvise(guest_t *g, u
          if (addr < g->ipa_base || addr > GUEST_USER_VA_MAX) return -LINUX_ENOMEM;
          if (len > GUEST_USER_VA_MAX - addr + 1)
              len = (GUEST_USER_VA_MAX - addr + 1) & ~4095ULL;
@@ -1519,7 +1537,7 @@ index 25cc555..5207256 100644
          return 0;
      }
      if (advice != LINUX_MADV_DONTNEED) return 0;
-@@ -1965,38 +2233,36 @@ static int64_t sys_madvise(guest_t *g, uint64_t addr, uint64_t len, int advice)
+@@ -1965,38 +2238,36 @@ static int64_t sys_madvise(guest_t *g, u
          }
      }
  
@@ -1582,21 +1600,170 @@ index 25cc555..5207256 100644
          }
      }
      return 0;
-@@ -2022,12 +2288,107 @@ static int64_t sys_mremap(guest_t *g, uint64_t old_addr, uint64_t old_size,
+@@ -2006,6 +2277,128 @@ static int64_t sys_madvise(guest_t *g, u
+ #define LINUX_MREMAP_FIXED     2ULL
+ #define LINUX_MREMAP_DONTUNMAP 4ULL
+ 
++static void invalidate_icache_low_va_mapped(guest_t *g, uint64_t off, uint64_t len) {
++    uint64_t end = off + len;
++    for (int i = 0; i < g->nregions; i++) {
++        const guest_region_t *r = &g->regions[i];
++        if (r->display_va != 0) continue;
++        if (r->start >= end) break;
++        if (r->end <= off) continue;
++        if (r->prot == LINUX_PROT_NONE && !(r->flags & HL_REGION_EVER_MAPPED))
++            continue;
++        uint64_t zs = (off > r->start) ? off : r->start;
++        uint64_t ze = (end < r->end) ? end : r->end;
++        if (ze <= zs) continue;
++        if (!hl_wc_overlaps(g->ipa_base + zs, ze - zs)) {
++            sys_icache_invalidate((uint8_t *)g->host_base + zs, (size_t)(ze - zs));
++        } else {
++            for (uint64_t p = zs; p < ze; p += 4096) {
++                if (hl_wc_contains(g->ipa_base + p)) continue;
++                uint64_t ch = (ze - p < 4096) ? (ze - p) : 4096;
++                sys_icache_invalidate((uint8_t *)g->host_base + p, (size_t)ch);
++            }
++        }
++    }
++}
++
++static void invalidate_icache_high_va_mapped(guest_t *g, uint64_t va_start, uint64_t va_end) {
++    for (int i = 0; i < g->nregions; i++) {
++        const guest_region_t *r = &g->regions[i];
++        if (r->display_va == 0) continue;
++        uint64_t rva_s = r->display_va;
++        uint64_t rva_e = rva_s + (r->end - r->start);
++        if (rva_e <= va_start || rva_s >= va_end) continue;
++        if (r->prot == LINUX_PROT_NONE && !(r->flags & HL_REGION_EVER_MAPPED))
++            continue;
++        uint64_t is = (va_start > rva_s) ? va_start : rva_s;
++        uint64_t ie = (va_end < rva_e) ? va_end : rva_e;
++        for (uint64_t pva = is; pva < ie; ) {
++            if (hl_wc_contains(pva)) { pva += 4096; continue; }
++            uint64_t avail = 0;
++            void *ptr = guest_backing_gpa_ptr(g, r->start + (pva - rva_s), &avail);
++            if (!ptr || avail == 0) break;
++            uint64_t ch = ie - pva;
++            if (ch > avail) ch = avail;
++            if (hl_wc_overlaps(pva, ch) && ch > 4096) ch = 4096;
++            sys_icache_invalidate(ptr, (size_t)ch);
++            pva += ch;
++        }
++    }
++}
++
++static void zero_low_va_anon_subranges(guest_t *g, uint64_t old_off, uint64_t old_size) {
++    /* Linux 5.13+ MREMAP_DONTUNMAP semantics:
++     * - Anonymous private mappings: moving PTEs leaves old_addr mapped as
++     *   zero-filled anonymous pages.
++     * - File-backed mappings (MAP_PRIVATE / is_cow): old_addr remains backed
++     *   by the original file pages (never zeroed). */
++    uint64_t old_end = old_off + old_size;
++    for (int i = 0; i < g->nregions; i++) {
++        const guest_region_t *r = &g->regions[i];
++        if (r->display_va != 0) continue;
++        if (r->start >= old_end) break;
++        if (r->end <= old_off) continue;
++        if (!(r->flags & LINUX_MAP_ANONYMOUS)) continue;
++        if (r->prot == LINUX_PROT_NONE && !(r->flags & HL_REGION_EVER_MAPPED))
++            continue;
++        uint64_t zs = (old_off > r->start) ? old_off : r->start;
++        uint64_t ze = (old_end < r->end) ? old_end : r->end;
++        if (ze <= zs) continue;
++        if (!hl_wc_overlaps(g->ipa_base + zs, ze - zs)) {
++            guest_zero_range(g, zs, ze - zs);
++            if (r->prot & LINUX_PROT_EXEC)
++                sys_icache_invalidate((uint8_t *)g->host_base + zs, (size_t)(ze - zs));
++        } else {
++            for (uint64_t p = zs; p < ze; p += 4096) {
++                if (hl_wc_contains(g->ipa_base + p)) continue;
++                uint64_t ch = (ze - p < 4096) ? (ze - p) : 4096;
++                guest_zero_range(g, p, ch);
++                if (r->prot & LINUX_PROT_EXEC)
++                    sys_icache_invalidate((uint8_t *)g->host_base + p, (size_t)ch);
++            }
++        }
++    }
++}
++
++static void zero_high_va_anon_subranges(guest_t *g, uint64_t old_addr, uint64_t old_size) {
++    uint64_t old_end = old_addr + old_size;
++    for (int si = 0; si < g->nsparse_vas; si++) {
++        const guest_sparse_va_t *sv = &g->sparse_vas[si];
++        if (sv->start >= old_end) break;
++        if (sv->end <= old_addr) continue;
++        if (!(sv->flags & LINUX_MAP_ANONYMOUS)) continue;
++        uint64_t as = (old_addr > sv->start) ? old_addr : sv->start;
++        uint64_t ae = (old_end < sv->end) ? old_end : sv->end;
++        if (ae <= as) continue;
++        for (int ri = 0; ri < g->nregions; ri++) {
++            const guest_region_t *r = &g->regions[ri];
++            if (r->display_va == 0) continue;
++            uint64_t rva_s = r->display_va;
++            uint64_t rva_e = rva_s + (r->end - r->start);
++            if (rva_e <= as || rva_s >= ae) continue;
++            if (r->prot == LINUX_PROT_NONE && !(r->flags & HL_REGION_EVER_MAPPED))
++                continue;
++            uint64_t zs = (as > rva_s) ? as : rva_s;
++            uint64_t ze = (ae < rva_e) ? ae : rva_e;
++            if (ze <= zs) continue;
++            for (uint64_t pva = zs; pva < ze; ) {
++                if (hl_wc_contains(pva)) { pva += 4096; continue; }
++                uint64_t ch = hl_wc_overlaps(pva, ze - pva) ? 4096 : (ze - pva);
++                if (ch > ze - pva) ch = ze - pva;
++                uint64_t gpa = r->start + (pva - rva_s);
++                guest_zero_gpa_range(g, gpa, ch);
++                if (sv->prot & LINUX_PROT_EXEC) {
++                    uint64_t avail = 0;
++                    void *ptr = guest_backing_gpa_ptr(g, gpa, &avail);
++                    if (ptr && avail >= ch)
++                        sys_icache_invalidate(ptr, (size_t)ch);
++                }
++                pva += ch;
++            }
++        }
++    }
++}
++
+ static int64_t sys_mremap(guest_t *g, uint64_t old_addr, uint64_t old_size,
+                           uint64_t new_size, uint64_t flags, uint64_t new_addr) {
+     if (old_addr & 4095ULL) return -LINUX_EINVAL;
+@@ -2020,15 +2413,132 @@ static int64_t sys_mremap(guest_t *g, ui
+         return -LINUX_ENOMEM;
+     old_size = (old_size + 4095ULL) & ~4095ULL;
      new_size = (new_size + 4095ULL) & ~4095ULL;
-     if (old_addr < g->ipa_base || old_addr > GUEST_USER_VA_MAX)
-         return -LINUX_EFAULT;
+-    if (old_addr < g->ipa_base || old_addr > GUEST_USER_VA_MAX)
+-        return -LINUX_EFAULT;
 -    uint64_t old_off = old_addr - g->ipa_base;
 -    if (old_off > g->guest_size || old_size > g->guest_size - old_off)
 -        return -LINUX_EFAULT;
      int fixed = (flags & LINUX_MREMAP_FIXED) != 0;
      int maymove = (flags & LINUX_MREMAP_MAYMOVE) != 0;
      int dontunmap = (flags & LINUX_MREMAP_DONTUNMAP) != 0;
++    /* Linux 5.13+ mm/mremap.c: MREMAP_DONTUNMAP requires old_size == new_size. */
++    if (dontunmap && old_size != new_size)
++        return -LINUX_EINVAL;
++    if (old_addr < g->ipa_base || old_addr > GUEST_USER_VA_MAX ||
++        old_size > GUEST_USER_VA_MAX - old_addr + 1)
++        return -LINUX_EFAULT;
++    if (fixed) {
++        if (new_addr & 4095ULL) return -LINUX_EINVAL;
++        if (new_addr < g->ipa_base || new_addr > GUEST_USER_VA_MAX ||
++            new_size > GUEST_USER_VA_MAX - new_addr + 1)
++            return -LINUX_EINVAL;
++        if (guest_control_va_overlap(g, new_addr, new_size))
++            return -LINUX_EPERM;
++        if (old_size > 0 && old_addr < new_addr + new_size &&
++            new_addr < old_addr + old_size)
++            return -LINUX_EINVAL;
++    }
+ 
 +    uint64_t old_off = old_addr - g->ipa_base;
 +    if (old_off >= g->guest_size || old_size > g->guest_size - old_off) {
 +        /* Sparse high-VA mremap (e.g. resizing or relocating a range inside a
 +         * PartitionAlloc / V8 sparse reservation). */
-+        if (old_size == 0 || old_size > GUEST_USER_VA_MAX - old_addr + 1)
++        if (old_size == 0)
 +            return -LINUX_EFAULT;
 +        if (hl_wc_overlaps(old_addr, old_size) ||
 +            !guest_sparse_va_range_covered(g, old_addr, old_size))
@@ -1604,6 +1771,9 @@ index 25cc555..5207256 100644
 +        const guest_sparse_va_t *sv0 = guest_sparse_va_find(g, old_addr);
 +        int prot = sv0 ? sv0->prot : LINUX_PROT_NONE;
 +        int sflags = sv0 ? sv0->flags : (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS);
++        char old_name[64] = {0};
++        if (sv0 && sv0->name[0])
++            snprintf(old_name, sizeof(old_name), "%s", sv0->name);
 +        if (!fixed && !dontunmap) {
 +            if (new_size == old_size) return (int64_t)old_addr;
 +            if (new_size < old_size) {
@@ -1624,7 +1794,7 @@ index 25cc555..5207256 100644
 +                    if (crc < 0) return crc;
 +                }
 +                if (guest_sparse_va_add(g, ext_va, ext_va + ext_len, prot,
-+                                        sflags, NULL) < 0)
++                                        sflags, old_name[0] ? old_name : NULL) < 0)
 +                    return -LINUX_ENOMEM;
 +                g->need_tlbi = 1;
 +                return (int64_t)old_addr;
@@ -1633,13 +1803,10 @@ index 25cc555..5207256 100644
 +        }
 +        uint64_t dst_va = 0;
 +        if (fixed) {
-+            if (new_addr & 4095ULL) return -LINUX_EINVAL;
 +            if (new_addr < g->ipa_base + g->guest_size ||
 +                new_addr > HL_SPARSE_VA_LIMIT ||
 +                new_size > HL_SPARSE_VA_LIMIT - new_addr)
 +                return -LINUX_ENOMEM;
-+            if (old_addr < new_addr + new_size && new_addr < old_addr + old_size)
-+                return -LINUX_EINVAL;
 +            if (hl_wc_unmap(g, new_addr, new_size) < 0) return -LINUX_ENOMEM;
 +            unmap_high_va_range(g, new_addr, new_addr + new_size);
 +            dst_va = new_addr;
@@ -1679,21 +1846,249 @@ index 25cc555..5207256 100644
 +                if (ch > sav) ch = sav;
 +                if (ch > dav) ch = dav;
 +                memcpy(dp, sp, (size_t)ch);
++                if (prot & LINUX_PROT_EXEC)
++                    sys_icache_invalidate(dp, (size_t)ch);
 +                copied += ch;
 +            }
 +        }
-+        if (guest_sparse_va_add(g, dst_va, dst_va + new_size, prot, sflags, NULL) < 0)
++        if (guest_sparse_va_add(g, dst_va, dst_va + new_size, prot, sflags,
++                                old_name[0] ? old_name : NULL) < 0)
 +            return -LINUX_ENOMEM;
 +        if (!dontunmap) {
 +            unmap_high_va_range(g, old_addr, old_addr + old_size);
++        } else {
++            zero_high_va_anon_subranges(g, old_addr, old_size);
 +        }
 +        g->need_tlbi = 1;
 +        return (int64_t)dst_va;
 +    }
- 
++
++    int src_has_cow = 0;
      if (hl_wc_overlaps(old_addr, old_size ? old_size : 1)) {
          if (old_size == 0)
-@@ -2381,6 +2742,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+             return -LINUX_ENOMEM;
+@@ -2036,15 +2546,6 @@ static int64_t sys_mremap(guest_t *g, ui
+             /* File-backed / anonymous MAP_SHARED mremap: export the view's
+              * backing fd and file offset via hl_wc_fork_begin(), then remap at
+              * the new size/address via hl_wc_mmap() and unmap the old range. */
+-            if (fixed) {
+-                if (new_addr & 4095ULL) return -LINUX_EINVAL;
+-                if (new_addr < g->ipa_base || new_addr > GUEST_USER_VA_MAX)
+-                    return -LINUX_EINVAL;
+-                if (guest_control_va_overlap(g, new_addr, new_size))
+-                    return -LINUX_EPERM;
+-                if (old_addr < new_addr + new_size && new_addr < old_addr + old_size)
+-                    return -LINUX_EINVAL;
+-            }
+             int32_t n_owners = 0, n_views = 0;
+             hl_wc_fork_plan *plan = hl_wc_fork_begin(&n_owners, &n_views);
+             if (!plan) return -LINUX_EFAULT;
+@@ -2111,6 +2612,8 @@ static int64_t sys_mremap(guest_t *g, ui
+                 g, map_addr, new_size, matched_v.prot,
+                 map_flags, backing_fd, (int64_t)file_off);
+             if (mapped < 0) return mapped;
++            if ((uint64_t)mapped >= g->ipa_base + g->guest_size)
++                guest_sparse_va_remove(g, (uint64_t)mapped, (uint64_t)mapped + new_size);
+             if (!dontunmap) {
+                 (void)hl_wc_unmap(g, old_addr, old_size);
+                 hl_mlock_remove(old_addr, old_size);
+@@ -2135,10 +2638,18 @@ static int64_t sys_mremap(guest_t *g, ui
+             g->need_tlbi = 1;
+             return (int64_t)old_addr;
+         }
+-        /* Grow/move/fixed/dontunmap on is_cow views: materialize into private
+-         * guest RAM first so data and permissions move cleanly. */
+-        if (hl_wc_materialize_cow_range(g, old_addr, old_size) < 0)
+-            return -LINUX_ENOMEM;
++        if (!dontunmap) {
++            /* Grow/move/fixed without MREMAP_DONTUNMAP on is_cow views:
++             * materialize into private guest RAM first so data and permissions
++             * move cleanly before old_addr is unmapped. */
++            if (hl_wc_materialize_cow_range(g, old_addr, old_size) < 0)
++                return -LINUX_ENOMEM;
++        } else {
++            /* MREMAP_DONTUNMAP on is_cow file-backed views (e.g. V8
++             * RemapPages on Chromium .text): keep old_addr backed by its
++             * original shared RO/RX file pages and copy directly to dst. */
++            src_has_cow = 1;
++        }
+     }
+ 
+     /* Linux mremap(2): every page in [old_addr, old_addr + old_size) must be
+@@ -2146,9 +2657,12 @@ static int64_t sys_mremap(guest_t *g, ui
+     if (old_size == 0 || !guest_low_va_range_mapped(g, old_off, old_size, 0))
+         return -LINUX_EFAULT;
+ 
+-    /* Look up existing protection flags for [old_off, old_off + old_size). */
++    /* Look up existing protection, file/anon flags, offset, and name for
++     * [old_off, old_off + old_size). */
+     int prot = LINUX_PROT_READ | LINUX_PROT_WRITE;
+     int old_flags = 0;
++    uint64_t old_file_off = 0;
++    char old_name[64] = {0};
+     int found_any = 0;
+     for (int i = 0; i < g->nregions; i++) {
+         guest_region_t *r = &g->regions[i];
+@@ -2158,13 +2672,20 @@ static int64_t sys_mremap(guest_t *g, ui
+         if (!found_any) {
+             prot = r->prot;
+             old_flags = r->flags;
++            if (!(r->flags & LINUX_MAP_ANONYMOUS)) {
++                old_file_off = r->offset + (old_off > r->start ? (old_off - r->start) : 0);
++                snprintf(old_name, sizeof(old_name), "%s", r->name);
++            }
+             found_any = 1;
+         } else {
+             if (r->prot != LINUX_PROT_NONE || (r->flags & HL_REGION_EVER_MAPPED))
+                 old_flags |= HL_REGION_EVER_MAPPED;
++            if (!(r->flags & LINUX_MAP_ANONYMOUS))
++                old_flags &= ~LINUX_MAP_ANONYMOUS;
+         }
+     }
+-    if (!found_any) old_flags = HL_REGION_EVER_MAPPED;
++    if (!found_any)
++        old_flags = LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS | HL_REGION_EVER_MAPPED;
+ 
+     if (!fixed && !dontunmap) {
+         if (new_size == old_size) return (int64_t)old_addr;
+@@ -2196,6 +2717,7 @@ static int64_t sys_mremap(guest_t *g, ui
+             }
+             guest_region_add(g, ext_off, ext_off + ext_len, prot,
+                              LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS |
++                             (old_flags & HL_REGION_WIPEONFORK) |
+                              (prot != LINUX_PROT_NONE ? HL_REGION_EVER_MAPPED : 0),
+                              0, NULL);
+             g->need_tlbi = 1;
+@@ -2204,18 +2726,71 @@ static int64_t sys_mremap(guest_t *g, ui
+         if (!maymove) return -LINUX_ENOMEM;
+     }
+ 
++    uint64_t copy_len = old_size < new_size ? old_size : new_size;
++    int virgin_none = (prot == LINUX_PROT_NONE && !(old_flags & HL_REGION_EVER_MAPPED));
++    int dst_flags = LINUX_MAP_PRIVATE |
++        (old_flags & (LINUX_MAP_ANONYMOUS | HL_REGION_WIPEONFORK)) |
++        (prot != LINUX_PROT_NONE ? HL_REGION_EVER_MAPPED : (old_flags & HL_REGION_EVER_MAPPED));
++
++    /* Cross-boundary low-VA -> high-VA MREMAP_FIXED (e.g. remapping low-VA
++     * .text or private data into a 47-bit sparse high-VA reservation). */
++    if (fixed && (new_addr - g->ipa_base >= g->guest_size ||
++                  new_size > g->guest_size - (new_addr - g->ipa_base))) {
++        if (new_addr < g->ipa_base + g->guest_size ||
++            new_addr > HL_SPARSE_VA_LIMIT ||
++            new_size > HL_SPARSE_VA_LIMIT - new_addr)
++            return -LINUX_ENOMEM;
++        if (hl_wc_unmap(g, new_addr, new_size) < 0) return -LINUX_ENOMEM;
++        unmap_high_va_range(g, new_addr, new_addr + new_size);
++        if (prot != LINUX_PROT_NONE || !virgin_none) {
++            int commit_prot = (prot != LINUX_PROT_NONE) ? prot : LINUX_PROT_READ;
++            int page_perms = MEM_PERM_R;
++            if (commit_prot & LINUX_PROT_WRITE) page_perms |= MEM_PERM_W;
++            if (commit_prot & LINUX_PROT_EXEC)  page_perms |= MEM_PERM_X;
++            int64_t crc = commit_high_va_range(g, new_addr, new_addr + new_size,
++                                               commit_prot, page_perms);
++            if (crc < 0) return crc;
++            uint64_t copied = 0;
++            while (copied < copy_len) {
++                uint64_t dav = 0;
++                void *dp = guest_private_backing_ptr(g, new_addr + copied, &dav);
++                if (!dp || dav == 0) return -LINUX_ENOMEM;
++                uint64_t ch = copy_len - copied;
++                if (ch > dav) ch = dav;
++                if (src_has_cow) {
++                    if (hl_wc_copy_cow_range(g, old_addr + copied, ch, dp) < 0)
++                        return -LINUX_EFAULT;
++                } else {
++                    memcpy(dp, (uint8_t *)g->host_base + old_off + copied, (size_t)ch);
++                }
++                if (prot & LINUX_PROT_EXEC)
++                    sys_icache_invalidate(dp, (size_t)ch);
++                copied += ch;
++            }
++            if (prot == LINUX_PROT_NONE)
++                guest_invalidate_ptes(g, new_addr, new_addr + new_size);
++        }
++        if (guest_sparse_va_add(g, new_addr, new_addr + new_size, prot, dst_flags,
++                                (dst_flags & LINUX_MAP_ANONYMOUS) ? NULL :
++                                (old_name[0] ? old_name : NULL)) < 0)
++            return -LINUX_ENOMEM;
++        if (!dontunmap && old_size > 0) {
++            guest_invalidate_ptes(g, old_off, old_off + old_size);
++            guest_region_remove(g, old_off, old_off + old_size);
++            if (!virgin_none) guest_zero_range(g, old_off, old_size);
++            uint64_t rw_floor = mmap_rw_aslr_base ? mmap_rw_aslr_base : MMAP_BASE;
++            if (old_off >= rw_floor && old_off < mmap_rw_gap_hint)
++                mmap_rw_gap_hint = old_off;
++        } else if (dontunmap && old_size > 0) {
++            zero_low_va_anon_subranges(g, old_off, old_size);
++        }
++        g->need_tlbi = 1;
++        return (int64_t)new_addr;
++    }
++
+     uint64_t dst_off = 0;
+     if (fixed) {
+-        if (new_addr & 4095ULL) return -LINUX_EINVAL;
+-        if (new_addr < g->ipa_base || new_addr > GUEST_USER_VA_MAX)
+-            return -LINUX_EINVAL;
+-        if (guest_control_va_overlap(g, new_addr, new_size))
+-            return -LINUX_EPERM;
+         dst_off = new_addr - g->ipa_base;
+-        if (dst_off > g->guest_size || new_size > g->guest_size - dst_off)
+-            return -LINUX_ENOMEM;
+-        if (old_off < dst_off + new_size && dst_off < old_off + old_size)
+-            return -LINUX_EINVAL;
+         if (hl_wc_unmap(g, new_addr, new_size) < 0)
+             return -LINUX_ENOMEM;
+         guest_region_remove(g, dst_off, dst_off + new_size);
+@@ -2231,11 +2806,17 @@ static int64_t sys_mremap(guest_t *g, ui
+         if (dst_off == UINT64_MAX) return -LINUX_ENOMEM;
+     }
+ 
+-    uint64_t copy_len = old_size < new_size ? old_size : new_size;
+-    int virgin_none = (prot == LINUX_PROT_NONE && !(old_flags & HL_REGION_EVER_MAPPED));
+     if (copy_len > 0 && !virgin_none) {
+-        memcpy((uint8_t *)g->host_base + dst_off,
+-               (uint8_t *)g->host_base + old_off, copy_len);
++        if (src_has_cow) {
++            if (hl_wc_copy_cow_range(g, old_addr, copy_len,
++                                     (uint8_t *)g->host_base + dst_off) < 0)
++                return -LINUX_EFAULT;
++        } else {
++            memcpy((uint8_t *)g->host_base + dst_off,
++                   (uint8_t *)g->host_base + old_off, copy_len);
++        }
++        if (prot & LINUX_PROT_EXEC)
++            sys_icache_invalidate((uint8_t *)g->host_base + dst_off, (size_t)copy_len);
+     } else if (copy_len > 0) {
+         guest_zero_range(g, dst_off, copy_len);
+     }
+@@ -2253,10 +2834,10 @@ static int64_t sys_mremap(guest_t *g, ui
+             return -LINUX_ENOMEM;
+         guest_update_perms(g, dst_off, dst_off + new_size, page_perms);
+     }
+-    guest_region_add(g, dst_off, dst_off + new_size, prot,
+-                     LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS |
+-                     (prot != LINUX_PROT_NONE ? HL_REGION_EVER_MAPPED : (old_flags & HL_REGION_EVER_MAPPED)),
+-                     0, NULL);
++    guest_region_add(g, dst_off, dst_off + new_size, prot, dst_flags,
++                     (dst_flags & LINUX_MAP_ANONYMOUS) ? 0 : old_file_off,
++                     (dst_flags & LINUX_MAP_ANONYMOUS) ? NULL :
++                     (old_name[0] ? old_name : NULL));
+ 
+     if (!dontunmap && old_size > 0) {
+         guest_invalidate_ptes(g, old_off, old_off + old_size);
+@@ -2264,8 +2845,8 @@ static int64_t sys_mremap(guest_t *g, ui
+         if (!virgin_none) guest_zero_range(g, old_off, old_size);
+         uint64_t rw_floor = mmap_rw_aslr_base ? mmap_rw_aslr_base : MMAP_BASE;
+         if (old_off >= rw_floor && old_off < mmap_rw_gap_hint) mmap_rw_gap_hint = old_off;
+-    } else if (dontunmap && old_size > 0 && !virgin_none) {
+-        guest_zero_range(g, old_off, old_size);
++    } else if (dontunmap && old_size > 0) {
++        zero_low_va_anon_subranges(g, old_off, old_size);
+     }
+ 
+     g->need_tlbi = 1;
+@@ -2381,6 +2962,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, gue
      case 0x00030000U: { /* TRAP preserves original X0 in the signal frame. */
          int delivered=signal_force_seccomp(vcpu,g,exit_code,verdict & 0xffffU,
                                              seccomp_pc,(int32_t)x8,HL_AUDIT_ARCH_AARCH64);
@@ -1701,7 +2096,7 @@ index 25cc555..5207256 100644
          return delivered < 0 ? 1 : SYSCALL_EXEC_HAPPENED;
      }
      case 0x00000000U: /* KILL_THREAD */
-@@ -2639,71 +3001,11 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -2639,71 +3221,11 @@ int syscall_dispatch(hv_vcpu_t vcpu, gue
                  if (unmap_off >= rx_floor && unmap_off < MMAP_BASE && unmap_off < mmap_rx_gap_hint)
                      mmap_rx_gap_hint = unmap_off;
              } else {
@@ -1778,7 +2173,7 @@ index 25cc555..5207256 100644
              }
          }
          pthread_mutex_unlock(&mmap_lock);
-@@ -2770,19 +3072,30 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -2770,19 +3292,30 @@ int syscall_dispatch(hv_vcpu_t vcpu, gue
                  }
              }
          } else {
@@ -1822,7 +2217,16 @@ index 25cc555..5207256 100644
              }
          }
  
-@@ -2856,30 +3169,56 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -2814,6 +3347,8 @@ int syscall_dispatch(hv_vcpu_t vcpu, gue
+                  * Skip external shared/lazy-COW pages already handled by
+                  * hl_wc_protect() so mprotect(PROT_WRITE) never makes a
+                  * Stage-1 PTE directly writable into Stage-2 shared memory. */
++                if (mprot_prot & LINUX_PROT_EXEC)
++                    invalidate_icache_low_va_mapped(g, mprot_off, mprot_len);
+                 if (!hl_wc_overlaps(mprot_addr, mprot_len)) {
+                     guest_region_set_prot(g, mprot_off, mprot_off + mprot_len,
+                                           mprot_prot);
+@@ -2856,30 +3391,58 @@ int syscall_dispatch(hv_vcpu_t vcpu, gue
                  }
                  g->need_tlbi = 1;
              } else {
@@ -1890,6 +2294,8 @@ index 25cc555..5207256 100644
 +                        goto mprotect_done;
 +                    }
 +                    guest_sparse_va_set_prot(g, mprot_addr, va_end, mprot_prot);
++                    if (mprot_prot & LINUX_PROT_EXEC)
++                        invalidate_icache_high_va_mapped(g, mprot_addr, va_end);
 +                } else {
 +                    for (uint64_t va = mprot_addr & ~4095ULL;
 +                         va < va_end; va += 4096) {
@@ -1898,7 +2304,16 @@ index 25cc555..5207256 100644
                          if (!guest_private_backing_ptr(g, va, NULL)) {
                              uint64_t bgpa = guest_high_va_backing_gpa(g, bva);
                              if (bgpa == UINT64_MAX) continue;
-@@ -4092,7 +4431,13 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -2891,6 +3454,8 @@ int syscall_dispatch(hv_vcpu_t vcpu, gue
+                         }
+                         guest_high_va_mark_mapped(g, bva, mprot_prot);
+                     }
++                    if (mprot_prot & LINUX_PROT_EXEC)
++                        invalidate_icache_high_va_mapped(g, mprot_addr, va_end);
+                 }
+                 g->need_tlbi = 1;
+             }
+@@ -4092,7 +4657,13 @@ int syscall_dispatch(hv_vcpu_t vcpu, gue
          }
          int host_fd = fd_to_host((int)x0);
          if (host_fd < 0) { result = -LINUX_EBADF; break; }
@@ -1913,7 +2328,7 @@ index 25cc555..5207256 100644
          break;
      }
      case SYS_setuid: {
-@@ -4768,13 +5113,24 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -4768,13 +5339,24 @@ int syscall_dispatch(hv_vcpu_t vcpu, gue
              if (!guest_low_va_range_mapped(g, ms_addr - g->ipa_base, aligned_len, 0))
                  ms_unmapped = 1;
          } else {
@@ -1945,7 +2360,7 @@ index 25cc555..5207256 100644
              }
          }
          if (ms_unmapped) {
-@@ -4813,17 +5169,23 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -4813,17 +5395,23 @@ int syscall_dispatch(hv_vcpu_t vcpu, gue
          uint64_t end = mc_addr + aligned_len;
          int unmapped = 0;
  
@@ -1978,7 +2393,7 @@ index 25cc555..5207256 100644
          }
          pthread_mutex_unlock(&mmap_lock);
  
-@@ -4850,14 +5212,23 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -4850,14 +5438,23 @@ int syscall_dispatch(hv_vcpu_t vcpu, gue
              }
          }
  

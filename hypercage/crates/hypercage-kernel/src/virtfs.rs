@@ -619,6 +619,7 @@ pub enum ProcWritableKind {
     NetIpv4ConfDefaultTag,
     VmDropCaches,
     LeaseBreakTime,
+    Msgmni,
 }
 
 /// Pure-Rust in-VMM virtual loopback block device state (`/dev/loop0..7`).
@@ -872,6 +873,7 @@ pub struct VirtualFsState {
     pub net_ipv4_conf_lo_tag: i32,
     pub net_ipv4_conf_default_tag: i32,
     pub lease_break_time: u32,
+    pub msgmni: u32,
     pub loop_devices: Arc<Mutex<[LoopDeviceSlot; 8]>>,
     pub user_ns: Arc<Mutex<UserNsState>>,
     pub custom_devices: BTreeMap<PathBuf, Arc<dyn VirtualDeviceFactory>>,
@@ -895,6 +897,7 @@ impl Clone for VirtualFsState {
             net_ipv4_conf_lo_tag: self.net_ipv4_conf_lo_tag,
             net_ipv4_conf_default_tag: self.net_ipv4_conf_default_tag,
             lease_break_time: self.lease_break_time,
+            msgmni: self.msgmni,
             loop_devices: Arc::clone(&self.loop_devices),
             user_ns: Arc::clone(&self.user_ns),
             custom_devices: self.custom_devices.clone(),
@@ -1019,6 +1022,10 @@ impl VirtualFsState {
                 };
                 format!("{v}\n").into_bytes()
             }
+            ProcWritableKind::Msgmni => {
+                let v = if self.msgmni == 0 { 32000 } else { self.msgmni };
+                format!("{v}\n").into_bytes()
+            }
         }
     }
 
@@ -1121,6 +1128,15 @@ impl VirtualFsState {
                 let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
                 let val: u32 = text.parse().map_err(|_| EINVAL)?;
                 self.lease_break_time = val.max(1);
+                Ok(data.len())
+            }
+            ProcWritableKind::Msgmni => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u32 = text.parse().map_err(|_| EINVAL)?;
+                if val > 32768 {
+                    return Err(EINVAL);
+                }
+                self.msgmni = val.max(1);
                 Ok(data.len())
             }
         }
@@ -1607,7 +1623,7 @@ pub fn lookup_virtual_path(
         "/proc/sys/kernel/shmall" => Some(VirtualTarget::ReadOnlyFile(b"2097152\n".to_vec())),
         "/proc/sys/kernel/msgmax" => Some(VirtualTarget::ReadOnlyFile(b"8192\n".to_vec())),
         "/proc/sys/kernel/msgmnb" => Some(VirtualTarget::ReadOnlyFile(b"16384\n".to_vec())),
-        "/proc/sys/kernel/msgmni" => Some(VirtualTarget::ReadOnlyFile(b"32000\n".to_vec())),
+        "/proc/sys/kernel/msgmni" => Some(VirtualTarget::WritableProc(ProcWritableKind::Msgmni)),
         "/proc/sys/kernel/sem" => {
             Some(VirtualTarget::ReadOnlyFile(b"32000\t1024000000\t500\t32000\n".to_vec()))
         }
@@ -2101,6 +2117,7 @@ pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) 
                 ProcWritableKind::NetIpv4ConfDefaultTag => 166,
                 ProcWritableKind::VmDropCaches => 170,
                 ProcWritableKind::LeaseBreakTime => 171,
+                ProcWritableKind::Msgmni => 183,
             };
             LinuxStat {
                 st_dev: 4,

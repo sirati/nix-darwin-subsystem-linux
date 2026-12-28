@@ -1674,6 +1674,55 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         }
     }
 
+    /// Convert an IPv6 socket to IPv4 (`setsockopt(IPPROTO_IPV6, IPV6_ADDRFORM, AF_INET)`).
+    pub fn set_domain_inet(&mut self, sock_id: VirtSockId) -> Result<(), i32> {
+        let sock = self.sockets.get_mut(&sock_id).ok_or(EBADF)?;
+        sock.domain = SockDomain::Inet;
+        if let Some(SocketAddr::V6(v6)) = sock.local_addr {
+            let ip4 = v6
+                .ip()
+                .to_ipv4_mapped()
+                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+            sock.local_addr = Some(SocketAddr::V4(SocketAddrV4::new(ip4, v6.port())));
+        }
+        Ok(())
+    }
+
+    /// Dissolve peer association for `connect(fd, { sa_family: AF_UNSPEC })`.
+    pub fn disconnect(&mut self, sock_id: VirtSockId) -> Result<(), i32> {
+        let (ns_id, sock_type, old_port) = {
+            let sock = self.sockets.get_mut(&sock_id).ok_or(EBADF)?;
+            let old_port = sock.local_addr.map(|a| a.port());
+            match &mut sock.state {
+                SocketState::Dgram { peer_addr, .. } => {
+                    *peer_addr = None;
+                    return Ok(());
+                }
+                SocketState::ConnectedVirtual { .. } | SocketState::ConnectedHost { .. } => {
+                    sock.local_addr = None;
+                    sock.state = SocketState::Unbound;
+                }
+                SocketState::Bound => {
+                    sock.local_addr = None;
+                    sock.state = SocketState::Unbound;
+                }
+                _ => return Ok(()),
+            }
+            (sock.ns_id, sock.sock_type, old_port)
+        };
+        if let Some(port) = old_port {
+            let still_used = self.sockets.values().any(|s| {
+                s.ns_id == ns_id
+                    && s.sock_type == sock_type
+                    && s.local_addr.is_some_and(|a| a.port() == port)
+            });
+            if !still_used {
+                self.untrack_active_port(ns_id, sock_type, port);
+            }
+        }
+        Ok(())
+    }
+
     /// Close a virtual socket and return the peer virtual socket ID to wake, if any.
     pub fn close_with_wake(&mut self, sock_id: VirtSockId) -> Result<Option<VirtSockId>, i32> {
         let mut wake_target = None;

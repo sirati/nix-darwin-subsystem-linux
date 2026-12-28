@@ -693,6 +693,7 @@ pub(crate) fn run_hvf_aarch64_loop_internal<R: PrivilegeRatchet + Send + 'static
             lock_backend: kernel.config.host_lock_backend.clone(),
             fs: Some(kernel.fs.clone()),
             child_wstatus: Some(Arc::clone(&kernel.known_child_wstatus)),
+            sysvipc: Some(Arc::clone(&kernel.sysvipc)),
         })
     });
     if let Some(ref p) = parent_ctrl {
@@ -1315,6 +1316,7 @@ pub(crate) fn run_darwin_x86_loop_internal<R: PrivilegeRatchet + Send + 'static>
             lock_backend: kernel.config.host_lock_backend.clone(),
             fs: Some(kernel.fs.clone()),
             child_wstatus: Some(Arc::clone(&kernel.known_child_wstatus)),
+            sysvipc: Some(Arc::clone(&kernel.sysvipc)),
         })
     });
     if let Some(ref p) = parent_ctrl {
@@ -1505,12 +1507,27 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     } else {
                         0
                     };
-                    let mut child_kernel = kernel.clone_for_thread(
-                        req.child_tid,
-                        clear_ctid,
-                        NoopPrivilegeRatchet::default(),
-                    );
+                    let waitable_pid = req.waitable_child_pid;
+                    let mut child_kernel = if let Some(gpid) = waitable_pid {
+                        let exited_flag = Arc::new(AtomicBool::new(false));
+                        kernel.known_children.lock().unwrap().insert(gpid, exited_flag);
+                        children.push_inproc_child(gpid, kernel.config.pgid);
+                        kernel.clone_for_waitable_vm_child(
+                            gpid,
+                            clear_ctid,
+                            NoopPrivilegeRatchet::default(),
+                        )
+                    } else {
+                        kernel.clone_for_thread(
+                            req.child_tid,
+                            clear_ctid,
+                            NoopPrivilegeRatchet::default(),
+                        )
+                    };
                     let Ok(vm_handle) = vcpu.clone_vm_handle() else {
+                        if let Some(gpid) = waitable_pid {
+                            children.finish_inproc_child(gpid, 1 << 8);
+                        }
                         vcpu.complete_syscall(hypercage_abi::errno::neg(
                             hypercage_abi::errno::EAGAIN,
                         ))
@@ -1531,17 +1548,20 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                         .spawn(move || {
                             let Ok(mut child_vcpu) = vm_handle.spawn_vcpu() else {
                                 child_kernel.signals.unregister_thread(child_kernel.tid);
+                                if let Some(gpid) = waitable_pid {
+                                    child_children.finish_inproc_child(gpid, 1 << 8);
+                                }
                                 return;
                             };
                             let _ = child_vcpu.set_fs_base(child_tls.unwrap_or(parent_fs));
                             child_vcpu.set_deadline(child_kernel.execution_deadline);
-                            if child_vcpu
+                            let child_code: i32 = if child_vcpu
                                 .enter_user_with_regs(
                                     &hypercage_abi::hypervisor::VcpuRegs::X86_64(child_regs),
                                 )
                                 .is_ok()
                             {
-                                if let Err(e) = run_darwin_x86_vcpu_thread(
+                                match run_darwin_x86_vcpu_thread(
                                     &mut child_vcpu,
                                     &mut child_kernel,
                                     child_cfg.as_ref(),
@@ -1551,14 +1571,31 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                     &child_runtime,
                                     child_parent_ctrl.as_ref(),
                                     false,
-                                    false,
+                                    waitable_pid.is_some(),
                                 ) {
-                                    eprintln!("[darwin-x86-vcpu] worker thread error: {e}");
-                                    child_kernel.signal_process_exit_signal(11);
-                                    child_kernel.handle_thread_exit(&mut child_vcpu);
+                                    Ok(code) => code,
+                                    Err(e) => {
+                                        eprintln!("[darwin-x86-vcpu] worker thread error: {e}");
+                                        child_kernel.signal_process_exit_signal(11);
+                                        child_kernel.handle_thread_exit(&mut child_vcpu);
+                                        128 + 11
+                                    }
                                 }
                             } else {
                                 child_kernel.handle_thread_exit(&mut child_vcpu);
+                                1
+                            };
+                            if let Some(gpid) = waitable_pid {
+                                let code = child_code;
+                                let term_sig = child_kernel
+                                    .exit_group_signal
+                                    .load(Ordering::Acquire);
+                                let wstatus = if term_sig > 0 {
+                                    term_sig & 0x7F
+                                } else {
+                                    (code & 0xFF) << 8
+                                };
+                                child_children.finish_inproc_child(gpid, wstatus);
                             }
                         }) {
                         Ok(handle) => {
@@ -1567,6 +1604,9 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 .map_err(SandboxError::Backend)?;
                         }
                         Err(_) => {
+                            if let Some(gpid) = waitable_pid {
+                                children.finish_inproc_child(gpid, 1 << 8);
+                            }
                             vcpu.complete_syscall(hypercage_abi::errno::neg(
                                 hypercage_abi::errno::EAGAIN,
                             ))

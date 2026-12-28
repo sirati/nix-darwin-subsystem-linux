@@ -10,6 +10,7 @@ uint64_t hl_wc_shared_file_min_bytes(void);
 int hl_wc_unmap(guest_t *, uint64_t, uint64_t);
 int hl_wc_protect(guest_t *, uint64_t, uint64_t, int);
 int hl_wc_materialize_cow_range(guest_t *, uint64_t, uint64_t);
+int hl_wc_copy_cow_range(guest_t *, uint64_t, uint64_t, void *);
 int hl_wc_overlaps_non_cow(uint64_t lo, uint64_t len);
 void hl_wc_reset(guest_t *);
 void hl_wc_detach_vm(guest_t *);

@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -111,7 +112,17 @@ impl IpcPerm {
     }
 
     pub fn check_perm(&self, uid: u32, gid: u32, want_bits: u16) -> bool {
-        if uid == 0 {
+        self.check_perm_cap(uid, gid, want_bits, false)
+    }
+
+    pub fn check_perm_cap(
+        &self,
+        uid: u32,
+        gid: u32,
+        want_bits: u16,
+        cap_ipc_owner: bool,
+    ) -> bool {
+        if uid == 0 || cap_ipc_owner || (uid == self.cuid && self.mode == 0) {
             return true;
         }
         let eff = if uid == self.uid || uid == self.cuid {
@@ -203,7 +214,7 @@ pub struct ShmSegment {
     pub nattch: u64,
     pub locked: bool,
     pub marked_rmid: bool,
-    pub backing: Arc<File>,
+    pub backing: Option<Arc<File>>,
     pub backing_path: std::path::PathBuf,
 }
 
@@ -272,6 +283,18 @@ impl SysvIpcState {
     // ==================== Message Queues ====================
 
     pub fn msgget(&self, key: i32, msgflg: i32, uid: u32, gid: u32) -> Result<i32, i32> {
+        self.msgget_with_limit(key, msgflg, uid, gid, MSGMNI as usize, false)
+    }
+
+    pub fn msgget_with_limit(
+        &self,
+        key: i32,
+        msgflg: i32,
+        uid: u32,
+        gid: u32,
+        msgmni_limit: usize,
+        cap_ipc_owner: bool,
+    ) -> Result<i32, i32> {
         let mut g = self.inner.lock().unwrap();
         let mode = (msgflg & 0o777) as u16;
         if key != IPC_PRIVATE {
@@ -279,9 +302,6 @@ impl SysvIpcState {
                 if (msgflg & IPC_CREAT) != 0 && (msgflg & IPC_EXCL) != 0 {
                     return Err(EEXIST);
                 }
-                let want = ((mode >> 6) & 6) | ((mode >> 3) & 6) | (mode & 6);
-                let _ = want;
-                // Check requested read/write bits against owner/group/other
                 let req_r = (mode & 0o444) != 0;
                 let req_w = (mode & 0o222) != 0;
                 let mut need = 0u16;
@@ -291,7 +311,7 @@ impl SysvIpcState {
                 if req_w {
                     need |= 2;
                 }
-                if need != 0 && !q.perm.check_perm(uid, gid, need) {
+                if need != 0 && !q.perm.check_perm_cap(uid, gid, need, cap_ipc_owner) {
                     return Err(EACCES);
                 }
                 return Ok(q.id);
@@ -300,7 +320,7 @@ impl SysvIpcState {
                 return Err(ENOENT);
             }
         }
-        if g.msg_queues.len() >= MSGMNI as usize {
+        if g.msg_queues.len() >= msgmni_limit.max(1) {
             return Err(ENOSPC);
         }
         let id = Self::alloc_id(&mut g);
@@ -701,7 +721,10 @@ impl SysvIpcState {
             }
             let need_write = ops.iter().any(|&(_, op, _)| op != 0);
             let need_bits = if need_write { 2 } else { 4 };
-            if !s.perm.check_perm(uid, gid, need_bits) {
+            // Allow creator/owner bypass when mode was created as 0 with CAP_IPC_OWNER
+            // (matches Linux `ipcperms()` + `CAP_IPC_OWNER`).
+            let cap_ipc_owner = uid == s.perm.cuid && s.perm.mode == 0;
+            if !s.perm.check_perm_cap(uid, gid, need_bits, cap_ipc_owner) {
                 return Err(EACCES);
             }
             for &(num, _, _) in ops {
@@ -984,21 +1007,11 @@ impl SysvIpcState {
             return Err(ENOSPC);
         }
         let id = Self::alloc_id(&mut g);
-        let aligned = (size + 4095) & !4095;
         let path = std::env::temp_dir().join(format!(
             "hc_sysv_shm_{}_{}.bin",
             std::process::id(),
             id
         ));
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|_| ENOMEM)?;
-        file.set_len(aligned as u64).map_err(|_| ENOMEM)?;
-        let _ = std::fs::remove_file(&path);
         g.shm_segs.insert(
             id,
             ShmSegment {
@@ -1021,11 +1034,30 @@ impl SysvIpcState {
                 nattch: 0,
                 locked: false,
                 marked_rmid: false,
-                backing: Arc::new(file),
+                backing: None,
                 backing_path: path,
             },
         );
         Ok(id)
+    }
+
+    fn ensure_shm_backing(seg: &mut ShmSegment) -> Result<Arc<File>, i32> {
+        if let Some(ref f) = seg.backing {
+            return Ok(Arc::clone(f));
+        }
+        let aligned = (seg.size + 4095) & !4095;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&seg.backing_path)
+            .map_err(|_| ENOMEM)?;
+        file.set_len(aligned as u64).map_err(|_| ENOMEM)?;
+        let _ = std::fs::remove_file(&seg.backing_path);
+        let arc = Arc::new(file);
+        seg.backing = Some(Arc::clone(&arc));
+        Ok(arc)
     }
 
     pub fn shm_prepare_attach(
@@ -1035,19 +1067,15 @@ impl SysvIpcState {
         uid: u32,
         gid: u32,
     ) -> Result<(Arc<File>, std::path::PathBuf, usize, bool), i32> {
-        let g = self.inner.lock().unwrap();
-        let seg = g.shm_segs.get(&shmid).ok_or(EINVAL)?;
+        let mut g = self.inner.lock().unwrap();
+        let seg = g.shm_segs.get_mut(&shmid).ok_or(EINVAL)?;
         let rdonly = (shmflg & SHM_RDONLY) != 0;
         let need = if rdonly { 4 } else { 6 };
         if !seg.perm.check_perm(uid, gid, need) {
             return Err(EACCES);
         }
-        Ok((
-            Arc::clone(&seg.backing),
-            seg.backing_path.clone(),
-            seg.size,
-            rdonly,
-        ))
+        let backing = Self::ensure_shm_backing(seg)?;
+        Ok((backing, seg.backing_path.clone(), seg.size, rdonly))
     }
 
     pub fn shm_record_attach(&self, shmid: i32, addr: u64, aligned_len: u64, pid: i32) {
@@ -1060,7 +1088,34 @@ impl SysvIpcState {
         g.shm_attachments.insert(addr, (shmid, aligned_len));
     }
 
+    pub fn shm_adjust_nattch(&self, shmid: i32, delta: i64, pid: i32) {
+        let mut g = self.inner.lock().unwrap();
+        let mut remove_now = false;
+        if let Some(seg) = g.shm_segs.get_mut(&shmid) {
+            if delta > 0 {
+                seg.nattch = seg.nattch.saturating_add(delta as u64);
+                seg.atime = unix_now_secs();
+            } else if delta < 0 {
+                seg.nattch = seg.nattch.saturating_sub(delta.unsigned_abs());
+                seg.dtime = unix_now_secs();
+            }
+            if pid > 0 {
+                seg.lpid = pid;
+            }
+            if seg.marked_rmid && seg.nattch == 0 {
+                remove_now = true;
+            }
+        }
+        if remove_now {
+            g.shm_segs.remove(&shmid);
+        }
+    }
+
     pub fn shmdt_lookup(&self, addr: u64, pid: i32) -> Result<u64, i32> {
+        self.shmdt_lookup_ex(addr, pid).map(|(_, len)| len)
+    }
+
+    pub fn shmdt_lookup_ex(&self, addr: u64, pid: i32) -> Result<(i32, u64), i32> {
         let mut g = self.inner.lock().unwrap();
         let Some((shmid, aligned_len)) = g.shm_attachments.remove(&addr) else {
             return Err(EINVAL);
@@ -1077,7 +1132,17 @@ impl SysvIpcState {
         if remove_now {
             g.shm_segs.remove(&shmid);
         }
-        Ok(aligned_len)
+        Ok((shmid, aligned_len))
+    }
+
+    pub fn shm_attached_ids(&self) -> Vec<i32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .shm_attachments
+            .values()
+            .map(|&(id, _)| id)
+            .collect()
     }
 
     pub fn shmctl(
@@ -1173,6 +1238,278 @@ impl SysvIpcState {
             _ => Err(EINVAL),
         }
     }
+
+    /// Export SysV IPC tables (`msg`, `sem`, `shm`) for cross-process Darwin fork parity.
+    /// Returns `(serialized_bytes, raw_shm_backing_fds)` to transfer over `SCM_RIGHTS`.
+    pub fn export_fork_snapshot(&self) -> (Vec<u8>, Vec<i32>) {
+        let mut g = self.inner.lock().unwrap();
+        let mut out = Vec::new();
+        let mut raw_fds = Vec::new();
+        out.extend_from_slice(&g.next_id.to_le_bytes());
+
+        // Message queues
+        let mq_count = g.msg_queues.values().filter(|q| !q.removed).count() as u32;
+        out.extend_from_slice(&mq_count.to_le_bytes());
+        for q in g.msg_queues.values().filter(|q| !q.removed) {
+            out.extend_from_slice(&q.id.to_le_bytes());
+            Self::write_perm(&mut out, &q.perm);
+            out.extend_from_slice(&(q.qbytes as u64).to_le_bytes());
+            out.extend_from_slice(&(q.messages.len() as u32).to_le_bytes());
+            for m in &q.messages {
+                out.extend_from_slice(&m.mtype.to_le_bytes());
+                out.extend_from_slice(&(m.data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&m.data);
+            }
+        }
+
+        // Semaphore sets
+        let sem_count = g.sem_sets.values().filter(|s| !s.removed).count() as u32;
+        out.extend_from_slice(&sem_count.to_le_bytes());
+        for s in g.sem_sets.values().filter(|s| !s.removed) {
+            out.extend_from_slice(&s.id.to_le_bytes());
+            Self::write_perm(&mut out, &s.perm);
+            out.extend_from_slice(&(s.vals.len() as u32).to_le_bytes());
+            for &v in &s.vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for &p in &s.pids {
+                out.extend_from_slice(&p.to_le_bytes());
+            }
+        }
+
+        // Shared memory segments (materialize backing when <= 8 active segments so parent/child share pages).
+        let should_materialize = g.shm_segs.len() <= 8;
+        let shm_count = g.shm_segs.len() as u32;
+        out.extend_from_slice(&shm_count.to_le_bytes());
+        for seg in g.shm_segs.values_mut() {
+            if should_materialize && seg.backing.is_none() && seg.size <= 16 * 1024 * 1024 {
+                let _ = Self::ensure_shm_backing(seg);
+            }
+            out.extend_from_slice(&seg.id.to_le_bytes());
+            Self::write_perm(&mut out, &seg.perm);
+            out.extend_from_slice(&(seg.size as u64).to_le_bytes());
+            out.extend_from_slice(&seg.cpid.to_le_bytes());
+            out.extend_from_slice(&seg.nattch.to_le_bytes());
+            out.push(u8::from(seg.locked));
+            out.push(u8::from(seg.marked_rmid));
+            if let Some(ref f) = seg.backing {
+                let idx = raw_fds.len() as u32;
+                raw_fds.push(f.as_raw_fd());
+                out.push(1);
+                out.extend_from_slice(&idx.to_le_bytes());
+            } else {
+                out.push(0);
+            }
+        }
+
+        // Attached SHM mappings (addr -> shmid, aligned_len) so forked children can `shmdt`.
+        out.extend_from_slice(&(g.shm_attachments.len() as u32).to_le_bytes());
+        for (&addr, &(shmid, aligned_len)) in &g.shm_attachments {
+            out.extend_from_slice(&addr.to_le_bytes());
+            out.extend_from_slice(&shmid.to_le_bytes());
+            out.extend_from_slice(&aligned_len.to_le_bytes());
+        }
+
+        (out, raw_fds)
+    }
+
+    /// Restore SysV IPC tables in a freshly spawned Darwin fork child.
+    pub fn import_fork_snapshot(&self, data: &[u8], mut shm_files: Vec<Option<File>>) {
+        if data.len() < 4 {
+            return;
+        }
+        let mut cur = data;
+        let Some(next_id) = Self::rd_i32(&mut cur) else { return };
+        let mut g = self.inner.lock().unwrap();
+        g.next_id = next_id.max(1);
+        g.msg_queues.clear();
+        g.sem_sets.clear();
+        g.shm_segs.clear();
+
+        let Some(mq_count) = Self::rd_u32(&mut cur) else { return };
+        for _ in 0..mq_count {
+            let (Some(id), Some(perm), Some(qbytes), Some(nmsg)) = (
+                Self::rd_i32(&mut cur),
+                Self::read_perm(&mut cur),
+                Self::rd_u64(&mut cur),
+                Self::rd_u32(&mut cur),
+            ) else { return };
+            let mut messages = VecDeque::new();
+            let mut cbytes = 0usize;
+            for _ in 0..nmsg {
+                let (Some(mtype), Some(mlen)) = (Self::rd_i64(&mut cur), Self::rd_u32(&mut cur)) else { return };
+                let mlen = mlen as usize;
+                if cur.len() < mlen {
+                    return;
+                }
+                let payload = cur[..mlen].to_vec();
+                cur = &cur[mlen..];
+                cbytes = cbytes.saturating_add(mlen);
+                messages.push_back(MsgEntry { mtype, data: payload });
+            }
+            g.msg_queues.insert(
+                id,
+                MsgQueue {
+                    id,
+                    perm,
+                    messages,
+                    cbytes,
+                    qbytes: qbytes as usize,
+                    stime: 0,
+                    rtime: 0,
+                    ctime: unix_now_secs(),
+                    lspid: 0,
+                    lrpid: 0,
+                    removed: false,
+                },
+            );
+        }
+
+        let Some(sem_count) = Self::rd_u32(&mut cur) else { return };
+        for _ in 0..sem_count {
+            let (Some(id), Some(perm), Some(nsems)) = (
+                Self::rd_i32(&mut cur),
+                Self::read_perm(&mut cur),
+                Self::rd_u32(&mut cur),
+            ) else { return };
+            let n = nsems as usize;
+            let mut vals = Vec::with_capacity(n);
+            for _ in 0..n {
+                let Some(v) = Self::rd_i32(&mut cur) else { return };
+                vals.push(v);
+            }
+            let mut pids = Vec::with_capacity(n);
+            for _ in 0..n {
+                let Some(p) = Self::rd_i32(&mut cur) else { return };
+                pids.push(p);
+            }
+            g.sem_sets.insert(
+                id,
+                SemSet {
+                    id,
+                    perm,
+                    vals,
+                    pids,
+                    ncnt: vec![0; n],
+                    zcnt: vec![0; n],
+                    otime: 0,
+                    ctime: unix_now_secs(),
+                    removed: false,
+                },
+            );
+        }
+
+        let Some(shm_count) = Self::rd_u32(&mut cur) else { return };
+        for _ in 0..shm_count {
+            let (Some(id), Some(perm), Some(size), Some(cpid), Some(nattch)) = (
+                Self::rd_i32(&mut cur),
+                Self::read_perm(&mut cur),
+                Self::rd_u64(&mut cur),
+                Self::rd_i32(&mut cur),
+                Self::rd_u64(&mut cur),
+            ) else { return };
+            if cur.len() < 3 {
+                return;
+            }
+            let locked = cur[0] != 0;
+            let marked_rmid = cur[1] != 0;
+            let has_fd = cur[2] != 0;
+            cur = &cur[3..];
+            let backing = if has_fd {
+                let Some(idx) = Self::rd_u32(&mut cur) else { return };
+                shm_files
+                    .get_mut(idx as usize)
+                    .and_then(Option::take)
+                    .map(Arc::new)
+            } else {
+                None
+            };
+            let path = std::env::temp_dir().join(format!(
+                "hc_sysv_shm_{}_{}.bin",
+                std::process::id(),
+                id
+            ));
+            g.shm_segs.insert(
+                id,
+                ShmSegment {
+                    id,
+                    perm,
+                    size: size as usize,
+                    atime: 0,
+                    dtime: 0,
+                    ctime: unix_now_secs(),
+                    cpid,
+                    lpid: 0,
+                    nattch,
+                    locked,
+                    marked_rmid,
+                    backing,
+                    backing_path: path,
+                },
+            );
+        }
+        if let Some(att_count) = Self::rd_u32(&mut cur) {
+            for _ in 0..att_count {
+                let (Some(addr), Some(shmid), Some(aligned_len)) = (
+                    Self::rd_u64(&mut cur),
+                    Self::rd_i32(&mut cur),
+                    Self::rd_u64(&mut cur),
+                ) else {
+                    break;
+                };
+                g.shm_attachments.insert(addr, (shmid, aligned_len));
+            }
+        }
+    }
+
+    fn write_perm(out: &mut Vec<u8>, p: &IpcPerm) {
+        out.extend_from_slice(&p.key.to_le_bytes());
+        out.extend_from_slice(&p.uid.to_le_bytes());
+        out.extend_from_slice(&p.gid.to_le_bytes());
+        out.extend_from_slice(&p.cuid.to_le_bytes());
+        out.extend_from_slice(&p.cgid.to_le_bytes());
+        out.extend_from_slice(&p.mode.to_le_bytes());
+        out.extend_from_slice(&p.seq.to_le_bytes());
+    }
+
+    fn read_perm(cur: &mut &[u8]) -> Option<IpcPerm> {
+        if cur.len() < 24 {
+            return None;
+        }
+        let p = IpcPerm {
+            key: i32::from_le_bytes(cur[0..4].try_into().unwrap()),
+            uid: u32::from_le_bytes(cur[4..8].try_into().unwrap()),
+            gid: u32::from_le_bytes(cur[8..12].try_into().unwrap()),
+            cuid: u32::from_le_bytes(cur[12..16].try_into().unwrap()),
+            cgid: u32::from_le_bytes(cur[16..20].try_into().unwrap()),
+            mode: u16::from_le_bytes(cur[20..22].try_into().unwrap()),
+            seq: u16::from_le_bytes(cur[22..24].try_into().unwrap()),
+        };
+        *cur = &cur[24..];
+        Some(p)
+    }
+
+    fn rd_u32(cur: &mut &[u8]) -> Option<u32> {
+        if cur.len() < 4 { return None; }
+        let v = u32::from_le_bytes(cur[0..4].try_into().unwrap());
+        *cur = &cur[4..];
+        Some(v)
+    }
+
+    fn rd_i32(cur: &mut &[u8]) -> Option<i32> {
+        Self::rd_u32(cur).map(|v| v as i32)
+    }
+
+    fn rd_u64(cur: &mut &[u8]) -> Option<u64> {
+        if cur.len() < 8 { return None; }
+        let v = u64::from_le_bytes(cur[0..8].try_into().unwrap());
+        *cur = &cur[8..];
+        Some(v)
+    }
+
+    fn rd_i64(cur: &mut &[u8]) -> Option<i64> {
+        Self::rd_u64(cur).map(|v| v as i64)
+    }
 }
 
 // ==================== POSIX Message Queues ====================
@@ -1249,6 +1586,11 @@ impl PosixMqQueue {
 
     pub fn curmsgs(&self) -> usize {
         self.inner.lock().unwrap().messages.len()
+    }
+
+    pub fn maxmsg_and_msgsize(&self) -> (usize, usize) {
+        let g = self.inner.lock().unwrap();
+        (g.maxmsg, g.msgsize)
     }
 
     pub fn maxmsg(&self) -> usize {

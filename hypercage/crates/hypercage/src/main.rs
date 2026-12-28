@@ -392,6 +392,7 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     let mut allow_jit = false;
     let mut seccomp_vmm = false;
     let mut landlock_root = false;
+    let mut strict_sandbox = false;
     let mut ram_mb: u64 = 64;
     let mut fast_exit = false;
     let mut show_stats = false;
@@ -436,6 +437,7 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
                 }
                 landlock_root = true;
                 drop_caps = true;
+                strict_sandbox = true;
             }
             "--ro-root" => root_writable = false,
             "--tmpfs" => {
@@ -687,6 +689,7 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     }
     cfg.drop_caps = drop_caps;
     cfg.allow_io_uring = allow_io_uring;
+    cfg.allow_container_bpf_keyring = !strict_sandbox;
     cfg.allow_vulkan_unsafe = allow_vulkan_unsafe;
     cfg.allow_audio = allow_audio;
     cfg.allow_wayland = allow_wayland;

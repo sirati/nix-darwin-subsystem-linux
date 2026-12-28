@@ -2599,6 +2599,149 @@ impl SharedMemoryManager {
         g.brk_mapped_end = mapped_end.max(vma_end);
     }
 
+    /// Pure-safe Linux `remap_file_pages(2)` emulation: maps `size` bytes at `addr`
+    /// inside an existing `MAP_SHARED` file-backed VMA to file page offset `pgoff`.
+    pub fn remap_file_pages<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        addr: u64,
+        size: u64,
+        prot: u64,
+        pgoff: u64,
+        _flags: u64,
+    ) -> i64 {
+        if prot != 0 {
+            return errno::neg(EINVAL);
+        }
+        if (addr & 4095) != 0 || (size & 4095) != 0 {
+            return errno::neg(EINVAL);
+        }
+        let len = if size == 0 { 4096 } else { size };
+        let Some(end) = addr.checked_add(len) else {
+            return errno::neg(EINVAL);
+        };
+        let Some(new_file_off) = pgoff.checked_mul(4096) else {
+            return errno::neg(EINVAL);
+        };
+        let mut g = self.inner.lock().unwrap();
+        // Find the VMA covering [addr, end).
+        let Some((&vma_start, vma_ref)) = g.vmas.range(..=addr).next_back() else {
+            return errno::neg(EINVAL);
+        };
+        let vma_end = vma_start.saturating_add(vma_ref.len);
+        if end > vma_end {
+            return errno::neg(EINVAL);
+        }
+        let Some(ref sb) = vma_ref.shared_backing else {
+            return errno::neg(EINVAL);
+        };
+        if let Ok(meta) = sb.file.metadata() {
+            let file_pages = (meta.len().saturating_add(4095)) & !4095u64;
+            if new_file_off.saturating_add(len) > file_pages {
+                return errno::neg(EINVAL);
+            }
+        }
+        let file = Arc::clone(&sb.file);
+        let host_path = sb.host_path.clone();
+        let writable = sb.writable;
+        let memfd_seals = sb.memfd_seals.as_ref().map(Arc::clone);
+        let perms = vma_ref.perms;
+        let label = vma_ref.label.clone();
+
+        // Flush existing dirty pages of the VMA before remapping this slice.
+        if let Some(region) = g.vmas.get_mut(&vma_start) {
+            flush_vma_region(mem, vma_start, region, vma_start, vma_end);
+        }
+
+        // Split the VMA into [vma_start, addr), [addr, end), [end, vma_end).
+        let orig = g.vmas.remove(&vma_start).unwrap();
+        if addr > vma_start {
+            let left_len = addr - vma_start;
+            let left_sb = orig
+                .shared_backing
+                .as_ref()
+                .and_then(|s| s.subslice(0, left_len));
+            g.vmas.insert(
+                vma_start,
+                VmaRegion {
+                    len: left_len,
+                    perms: orig.perms,
+                    label: orig.label.clone(),
+                    shared_backing: left_sb,
+                    needs_zero: false,
+                    wx_jit_dual: false,
+                    wipe_on_fork: orig.wipe_on_fork,
+                },
+            );
+        }
+        if end < vma_end {
+            let right_off = end - vma_start;
+            let right_len = vma_end - end;
+            let right_sb = orig
+                .shared_backing
+                .as_ref()
+                .and_then(|s| s.subslice(right_off, right_len));
+            g.vmas.insert(
+                end,
+                VmaRegion {
+                    len: right_len,
+                    perms: orig.perms,
+                    label: orig.label.clone(),
+                    shared_backing: right_sb,
+                    needs_zero: false,
+                    wx_jit_dual: false,
+                    wipe_on_fork: orig.wipe_on_fork,
+                },
+            );
+        }
+
+        // Populate [addr, end) from the backing file at `new_file_off` (direct mmap if supported).
+        let direct_ok = mem
+            .map_shared_file(addr, len, file.as_raw_fd(), new_file_off, writable)
+            .unwrap_or(false);
+        if direct_ok {
+            let _ = mem.map_pages(addr, len, perms);
+        }
+        let mut last_synced = Vec::new();
+        if !direct_ok {
+            let mut data = vec![0u8; len as usize];
+            let mut got = 0usize;
+            while got < data.len() {
+                match file.read_at(&mut data[got..], new_file_off + got as u64) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => got += k,
+                }
+            }
+            if mem.write_bytes(addr, &data).is_err() {
+                return errno::neg(EINVAL);
+            }
+            last_synced = data;
+            self.has_buffered_shared.store(true, Ordering::Release);
+        }
+        g.vmas.insert(
+            addr,
+            VmaRegion {
+                len,
+                perms,
+                label,
+                shared_backing: Some(SharedFileBacking {
+                    file,
+                    host_path,
+                    file_offset: new_file_off,
+                    mapped_len: len,
+                    writable,
+                    host_direct_mmap: direct_ok,
+                    memfd_seals,
+                    last_synced,
+                }),
+                needs_zero: false,
+                wx_jit_dual: false,
+                wipe_on_fork: false,
+            },
+        );
+        0
+    }
+
     /// Hold the VMA table lock across host `fork()` so no peer vCPU thread leaves it locked in the child.
     pub fn with_locked<R>(&self, f: impl FnOnce() -> R) -> R {
         let _guard = self.inner.lock().unwrap();
