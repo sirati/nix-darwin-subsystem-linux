@@ -608,8 +608,26 @@ impl KeyringSubsystem {
         id
     }
 
+    fn resolve_existing_id(&self, spec: i32) -> Result<i32, i32> {
+        let id = match spec {
+            KEY_SPEC_THREAD_KEYRING => self.thread_keyring,
+            KEY_SPEC_PROCESS_KEYRING => self.process_keyring,
+            KEY_SPEC_SESSION_KEYRING => self.session_keyring,
+            KEY_SPEC_USER_KEYRING => self.user_keyring,
+            KEY_SPEC_USER_SESSION_KEYRING => self.user_session_keyring,
+            positive if positive > 0 => positive,
+            _ => return Err(EINVAL),
+        };
+        if self.keys.contains_key(&id) {
+            Ok(id)
+        } else {
+            Err(ENOENT)
+        }
+    }
+
     pub fn update(&mut self, serial: i32, payload: &[u8]) -> Result<(), i32> {
-        let entry = self.keys.get_mut(&serial).ok_or(ENOENT)?;
+        let id = self.resolve_existing_id(serial)?;
+        let entry = self.keys.get_mut(&id).ok_or(ENOENT)?;
         if entry.revoked {
             return Err(EKEYREVOKED);
         }
@@ -618,7 +636,8 @@ impl KeyringSubsystem {
     }
 
     pub fn read(&self, serial: i32) -> Result<Vec<u8>, i32> {
-        let entry = self.keys.get(&serial).ok_or(ENOENT)?;
+        let id = self.resolve_existing_id(serial)?;
+        let entry = self.keys.get(&id).ok_or(ENOENT)?;
         if entry.revoked {
             return Err(EKEYREVOKED);
         }
@@ -634,7 +653,8 @@ impl KeyringSubsystem {
     }
 
     pub fn describe(&self, serial: i32) -> Result<String, i32> {
-        let entry = self.keys.get(&serial).ok_or(ENOENT)?;
+        let id = self.resolve_existing_id(serial)?;
+        let entry = self.keys.get(&id).ok_or(ENOENT)?;
         if entry.revoked {
             return Err(EKEYREVOKED);
         }
@@ -642,15 +662,17 @@ impl KeyringSubsystem {
     }
 
     pub fn revoke(&mut self, serial: i32) -> Result<(), i32> {
-        let entry = self.keys.get_mut(&serial).ok_or(ENOENT)?;
+        let id = self.resolve_existing_id(serial)?;
+        let entry = self.keys.get_mut(&id).ok_or(ENOENT)?;
         entry.revoked = true;
         Ok(())
     }
 
     pub fn invalidate(&mut self, serial: i32) -> Result<(), i32> {
-        self.keys.remove(&serial).ok_or(ENOENT)?;
+        let id = self.resolve_existing_id(serial)?;
+        self.keys.remove(&id).ok_or(ENOENT)?;
         for entry in self.keys.values_mut() {
-            entry.links.retain(|&id| id != serial);
+            entry.links.retain(|&cid| cid != id);
         }
         Ok(())
     }

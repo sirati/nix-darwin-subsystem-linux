@@ -107,6 +107,65 @@ impl fmt::Display for HvfError {
     }
 }
 
+/// 16 KiB-aligned host/Stage-2 IPA window backing a 4 KiB-aligned guest `MAP_SHARED` mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalSharedWindowLayout {
+    /// Stage-2 granule-aligned offset into the host file passed to host `mmap`.
+    pub host_file_offset: u64,
+    /// Byte offset inside the Stage-2 window where guest page 0 begins (`0`, `4096`, `8192`, or `12288`).
+    pub in_window_offset: u64,
+    /// Stage-2 granule-aligned length passed to host `mmap` and `hv_vm_map`.
+    pub host_map_len: u64,
+}
+
+/// Compute the 16 KiB Apple Silicon Stage-2 IPA window covering a 4 KiB-aligned
+/// guest `MAP_SHARED` range `[file_offset, file_offset + len)`.
+pub fn compute_external_shared_window(
+    file_offset: u64,
+    len: u64,
+    guest_page_size: u64,
+    stage2_granule: u64,
+) -> Result<ExternalSharedWindowLayout, MemoryError> {
+    if !guest_page_size.is_power_of_two()
+        || guest_page_size < 4096
+        || !stage2_granule.is_power_of_two()
+        || stage2_granule < guest_page_size
+    {
+        return Err(MemoryError::Unaligned { addr: file_offset });
+    }
+    if (file_offset & (guest_page_size - 1)) != 0 || (len & (guest_page_size - 1)) != 0 {
+        return Err(MemoryError::Unaligned { addr: file_offset });
+    }
+    if len == 0 {
+        return Ok(ExternalSharedWindowLayout {
+            host_file_offset: file_offset & !(stage2_granule - 1),
+            in_window_offset: file_offset & (stage2_granule - 1),
+            host_map_len: 0,
+        });
+    }
+    let s2_mask = stage2_granule - 1;
+    let host_file_offset = file_offset & !s2_mask;
+    let in_window_offset = file_offset - host_file_offset;
+    let span = in_window_offset
+        .checked_add(len)
+        .ok_or(MemoryError::OutOfBounds {
+            addr: file_offset,
+            len: len as usize,
+        })?;
+    let host_map_len = span
+        .checked_add(s2_mask)
+        .ok_or(MemoryError::OutOfBounds {
+            addr: file_offset,
+            len: len as usize,
+        })?
+        & !s2_mask;
+    Ok(ExternalSharedWindowLayout {
+        host_file_offset,
+        in_window_offset,
+        host_map_len,
+    })
+}
+
 /// 16 KiB-aligned external Stage-2 IPA window allocator with free-list coalescing
 /// and `FileIdentity`-keyed read-only slot deduplication.
 ///
@@ -409,123 +468,6 @@ impl SharedHvfMacosRam {
         }
         Ok(start)
     }
-
-    #[cfg(target_arch = "aarch64")]
-    #[allow(clippy::too_many_arguments)]
-    fn map_file_overlay(
-        &self,
-        addr: u64,
-        len: u64,
-        raw_fd: i32,
-        file_offset: u64,
-        shared: bool,
-        writable: bool,
-        page_size: u64,
-    ) -> Result<bool, MemoryError> {
-        use crate::hvf_sys::{mmap, MAP_FAILED, MAP_FIXED, MAP_SHARED, PROT_READ, PROT_WRITE};
-        use hypercage_safety::{
-            PagePerms as CheckedPerms, ShareMode, Stage2AdmissionPolicy, Stage2MapRequest,
-            VmRegionInfo, VM_PROT_READ, VM_PROT_WRITE,
-        };
-        if (addr & (page_size - 1)) != 0
-            || (len & (page_size - 1)) != 0
-            || (file_offset & (page_size - 1)) != 0
-        {
-            return Err(MemoryError::Unaligned { addr });
-        }
-        if len == 0 {
-            return Ok(true);
-        }
-        let start = self.check_user_range(addr, len as usize)?;
-        let req_perms = if writable {
-            CheckedPerms::USER_RW
-        } else {
-            CheckedPerms::USER_RO
-        };
-        let region_info = hypercage_sys::query_vm_region(
-            self.ptr.wrapping_add(start) as u64,
-            len,
-        )
-        .unwrap_or(VmRegionInfo {
-            base: addr,
-            size: len,
-            external_pager: true,
-            share_mode: if shared { ShareMode::Shared } else { ShareMode::Cow },
-            shadow_depth: 0,
-            is_submap: false,
-            protection: if writable {
-                VM_PROT_READ | VM_PROT_WRITE
-            } else {
-                VM_PROT_READ
-            },
-            max_protection: VM_PROT_READ | VM_PROT_WRITE,
-        });
-        let req = Stage2MapRequest {
-            ipa: addr,
-            len,
-            granule: page_size,
-            perms: req_perms,
-            is_private_file_cow: !shared,
-        };
-        // Enforce Apple Silicon SPTM Stage-2 admission rules: never overlay
-        // `MAP_PRIVATE` COW file pages inside `hv_vm_map`'d Stage-2 RAM.
-        if !Stage2AdmissionPolicy::strict_sptm()
-            .validate_mapping(&req, &region_info)
-            .is_allowed()
-        {
-            return Ok(false);
-        }
-        let prot = if writable {
-            PROT_READ | PROT_WRITE
-        } else {
-            PROT_READ
-        };
-        let flags = MAP_FIXED | MAP_SHARED;
-        // SAFETY: `[start, start + len)` lies strictly inside our `mmap`-allocated guest RAM
-        // and passed `Stage2AdmissionPolicy::strict_sptm()` validation.
-        let res = unsafe {
-            mmap(
-                self.ptr.add(start),
-                len as usize,
-                prot,
-                flags,
-                raw_fd,
-                file_offset as i64,
-            )
-        };
-        Ok(res != MAP_FAILED)
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    fn restore_anon_overlay(&self, addr: u64, len: u64, page_size: u64) -> Result<(), MemoryError> {
-        use crate::hvf_sys::{mmap, MAP_ANON, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
-        if (addr & (page_size - 1)) != 0 || (len & (page_size - 1)) != 0 {
-            return Err(MemoryError::Unaligned { addr });
-        }
-        if len == 0 {
-            return Ok(());
-        }
-        let start = self.check_user_range(addr, len as usize)?;
-        // SAFETY: Restores fresh zeroed private anonymous RAM over `[start, start + len)`.
-        let res = unsafe {
-            mmap(
-                self.ptr.add(start),
-                len as usize,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANON | MAP_FIXED,
-                -1,
-                0,
-            )
-        };
-        if res == MAP_FAILED {
-            Err(MemoryError::OutOfBounds {
-                addr,
-                len: len as usize,
-            })
-        } else {
-            Ok(())
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -635,6 +577,22 @@ struct HvfVvarState {
     anchor: Instant,
 }
 
+struct ExternalSharedSlot {
+    ext_ipa: u64,
+    host_len: u64,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    host_ptr: *mut u8,
+    page_refs: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ExternalPageMapping {
+    slot_id: u64,
+    ext_pa: u64,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    slot_offset: u64,
+}
+
 struct HvfVmShared {
     granule: Granule,
     ram_size: u64,
@@ -648,12 +606,13 @@ struct HvfVmShared {
     ram: Arc<SharedHvfRam>,
     pt_state: Mutex<HvfPtState>,
     pt_gen: AtomicU64,
+    ext_shared_count: AtomicU32,
     vvar: Mutex<Option<HvfVvarState>>,
     next_vcpu_id: AtomicU32,
 }
 
 // SAFETY: Guest RAM (`SharedHvfMacosRam` / `SharedHvfRam`) is `Send + Sync`, and
-// supervisor page-table RAM `[0, USER_MIN_ADDR)` is serialized by `pt_state` mutex.
+// supervisor page-table RAM `[0, USER_MIN_ADDR)` and external slot pointers are serialized by `pt_state` mutex.
 unsafe impl Send for HvfVmShared {}
 // SAFETY: All interior mutable state inside `HvfVmShared` is protected by `Mutex` or atomics.
 unsafe impl Sync for HvfVmShared {}
@@ -661,7 +620,11 @@ unsafe impl Sync for HvfVmShared {}
 struct HvfPtState {
     pt: Aarch64PageTableManager,
     mapped_user_ranges: BTreeMap<u64, u64>,
-    shared_file_ranges: Vec<(u64, u64)>,
+    ext_ipa_alloc: ExternalIpaAllocator,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    next_ext_slot_id: u64,
+    ext_slots: BTreeMap<u64, ExternalSharedSlot>,
+    ext_va_pages: BTreeMap<u64, ExternalPageMapping>,
     sparse_va_to_pa: BTreeMap<u64, u64>,
     sparse_next_pa: u64,
     sparse_free_frames: Vec<u64>,
@@ -678,42 +641,99 @@ impl HvfPtState {
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn record_shared(&mut self, start: u64, end: u64) {
-        if end > start {
-            self.shared_file_ranges.push((start, end));
+    fn detach_external_range(
+        &mut self,
+        start: u64,
+        end: u64,
+        sup: Option<&mut [u8]>,
+    ) -> Vec<(u64, u64, *mut u8)> {
+        let keys: Vec<u64> = self
+            .ext_va_pages
+            .range(start..end)
+            .map(|(&va, _)| va)
+            .collect();
+        let mut freed_slots = Vec::new();
+        if let Some(sup_ram) = sup {
+            for &va in &keys {
+                let _ = self.pt.unmap_page(sup_ram, va);
+            }
         }
-    }
-
-    fn take_overlapping_shared(&mut self, start: u64, end: u64) -> Vec<(u64, u64)> {
-        let mut cuts = Vec::new();
-        let mut next = Vec::with_capacity(self.shared_file_ranges.len());
-        for (s, e) in self.shared_file_ranges.drain(..) {
-            if e <= start || s >= end {
-                next.push((s, e));
-            } else {
-                cuts.push((s.max(start), e.min(end)));
-                if s < start {
-                    next.push((s, start));
+        for va in keys {
+            if let Some(m) = self.ext_va_pages.remove(&va) {
+                let mut drop_slot = false;
+                if let Some(slot) = self.ext_slots.get_mut(&m.slot_id) {
+                    slot.page_refs = slot.page_refs.saturating_sub(1);
+                    if slot.page_refs == 0 {
+                        drop_slot = true;
+                    }
                 }
-                if e > end {
-                    next.push((end, e));
+                if drop_slot {
+                    if let Some(slot) = self.ext_slots.remove(&m.slot_id) {
+                        freed_slots.push((slot.ext_ipa, slot.host_len, slot.host_ptr));
+                    }
                 }
             }
         }
-        self.shared_file_ranges = next;
-        cuts
+        freed_slots
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    fn detach_external_range(&mut self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        let keys: Vec<u64> = self
+            .ext_va_pages
+            .range(start..end)
+            .map(|(&va, _)| va)
+            .collect();
+        let mut freed_slots = Vec::new();
+        for va in keys {
+            let _ = self.pt.unmap_page(&mut self.supervisor_ram, va);
+            if let Some(m) = self.ext_va_pages.remove(&va) {
+                let mut drop_slot = false;
+                if let Some(slot) = self.ext_slots.get_mut(&m.slot_id) {
+                    slot.page_refs = slot.page_refs.saturating_sub(1);
+                    if slot.page_refs == 0 {
+                        drop_slot = true;
+                    }
+                }
+                if drop_slot {
+                    if let Some(slot) = self.ext_slots.remove(&m.slot_id) {
+                        self.ext_ipa_alloc.free(slot.ext_ipa, slot.host_len);
+                        freed_slots.push((slot.ext_ipa, slot.host_len));
+                    }
+                }
+            }
+        }
+        freed_slots
     }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Drop for HvfVmShared {
     fn drop(&mut self) {
-        use crate::hvf_sys::{hv_vm_destroy, hv_vm_unmap};
+        use crate::hvf_sys::{hv_vm_destroy, hv_vm_unmap, munmap};
+        let mut ext_to_munmap: Vec<(*mut u8, usize)> = Vec::new();
+        if let Ok(mut st) = self.pt_state.lock() {
+            st.ext_va_pages.clear();
+            let slots = std::mem::take(&mut st.ext_slots);
+            for (_id, slot) in slots {
+                // SAFETY: Unmap every dynamic external Stage-2 IPA slot BEFORE `hv_vm_destroy`
+                // and BEFORE `munmap(host_ptr)` so XNU/HVF never leaks wired mappings or `?E` processes.
+                unsafe {
+                    let _ = hv_vm_unmap(slot.ext_ipa, slot.host_len as usize);
+                }
+                ext_to_munmap.push((slot.host_ptr, slot.host_len as usize));
+            }
+        }
         // SAFETY: All `HvfVcpu`s drop before `Arc<HvfVmShared>` reaches zero, so unmapping
-        // IPA 0 and destroying the HVF VM happens before `SharedHvfMacosRam::drop` calls `munmap`.
+        // IPA 0 and destroying the HVF VM happens before `munmap` of external slots and `SharedHvfMacosRam::drop`.
         unsafe {
             let _ = hv_vm_unmap(0, self.ram_size as usize);
             let _ = hv_vm_destroy();
+            for (ptr, len) in ext_to_munmap {
+                if !ptr.is_null() && len > 0 {
+                    munmap(ptr, len);
+                }
+            }
         }
     }
 }
@@ -729,20 +749,32 @@ pub struct HvfVm {
 pub struct HvfVcpuKicker {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     raw_vcpu: Arc<Mutex<Option<hvf_sys::HvVcpuId>>>,
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    darwin_x86_tid: Option<Arc<std::sync::atomic::AtomicU64>>,
     kick_requested: Arc<AtomicBool>,
 }
 
 impl HvfVcpuKicker {
-    /// Create a no-op kicker for non-AArch64 backends (such as `DarwinUserX86`).
+    /// Create a no-op kicker for non-HVF backends.
     pub fn noop() -> Self {
         Self {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             raw_vcpu: Arc::new(Mutex::new(None)),
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            darwin_x86_tid: None,
             kick_requested: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Request the owning vCPU to exit EL0 so the VMM loop can inspect pending signals.
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    pub(crate) fn from_darwin_x86_tid(tid: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self {
+            darwin_x86_tid: Some(tid),
+            kick_requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Request the owning vCPU to exit guest execution so the VMM loop can inspect pending signals.
     pub fn kick(&self) {
         self.kick_requested.store(true, Ordering::Release);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -753,6 +785,22 @@ impl HvfVcpuKicker {
                     // before calling `hv_vcpu_destroy`, so `id` is guaranteed live here.
                     unsafe {
                         let _ = hvf_sys::hv_vcpus_exit(&id, 1);
+                    }
+                }
+            }
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            if let Some(ref tid_atom) = self.darwin_x86_tid {
+                let tid = tid_atom.load(Ordering::Acquire);
+                if tid != 0 {
+                    extern "C" {
+                        fn pthread_kill(thread: usize, sig: i32) -> i32;
+                    }
+                    // SAFETY: `tid` is cleared before the worker thread exits; `SIGUSR2` (31)
+                    // is handled by `darwin_trap_handler` and ignored if not in guest Ring-3.
+                    unsafe {
+                        let _ = pthread_kill(tid as usize, 31);
                     }
                 }
             }
@@ -930,12 +978,16 @@ impl HvfVm {
                     pt_state: Mutex::new(HvfPtState {
                         pt,
                         mapped_user_ranges: BTreeMap::new(),
-                        shared_file_ranges: Vec::new(),
+                        ext_ipa_alloc: ExternalIpaAllocator::default_apple_silicon(),
+                        next_ext_slot_id: 1,
+                        ext_slots: BTreeMap::new(),
+                        ext_va_pages: BTreeMap::new(),
                         sparse_va_to_pa: BTreeMap::new(),
                         sparse_next_pa: low_ram_limit,
                         sparse_free_frames: Vec::new(),
                     }),
                     pt_gen: AtomicU64::new(0),
+                    ext_shared_count: AtomicU32::new(0),
                     vvar: Mutex::new(None),
                     next_vcpu_id: AtomicU32::new(0),
                 }),
@@ -985,13 +1037,16 @@ impl HvfVm {
                     pt_state: Mutex::new(HvfPtState {
                         pt,
                         mapped_user_ranges: BTreeMap::new(),
-                        shared_file_ranges: Vec::new(),
+                        ext_ipa_alloc: ExternalIpaAllocator::default_apple_silicon(),
+                        ext_slots: BTreeMap::new(),
+                        ext_va_pages: BTreeMap::new(),
                         sparse_va_to_pa: BTreeMap::new(),
                         sparse_next_pa: low_ram_limit,
                         sparse_free_frames: Vec::new(),
                         supervisor_ram,
                     }),
                     pt_gen: AtomicU64::new(0),
+                    ext_shared_count: AtomicU32::new(0),
                     vvar: Mutex::new(None),
                     next_vcpu_id: AtomicU32::new(0),
                 }),
@@ -1200,16 +1255,45 @@ impl HvfVcpu {
         let ram_len = self.shared.ram_size;
         {
             let mut st = self.shared.pt_state.lock().unwrap();
-            let shared_ranges = std::mem::take(&mut st.shared_file_ranges);
+            let ext_pages: Vec<u64> = std::mem::take(&mut st.ext_va_pages).into_keys().collect();
+            let ext_slots = std::mem::take(&mut st.ext_slots);
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            for (s, e_raw) in shared_ranges {
-                let e = e_raw.min(ram_len);
-                if e > s {
-                    let _ = self.shared.ram.restore_anon_overlay(s, e - s, ps);
+            {
+                use crate::hvf_sys::{hv_vm_unmap, munmap};
+                // SAFETY: `pt_state` mutex serializes supervisor RAM writes.
+                let sup = unsafe {
+                    core::slice::from_raw_parts_mut(self.shared.ram.ptr, USER_MIN_ADDR as usize)
+                };
+                for va in ext_pages {
+                    let _ = st.pt.unmap_page(sup, va);
+                }
+                for (_id, slot) in ext_slots {
+                    // SAFETY: Unmap dynamic Stage-2 IPA before `munmap` and returning IPA to allocator.
+                    unsafe {
+                        let _ = hv_vm_unmap(slot.ext_ipa, slot.host_len as usize);
+                        if !slot.host_ptr.is_null() && slot.host_len > 0 {
+                            munmap(slot.host_ptr, slot.host_len as usize);
+                        }
+                    }
+                    st.ext_ipa_alloc.free(slot.ext_ipa, slot.host_len);
                 }
             }
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            let _ = shared_ranges;
+            {
+                let HvfPtState {
+                    pt,
+                    supervisor_ram,
+                    ext_ipa_alloc,
+                    ..
+                } = &mut *st;
+                for va in ext_pages {
+                    let _ = pt.unmap_page(supervisor_ram, va);
+                }
+                for (_id, slot) in ext_slots {
+                    ext_ipa_alloc.free(slot.ext_ipa, slot.host_len);
+                }
+            }
+            self.shared.ext_shared_count.store(0, Ordering::Release);
 
             let ranges = std::mem::take(&mut st.mapped_user_ranges);
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1399,10 +1483,12 @@ impl GuestMemory for HvfVcpu {
             addr,
             len: buf.len(),
         })?;
-        if end <= self.shared.low_ram_limit {
+        if end <= self.shared.low_ram_limit
+            && self.shared.ext_shared_count.load(Ordering::Acquire) == 0
+        {
             return self.shared.ram.read_bytes(addr, buf);
         }
-        if addr < SPARSE_VA_MIN {
+        if end > self.shared.low_ram_limit && addr < SPARSE_VA_MIN {
             return Err(MemoryError::OutOfBounds {
                 addr,
                 len: buf.len(),
@@ -1416,15 +1502,37 @@ impl GuestMemory for HvfVcpu {
             let page_va = cur_va & !(ps - 1);
             let page_off = (cur_va - page_va) as usize;
             let chunk = ((ps as usize) - page_off).min(buf.len() - off);
-            let Some(&pa) = st.sparse_va_to_pa.get(&page_va) else {
-                return Err(MemoryError::OutOfBounds {
-                    addr: cur_va,
-                    len: chunk,
-                });
-            };
-            self.shared
-                .ram
-                .read_bytes(pa + page_off as u64, &mut buf[off..off + chunk])?;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(ext) = st.ext_va_pages.get(&page_va) {
+                if let Some(slot) = st.ext_slots.get(&ext.slot_id) {
+                    let src_off = (ext.slot_offset as usize) + page_off;
+                    if src_off + chunk <= slot.host_len as usize {
+                        // SAFETY: `pt_state` lock keeps `slot.host_ptr` mapped and valid for `[0, slot.host_len)`.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                slot.host_ptr.add(src_off),
+                                buf.as_mut_ptr().add(off),
+                                chunk,
+                            );
+                        }
+                        off += chunk;
+                        continue;
+                    }
+                }
+            }
+            if cur_va < self.shared.low_ram_limit {
+                self.shared.ram.read_bytes(cur_va, &mut buf[off..off + chunk])?;
+            } else {
+                let Some(&pa) = st.sparse_va_to_pa.get(&page_va) else {
+                    return Err(MemoryError::OutOfBounds {
+                        addr: cur_va,
+                        len: chunk,
+                    });
+                };
+                self.shared
+                    .ram
+                    .read_bytes(pa + page_off as u64, &mut buf[off..off + chunk])?;
+            }
             off += chunk;
         }
         Ok(())
@@ -1438,10 +1546,12 @@ impl GuestMemory for HvfVcpu {
             addr,
             len: data.len(),
         })?;
-        if end <= self.shared.low_ram_limit {
+        if end <= self.shared.low_ram_limit
+            && self.shared.ext_shared_count.load(Ordering::Acquire) == 0
+        {
             return self.shared.ram.write_bytes(addr, data);
         }
-        if addr < SPARSE_VA_MIN {
+        if end > self.shared.low_ram_limit && addr < SPARSE_VA_MIN {
             return Err(MemoryError::OutOfBounds {
                 addr,
                 len: data.len(),
@@ -1455,15 +1565,37 @@ impl GuestMemory for HvfVcpu {
             let page_va = cur_va & !(ps - 1);
             let page_off = (cur_va - page_va) as usize;
             let chunk = ((ps as usize) - page_off).min(data.len() - off);
-            let Some(&pa) = st.sparse_va_to_pa.get(&page_va) else {
-                return Err(MemoryError::OutOfBounds {
-                    addr: cur_va,
-                    len: chunk,
-                });
-            };
-            self.shared
-                .ram
-                .write_bytes(pa + page_off as u64, &data[off..off + chunk])?;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(ext) = st.ext_va_pages.get(&page_va) {
+                if let Some(slot) = st.ext_slots.get(&ext.slot_id) {
+                    let dst_off = (ext.slot_offset as usize) + page_off;
+                    if dst_off + chunk <= slot.host_len as usize {
+                        // SAFETY: `pt_state` lock keeps `slot.host_ptr` mapped and valid for `[0, slot.host_len)`.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                data.as_ptr().add(off),
+                                slot.host_ptr.add(dst_off),
+                                chunk,
+                            );
+                        }
+                        off += chunk;
+                        continue;
+                    }
+                }
+            }
+            if cur_va < self.shared.low_ram_limit {
+                self.shared.ram.write_bytes(cur_va, &data[off..off + chunk])?;
+            } else {
+                let Some(&pa) = st.sparse_va_to_pa.get(&page_va) else {
+                    return Err(MemoryError::OutOfBounds {
+                        addr: cur_va,
+                        len: chunk,
+                    });
+                };
+                self.shared
+                    .ram
+                    .write_bytes(pa + page_off as u64, &data[off..off + chunk])?;
+            }
             off += chunk;
         }
         Ok(())
@@ -1499,7 +1631,12 @@ impl GuestMemory for HvfVcpu {
                 };
                 let mut cur = addr;
                 while cur < end {
-                    st.pt.map_page(sup, cur, cur, perms)?;
+                    let pa = st
+                        .ext_va_pages
+                        .get(&cur)
+                        .map(|m| m.ext_pa)
+                        .unwrap_or(cur);
+                    st.pt.map_page(sup, cur, pa, perms)?;
                     cur += ps;
                 }
             }
@@ -1508,11 +1645,13 @@ impl GuestMemory for HvfVcpu {
                 let HvfPtState {
                     pt,
                     supervisor_ram,
+                    ext_va_pages,
                     ..
                 } = &mut *st;
                 let mut cur = addr;
                 while cur < end {
-                    pt.map_page(supervisor_ram, cur, cur, perms)?;
+                    let pa = ext_va_pages.get(&cur).map(|m| m.ext_pa).unwrap_or(cur);
+                    pt.map_page(supervisor_ram, cur, pa, perms)?;
                     cur += ps;
                 }
             }
@@ -1521,7 +1660,9 @@ impl GuestMemory for HvfVcpu {
             let mut cur = addr;
             let zeros = [0u8; 4096];
             while cur < end {
-                let pa = if let Some(&existing) = st.sparse_va_to_pa.get(&cur) {
+                let pa = if let Some(ext) = st.ext_va_pages.get(&cur) {
+                    ext.ext_pa
+                } else if let Some(&existing) = st.sparse_va_to_pa.get(&cur) {
                     existing
                 } else {
                     let frame = if let Some(recycled) = st.sparse_free_frames.pop() {
@@ -1603,10 +1744,6 @@ impl GuestMemory for HvfVcpu {
                     st.pt.unmap_page(sup, cur)?;
                     cur += ps;
                 }
-                let cuts = st.take_overlapping_shared(addr, end);
-                for (cs, ce) in cuts {
-                    let _ = self.shared.ram.restore_anon_overlay(cs, ce - cs, ps);
-                }
             }
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             {
@@ -1620,17 +1757,43 @@ impl GuestMemory for HvfVcpu {
                     pt.unmap_page(supervisor_ram, cur)?;
                     cur += ps;
                 }
-                let _ = st.take_overlapping_shared(addr, end);
             }
             self.shared.pt_gen.fetch_add(1, Ordering::Release);
         } else {
             // O(log N) for unbacked PROT_NONE sparse reservations: only touch actually backed pages.
+            let ext_backed: Vec<u64> = st
+                .ext_va_pages
+                .range(addr..end)
+                .map(|(&va, _)| va)
+                .collect();
             let backed: Vec<(u64, u64)> = st
                 .sparse_va_to_pa
                 .range(addr..end)
                 .map(|(&va, &pa)| (va, pa))
                 .collect();
-            if !backed.is_empty() {
+            if !backed.is_empty() || !ext_backed.is_empty() {
+                for va in ext_backed {
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    {
+                        // SAFETY: `pt_state` mutex serializes supervisor RAM `[0, USER_MIN_ADDR)`.
+                        let sup = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                self.shared.ram.ptr,
+                                USER_MIN_ADDR as usize,
+                            )
+                        };
+                        st.pt.unmap_page(sup, va)?;
+                    }
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                    {
+                        let HvfPtState {
+                            pt,
+                            supervisor_ram,
+                            ..
+                        } = &mut *st;
+                        pt.unmap_page(supervisor_ram, va)?;
+                    }
+                }
                 for (va, pa) in backed {
                     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                     {
@@ -1673,30 +1836,210 @@ impl GuestMemory for HvfVcpu {
         if (addr & (ps - 1)) != 0 || (len & (ps - 1)) != 0 || (file_offset & (ps - 1)) != 0 {
             return Err(MemoryError::Unaligned { addr });
         }
+        if len == 0 {
+            return Ok(true);
+        }
         let end = addr.checked_add(len).ok_or(MemoryError::OutOfBounds {
             addr,
             len: len as usize,
         })?;
-        if addr < USER_MIN_ADDR || end > self.shared.ram_size {
+        let is_low = addr >= USER_MIN_ADDR && end <= self.shared.low_ram_limit;
+        let is_sparse = self.supports_sparse_va()
+            && addr >= SPARSE_VA_MIN
+            && end <= self.shared.granule.max_va();
+        if !is_low && !is_sparse {
             return Err(MemoryError::OutOfBounds {
                 addr,
                 len: len as usize,
             });
         }
+        let layout = compute_external_shared_window(
+            file_offset,
+            len,
+            ps,
+            ExternalIpaAllocator::APPLE_STAGE2_GRANULE,
+        )?;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let ok = self
-                .shared
-                .ram
-                .map_file_overlay(addr, len, raw_fd, file_offset, true, writable, ps)?;
-            if ok {
-                self.shared.pt_state.lock().unwrap().record_shared(addr, end);
+            use crate::hvf_sys::{
+                hv_vm_map, hv_vm_unmap, mmap, munmap, HV_MEMORY_EXEC, HV_MEMORY_READ,
+                HV_MEMORY_WRITE, HV_SUCCESS, MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE,
+            };
+            use hypercage_safety::{
+                PagePerms as CheckedPerms, Stage2AdmissionPolicy, Stage2MapRequest,
+            };
+
+            let prot = if writable {
+                PROT_READ | PROT_WRITE
+            } else {
+                PROT_READ
+            };
+            // SAFETY: Allocates a fresh 16 KiB-aligned host `MAP_SHARED` mapping outside the
+            // primary guest RAM arena (never `MAP_FIXED` over IPA 0..ram_size).
+            let host_ptr = unsafe {
+                mmap(
+                    core::ptr::null_mut(),
+                    layout.host_map_len as usize,
+                    prot,
+                    MAP_SHARED,
+                    raw_fd,
+                    layout.host_file_offset as i64,
+                )
+            };
+            if host_ptr == MAP_FAILED {
+                return Ok(false);
             }
-            Ok(ok)
+
+            let mut st = self.shared.pt_state.lock().unwrap();
+            let Some(ext_ipa) = st.ext_ipa_alloc.alloc(layout.host_map_len) else {
+                // SAFETY: `host_ptr` was just allocated by `mmap` and is not mapped into HVF.
+                unsafe {
+                    munmap(host_ptr, layout.host_map_len as usize);
+                }
+                return Ok(false);
+            };
+
+            // Mandatory SPTM Stage-2 admission guard across every Mach VM sub-region
+            // covering `[host_ptr, host_ptr + layout.host_map_len)`.
+            let mut policy = Stage2AdmissionPolicy::strict_sptm();
+            if !writable {
+                policy.require_rw_max_prot = false;
+            }
+            let req_perms = if writable {
+                CheckedPerms::USER_RW
+            } else {
+                CheckedPerms::USER_RO
+            };
+            let mut offset = 0u64;
+            while offset < layout.host_map_len {
+                let cur_addr = (host_ptr as u64).wrapping_add(offset);
+                let remaining = layout.host_map_len - offset;
+                let Ok(region) = hypercage_sys::query_vm_region(cur_addr, remaining) else {
+                    break;
+                };
+                let region_end = region.base.saturating_add(region.size);
+                if region.base > cur_addr || region_end <= cur_addr {
+                    st.ext_ipa_alloc.free(ext_ipa, layout.host_map_len);
+                    // SAFETY: `host_ptr` is not mapped into HVF.
+                    unsafe {
+                        munmap(host_ptr, layout.host_map_len as usize);
+                    }
+                    return Ok(false);
+                }
+                let chunk = remaining.min(region_end - cur_addr);
+                let req = Stage2MapRequest {
+                    ipa: ext_ipa + offset,
+                    len: chunk,
+                    granule: ExternalIpaAllocator::APPLE_STAGE2_GRANULE,
+                    perms: req_perms,
+                    is_private_file_cow: false,
+                };
+                if !policy.validate_mapping(&req, &region).is_allowed() {
+                    st.ext_ipa_alloc.free(ext_ipa, layout.host_map_len);
+                    // SAFETY: `host_ptr` is not mapped into HVF.
+                    unsafe {
+                        munmap(host_ptr, layout.host_map_len as usize);
+                    }
+                    return Ok(false);
+                }
+                offset += chunk;
+            }
+
+            // Stage-2 W^X: writable shared slots are RW-only, read-only slots allow R+X.
+            let hv_flags = if writable {
+                HV_MEMORY_READ | HV_MEMORY_WRITE
+            } else {
+                HV_MEMORY_READ | HV_MEMORY_EXEC
+            };
+            // SAFETY: `[host_ptr, host_ptr + layout.host_map_len)` is 16 KiB-aligned, SPTM-validated,
+            // and mapped at exclusive Stage-2 IPA `ext_ipa` tracked in `st.ext_slots` until unmapped.
+            let rc = unsafe {
+                hv_vm_map(
+                    host_ptr as *mut core::ffi::c_void,
+                    ext_ipa,
+                    layout.host_map_len as usize,
+                    hv_flags,
+                )
+            };
+            if rc != HV_SUCCESS {
+                st.ext_ipa_alloc.free(ext_ipa, layout.host_map_len);
+                // SAFETY: `hv_vm_map` failed so `host_ptr` is unmapped in HVF.
+                unsafe {
+                    munmap(host_ptr, layout.host_map_len as usize);
+                }
+                return Ok(false);
+            }
+
+            // SAFETY: `pt_state` mutex serializes all writes to supervisor RAM `[0, USER_MIN_ADDR)`.
+            let sup = unsafe {
+                core::slice::from_raw_parts_mut(self.shared.ram.ptr, USER_MIN_ADDR as usize)
+            };
+            let freed_old = st.detach_external_range(addr, end, Some(sup));
+            for (old_ipa, old_len, old_ptr) in freed_old {
+                // SAFETY: All Stage-1 PTEs referencing `old_ipa` were cleared by `detach_external_range`.
+                unsafe {
+                    let _ = hv_vm_unmap(old_ipa, old_len as usize);
+                    if !old_ptr.is_null() && old_len > 0 {
+                        munmap(old_ptr, old_len as usize);
+                    }
+                }
+                st.ext_ipa_alloc.free(old_ipa, old_len);
+            }
+            if is_sparse {
+                let recycled: Vec<(u64, u64)> = st
+                    .sparse_va_to_pa
+                    .range(addr..end)
+                    .map(|(&va, &pa)| (va, pa))
+                    .collect();
+                for (va, pa) in recycled {
+                    st.sparse_va_to_pa.remove(&va);
+                    st.sparse_free_frames.push(pa);
+                }
+            }
+
+            let slot_id = st.next_ext_slot_id;
+            st.next_ext_slot_id = st.next_ext_slot_id.wrapping_add(1).max(1);
+            let page_count = (len / ps) as usize;
+            st.ext_slots.insert(
+                slot_id,
+                ExternalSharedSlot {
+                    ext_ipa,
+                    host_len: layout.host_map_len,
+                    host_ptr,
+                    page_refs: page_count,
+                },
+            );
+            let init_perms = if writable {
+                PagePerms::USER_RW
+            } else {
+                PagePerms::USER_RO
+            };
+            for i in 0..(len / ps) {
+                let page_va = addr + i * ps;
+                let slot_offset = layout.in_window_offset + i * ps;
+                let ext_pa = ext_ipa + slot_offset;
+                st.ext_va_pages.insert(
+                    page_va,
+                    ExternalPageMapping {
+                        slot_id,
+                        ext_pa,
+                        slot_offset,
+                    },
+                );
+                st.pt.map_page(sup, page_va, ext_pa, init_perms)?;
+            }
+            if is_low {
+                st.record_mapped(addr, end);
+            }
+            self.shared
+                .ext_shared_count
+                .store(st.ext_slots.len() as u32, Ordering::Release);
+            self.shared.pt_gen.fetch_add(1, Ordering::Release);
+            Ok(true)
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
-            let _ = (raw_fd, writable);
+            let _ = (raw_fd, writable, layout);
             Ok(false)
         }
     }
@@ -1716,28 +2059,20 @@ impl GuestMemory for HvfVcpu {
             addr,
             len: len as usize,
         })?;
-        if addr < USER_MIN_ADDR || end > self.shared.ram_size {
+        let is_low = addr >= USER_MIN_ADDR && end <= self.shared.low_ram_limit;
+        let is_sparse = self.supports_sparse_va()
+            && addr >= SPARSE_VA_MIN
+            && end <= self.shared.granule.max_va();
+        if !is_low && !is_sparse {
             return Err(MemoryError::OutOfBounds {
                 addr,
                 len: len as usize,
             });
         }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            let ok = self
-                .shared
-                .ram
-                .map_file_overlay(addr, len, raw_fd, file_offset, false, false, ps)?;
-            if ok {
-                self.shared.pt_state.lock().unwrap().record_shared(addr, end);
-            }
-            Ok(ok)
-        }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        {
-            let _ = raw_fd;
-            Ok(false)
-        }
+        // Apple Silicon SPTM forbids mapping `MAP_PRIVATE` COW external-pager pages
+        // into Stage-2 HVF memory; cleanly fall back to private guest RAM copy.
+        let _ = raw_fd;
+        Ok(false)
     }
 
     fn unmap_shared_file(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
@@ -1745,22 +2080,50 @@ impl GuestMemory for HvfVcpu {
         if (addr & (ps - 1)) != 0 || (len & (ps - 1)) != 0 {
             return Err(MemoryError::Unaligned { addr });
         }
+        if len == 0 {
+            return Ok(());
+        }
         let end = addr.checked_add(len).ok_or(MemoryError::OutOfBounds {
             addr,
             len: len as usize,
         })?;
-        let cuts = self
-            .shared
-            .pt_state
-            .lock()
-            .unwrap()
-            .take_overlapping_shared(addr, end);
+        let mut st = self.shared.pt_state.lock().unwrap();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        for (cs, ce) in cuts {
-            self.shared.ram.restore_anon_overlay(cs, ce - cs, ps)?;
+        {
+            use crate::hvf_sys::{hv_vm_unmap, munmap};
+            // SAFETY: `pt_state` mutex serializes supervisor RAM writes.
+            let sup = unsafe {
+                core::slice::from_raw_parts_mut(self.shared.ram.ptr, USER_MIN_ADDR as usize)
+            };
+            let freed = st.detach_external_range(addr, end, Some(sup));
+            let changed = !freed.is_empty();
+            for (old_ipa, old_len, old_ptr) in freed {
+                // SAFETY: All Stage-1 PTEs referencing `old_ipa` were cleared above.
+                unsafe {
+                    let _ = hv_vm_unmap(old_ipa, old_len as usize);
+                    if !old_ptr.is_null() && old_len > 0 {
+                        munmap(old_ptr, old_len as usize);
+                    }
+                }
+                st.ext_ipa_alloc.free(old_ipa, old_len);
+            }
+            self.shared
+                .ext_shared_count
+                .store(st.ext_slots.len() as u32, Ordering::Release);
+            if changed {
+                self.shared.pt_gen.fetch_add(1, Ordering::Release);
+            }
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let _ = cuts;
+        {
+            let freed = st.detach_external_range(addr, end);
+            self.shared
+                .ext_shared_count
+                .store(st.ext_slots.len() as u32, Ordering::Release);
+            if !freed.is_empty() {
+                self.shared.pt_gen.fetch_add(1, Ordering::Release);
+            }
+        }
         Ok(())
     }
 
@@ -2854,5 +3217,65 @@ mod tests {
         vcpu.map_pages(base + 0x1_0000, 4096, PagePerms::USER_RW)
             .unwrap();
         assert_eq!(vcpu.read_u64(base + 0x1_0000 + 16).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_external_shared_window_16k_granule_layout_math() {
+        let s2 = ExternalIpaAllocator::APPLE_STAGE2_GRANULE;
+        // Single 4 KiB page at file offset 0 -> 16 KiB Stage-2 window at offset 0.
+        let w0 = compute_external_shared_window(0, 4096, 4096, s2).unwrap();
+        assert_eq!(w0.host_file_offset, 0);
+        assert_eq!(w0.in_window_offset, 0);
+        assert_eq!(w0.host_map_len, 16384);
+
+        // Single 4 KiB page at non-16K-aligned file offset 4096 -> 16 KiB window at 0, in_window 4096.
+        let w1 = compute_external_shared_window(4096, 4096, 4096, s2).unwrap();
+        assert_eq!(w1.host_file_offset, 0);
+        assert_eq!(w1.in_window_offset, 4096);
+        assert_eq!(w1.host_map_len, 16384);
+
+        // 8 KiB range straddling a 16 KiB boundary (12288..20480) -> 32 KiB window at 0.
+        let w2 = compute_external_shared_window(12288, 8192, 4096, s2).unwrap();
+        assert_eq!(w2.host_file_offset, 0);
+        assert_eq!(w2.in_window_offset, 12288);
+        assert_eq!(w2.host_map_len, 32768);
+
+        // 20 KiB range starting at 16 KiB -> 32 KiB window at 16384.
+        let w3 = compute_external_shared_window(16384, 20480, 4096, s2).unwrap();
+        assert_eq!(w3.host_file_offset, 16384);
+        assert_eq!(w3.in_window_offset, 0);
+        assert_eq!(w3.host_map_len, 32768);
+
+        // Unaligned file_offset or len rejected cleanly.
+        assert!(compute_external_shared_window(512, 4096, 4096, s2).is_err());
+        assert!(compute_external_shared_window(0, 512, 4096, s2).is_err());
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[test]
+    fn test_hvf_map_shared_file_accepts_4k_and_sparse_va_bounds() {
+        let vm = HvfVm::new_in_memory(HvfConfig {
+            ram_size: 64 * 1024 * 1024,
+            ..HvfConfig::default()
+        })
+        .unwrap();
+        let mut vcpu = vm.spawn_in_memory_vcpu();
+        // Low 4 KiB-aligned VA with 4 KiB length (previously rejected by 16 KiB/overlay assumptions).
+        assert_eq!(
+            vcpu.map_shared_file(USER_MIN_ADDR + 4096, 4096, -1, 0, true),
+            Ok(false)
+        );
+        // Sparse 48-bit VA with 4 KiB length (previously rejected with OutOfBounds!).
+        let sparse_va = SPARSE_VA_MIN + 4096;
+        assert_eq!(
+            vcpu.map_shared_file(sparse_va, 4096, -1, 4096, true),
+            Ok(false)
+        );
+        // Unmapped gap between low_ram_limit and SPARSE_VA_MIN is still rejected.
+        assert!(vcpu
+            .map_shared_file(vcpu.ram_size(), 4096, -1, 0, true)
+            .is_err());
+        // Partial unmap_shared_file over sparse VA succeeds cleanly.
+        vcpu.unmap_shared_file(sparse_va, 4096).unwrap();
     }
 }

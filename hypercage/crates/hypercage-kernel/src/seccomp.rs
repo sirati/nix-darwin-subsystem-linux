@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use hypercage_abi::errno::{EFAULT, EINVAL};
 use hypercage_abi::memory::GuestMemory;
 use hypercage_abi::syscall::{
-    AUDIT_ARCH_X86_64, SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO,
-    SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG, SECCOMP_RET_TRACE,
-    SECCOMP_RET_TRAP,
+    AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ALLOW,
+    SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG,
+    SECCOMP_RET_TRACE, SECCOMP_RET_TRAP,
 };
 
 pub const BPF_MAXINSNS: usize = 4096;
@@ -96,15 +96,27 @@ pub struct SeccompData {
 
 impl SeccompData {
     pub fn new(nr: u64, ip: u64, args: [u64; 6]) -> Self {
+        Self::new_for_arch(nr, AUDIT_ARCH_X86_64, ip, args)
+    }
+
+    pub fn new_for_arch(nr: u64, audit_arch: u32, ip: u64, args: [u64; 6]) -> Self {
         let mut bytes = [0u8; 64];
         bytes[0..4].copy_from_slice(&(nr as i32).to_le_bytes());
-        bytes[4..8].copy_from_slice(&AUDIT_ARCH_X86_64.to_le_bytes());
+        bytes[4..8].copy_from_slice(&audit_arch.to_le_bytes());
         bytes[8..16].copy_from_slice(&ip.to_le_bytes());
         for (i, a) in args.iter().enumerate() {
             let off = 16 + i * 8;
             bytes[off..off + 8].copy_from_slice(&a.to_le_bytes());
         }
         Self { bytes }
+    }
+
+    #[inline]
+    pub const fn audit_arch_for(arch: hypercage_abi::hypervisor::Arch) -> u32 {
+        match arch {
+            hypercage_abi::hypervisor::Arch::X86_64 => AUDIT_ARCH_X86_64,
+            hypercage_abi::hypervisor::Arch::Aarch64 => AUDIT_ARCH_AARCH64,
+        }
     }
 
     #[inline]

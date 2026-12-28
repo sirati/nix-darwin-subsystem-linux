@@ -82,7 +82,9 @@ let
     guestApps.xdg-desktop-portal
     guestApps.xdg-desktop-portal-gtk
     guestApps.gtk4
-    (guestApps.python3.withPackages (ps: [ ps.pygobject3 ]))
+    guestApps.python3
+    guestApps.python3Packages.pygobject3
+    guestApps.python3Packages.pycairo
     guestApps.xkeyboard_config
     pkgs.fira
     guestApps.open-sans
@@ -167,7 +169,6 @@ let
     guestApps.xdg-desktop-portal-cosmic
     guestApps.xdg-desktop-portal-gtk
     guestApps.gtk4
-    (guestApps.python3.withPackages (ps: [ ps.pygobject3 ]))
     guestApps.pipewire
     guestApps.wireplumber
     guestApps.dconf
@@ -203,7 +204,6 @@ let
     guestApps.xdg-desktop-portal-gtk
     guestApps.gvfs
     guestApps.gtk4
-    (guestApps.python3.withPackages (ps: [ ps.pygobject3 ]))
     guestApps.dconf
     guestApps.glib-networking
     guestApps.gnome-keyring
@@ -508,7 +508,6 @@ let
     guestApps.pipewire
     guestApps.xdg-desktop-portal-gtk
     guestApps.gtk4
-    (guestApps.python3.withPackages (ps: [ ps.pygobject3 ]))
   ];
 
   cosmicIconDirs = lib.concatStringsSep ":" [
@@ -1457,7 +1456,8 @@ let
     cat > "$out/usr/bin/waycompose-macos-apps-manager" <<'EOF'
     #!${guestApps.bashInteractive}/bin/bash
     export WC_LOCALES_DIR="/usr/share/waycompose/locales"
-    exec ${guestApps.python3.withPackages (ps: [ ps.pygobject3 ])}/bin/python3 /usr/share/waycompose/apps-manager/waycompose-macos-apps-manager.py "$@"
+    export PYTHONPATH="${guestApps.python3Packages.pygobject3}/${guestApps.python3.sitePackages}:${guestApps.python3Packages.pycairo}/${guestApps.python3.sitePackages}''${PYTHONPATH:+:$PYTHONPATH}"
+    exec ${guestApps.python3}/bin/python3 /usr/share/waycompose/apps-manager/waycompose-macos-apps-manager.py "$@"
     EOF
     chmod +x "$out/usr/bin/waycompose-macos-apps-manager"
     # Localized Waycompose utility .desktop entries inside COSMIC App Library & Launcher.
@@ -1497,7 +1497,8 @@ let
     cat > "$out/usr/bin/waycompose-macos-hw-settings" <<'EOF'
     #!${guestApps.bashInteractive}/bin/bash
     export WC_LOCALES_DIR="/usr/share/waycompose/locales"
-    exec ${guestApps.python3.withPackages (ps: [ ps.pygobject3 ])}/bin/python3 /usr/share/waycompose/hw-settings/waycompose-macos-hw-settings.py "$@"
+    export PYTHONPATH="${guestApps.python3Packages.pygobject3}/${guestApps.python3.sitePackages}:${guestApps.python3Packages.pycairo}/${guestApps.python3.sitePackages}''${PYTHONPATH:+:$PYTHONPATH}"
+    exec ${guestApps.python3}/bin/python3 /usr/share/waycompose/hw-settings/waycompose-macos-hw-settings.py "$@"
     EOF
     chmod +x "$out/usr/bin/waycompose-macos-hw-settings"
     cat > "$out/usr/share/waycompose/applications/waycompose-macos-hw-settings.desktop" <<'EOF'

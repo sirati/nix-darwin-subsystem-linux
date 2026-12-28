@@ -2,7 +2,11 @@
 //! `hypercage-net` (`VirtNetNs`, `VirtSwitch`, `VirtSocketRouter`, `FirewallPolicy`)
 //! directly into `hypercage-kernel`'s syscall dispatcher and `/proc/net` + `/sys/class/net`.
 
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -124,9 +128,87 @@ impl HostNetGateway for KernelHostGateway {
 /// `NetNsId`s connected via `veth`/`VirtBridge`) so container-to-container TCP/UDP
 /// traffic runs 100% in userspace Rust.
 const SOCK_NOTIFY_SHARDS: usize = 64;
+static NEXT_BRIDGE_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
 fn new_sock_notify_shards() -> Arc<Vec<Condvar>> {
     Arc::new((0..SOCK_NOTIFY_SHARDS).map(|_| Condvar::new()).collect())
+}
+
+/// Private per-VM temp directory holding Unix-domain rendezvous sockets that bridge
+/// loopback TCP `listen`/`accept`/`connect` across Darwin `HvfForkSnapshot` child processes.
+struct ForkBridgeDir {
+    path: PathBuf,
+    owner: bool,
+}
+
+impl Drop for ForkBridgeDir {
+    fn drop(&mut self) {
+        if self.owner {
+            if let Ok(rd) = std::fs::read_dir(&self.path) {
+                for entry in rd.flatten() {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+            let _ = std::fs::remove_dir(&self.path);
+        }
+    }
+}
+
+/// Host Unix listener mirroring a listening `VirtSocket` across `fork()` processes.
+pub struct BridgeTcpListener {
+    pub listener: UnixListener,
+    pub bind_addr: SocketAddr,
+    pending: Mutex<VecDeque<UnixStream>>,
+}
+
+impl BridgeTcpListener {
+    pub fn new(listener: UnixListener, bind_addr: SocketAddr) -> Self {
+        let _ = listener.set_nonblocking(true);
+        Self {
+            listener,
+            bind_addr,
+            pending: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn try_accept(&self) -> Option<UnixStream> {
+        if let Some(s) = self.pending.lock().unwrap().pop_front() {
+            return Some(s);
+        }
+        match self.listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(true);
+                Some(stream)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        let mut q = self.pending.lock().unwrap();
+        if !q.is_empty() {
+            return true;
+        }
+        match self.listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(true);
+                q.push_back(stream);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Result of `accept_wait_interruptible_ex`: either an in-process `VirtSocket`
+/// or a cross-fork bridged UnixStream carrying the loopback IPv4/IPv6 addresses.
+pub enum VirtAcceptOutcome {
+    Virtual(VirtSockId, SocketAddr),
+    Bridged {
+        stream: UnixStream,
+        local_addr: SocketAddr,
+        peer_addr: SocketAddr,
+    },
 }
 
 #[derive(Clone)]
@@ -137,6 +219,8 @@ pub struct VirtNetContext {
     sock_notify: Arc<Vec<Condvar>>,
     use_legacy_notify: bool,
     event_buses: Arc<Mutex<Vec<Weak<EventBus>>>>,
+    fork_bridge_dir: Arc<Mutex<Option<Arc<ForkBridgeDir>>>>,
+    bridge_listeners: Arc<Mutex<HashMap<VirtSockId, Arc<BridgeTcpListener>>>>,
 }
 
 impl std::fmt::Debug for VirtNetContext {
@@ -181,6 +265,8 @@ impl VirtNetContext {
             sock_notify: new_sock_notify_shards(),
             use_legacy_notify: false,
             event_buses: Arc::new(Mutex::new(Vec::new())),
+            fork_bridge_dir: Arc::new(Mutex::new(None)),
+            bridge_listeners: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -197,6 +283,8 @@ impl VirtNetContext {
             sock_notify: new_sock_notify_shards(),
             use_legacy_notify: true,
             event_buses: Arc::new(Mutex::new(Vec::new())),
+            fork_bridge_dir: Arc::new(Mutex::new(None)),
+            bridge_listeners: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -211,7 +299,99 @@ impl VirtNetContext {
             sock_notify: Arc::clone(&self.sock_notify),
             use_legacy_notify: self.use_legacy_notify,
             event_buses: Arc::clone(&self.event_buses),
+            fork_bridge_dir: Arc::clone(&self.fork_bridge_dir),
+            bridge_listeners: Arc::clone(&self.bridge_listeners),
         }
+    }
+
+    /// Ensure a private per-VM temp directory path exists for cross-process TCP loopback
+    /// bridging across Darwin `HvfForkSnapshot` processes.
+    pub fn ensure_fork_bridge_dir(&self) -> PathBuf {
+        let mut g = self.fork_bridge_dir.lock().unwrap();
+        if let Some(ref d) = *g {
+            return d.path.clone();
+        }
+        let id = NEXT_BRIDGE_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("hc_vb_{}_{}", std::process::id(), id));
+        *g = Some(Arc::new(ForkBridgeDir {
+            path: path.clone(),
+            owner: true,
+        }));
+        path
+    }
+
+    /// Attach an inherited fork bridge directory path in a spawned fork child.
+    pub fn set_inherited_fork_bridge_dir(&self, path: PathBuf) {
+        let mut g = self.fork_bridge_dir.lock().unwrap();
+        *g = Some(Arc::new(ForkBridgeDir { path, owner: false }));
+    }
+
+    /// Return the configured fork bridge directory path, if any.
+    pub fn fork_bridge_dir_path(&self) -> Option<PathBuf> {
+        self.fork_bridge_dir
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.path.clone())
+    }
+
+    /// Bind and attach a host Unix listener mirroring `sock_id` at `<bridge_dir>/tcp_<port>.sock`.
+    pub fn attach_bridge_listener(
+        &self,
+        sock_id: VirtSockId,
+        bind_addr: SocketAddr,
+    ) -> Option<Arc<BridgeTcpListener>> {
+        if let Some(existing) = self.bridge_listeners.lock().unwrap().get(&sock_id) {
+            return Some(Arc::clone(existing));
+        }
+        if bind_addr.port() == 0 {
+            return None;
+        }
+        let dir = self.ensure_fork_bridge_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join(format!("tcp_{}.sock", bind_addr.port()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).ok()?;
+        let bl = Arc::new(BridgeTcpListener::new(listener, bind_addr));
+        self.bridge_listeners
+            .lock()
+            .unwrap()
+            .insert(sock_id, Arc::clone(&bl));
+        Some(bl)
+    }
+
+    /// Import an `SCM_RIGHTS`-transferred host Unix listener for a forked listening `VirtSocket`.
+    pub fn import_bridge_listener(
+        &self,
+        sock_id: VirtSockId,
+        listener: UnixListener,
+        bind_addr: SocketAddr,
+    ) {
+        let bl = Arc::new(BridgeTcpListener::new(listener, bind_addr));
+        self.bridge_listeners.lock().unwrap().insert(sock_id, bl);
+    }
+
+    /// Look up a cross-fork bridge listener attached to `sock_id`.
+    pub fn get_bridge_listener(&self, sock_id: VirtSockId) -> Option<Arc<BridgeTcpListener>> {
+        self.bridge_listeners.lock().unwrap().get(&sock_id).cloned()
+    }
+
+    /// Remove any bridge listener entry when closing `sock_id`.
+    pub fn remove_bridge_listener(&self, sock_id: VirtSockId) {
+        self.bridge_listeners.lock().unwrap().remove(&sock_id);
+    }
+
+    /// Attempt to connect to a cross-fork peer listening on loopback `remote`.
+    pub fn try_connect_bridge(&self, remote: SocketAddr) -> Option<UnixStream> {
+        let is_local = remote.ip().is_loopback() || remote.ip().is_unspecified();
+        if !is_local || remote.port() == 0 {
+            return None;
+        }
+        let dir = self.fork_bridge_dir_path()?;
+        let sock_path = dir.join(format!("tcp_{}.sock", remote.port()));
+        let stream = UnixStream::connect(&sock_path).ok()?;
+        let _ = stream.set_nonblocking(true);
+        Some(stream)
     }
 
     /// Register a VM's `EventBus` so virtual socket arrivals wake `poll`/`epoll`/`select` immediately.
@@ -320,6 +500,60 @@ impl VirtNetContext {
         let deadline = Instant::now() + Duration::from_secs(5);
         self.accept_wait_interruptible(sock_id, nonblocking, || Instant::now() >= deadline)
             .map_err(|e| if e == EINTR { EAGAIN } else { e })
+    }
+
+    /// Accept on a virtual socket, checking both in-process `VirtSocketRouter`
+    /// and any attached cross-fork bridge listener.
+    pub fn accept_wait_interruptible_ex<F>(
+        &self,
+        sock_id: VirtSockId,
+        nonblocking: bool,
+        should_interrupt: F,
+    ) -> Result<VirtAcceptOutcome, i32>
+    where
+        F: Fn() -> bool,
+    {
+        let bridge = self.get_bridge_listener(sock_id);
+        let cv = self.condvar_for(sock_id);
+        let mut guard = self.router.lock().unwrap();
+        loop {
+            if let Some(ref bl) = bridge {
+                if let Some(stream) = bl.try_accept() {
+                    let local_addr = bl.bind_addr;
+                    let peer_addr = match local_addr {
+                        SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(
+                            Ipv4Addr::LOCALHOST,
+                            40000u16.wrapping_add((sock_id as u16) & 0x3FFF),
+                        )),
+                        SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(
+                            Ipv6Addr::LOCALHOST,
+                            40000u16.wrapping_add((sock_id as u16) & 0x3FFF),
+                            0,
+                            0,
+                        )),
+                    };
+                    return Ok(VirtAcceptOutcome::Bridged {
+                        stream,
+                        local_addr,
+                        peer_addr,
+                    });
+                }
+            }
+            match guard.accept(sock_id) {
+                Ok((cid, peer)) => return Ok(VirtAcceptOutcome::Virtual(cid, peer)),
+                Err(e) if e == EAGAIN && !nonblocking => {
+                    if should_interrupt() {
+                        return Err(EINTR);
+                    }
+                    let wait_ms = if bridge.is_some() { 2 } else { 10 };
+                    let (g, _) = cv
+                        .wait_timeout(guard, Duration::from_millis(wait_ms))
+                        .unwrap();
+                    guard = g;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Accept on a virtual socket without a spurious fixed timeout, waking immediately

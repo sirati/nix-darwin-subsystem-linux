@@ -302,7 +302,9 @@ pub fn send_fork_bootstrap(
         return Err(EINVAL);
     }
     let mut hdr = *header;
-    hdr.fd_count = raw_fds.len() as u32;
+    if hdr.fd_count == 0 {
+        hdr.fd_count = raw_fds.len() as u32;
+    }
     hdr.payload_len = payload.len() as u32;
     let mut frame = Vec::with_capacity(ForkBootstrapHeader::SIZE + payload.len());
     frame.extend_from_slice(&hdr.to_bytes());

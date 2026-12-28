@@ -380,6 +380,7 @@ pub fn setup_aarch64_rt_sigframe<M: GuestMemory>(
         si_status: 0,
         si_addr,
         si_value: None,
+        si_sigsys: None,
     };
     let (ss_sp, ss_size, ss_flags) = altstack.unwrap_or((0, 0, SS_DISABLE));
     let ucontext = Aarch64Ucontext {

@@ -48,7 +48,9 @@ let
     guestApps.libshumate
     guestApps.geocode-glib_2
     guestApps.libadwaita
-    (guestApps.python3.withPackages (ps: [ ps.pygobject3 ]))
+    guestApps.python3
+    guestApps.python3Packages.pygobject3
+    guestApps.python3Packages.pycairo
     guestApps.gtksourceview5
     guestApps.noto-fonts-cjk-sans
     guestApps.gst_all_1.gstreamer
@@ -1833,7 +1835,8 @@ let
     cat > "$out/usr/bin/waycompose-macos-apps-manager" <<'EOF'
     #!${guestApps.bashInteractive}/bin/bash
     export WC_LOCALES_DIR="/usr/share/waycompose/locales"
-    exec ${guestApps.python3.withPackages (ps: [ ps.pygobject3 ])}/bin/python3 /usr/share/waycompose/apps-manager/waycompose-macos-apps-manager.py "$@"
+    export PYTHONPATH="${guestApps.python3Packages.pygobject3}/${guestApps.python3.sitePackages}:${guestApps.python3Packages.pycairo}/${guestApps.python3.sitePackages}''${PYTHONPATH:+:$PYTHONPATH}"
+    exec ${guestApps.python3}/bin/python3 /usr/share/waycompose/apps-manager/waycompose-macos-apps-manager.py "$@"
     EOF
     chmod +x "$out/usr/bin/waycompose-macos-apps-manager"
     cat > "$out/usr/share/waycompose/applications/waycompose-macos-apps-manager.desktop" <<'EOF'
@@ -1870,7 +1873,8 @@ let
     cat > "$out/usr/bin/waycompose-macos-hw-settings" <<'EOF'
     #!${guestApps.bashInteractive}/bin/bash
     export WC_LOCALES_DIR="/usr/share/waycompose/locales"
-    exec ${guestApps.python3.withPackages (ps: [ ps.pygobject3 ])}/bin/python3 /usr/share/waycompose/hw-settings/waycompose-macos-hw-settings.py "$@"
+    export PYTHONPATH="${guestApps.python3Packages.pygobject3}/${guestApps.python3.sitePackages}:${guestApps.python3Packages.pycairo}/${guestApps.python3.sitePackages}''${PYTHONPATH:+:$PYTHONPATH}"
+    exec ${guestApps.python3}/bin/python3 /usr/share/waycompose/hw-settings/waycompose-macos-hw-settings.py "$@"
     EOF
     chmod +x "$out/usr/bin/waycompose-macos-hw-settings"
     cat > "$out/usr/share/waycompose/applications/waycompose-macos-hw-settings.desktop" <<'EOF'

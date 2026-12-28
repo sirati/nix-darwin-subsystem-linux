@@ -537,12 +537,10 @@ fn test_live_kvm_phase4_syscalls_end_to_end() {
     a.exit_group(28);
     a.patch_rel32(je_sid);
 
+    // Already a process group leader after setpgid(0, 0): POSIX setsid() returns -EPERM.
     a.mov_rax_imm64(SYS_SETSID);
     a.syscall();
-    a.emit(&[0x4C, 0x39, 0xE0]);
-    let je_setsid = a.je_rel32_placeholder();
-    a.exit_group(29);
-    a.patch_rel32(je_setsid);
+    a.assert_rax_eq(-(EPERM as i64), 29);
 
     // 5. clone3 & rseq -> clean -ENOSYS fallback
     a.mov_rax_imm64(SYS_CLONE3);
@@ -906,11 +904,17 @@ fn run_co_drop_proof_child(root: &Path) {
     a.syscall();
     a.assert_rax_eq(0, 16);
 
-    // 4. seccomp(SECCOMP_SET_MODE_FILTER, 0, 0)
+    // 4. seccomp(SECCOMP_SET_MODE_FILTER, 0, &allow_fprog)
+    a.store_bytes_rbx(0x80, &[1, 0, 0, 0, 0, 0, 0, 0]);
+    a.store_bytes_rbx(0x90, &[0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x7F]);
+    a.lea_rax_rbx(0x90);
+    // mov qword ptr [rbx + 0x88], rax
+    a.emit(&[0x48, 0x89, 0x83]);
+    a.emit(&0x88i32.to_le_bytes());
     a.mov_rax_imm64(SYS_SECCOMP);
     a.mov_rdi_imm64(SECCOMP_SET_MODE_FILTER);
     a.mov_rsi_imm64(0);
-    a.mov_rdx_imm64(0);
+    a.lea_rdx_rbx(0x80);
     a.syscall();
     a.assert_rax_eq(0, 17);
 

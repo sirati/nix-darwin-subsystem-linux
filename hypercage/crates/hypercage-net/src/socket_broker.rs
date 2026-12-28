@@ -617,6 +617,8 @@ struct VirtSocket {
     read_shutdown: bool,
     write_shutdown: bool,
     activity_seq: u64,
+    cork_buf: Vec<u8>,
+    cork_dest: Option<SocketAddr>,
     state: SocketState,
 }
 
@@ -782,6 +784,8 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                 read_shutdown: false,
                 write_shutdown: false,
                 activity_seq: 0,
+                cork_buf: Vec::new(),
+                cork_dest: None,
                 state,
             },
         );
@@ -987,6 +991,8 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                             read_shutdown: false,
                             write_shutdown: false,
                             activity_seq: 0,
+                            cork_buf: Vec::new(),
+                            cork_dest: None,
                             state: SocketState::ConnectedVirtual {
                                 stream_id,
                                 side: StreamSide::B,
@@ -1115,9 +1121,73 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         data: &[u8],
         dest: Option<SocketAddr>,
     ) -> Result<(usize, Option<VirtSockId>), i32> {
+        self.sendto_with_wake_flags(sock_id, data, dest, false)
+    }
+
+    /// Send data with optional `MSG_MORE` corking (`send02`).
+    pub fn sendto_with_wake_flags(
+        &mut self,
+        sock_id: VirtSockId,
+        data: &[u8],
+        dest: Option<SocketAddr>,
+        msg_more: bool,
+    ) -> Result<(usize, Option<VirtSockId>), i32> {
+        if msg_more {
+            let sock = self.sockets.get_mut(&sock_id).ok_or(EBADF)?;
+            if sock.write_shutdown {
+                return Err(EPIPE);
+            }
+            match sock.sock_type {
+                SockType::Stream => {
+                    if !matches!(
+                        sock.state,
+                        SocketState::ConnectedVirtual { .. } | SocketState::ConnectedHost { .. }
+                    ) {
+                        return Err(ENOTCONN);
+                    }
+                    sock.cork_buf.extend_from_slice(data);
+                    return Ok((data.len(), None));
+                }
+                SockType::Dgram => {
+                    let connected_peer = match &sock.state {
+                        SocketState::Dgram { peer_addr, .. } => *peer_addr,
+                        _ => return Err(EINVAL),
+                    };
+                    let target = dest.or(connected_peer).ok_or(EDESTADDRREQ)?;
+                    if !sock.domain.matches_ip(target.ip()) {
+                        return Err(EAFNOSUPPORT);
+                    }
+                    sock.cork_buf.extend_from_slice(data);
+                    sock.cork_dest = Some(target);
+                    return Ok((data.len(), None));
+                }
+            }
+        }
+        let (pending, cork_dest) = {
+            let sock = self.sockets.get_mut(&sock_id).ok_or(EBADF)?;
+            (std::mem::take(&mut sock.cork_buf), sock.cork_dest.take())
+        };
         let mut wake_target = None;
-        let n = self.sendto_inner(sock_id, data, dest, &mut wake_target)?;
-        Ok((n, wake_target))
+        if pending.is_empty() {
+            let n = self.sendto_inner(sock_id, data, dest, &mut wake_target)?;
+            Ok((n, wake_target))
+        } else {
+            let mut combined = pending;
+            combined.extend_from_slice(data);
+            let eff_dest = dest.or(cork_dest);
+            let _ = self.sendto_inner(sock_id, &combined, eff_dest, &mut wake_target)?;
+            Ok((data.len(), wake_target))
+        }
+    }
+
+    /// Return the local bound address if `sock_id` is currently in the listening state.
+    pub fn listening_local_addr(&self, sock_id: VirtSockId) -> Option<SocketAddr> {
+        let sock = self.sockets.get(&sock_id)?;
+        if matches!(sock.state, SocketState::Listening { .. }) {
+            sock.local_addr
+        } else {
+            None
+        }
     }
 
     /// Send data on a stream or datagram socket, optionally specifying `dest`.
@@ -1554,6 +1624,16 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
 
     /// Shut down part or all of a socket (`shutdown(2)`).
     pub fn shutdown(&mut self, sock_id: VirtSockId, how: ShutdownHow) -> Result<(), i32> {
+        if matches!(how, ShutdownHow::Write | ShutdownHow::Both) {
+            let (pending, cork_dest) = {
+                let sock = self.sockets.get_mut(&sock_id).ok_or(EBADF)?;
+                (std::mem::take(&mut sock.cork_buf), sock.cork_dest.take())
+            };
+            if !pending.is_empty() {
+                let mut wake = None;
+                let _ = self.sendto_inner(sock_id, &pending, cork_dest, &mut wake);
+            }
+        }
         let sock = self.sockets.get_mut(&sock_id).ok_or(EBADF)?;
         if matches!(how, ShutdownHow::Read | ShutdownHow::Both) {
             sock.read_shutdown = true;
@@ -1612,6 +1692,13 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         sock_id: VirtSockId,
         wake_target: &mut Option<VirtSockId>,
     ) -> Result<(), i32> {
+        if let Some(s) = self.sockets.get_mut(&sock_id) {
+            let pending = std::mem::take(&mut s.cork_buf);
+            let cork_dest = s.cork_dest.take();
+            if !pending.is_empty() {
+                let _ = self.sendto_inner(sock_id, &pending, cork_dest, wake_target);
+            }
+        }
         let sock = self.sockets.remove(&sock_id).ok_or(EBADF)?;
         if let Some(local) = sock.local_addr {
             self.untrack_active_port(sock.ns_id, sock.sock_type, local.port());

@@ -34,17 +34,25 @@ use crate::kvm_sys::{
     KVM_GET_SREGS, KVM_GET_SUPPORTED_CPUID, KVM_GET_TSC_KHZ, KVM_GET_VCPU_MMAP_SIZE,
     KVM_MEM_READONLY, KVM_RUN, KVM_SET_CPUID2, KVM_SET_MSRS, KVM_SET_REGS, KVM_SET_SREGS,
     KVM_SET_USER_MEMORY_REGION, KVM_SET_XCRS, KVM_SYNC_X86_REGS, MADV_DONTNEED, MAP_ANONYMOUS,
-    MAP_FAILED, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_CSTAR, MSR_EFER, MSR_FMASK, MSR_IA32_TSC,
-    MSR_LSTAR, MSR_STAR, O_CLOEXEC, O_RDWR, PROT_READ, PROT_WRITE, XCR_XFEATURE_ENABLED_MASK,
+    MAP_FAILED, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED, MSR_CSTAR, MSR_EFER, MSR_FMASK,
+    MSR_IA32_TSC, MSR_LSTAR, MSR_STAR, O_CLOEXEC, O_RDWR, PROT_READ, PROT_WRITE,
+    XCR_XFEATURE_ENABLED_MASK,
 };
 use crate::page_tables::{
     write_descriptor_tables, PageTableManager, GDT_GPA, IDT_GPA, PAGE_SIZE, PER_VCPU_TSS_BASE,
-    PER_VCPU_TSS_SLOTS, RING0_STACK_BOTTOM, RO_SHARED_GPA, TRAMPOLINE_GPA, USER_MIN_ADDR,
+    PER_VCPU_TSS_SLOTS, PT_EXT_GPA, RING0_STACK_BOTTOM, RO_SHARED_GPA, SPARSE_POOL_GPA,
+    SPARSE_VA_MIN, SPARSE_VA_TOP, TRAMPOLINE_GPA, USER_MIN_ADDR,
 };
 use crate::trampoline::{
-    trampoline_image, PORT_FAULT_DE, PORT_FAULT_DF, PORT_FAULT_GP, PORT_FAULT_OTHER, PORT_FAULT_PF,
-    PORT_FAULT_UD, PORT_SYSCALL,
+    trampoline_image, PORT_FAULT_BP, PORT_FAULT_DE, PORT_FAULT_DF, PORT_FAULT_GP, PORT_FAULT_OTHER,
+    PORT_FAULT_PF, PORT_FAULT_UD, PORT_SYSCALL,
 };
+
+/// Size of the supervisor-only overflow page-table pool mapped at KVM slot 2 (`PT_EXT_GPA`).
+/// Backed with `MAP_NORESERVE` so untouched pages consume zero host RSS and `VmLck == 0`.
+const PT_EXT_POOL_SIZE: u64 = 16 * 1024 * 1024;
+/// Minimum size of the on-demand physical frame pool mapped at KVM slot 3 (`SPARSE_POOL_GPA`).
+const SPARSE_POOL_MIN_SIZE: u64 = 128 * 1024 * 1024;
 
 /// Configuration for a HyperCage KVM micro-VM.
 #[derive(Debug, Clone)]
@@ -156,6 +164,25 @@ impl MmapRegion {
         Ok(Self { ptr, len })
     }
 
+    fn alloc_anon_noreserve(len: usize) -> Result<Self, KvmError> {
+        // SAFETY: `mmap` with `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE` reserves
+        // lazy zero-RSS swappable host virtual memory (`VmLck == 0`).
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if ptr == MAP_FAILED {
+            return Err(KvmError::MmapFailed(last_errno()));
+        }
+        Ok(Self { ptr, len })
+    }
+
     fn alloc_readonly_copy(data: &[u8]) -> Result<Self, KvmError> {
         let len = (data.len().max(1) + (PAGE_SIZE as usize - 1)) & !(PAGE_SIZE as usize - 1);
         let region = Self::alloc_anon(len)?;
@@ -220,18 +247,24 @@ impl Drop for OwnedFd {
     }
 }
 
-/// Thread-safe handle to KVM guest physical RAM (`slot 0`), enabling zero-VM-exit
-/// concurrent `io_uring` `SQPOLL` polling, multi-vCPU shared memory, and async worker
-/// completion over `[USER_MIN_ADDR, len)` while keeping supervisor memory `[0, USER_MIN_ADDR)`
-/// strictly serialized under `KvmVmShared::pt_state`.
+/// Thread-safe handle to KVM guest physical RAM (`slot 0`) plus the optional
+/// on-demand physical frame pool (`slot 3`, `SPARSE_POOL_GPA`) backing sparse 48-bit
+/// high virtual addresses (`[SPARSE_VA_MIN .. SPARSE_VA_TOP)`).
+///
+/// Enables zero-VM-exit concurrent `io_uring` `SQPOLL` polling, multi-vCPU shared memory,
+/// and async worker completion over `[USER_MIN_ADDR, len)` while keeping supervisor memory
+/// `[0, USER_MIN_ADDR)` and overflow PT pool (`slot 2`) strictly serialized under
+/// `KvmVmShared::pt_state`.
 struct SharedKvmRam {
     region: MmapRegion,
+    sparse_region: MmapRegion,
+    sparse_map: Mutex<BTreeMap<u64, u64>>,
 }
 
-// SAFETY: `SharedKvmRam` owns an anonymous `MAP_PRIVATE` mmap region kept alive by `Arc`.
+// SAFETY: `SharedKvmRam` owns anonymous `MAP_PRIVATE` mmap regions kept alive by `Arc`.
 // Concurrent cross-thread accesses are strictly restricted to `[USER_MIN_ADDR, region.len)`
-// through atomic operations (`AtomicU8` / `AtomicU32`), while `[0, USER_MIN_ADDR)` is only
-// accessed while holding `KvmVmShared::pt_state` mutex.
+// and `[0, sparse_region.len)` through atomic operations (`AtomicU8` / `AtomicU32`), while
+// `[0, USER_MIN_ADDR)` is only accessed while holding `KvmVmShared::pt_state` mutex.
 unsafe impl Send for SharedKvmRam {}
 // SAFETY: See `Send` invariant above.
 unsafe impl Sync for SharedKvmRam {}
@@ -239,6 +272,233 @@ unsafe impl Sync for SharedKvmRam {}
 impl SharedKvmRam {
     fn len(&self) -> usize {
         self.region.len
+    }
+
+    fn sparse_len(&self) -> usize {
+        self.sparse_region.len
+    }
+
+    /// Translate a single sparse virtual page `page_va` to its offset inside `sparse_region`.
+    fn lookup_sparse_offset(&self, page_va: u64) -> Option<usize> {
+        let g = self.sparse_map.lock().unwrap();
+        let pa = *g.get(&page_va)?;
+        if pa < SPARSE_POOL_GPA {
+            return None;
+        }
+        let rel = (pa - SPARSE_POOL_GPA) as usize;
+        if rel.checked_add(PAGE_SIZE as usize)? <= self.sparse_region.len {
+            Some(rel)
+        } else {
+            None
+        }
+    }
+
+    /// Read bytes from a backed sparse physical frame at `pa` (offset in `sparse_region`).
+    fn read_sparse_pa(&self, pa: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if pa < SPARSE_POOL_GPA {
+            return Err(MemoryError::OutOfBounds {
+                addr: pa,
+                len: buf.len(),
+            });
+        }
+        let rel = (pa - SPARSE_POOL_GPA) as usize;
+        let end = rel.checked_add(buf.len()).ok_or(MemoryError::OutOfBounds {
+            addr: pa,
+            len: buf.len(),
+        })?;
+        if end > self.sparse_region.len {
+            return Err(MemoryError::OutOfBounds {
+                addr: pa,
+                len: buf.len(),
+            });
+        }
+        // SAFETY: `[rel, end)` lies strictly inside `self.sparse_region` (`Arc`-owned live mapping).
+        let base_ptr = unsafe { self.sparse_region.ptr.add(rel) };
+        let len = buf.len();
+        let mut off = 0usize;
+        let prefix = ((8 - (base_ptr as usize & 7)) & 7).min(len);
+        while off < prefix {
+            // SAFETY: `off < len` lies strictly inside the bounds-checked sparse region range.
+            buf[off] = unsafe { (&*(base_ptr.add(off) as *const AtomicU8)).load(Ordering::Relaxed) };
+            off += 1;
+        }
+        while off + 8 <= len {
+            // SAFETY: `base_ptr + off` is 8-byte aligned and `off + 8 <= len`.
+            let word =
+                unsafe { (&*(base_ptr.add(off) as *const AtomicU64)).load(Ordering::Relaxed) };
+            buf[off..off + 8].copy_from_slice(&word.to_ne_bytes());
+            off += 8;
+        }
+        while off < len {
+            // SAFETY: `off < len` lies strictly inside the bounds-checked sparse region range.
+            buf[off] = unsafe { (&*(base_ptr.add(off) as *const AtomicU8)).load(Ordering::Relaxed) };
+            off += 1;
+        }
+        Ok(())
+    }
+
+    /// Write bytes into a backed sparse physical frame at `pa` (offset in `sparse_region`).
+    fn write_sparse_pa(&self, pa: u64, data: &[u8]) -> Result<(), MemoryError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if pa < SPARSE_POOL_GPA {
+            return Err(MemoryError::OutOfBounds {
+                addr: pa,
+                len: data.len(),
+            });
+        }
+        let rel = (pa - SPARSE_POOL_GPA) as usize;
+        let end = rel
+            .checked_add(data.len())
+            .ok_or(MemoryError::OutOfBounds {
+                addr: pa,
+                len: data.len(),
+            })?;
+        if end > self.sparse_region.len {
+            return Err(MemoryError::OutOfBounds {
+                addr: pa,
+                len: data.len(),
+            });
+        }
+        // SAFETY: `[rel, end)` lies strictly inside `self.sparse_region` (`Arc`-owned live mapping).
+        let base_ptr = unsafe { self.sparse_region.ptr.add(rel) };
+        let len = data.len();
+        let mut off = 0usize;
+        let prefix = ((8 - (base_ptr as usize & 7)) & 7).min(len);
+        while off < prefix {
+            // SAFETY: `off < len` lies strictly inside the bounds-checked sparse region range.
+            unsafe {
+                (&*(base_ptr.add(off) as *const AtomicU8)).store(data[off], Ordering::Relaxed)
+            };
+            off += 1;
+        }
+        while off + 8 <= len {
+            let word = u64::from_ne_bytes(data[off..off + 8].try_into().unwrap());
+            // SAFETY: `base_ptr + off` is 8-byte aligned and `off + 8 <= len`.
+            unsafe { (&*(base_ptr.add(off) as *const AtomicU64)).store(word, Ordering::Relaxed) };
+            off += 8;
+        }
+        while off < len {
+            // SAFETY: `off < len` lies strictly inside the bounds-checked sparse region range.
+            unsafe {
+                (&*(base_ptr.add(off) as *const AtomicU8)).store(data[off], Ordering::Relaxed)
+            };
+            off += 1;
+        }
+        Ok(())
+    }
+
+    /// Drop host physical RSS for a single 4 KiB sparse frame at `pa` via `madvise(MADV_DONTNEED)`.
+    fn reclaim_sparse_range(&self, pa: u64, len: u64) {
+        if len == 0 || pa < SPARSE_POOL_GPA || (pa & 0xFFF) != 0 || (len & 0xFFF) != 0 {
+            return;
+        }
+        let rel = (pa - SPARSE_POOL_GPA) as usize;
+        let len_usize = len as usize;
+        if rel.saturating_add(len_usize) > self.sparse_region.len {
+            return;
+        }
+        // SAFETY: `[rel, rel + len)` is page-aligned and strictly inside `self.sparse_region`.
+        let rc = unsafe {
+            madvise(
+                self.sparse_region.ptr.add(rel),
+                len_usize,
+                MADV_DONTNEED,
+            )
+        };
+        if rc != 0 {
+            let _ = self.write_sparse_pa(pa, &vec![0u8; len_usize]);
+        }
+    }
+
+    fn reclaim_sparse_frame(&self, pa: u64) {
+        self.reclaim_sparse_range(pa, PAGE_SIZE);
+    }
+
+    /// Overlay a host `MAP_SHARED` file onto a contiguous sparse frame slice at `pa`.
+    fn map_shared_file_sparse_pa(
+        &self,
+        pa: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+        writable: bool,
+    ) -> Result<bool, MemoryError> {
+        if pa < SPARSE_POOL_GPA || (pa & 0xFFF) != 0 || (len & 0xFFF) != 0 || (file_offset & 0xFFF) != 0 {
+            return Err(MemoryError::Unaligned { addr: pa });
+        }
+        let rel = (pa - SPARSE_POOL_GPA) as usize;
+        let end = rel
+            .checked_add(len as usize)
+            .ok_or(MemoryError::OutOfBounds {
+                addr: pa,
+                len: len as usize,
+            })?;
+        if end > self.sparse_region.len || len == 0 || raw_fd < 0 {
+            return Ok(false);
+        }
+        let prot = if writable {
+            PROT_READ | PROT_WRITE
+        } else {
+            PROT_READ
+        };
+        // SAFETY: `[rel, end)` is page-aligned and strictly inside `self.sparse_region`.
+        let dst = unsafe { self.sparse_region.ptr.add(rel) };
+        // SAFETY: `MAP_SHARED | MAP_FIXED` overlays the host file onto slot-3 KVM RAM and
+        // Linux's `mmu_notifier` updates KVM EPT atomically.
+        let res = unsafe {
+            mmap(
+                dst,
+                len as usize,
+                prot,
+                MAP_SHARED | MAP_FIXED,
+                raw_fd,
+                file_offset as i64,
+            )
+        };
+        Ok(res != MAP_FAILED)
+    }
+
+    /// Restore zeroed private anonymous RAM over a sparse physical frame slice at `pa`.
+    fn restore_anon_sparse_pa(&self, pa: u64, len: u64) {
+        if pa < SPARSE_POOL_GPA || (pa & 0xFFF) != 0 || (len & 0xFFF) != 0 || len == 0 {
+            return;
+        }
+        let rel = (pa - SPARSE_POOL_GPA) as usize;
+        if rel.saturating_add(len as usize) > self.sparse_region.len {
+            return;
+        }
+        // SAFETY: `[rel, rel + len)` is page-aligned and strictly inside `self.sparse_region`.
+        let dst = unsafe { self.sparse_region.ptr.add(rel) };
+        // SAFETY: Restores private anonymous `MAP_NORESERVE` zeroed pages in slot-3 KVM RAM.
+        let _ = unsafe {
+            mmap(
+                dst,
+                len as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+    }
+
+    fn sparse_atomic_u32(&self, addr: u64) -> Result<&AtomicU32, MemoryError> {
+        if (addr & 3) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let page_va = addr & !(PAGE_SIZE - 1);
+        let page_off = (addr - page_va) as usize;
+        let rel = self
+            .lookup_sparse_offset(page_va)
+            .ok_or(MemoryError::OutOfBounds { addr, len: 4 })?;
+        // SAFETY: `addr` is 4-byte aligned, `sparse_region.ptr` is page-aligned, and
+        // `rel + page_off + 4 <= sparse_region.len`.
+        Ok(unsafe { &*(self.sparse_region.ptr.add(rel + page_off) as *const AtomicU32) })
     }
 
     /// Run `f` with an exclusive mutable slice of supervisor-only memory `[0, USER_MIN_ADDR)`.
@@ -533,6 +793,30 @@ impl SharedGuestMemory for SharedKvmRam {
         if buf.is_empty() {
             return Ok(());
         }
+        if addr >= SPARSE_VA_MIN {
+            let mut off = 0usize;
+            while off < buf.len() {
+                let cur_va = addr.checked_add(off as u64).ok_or(MemoryError::OutOfBounds {
+                    addr,
+                    len: buf.len(),
+                })?;
+                let page_va = cur_va & !(PAGE_SIZE - 1);
+                let page_off = (cur_va - page_va) as usize;
+                let chunk = ((PAGE_SIZE as usize) - page_off).min(buf.len() - off);
+                let rel = self
+                    .lookup_sparse_offset(page_va)
+                    .ok_or(MemoryError::OutOfBounds {
+                        addr: cur_va,
+                        len: chunk,
+                    })?;
+                self.read_sparse_pa(
+                    SPARSE_POOL_GPA + (rel + page_off) as u64,
+                    &mut buf[off..off + chunk],
+                )?;
+                off += chunk;
+            }
+            return Ok(());
+        }
         let _ = self.user_atomic_bytes(addr, buf.len())?;
         // SAFETY: `user_atomic_bytes` verified `[addr, addr + buf.len())` lies inside `[USER_MIN_ADDR, region.len)`.
         let base_ptr = unsafe { self.region.ptr.add(addr as usize) };
@@ -561,6 +845,30 @@ impl SharedGuestMemory for SharedKvmRam {
 
     fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
         if data.is_empty() {
+            return Ok(());
+        }
+        if addr >= SPARSE_VA_MIN {
+            let mut off = 0usize;
+            while off < data.len() {
+                let cur_va = addr.checked_add(off as u64).ok_or(MemoryError::OutOfBounds {
+                    addr,
+                    len: data.len(),
+                })?;
+                let page_va = cur_va & !(PAGE_SIZE - 1);
+                let page_off = (cur_va - page_va) as usize;
+                let chunk = ((PAGE_SIZE as usize) - page_off).min(data.len() - off);
+                let rel = self
+                    .lookup_sparse_offset(page_va)
+                    .ok_or(MemoryError::OutOfBounds {
+                        addr: cur_va,
+                        len: chunk,
+                    })?;
+                self.write_sparse_pa(
+                    SPARSE_POOL_GPA + (rel + page_off) as u64,
+                    &data[off..off + chunk],
+                )?;
+                off += chunk;
+            }
             return Ok(());
         }
         let _ = self.user_atomic_bytes(addr, data.len())?;
@@ -593,11 +901,21 @@ impl SharedGuestMemory for SharedKvmRam {
     }
 
     fn atomic_load_u32(&self, addr: u64, order: Ordering) -> Result<u32, MemoryError> {
-        Ok(self.user_atomic_u32(addr)?.load(order))
+        let atom = if addr >= SPARSE_VA_MIN {
+            self.sparse_atomic_u32(addr)?
+        } else {
+            self.user_atomic_u32(addr)?
+        };
+        Ok(atom.load(order))
     }
 
     fn atomic_store_u32(&self, addr: u64, val: u32, order: Ordering) -> Result<(), MemoryError> {
-        self.user_atomic_u32(addr)?.store(val, order);
+        let atom = if addr >= SPARSE_VA_MIN {
+            self.sparse_atomic_u32(addr)?
+        } else {
+            self.user_atomic_u32(addr)?
+        };
+        atom.store(val, order);
         Ok(())
     }
 
@@ -607,7 +925,12 @@ impl SharedGuestMemory for SharedKvmRam {
         val: u32,
         order: Ordering,
     ) -> Result<u32, MemoryError> {
-        Ok(self.user_atomic_u32(addr)?.fetch_or(val, order))
+        let atom = if addr >= SPARSE_VA_MIN {
+            self.sparse_atomic_u32(addr)?
+        } else {
+            self.user_atomic_u32(addr)?
+        };
+        Ok(atom.fetch_or(val, order))
     }
 
     fn atomic_fetch_and_u32(
@@ -616,7 +939,12 @@ impl SharedGuestMemory for SharedKvmRam {
         val: u32,
         order: Ordering,
     ) -> Result<u32, MemoryError> {
-        Ok(self.user_atomic_u32(addr)?.fetch_and(val, order))
+        let atom = if addr >= SPARSE_VA_MIN {
+            self.sparse_atomic_u32(addr)?
+        } else {
+            self.user_atomic_u32(addr)?
+        };
+        Ok(atom.fetch_and(val, order))
     }
 
     fn atomic_compare_exchange_u32(
@@ -625,9 +953,12 @@ impl SharedGuestMemory for SharedKvmRam {
         current: u32,
         new: u32,
     ) -> Result<Result<u32, u32>, MemoryError> {
-        Ok(self
-            .user_atomic_u32(addr)?
-            .compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire))
+        let atom = if addr >= SPARSE_VA_MIN {
+            self.sparse_atomic_u32(addr)?
+        } else {
+            self.user_atomic_u32(addr)?
+        };
+        Ok(atom.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire))
     }
 
     fn host_shared_futex_wait(
@@ -637,7 +968,12 @@ impl SharedGuestMemory for SharedKvmRam {
         bitset: u32,
         timeout_ns: u64,
     ) -> Option<Result<(), i32>> {
-        let ptr = match self.user_atomic_u32(addr) {
+        let atom_res = if addr >= SPARSE_VA_MIN {
+            self.sparse_atomic_u32(addr)
+        } else {
+            self.user_atomic_u32(addr)
+        };
+        let ptr = match atom_res {
             Ok(a) => a as *const AtomicU32 as *const u32,
             Err(_) => return Some(Err(hypercage_abi::errno::EFAULT)),
         };
@@ -673,7 +1009,12 @@ impl SharedGuestMemory for SharedKvmRam {
         max_wake: u32,
         bitset: u32,
     ) -> Option<Result<u32, i32>> {
-        let ptr = match self.user_atomic_u32(addr) {
+        let atom_res = if addr >= SPARSE_VA_MIN {
+            self.sparse_atomic_u32(addr)
+        } else {
+            self.user_atomic_u32(addr)
+        };
+        let ptr = match atom_res {
             Ok(a) => a as *const AtomicU32 as *const u32,
             Err(_) => return Some(Err(hypercage_abi::errno::EFAULT)),
         };
@@ -704,11 +1045,21 @@ impl SharedGuestMemory for SharedKvmRam {
         nr_requeue: u32,
         cmp_expected: Option<u32>,
     ) -> Option<Result<u32, i32>> {
-        let ptr1 = match self.user_atomic_u32(addr) {
+        let atom1 = if addr >= SPARSE_VA_MIN {
+            self.sparse_atomic_u32(addr)
+        } else {
+            self.user_atomic_u32(addr)
+        };
+        let ptr1 = match atom1 {
             Ok(a) => a as *const AtomicU32 as *const u32,
             Err(_) => return Some(Err(hypercage_abi::errno::EFAULT)),
         };
-        let ptr2 = match self.user_atomic_u32(addr2) {
+        let atom2 = if addr2 >= SPARSE_VA_MIN {
+            self.sparse_atomic_u32(addr2)
+        } else {
+            self.user_atomic_u32(addr2)
+        };
+        let ptr2 = match atom2 {
             Ok(a) => a as *const AtomicU32 as *const u32,
             Err(_) => return Some(Err(hypercage_abi::errno::EFAULT)),
         };
@@ -738,13 +1089,44 @@ impl SharedGuestMemory for SharedKvmRam {
 
 struct PageTableState {
     pt: PageTableManager,
-    /// Coalesced `[start, end)` mapped user ranges (kept compact across mprotect/munmap).
+    /// Coalesced `[start, end)` mapped low identity user ranges (kept compact across mprotect/munmap).
     mapped_user_ranges: BTreeMap<u64, u64>,
-    /// Coalesced `[start, end)` user ranges currently overlaid with host `MAP_SHARED` files.
+    /// Coalesced `[start, end)` low user ranges currently overlaid with host `MAP_SHARED` files.
     shared_file_ranges: BTreeMap<u64, u64>,
+    /// Sparse 48-bit VA (`>= SPARSE_VA_MIN`) -> physical frame GPA in slot 3 (`SPARSE_POOL_GPA..`).
+    sparse_va_to_pa: BTreeMap<u64, u64>,
+    /// Sparse VAs whose physical frames carry a host `MAP_SHARED` overlay.
+    sparse_shared_vas: BTreeSet<u64>,
+    /// Next unallocated GPA in slot 3 (`SPARSE_POOL_GPA..SPARSE_POOL_GPA + sparse_pool_size`).
+    sparse_next_pa: u64,
+    /// Exclusive upper GPA bound of slot 3.
+    sparse_pool_end: u64,
+    /// Recycled 4 KiB physical frame GPAs freed by `munmap` / `mprotect(PROT_NONE)`.
+    sparse_free_frames: Vec<u64>,
 }
 
 impl PageTableState {
+    fn alloc_sparse_frame(&mut self) -> Option<u64> {
+        if let Some(pa) = self.sparse_free_frames.pop() {
+            return Some(pa);
+        }
+        if self.sparse_next_pa.saturating_add(PAGE_SIZE) <= self.sparse_pool_end {
+            let pa = self.sparse_next_pa;
+            self.sparse_next_pa += PAGE_SIZE;
+            return Some(pa);
+        }
+        None
+    }
+
+    fn alloc_contiguous_sparse_frames(&mut self, count: u64) -> Option<u64> {
+        let bytes = count.checked_mul(PAGE_SIZE)?;
+        if self.sparse_next_pa.checked_add(bytes)? <= self.sparse_pool_end {
+            let base = self.sparse_next_pa;
+            self.sparse_next_pa += bytes;
+            return Some(base);
+        }
+        None
+    }
     fn record_shared_range(&mut self, start: u64, end: u64) {
         if start >= end {
             return;
@@ -839,6 +1221,7 @@ impl PageTableState {
 struct KvmVmShared {
     vm_fd: OwnedFd,
     ram: Arc<SharedKvmRam>,
+    pt_ext: MmapRegion,
     ro_shared: Option<MmapRegion>,
     kvm_fd: OwnedFd,
     pt_state: Mutex<PageTableState>,
@@ -856,6 +1239,23 @@ struct KvmVmShared {
 }
 
 impl KvmVmShared {
+    /// Exclusive mutable view of the supervisor-only overflow PT pool (`slot 2`).
+    ///
+    /// # Safety
+    /// Caller MUST hold `self.pt_state` mutex.
+    unsafe fn pt_ext_slice_mut(&self) -> &mut [u8] {
+        // SAFETY: `pt_ext` is owned for the lifetime of `KvmVmShared` and serialized by `pt_state`.
+        unsafe { std::slice::from_raw_parts_mut(self.pt_ext.ptr, self.pt_ext.len) }
+    }
+
+    /// Shared read-only view of the supervisor-only overflow PT pool (`slot 2`).
+    ///
+    /// # Safety
+    /// Caller MUST hold `self.pt_state` mutex.
+    unsafe fn pt_ext_slice(&self) -> &[u8] {
+        // SAFETY: `pt_ext` is owned for the lifetime of `KvmVmShared` and serialized by `pt_state`.
+        unsafe { std::slice::from_raw_parts(self.pt_ext.ptr, self.pt_ext.len) }
+    }
     fn create_vcpu(self: &Arc<Self>) -> Result<KvmVcpu, KvmError> {
         let vcpu_id = self.next_vcpu_id.fetch_add(1, Ordering::SeqCst);
 
@@ -1201,6 +1601,13 @@ impl KvmVcpu {
                 }
             }
             let ranges = std::mem::take(&mut st.mapped_user_ranges);
+            let sparse_pages = std::mem::take(&mut st.sparse_va_to_pa);
+            let sparse_shared = std::mem::take(&mut st.sparse_shared_vas);
+            st.sparse_free_frames.clear();
+            st.sparse_next_pa = SPARSE_POOL_GPA;
+            self.shared.ram.sparse_map.lock().unwrap().clear();
+            // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM and overflow PT pool access.
+            let pt_ext = unsafe { self.shared.pt_ext_slice_mut() };
             // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM access.
             unsafe {
                 self.shared
@@ -1210,11 +1617,19 @@ impl KvmVcpu {
                             let end = end_raw.min(ram_len);
                             let mut cur = start;
                             while cur < end {
-                                st.pt.unmap_page(sup, cur)?;
+                                st.pt.unmap_page_ext(sup, pt_ext, cur)?;
                                 cur += PAGE_SIZE;
                             }
                             if end > start {
                                 let _ = self.shared.ram.reclaim_anon_range(start, end - start);
+                            }
+                        }
+                        for (va, pa) in sparse_pages {
+                            st.pt.unmap_page_ext(sup, pt_ext, va)?;
+                            if sparse_shared.contains(&va) {
+                                self.shared.ram.restore_anon_sparse_pa(pa, PAGE_SIZE);
+                            } else {
+                                self.shared.ram.reclaim_sparse_frame(pa);
                             }
                         }
                         Ok(())
@@ -1265,8 +1680,10 @@ impl KvmVcpu {
     pub fn snapshot_user_memory(&self) -> VmMemorySnapshot {
         let ram_len = self.shared.ram.len() as u64;
         let st = self.shared.pt_state.lock().unwrap();
-        // SAFETY: Holding `pt_state` mutex serializes supervisor RAM reads.
+        // SAFETY: Holding `pt_state` mutex serializes supervisor RAM and overflow PT reads.
         let sup = unsafe { self.shared.ram.supervisor_slice() };
+        // SAFETY: Holding `pt_state` mutex serializes overflow PT pool reads.
+        let pt_ext = unsafe { self.shared.pt_ext_slice() };
         let mut unique_pages = BTreeSet::new();
         for (&start, &end_raw) in &st.mapped_user_ranges {
             let end = end_raw.min(ram_len);
@@ -1276,11 +1693,19 @@ impl KvmVcpu {
                 cur += PAGE_SIZE;
             }
         }
-        let mut pages = Vec::with_capacity(unique_pages.len());
+        let mut pages = Vec::with_capacity(unique_pages.len() + st.sparse_va_to_pa.len());
         for va in unique_pages {
-            if let Some(perms) = st.pt.lookup_page(sup, va) {
+            if let Some(perms) = st.pt.lookup_page_ext(sup, pt_ext, va) {
                 let mut data = vec![0u8; PAGE_SIZE as usize];
                 if self.shared.ram.read_bytes(va, &mut data).is_ok() {
+                    pages.push(SnapshotPage { va, perms, data });
+                }
+            }
+        }
+        for (&va, &pa) in &st.sparse_va_to_pa {
+            if let Some(perms) = st.pt.lookup_page_ext(sup, pt_ext, va) {
+                let mut data = vec![0u8; PAGE_SIZE as usize];
+                if self.shared.ram.read_sparse_pa(pa, &mut data).is_ok() {
                     pages.push(SnapshotPage { va, perms, data });
                 }
             }
@@ -1533,6 +1958,7 @@ impl KvmVcpu {
                     }
                     let (vector, name, has_err_code) = match io_port {
                         PORT_FAULT_DE => (0, "#DE Divide Error", false),
+                        PORT_FAULT_BP => (3, "#BP Breakpoint", false),
                         PORT_FAULT_UD => (6, "#UD Invalid Opcode", false),
                         PORT_FAULT_DF => (8, "#DF Double Fault", true),
                         PORT_FAULT_GP => (13, "#GP General Protection Fault", true),
@@ -1647,15 +2073,19 @@ impl KvmVcpu {
         let end = addr
             .checked_add(len as u64)
             .ok_or(MemoryError::OutOfBounds { addr, len })?;
-        if end > self.shared.ram.len() as u64 {
+        let is_low = end <= self.shared.ram.len() as u64;
+        let is_sparse = addr >= SPARSE_VA_MIN && end <= SPARSE_VA_TOP;
+        if !is_low && !is_sparse {
             return Err(MemoryError::OutOfBounds { addr, len });
         }
         let st = self.shared.pt_state.lock().unwrap();
         // SAFETY: Holding `pt_state` mutex serializes supervisor page-table reads.
         let sup = unsafe { self.shared.ram.supervisor_slice() };
+        // SAFETY: Holding `pt_state` mutex serializes overflow PT pool reads.
+        let pt_ext = unsafe { self.shared.pt_ext_slice() };
         let mut page = addr & !(PAGE_SIZE - 1);
         while page < end {
-            match st.pt.lookup_page(sup, page) {
+            match st.pt.lookup_page_ext(sup, pt_ext, page) {
                 Some(p) => {
                     if write && !p.write {
                         return Err(MemoryError::ReadOnly { addr: page });
@@ -1693,6 +2123,10 @@ impl GuestMemory for KvmVcpu {
         self.shared.ram.len() as u64
     }
 
+    fn supports_sparse_va(&self) -> bool {
+        self.shared.ram.sparse_len() > 0
+    }
+
     fn shared_memory(&self) -> Option<Arc<dyn SharedGuestMemory>> {
         Some(Arc::clone(&self.shared.ram) as Arc<dyn SharedGuestMemory>)
     }
@@ -1702,7 +2136,7 @@ impl GuestMemory for KvmVcpu {
             return Ok(());
         }
         if let Some(ref ro) = self.shared.ro_shared {
-            if addr >= RO_SHARED_GPA {
+            if addr >= RO_SHARED_GPA && addr < RO_SHARED_GPA + ro.len as u64 {
                 let rel = (addr - RO_SHARED_GPA) as usize;
                 let end = rel
                     .checked_add(buf.len())
@@ -1738,31 +2172,89 @@ impl GuestMemory for KvmVcpu {
             addr,
             len: len as usize,
         })?;
-        if addr < USER_MIN_ADDR || end > self.shared.ram.len() as u64 {
+        let is_low = addr >= USER_MIN_ADDR && end <= self.shared.ram.len() as u64;
+        let is_sparse = addr >= SPARSE_VA_MIN && end <= SPARSE_VA_TOP;
+        if !is_low && !is_sparse {
             return Err(MemoryError::OutOfBounds {
                 addr,
                 len: len as usize,
             });
         }
+        if len == 0 {
+            return Ok(());
+        }
+        if !perms.read && !perms.write && !perms.exec {
+            return self.unmap_pages(addr, len);
+        }
         let mut needs_tlb_flush = false;
         {
             let mut st = self.shared.pt_state.lock().unwrap();
-            // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM writes.
-            unsafe {
-                self.shared
-                    .ram
-                    .with_supervisor_mut(|sup| -> Result<(), MemoryError> {
-                        let mut cur = addr;
-                        while cur < end {
-                            if st.pt.map_page_check_tlb(sup, cur, cur, perms)? {
-                                needs_tlb_flush = true;
+            // SAFETY: Holding `pt_state` mutex serializes all overflow PT writes.
+            let pt_ext = unsafe { self.shared.pt_ext_slice_mut() };
+            if is_low {
+                // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM writes.
+                unsafe {
+                    self.shared
+                        .ram
+                        .with_supervisor_mut(|sup| -> Result<(), MemoryError> {
+                            let mut cur = addr;
+                            while cur < end {
+                                if st.pt.map_page_check_tlb_ext(sup, pt_ext, cur, cur, perms)? {
+                                    needs_tlb_flush = true;
+                                }
+                                cur += PAGE_SIZE;
                             }
-                            cur += PAGE_SIZE;
-                        }
-                        Ok(())
-                    })?;
+                            Ok(())
+                        })?;
+                }
+                st.record_range(addr, end);
+            } else {
+                // Allocate on-demand physical frames from slot 3 for newly committed sparse pages.
+                let mut newly_added: Vec<(u64, u64)> = Vec::new();
+                // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM writes.
+                let map_res = unsafe {
+                    self.shared
+                        .ram
+                        .with_supervisor_mut(|sup| -> Result<(), MemoryError> {
+                            let mut cur = addr;
+                            while cur < end {
+                                let pa = if let Some(&existing) = st.sparse_va_to_pa.get(&cur) {
+                                    existing
+                                } else {
+                                    let frame = st.alloc_sparse_frame().ok_or(
+                                        MemoryError::OutOfBounds {
+                                            addr: cur,
+                                            len: PAGE_SIZE as usize,
+                                        },
+                                    )?;
+                                    st.sparse_va_to_pa.insert(cur, frame);
+                                    newly_added.push((cur, frame));
+                                    frame
+                                };
+                                if st.pt.map_page_check_tlb_ext(sup, pt_ext, cur, pa, perms)? {
+                                    needs_tlb_flush = true;
+                                }
+                                cur += PAGE_SIZE;
+                            }
+                            Ok(())
+                        })
+                };
+                if let Err(err) = map_res {
+                    // Roll back frames allocated during this failing call so no physical frames leak.
+                    for (va, pa) in newly_added {
+                        st.sparse_va_to_pa.remove(&va);
+                        self.shared.ram.reclaim_sparse_frame(pa);
+                        st.sparse_free_frames.push(pa);
+                    }
+                    return Err(err);
+                }
+                if !newly_added.is_empty() {
+                    let mut smap = self.shared.ram.sparse_map.lock().unwrap();
+                    for (va, pa) in newly_added {
+                        smap.insert(va, pa);
+                    }
+                }
             }
-            st.record_range(addr, end);
         }
         if needs_tlb_flush {
             let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
@@ -1780,37 +2272,91 @@ impl GuestMemory for KvmVcpu {
             addr,
             len: len as usize,
         })?;
-        if addr < USER_MIN_ADDR || end > self.shared.ram.len() as u64 {
+        let is_low = addr >= USER_MIN_ADDR && end <= self.shared.ram.len() as u64;
+        let is_sparse = addr >= SPARSE_VA_MIN && end <= SPARSE_VA_TOP;
+        if !is_low && !is_sparse {
             return Err(MemoryError::OutOfBounds {
                 addr,
                 len: len as usize,
             });
         }
+        if len == 0 {
+            return Ok(());
+        }
+        if is_low {
+            {
+                let mut st = self.shared.pt_state.lock().unwrap();
+                // SAFETY: Holding `pt_state` mutex serializes all overflow PT writes.
+                let pt_ext = unsafe { self.shared.pt_ext_slice_mut() };
+                // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM writes.
+                unsafe {
+                    self.shared
+                        .ram
+                        .with_supervisor_mut(|sup| -> Result<(), MemoryError> {
+                            let mut cur = addr;
+                            while cur < end {
+                                st.pt.unmap_page_ext(sup, pt_ext, cur)?;
+                                cur += PAGE_SIZE;
+                            }
+                            Ok(())
+                        })?;
+                }
+                st.remove_range(addr, end);
+                let shared_cuts = st.take_overlapping_shared(addr, end);
+                for (cs, ce) in shared_cuts {
+                    let _ = self.shared.ram.restore_anon_overlay(cs, ce - cs);
+                }
+                let _ = self.shared.ram.reclaim_anon_range(addr, end - addr);
+            }
+            let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
+            self.seen_pt_generation = next_gen;
+            self.sregs_dirty = true;
+            return Ok(());
+        }
+        // Sparse 48-bit VA unmap: O(log N + K) where K = backed pages in [addr, end).
+        // Untouched 32 GiB `PROT_NONE` reservations allocate zero frames and unmap in ~1 us!
+        let mut flushed = false;
         {
             let mut st = self.shared.pt_state.lock().unwrap();
-            // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM writes.
-            unsafe {
-                self.shared
-                    .ram
-                    .with_supervisor_mut(|sup| -> Result<(), MemoryError> {
-                        let mut cur = addr;
-                        while cur < end {
-                            st.pt.unmap_page(sup, cur)?;
-                            cur += PAGE_SIZE;
-                        }
-                        Ok(())
-                    })?;
+            let backed: Vec<(u64, u64)> = st
+                .sparse_va_to_pa
+                .range(addr..end)
+                .map(|(&va, &pa)| (va, pa))
+                .collect();
+            if !backed.is_empty() {
+                // SAFETY: Holding `pt_state` mutex serializes all overflow PT writes.
+                let pt_ext = unsafe { self.shared.pt_ext_slice_mut() };
+                // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM writes.
+                unsafe {
+                    self.shared
+                        .ram
+                        .with_supervisor_mut(|sup| -> Result<(), MemoryError> {
+                            for &(va, _) in &backed {
+                                if st.pt.unmap_page_check_tlb_ext(sup, pt_ext, va)? {
+                                    flushed = true;
+                                }
+                            }
+                            Ok(())
+                        })?;
+                }
+                let mut smap = self.shared.ram.sparse_map.lock().unwrap();
+                for (va, pa) in backed {
+                    st.sparse_va_to_pa.remove(&va);
+                    smap.remove(&va);
+                    if st.sparse_shared_vas.remove(&va) {
+                        self.shared.ram.restore_anon_sparse_pa(pa, PAGE_SIZE);
+                    } else {
+                        self.shared.ram.reclaim_sparse_frame(pa);
+                    }
+                    st.sparse_free_frames.push(pa);
+                }
             }
-            st.remove_range(addr, end);
-            let shared_cuts = st.take_overlapping_shared(addr, end);
-            for (cs, ce) in shared_cuts {
-                let _ = self.shared.ram.restore_anon_overlay(cs, ce - cs);
-            }
-            let _ = self.shared.ram.reclaim_anon_range(addr, end - addr);
         }
-        let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
-        self.seen_pt_generation = next_gen;
-        self.sregs_dirty = true;
+        if flushed {
+            let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
+            self.seen_pt_generation = next_gen;
+            self.sregs_dirty = true;
+        }
         Ok(())
     }
 
@@ -1822,6 +2368,57 @@ impl GuestMemory for KvmVcpu {
         file_offset: u64,
         writable: bool,
     ) -> Result<bool, MemoryError> {
+        if addr >= SPARSE_VA_MIN {
+            if (addr & 0xFFF) != 0 || (len & 0xFFF) != 0 || (file_offset & 0xFFF) != 0 {
+                return Err(MemoryError::Unaligned { addr });
+            }
+            let end = addr.checked_add(len).ok_or(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            })?;
+            if end > SPARSE_VA_TOP {
+                return Err(MemoryError::OutOfBounds {
+                    addr,
+                    len: len as usize,
+                });
+            }
+            if len == 0 || raw_fd < 0 {
+                return Ok(false);
+            }
+            let page_count = len / PAGE_SIZE;
+            let mut st = self.shared.pt_state.lock().unwrap();
+            let Some(base_pa) = st.alloc_contiguous_sparse_frames(page_count) else {
+                return Ok(false);
+            };
+            if !self
+                .shared
+                .ram
+                .map_shared_file_sparse_pa(base_pa, len, raw_fd, file_offset, writable)?
+            {
+                return Ok(false);
+            }
+            let mut smap = self.shared.ram.sparse_map.lock().unwrap();
+            let mut cur_va = addr;
+            let mut cur_pa = base_pa;
+            while cur_va < end {
+                if let Some(old_pa) = st.sparse_va_to_pa.insert(cur_va, cur_pa) {
+                    if st.sparse_shared_vas.remove(&cur_va) {
+                        self.shared.ram.restore_anon_sparse_pa(old_pa, PAGE_SIZE);
+                    } else {
+                        self.shared.ram.reclaim_sparse_frame(old_pa);
+                    }
+                    st.sparse_free_frames.push(old_pa);
+                }
+                st.sparse_shared_vas.insert(cur_va);
+                smap.insert(cur_va, cur_pa);
+                cur_va += PAGE_SIZE;
+                cur_pa += PAGE_SIZE;
+            }
+            let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
+            self.seen_pt_generation = next_gen;
+            self.sregs_dirty = true;
+            return Ok(true);
+        }
         let ok = self
             .shared
             .ram
@@ -1843,6 +2440,9 @@ impl GuestMemory for KvmVcpu {
         raw_fd: i32,
         file_offset: u64,
     ) -> Result<bool, MemoryError> {
+        if addr >= SPARSE_VA_MIN {
+            return Ok(false);
+        }
         let ok = self
             .shared
             .ram
@@ -1855,6 +2455,22 @@ impl GuestMemory for KvmVcpu {
     }
 
     fn unmap_shared_file(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        if addr >= SPARSE_VA_MIN {
+            let end = addr.saturating_add(len);
+            let mut st = self.shared.pt_state.lock().unwrap();
+            let shared_vas: Vec<u64> = st
+                .sparse_shared_vas
+                .range(addr..end)
+                .copied()
+                .collect();
+            for va in shared_vas {
+                st.sparse_shared_vas.remove(&va);
+                if let Some(&pa) = st.sparse_va_to_pa.get(&va) {
+                    self.shared.ram.restore_anon_sparse_pa(pa, PAGE_SIZE);
+                }
+            }
+            return Ok(());
+        }
         let end = addr.saturating_add(len);
         let cuts = {
             let mut st = self.shared.pt_state.lock().unwrap();
@@ -1868,6 +2484,71 @@ impl GuestMemory for KvmVcpu {
 
     fn reclaim_anon_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
         if len == 0 {
+            return Ok(());
+        }
+        if addr >= SPARSE_VA_MIN {
+            let end = addr.checked_add(len).ok_or(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            })?;
+            if end > SPARSE_VA_TOP {
+                return Err(MemoryError::OutOfBounds {
+                    addr,
+                    len: len as usize,
+                });
+            }
+            let page_start = (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            let page_end = end & !(PAGE_SIZE - 1);
+            let mut st = self.shared.pt_state.lock().unwrap();
+            // Zero any partial unaligned head/tail sub-page ranges.
+            if addr < page_start {
+                let pva = addr & !(PAGE_SIZE - 1);
+                if let Some(&pa) = st.sparse_va_to_pa.get(&pva) {
+                    let head_off = (addr - pva) as usize;
+                    let zlen = (page_start.min(end) - addr) as usize;
+                    let zeros = [0u8; PAGE_SIZE as usize];
+                    let _ = self
+                        .shared
+                        .ram
+                        .write_sparse_pa(pa + head_off as u64, &zeros[..zlen]);
+                }
+            }
+            if page_start < page_end {
+                let backed: Vec<(u64, u64)> = st
+                    .sparse_va_to_pa
+                    .range(page_start..page_end)
+                    .map(|(&va, &pa)| (va, pa))
+                    .collect();
+                let mut run_start = 0u64;
+                let mut run_len = 0u64;
+                for (va, pa) in backed {
+                    if st.sparse_shared_vas.remove(&va) {
+                        if run_len > 0 {
+                            self.shared.ram.reclaim_sparse_range(run_start, run_len);
+                            run_len = 0;
+                        }
+                        self.shared.ram.restore_anon_sparse_pa(pa, PAGE_SIZE);
+                    } else if run_len > 0 && run_start.saturating_add(run_len) == pa {
+                        run_len = run_len.saturating_add(PAGE_SIZE);
+                    } else {
+                        if run_len > 0 {
+                            self.shared.ram.reclaim_sparse_range(run_start, run_len);
+                        }
+                        run_start = pa;
+                        run_len = PAGE_SIZE;
+                    }
+                }
+                if run_len > 0 {
+                    self.shared.ram.reclaim_sparse_range(run_start, run_len);
+                }
+            }
+            if page_end < end && page_end >= page_start {
+                if let Some(&pa) = st.sparse_va_to_pa.get(&page_end) {
+                    let zlen = (end - page_end) as usize;
+                    let zeros = [0u8; PAGE_SIZE as usize];
+                    let _ = self.shared.ram.write_sparse_pa(pa, &zeros[..zlen]);
+                }
+            }
             return Ok(());
         }
         let end = addr.saturating_add(len);
@@ -2069,6 +2750,58 @@ impl KvmVm {
             None
         };
 
+        // Slot 2: Supervisor-only overflow page-table pool (`MAP_NORESERVE`, 0 RSS until touched).
+        let pt_ext = MmapRegion::alloc_anon_noreserve(PT_EXT_POOL_SIZE as usize)?;
+        let mem_slot2 = KvmUserspaceMemoryRegion {
+            slot: 2,
+            flags: 0,
+            guest_phys_addr: PT_EXT_GPA,
+            memory_size: pt_ext.len as u64,
+            userspace_addr: pt_ext.ptr as u64,
+        };
+        // SAFETY: `pt_ext` is owned by `KvmVmShared` and dropped after `vm_fd`.
+        let rc = unsafe {
+            ioctl(
+                vm_fd.0,
+                KVM_SET_USER_MEMORY_REGION,
+                &mem_slot2 as *const KvmUserspaceMemoryRegion,
+            )
+        };
+        if rc < 0 {
+            return Err(KvmError::IoctlFailed {
+                op: "KVM_SET_USER_MEMORY_REGION(slot2_pt_ext)",
+                errno: last_errno(),
+            });
+        }
+
+        // Slot 3: On-demand sparse 48-bit VA physical frame pool (`MAP_NORESERVE`, 0 RSS until touched).
+        let sparse_pool_size = config
+            .ram_size
+            .max(SPARSE_POOL_MIN_SIZE)
+            .min(RO_SHARED_GPA);
+        let sparse_region = MmapRegion::alloc_anon_noreserve(sparse_pool_size as usize)?;
+        let mem_slot3 = KvmUserspaceMemoryRegion {
+            slot: 3,
+            flags: 0,
+            guest_phys_addr: SPARSE_POOL_GPA,
+            memory_size: sparse_region.len as u64,
+            userspace_addr: sparse_region.ptr as u64,
+        };
+        // SAFETY: `sparse_region` is owned by `SharedKvmRam` inside `KvmVmShared` and dropped after `vm_fd`.
+        let rc = unsafe {
+            ioctl(
+                vm_fd.0,
+                KVM_SET_USER_MEMORY_REGION,
+                &mem_slot3 as *const KvmUserspaceMemoryRegion,
+            )
+        };
+        if rc < 0 {
+            return Err(KvmError::IoctlFailed {
+                op: "KVM_SET_USER_MEMORY_REGION(slot3_sparse)",
+                errno: last_errno(),
+            });
+        }
+
         // SAFETY: `KVM_GET_VCPU_MMAP_SIZE` takes no pointer arguments.
         let mmap_size = unsafe { ioctl(kvm_fd.0, KVM_GET_VCPU_MMAP_SIZE, 0u64) };
         if mmap_size <= 0 {
@@ -2110,7 +2843,8 @@ impl KvmVm {
         let tramp_off = TRAMPOLINE_GPA as usize;
         ram.as_mut_slice()[tramp_off..tramp_off + tramp_bytes.len()].copy_from_slice(tramp_bytes);
         write_descriptor_tables(ram.as_mut_slice(), &tramp_layout)?;
-        let mut pt = PageTableManager::init(ram.as_mut_slice())?;
+        let mut pt =
+            PageTableManager::init_with_ext_pool(ram.as_mut_slice(), PT_EXT_GPA, pt_ext.len as u64)?;
 
         if let Some(ref ro) = ro_shared {
             let mut off = 0u64;
@@ -2126,15 +2860,26 @@ impl KvmVm {
         }
 
         let pml4_gpa = pt.pml4_gpa;
+        let sparse_pool_end = SPARSE_POOL_GPA + sparse_region.len as u64;
         let shared = Arc::new(KvmVmShared {
             vm_fd,
-            ram: Arc::new(SharedKvmRam { region: ram }),
+            ram: Arc::new(SharedKvmRam {
+                region: ram,
+                sparse_region,
+                sparse_map: Mutex::new(BTreeMap::new()),
+            }),
+            pt_ext,
             ro_shared,
             kvm_fd,
             pt_state: Mutex::new(PageTableState {
                 pt,
                 mapped_user_ranges: BTreeMap::new(),
                 shared_file_ranges: BTreeMap::new(),
+                sparse_va_to_pa: BTreeMap::new(),
+                sparse_shared_vas: BTreeSet::new(),
+                sparse_next_pa: SPARSE_POOL_GPA,
+                sparse_pool_end,
+                sparse_free_frames: Vec::new(),
             }),
             pt_generation: AtomicU64::new(0),
             pml4_gpa,
@@ -2239,6 +2984,10 @@ impl KvmVm {
 impl GuestMemory for KvmVm {
     fn ram_size(&self) -> u64 {
         self.vcpu0.ram_size()
+    }
+
+    fn supports_sparse_va(&self) -> bool {
+        self.vcpu0.supports_sparse_va()
     }
 
     fn shared_memory(&self) -> Option<Arc<dyn SharedGuestMemory>> {

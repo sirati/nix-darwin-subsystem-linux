@@ -290,6 +290,7 @@ def _wait_for_best_node(
     name_regex: Optional[str] = None,
     required_states: Optional[Sequence[str]] = None,
     nonzero_extents: bool = False,
+    max_matches: Optional[int] = 12,
 ) -> Optional[A11yNode]:
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
@@ -299,6 +300,7 @@ def _wait_for_best_node(
             name_regex=name_regex,
             required_states=required_states,
             nonzero_extents=nonzero_extents,
+            max_matches=max_matches,
             deadline=deadline,
         )
         best = _pick_best_candidate(found)
@@ -423,6 +425,100 @@ def _resolve_app_root_path(client: AtspiClient, bus_name: str, deadline: Optiona
     return ATSPI_ROOT_PATH
 
 
+def _dismiss_launcher_overlay(
+    client: AtspiClient,
+    de: str,
+    launcher: Optional[A11yNode],
+    *,
+    injector: EvdevInjector,
+    panel_node: Optional[A11yNode] = None,
+    screen_size: Optional[Tuple[int, int]] = None,
+    timeout: float = 1.0,
+) -> None:
+    """Dismiss GNOME Overview / KDE Kickoff after triggering start_menu so it
+    does not intercept or obscure the subsequent wifi_popup trigger.
+    """
+    try:
+        time.sleep(0.15)
+        injector.tap_key(KEY_ESC)
+        time.sleep(0.15)
+    except OSError:
+        return
+    if launcher is None or timeout <= 0:
+        return
+    deadline = time.monotonic() + timeout
+    if de == "gnome":
+        # GNOME 50's Activities toggle button exposes CHECKED while Overview is open.
+        # If ESC landed during the Overview open animation and was ignored, retry ESC
+        # (and fall back to toggling Activities directly) until CHECKED clears.
+        states = client.get_states(
+            launcher.bus_name, launcher.path, deadline=min(deadline, time.monotonic() + 0.35)
+        )
+        if "CHECKED" not in states:
+            return
+        try:
+            time.sleep(0.15)
+            injector.tap_key(KEY_ESC)
+        except OSError:
+            return
+        esc_deadline = min(deadline, time.monotonic() + 0.45)
+        while time.monotonic() < esc_deadline:
+            time.sleep(0.05)
+            states = client.get_states(launcher.bus_name, launcher.path, deadline=esc_deadline)
+            if "CHECKED" not in states:
+                return
+        if launcher.center is not None and screen_size is not None and time.monotonic() < deadline:
+            try:
+                injector.click_logical(launcher.center[0], launcher.center[1], screen_size[0], screen_size[1])
+            except OSError:
+                return
+            while time.monotonic() < deadline:
+                time.sleep(0.05)
+                states = client.get_states(launcher.bus_name, launcher.path, deadline=deadline)
+                if "CHECKED" not in states:
+                    return
+    elif de == "kde":
+        # Wait briefly if Kickoff (a non-desktop/non-panel top-level frame) is still SHOWING
+        # after the first ESC, e.g. when first-open QML finished mapping after 150ms.
+        root_path = _resolve_app_root_path(client, launcher.bus_name, min(deadline, time.monotonic() + 0.35))
+        panel_path = panel_node.path if panel_node is not None else None
+        frames = client.list_app_top_level_children(
+            launcher.bus_name,
+            root_path,
+            app_name=launcher.app_name,
+            deadline=min(deadline, time.monotonic() + 0.35),
+        )
+        has_open_popup = any(
+            f.is_showing
+            and f.has_nonzero_extents
+            and f.path != launcher.path
+            and not _is_kde_desktop_or_panel_frame(f, screen_size, panel_path=panel_path)
+            for f in frames
+        )
+        if not has_open_popup:
+            return
+        try:
+            injector.tap_key(KEY_ESC)
+        except OSError:
+            return
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            frames = client.list_app_top_level_children(
+                launcher.bus_name,
+                root_path,
+                app_name=launcher.app_name,
+                deadline=deadline,
+            )
+            if not any(
+                f.is_showing
+                and f.has_nonzero_extents
+                and f.path != launcher.path
+                and not _is_kde_desktop_or_panel_frame(f, screen_size, panel_path=panel_path)
+                for f in frames
+            ):
+                return
+
+
 def _wait_for_kde_wifi_popup(
     client: AtspiClient,
     wifi_tray: A11yNode,
@@ -433,6 +529,8 @@ def _wait_for_kde_wifi_popup(
     screen_size: Optional[Tuple[int, int]],
     panel_path: Optional[str],
     timeout: float,
+    injector: Optional[EvdevInjector] = None,
+    wifi_tray_info: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[A11yNode], Optional[A11yNode]]:
     """Verify Plasma 6's newly-opened NetworkManager popup after clicking the tray button.
 
@@ -444,23 +542,32 @@ def _wait_for_kde_wifi_popup(
     """
     deadline = time.monotonic() + max(0.2, timeout)
     reposition_fallback_after = time.monotonic() + min(0.65, max(0.2, timeout * 0.25))
+    retry_after = time.monotonic() + min(2.2, max(0.8, timeout * 0.4))
     popup_name_pat = re.compile(popup_spec["name"], re.IGNORECASE)
     cur_screen = screen_size
     last_fallback_scan = 0.0
+    last_unflagged_scan = 0.0
+    saw_stall = False
+    saw_popup_activity = False
+    retried = False
 
     while True:
-        client.cap_peer_quarantine(0.3, bus_name=wifi_tray.bus_name)
+        client.cap_peer_quarantine(0.25, bus_name=wifi_tray.bus_name)
         cur_frames = client.list_app_top_level_children(
             wifi_tray.bus_name,
             plasma_root_path,
             app_name=wifi_tray.app_name,
             deadline=deadline,
         )
+        if not cur_frames or client._is_peer_quarantined(wifi_tray.bus_name):
+            saw_stall = True
         if cur_frames:
             _, cur_screen = _select_kde_panel_and_screen_size(cur_frames, cur_screen)
 
         newly_showing: List[A11yNode] = []
         newly_repositioned: List[A11yNode] = []
+        near_tray_unflagged: List[A11yNode] = []
+        other_showing: List[A11yNode] = []
         now = time.monotonic()
         for frame in cur_frames:
             if frame.path == wifi_tray.path:
@@ -471,8 +578,17 @@ def _wait_for_kde_wifi_popup(
                 continue
             prev = pre_snapshot.get(frame.path)
             was_showing = bool(prev[0]) if prev is not None else False
+            near_tray = wifi_tray.extents is None or _is_kde_popup_near_tray(
+                frame.extents, wifi_tray.extents, cur_screen
+            )
             if frame.is_showing and (not pre_snapshot or not was_showing):
                 newly_showing.append(frame)
+                if near_tray:
+                    saw_popup_activity = True
+                else:
+                    other_showing.append(frame)
+            elif frame.is_showing and not near_tray:
+                other_showing.append(frame)
             elif pre_snapshot and not was_showing and now >= reposition_fallback_after:
                 fx, fy, fw, fh = frame.extents
                 prev_ext = prev[1] if prev is not None else None
@@ -482,14 +598,16 @@ def _wait_for_kde_wifi_popup(
                     or (prev_ext[0] == 0 and prev_ext[1] == 0)
                     or prev_ext != frame.extents
                 )
-                if (
-                    fw >= 80
-                    and fh >= 80
-                    and (fx > 0 or fy > 0)
-                    and ext_moved
-                    and (wifi_tray.extents is None or _is_kde_popup_near_tray(frame.extents, wifi_tray.extents, cur_screen))
-                ):
-                    newly_repositioned.append(frame)
+                if fw >= 80 and fh >= 80 and (fx > 0 or fy > 0) and near_tray:
+                    if ext_moved:
+                        newly_repositioned.append(frame)
+                        saw_popup_activity = True
+                    else:
+                        near_tray_unflagged.append(frame)
+            elif not frame.is_showing and now >= reposition_fallback_after:
+                fx, fy, fw, fh = frame.extents
+                if fw >= 80 and fh >= 80 and (fx > 0 or fy > 0) and near_tray:
+                    near_tray_unflagged.append(frame)
 
         # 1. Direct named top-level popup match (e.g. "Wi-Fi Networks").
         for frame in newly_showing:
@@ -552,6 +670,32 @@ def _wait_for_kde_wifi_popup(
             if not frame.name and frame.role_name in ("frame", "dialog", "window", "popup menu", "panel"):
                 return frame, frame
 
+        # 4b. Near-tray frame with cached geometry (or empty pre_snapshot) whose outer
+        #     Qt6 PopupPlasmaWindow lacks SHOWING, but whose inner Wi-Fi/Network controls
+        #     ARE SHOWING. Requiring SHOWING on children prevents false positives on closed frames.
+        now = time.monotonic()
+        if near_tray_unflagged and now - last_unflagged_scan >= 0.35 and now < deadline:
+            last_unflagged_scan = now
+            for frame in near_tray_unflagged:
+                if frame.name and not popup_name_pat.search(frame.name) and "plasma" not in frame.name.lower():
+                    continue
+                sub_matches = client.find_nodes_under(
+                    frame.bus_name,
+                    frame.path,
+                    app_name=frame.app_name or wifi_tray.app_name,
+                    role_regex=popup_spec["role"],
+                    name_regex=popup_spec["name"],
+                    required_states=("SHOWING",),
+                    max_depth=10,
+                    max_nodes=250,
+                    max_matches=8,
+                    deadline=min(deadline, time.monotonic() + 0.5),
+                )
+                sub_matches = [n for n in sub_matches if (n.bus_name, n.path) != (wifi_tray.bus_name, wifi_tray.path)]
+                best_sub = _pick_best_candidate(sub_matches)
+                if best_sub is not None:
+                    return best_sub, frame
+
         # 5. Periodic bounded fallback for nested (non-top-level) popups, excluding
         #    wifi_tray itself and any node inside the panel bar or desktop backdrop.
         now = time.monotonic()
@@ -589,6 +733,54 @@ def _wait_for_kde_wifi_popup(
             best_nested = _pick_best_candidate(filtered_nested)
             if best_nested is not None:
                 return best_nested, None
+
+        # 6. Single safe retry if plasmashell stayed responsive with zero popup activity
+        #    (e.g. first atspi:click was consumed dismissing Kickoff or dropped on focus change).
+        #    Never retry if plasmashell stalled (QML compiling), which would toggle it closed.
+        now = time.monotonic()
+        if (
+            not retried
+            and not saw_stall
+            and not saw_popup_activity
+            and cur_frames
+            and now >= retry_after
+            and (deadline - now) >= 0.8
+        ):
+            retried = True
+            if other_showing and injector is not None:
+                try:
+                    injector.tap_key(KEY_ESC)
+                    time.sleep(0.15)
+                except OSError:
+                    pass
+            refreshed = client.list_app_top_level_children(
+                wifi_tray.bus_name,
+                plasma_root_path,
+                app_name=wifi_tray.app_name,
+                deadline=min(deadline, time.monotonic() + 0.5),
+            )
+            if refreshed:
+                pre_snapshot = {f.path: (f.is_showing, f.extents) for f in refreshed}
+            retry_ok = False
+            retry_method: Optional[str] = None
+            if (
+                injector is not None
+                and wifi_tray.center is not None
+                and cur_screen is not None
+                and (wifi_tray_info is None or str(wifi_tray_info.get("trigger_method", "")).startswith("atspi:"))
+            ):
+                try:
+                    injector.click_logical(wifi_tray.center[0], wifi_tray.center[1], cur_screen[0], cur_screen[1])
+                    retry_ok = True
+                    retry_method = "evdev_click"
+                except OSError:
+                    retry_ok = False
+            if not retry_ok:
+                if client.do_action(wifi_tray, action_name="click", deadline=min(deadline, time.monotonic() + 1.0)):
+                    retry_ok = True
+                    retry_method = "atspi:click"
+            if retry_ok and wifi_tray_info is not None and retry_method is not None:
+                wifi_tray_info["retry_method"] = retry_method
 
         rem = deadline - time.monotonic()
         if rem <= 0:
@@ -713,7 +905,8 @@ def _open_wifi_popup(
     kde_root_path = ATSPI_ROOT_PATH
     kde_pre_snapshot: Dict[str, Tuple[bool, Optional[Tuple[int, int, int, int]]]] = {}
     if de == "kde":
-        snap_deadline = time.monotonic() + min(1.0, max(0.3, popup_timeout * 0.3))
+        client.cap_peer_quarantine(0.25, bus_name=wifi_tray.bus_name)
+        snap_deadline = time.monotonic() + min(2.0, max(0.4, popup_timeout * 0.35))
         kde_root_path = _resolve_app_root_path(client, wifi_tray.bus_name, snap_deadline)
         pre_frames = client.list_app_top_level_children(
             wifi_tray.bus_name,
@@ -723,6 +916,43 @@ def _open_wifi_popup(
         )
         if pre_frames:
             _, screen_size = _select_kde_panel_and_screen_size(pre_frames, screen_size)
+            panel_path = panel_node.path if panel_node is not None else None
+            # If Kickoff or another popup finished mapping after start_menu's ESC,
+            # dismiss it before snapshotting and clicking Networks so the click is
+            # not swallowed by the lingering popup's Wayland grab.
+            lingering = [
+                f
+                for f in pre_frames
+                if f.is_showing
+                and f.has_nonzero_extents
+                and f.path != wifi_tray.path
+                and not _is_kde_desktop_or_panel_frame(f, screen_size, panel_path=panel_path)
+            ]
+            if lingering and injector is not None:
+                try:
+                    injector.tap_key(KEY_ESC)
+                    dismiss_deadline = time.monotonic() + min(0.8, max(0.2, popup_timeout * 0.2))
+                    while time.monotonic() < dismiss_deadline:
+                        time.sleep(0.05)
+                        refreshed = client.list_app_top_level_children(
+                            wifi_tray.bus_name,
+                            kde_root_path,
+                            app_name=wifi_tray.app_name,
+                            deadline=dismiss_deadline,
+                        )
+                        if refreshed:
+                            pre_frames = refreshed
+                            still_open = any(
+                                f.is_showing
+                                and f.has_nonzero_extents
+                                and f.path != wifi_tray.path
+                                and not _is_kde_desktop_or_panel_frame(f, screen_size, panel_path=panel_path)
+                                for f in refreshed
+                            )
+                            if not still_open:
+                                break
+                except OSError:
+                    pass
             kde_pre_snapshot = {f.path: (f.is_showing, f.extents) for f in pre_frames}
 
     action_deadline = time.monotonic() + max(0.2, popup_timeout)
@@ -744,12 +974,16 @@ def _open_wifi_popup(
             screen_size=screen_size,
             panel_path=panel_node.path if panel_node is not None else None,
             timeout=popup_timeout,
+            injector=injector,
+            wifi_tray_info=wifi_tray_info,
         )
         if popup_frame is not None and popup_frame.extents is not None:
             wifi_tray_info["popup_frame_bounds"] = list(popup_frame.extents)
         return wifi_tray_info, wifi_popup_node
 
-    first_wait = min(popup_timeout, 1.4) if (de == "gnome" and injector is not None) else popup_timeout
+    first_wait = (
+        min(popup_timeout * 0.55, 3.2) if (de == "gnome" and injector is not None) else popup_timeout
+    )
     wifi_popup_node = _wait_for_best_node(
         client,
         timeout=first_wait,
@@ -761,10 +995,15 @@ def _open_wifi_popup(
 
     if wifi_popup_node is None and de == "gnome" and injector is not None:
         rem = max(0.3, popup_timeout - first_wait)
-        try:
-            injector.tap_combo((KEY_LEFTMETA, KEY_S))
-            wifi_tray_info["triggered"] = True
-            wifi_tray_info["trigger_method"] = "evdev_super_s"
+        # If System already reports CHECKED/EXPANDED, Quick Settings IS open
+        # (first BFS simply hit its timeout); keep scanning rather than toggling
+        # Quick Settings closed with Super+S.
+        tray_states = client.get_states(
+            wifi_tray.bus_name,
+            wifi_tray.path,
+            deadline=time.monotonic() + min(0.35, rem * 0.25),
+        )
+        if "CHECKED" in tray_states or "EXPANDED" in tray_states:
             wifi_popup_node = _wait_for_best_node(
                 client,
                 timeout=rem,
@@ -773,8 +1012,50 @@ def _open_wifi_popup(
                 name_regex=popup_spec["name"],
                 required_states=("SHOWING",),
             )
-        except OSError:
-            pass
+        else:
+            super_wait = min(rem * 0.55, 2.0) if rem >= 1.0 else rem
+            try:
+                injector.tap_combo((KEY_LEFTMETA, KEY_S))
+                wifi_tray_info["triggered"] = True
+                wifi_tray_info["trigger_method"] = "evdev_super_s"
+                wifi_popup_node = _wait_for_best_node(
+                    client,
+                    timeout=super_wait,
+                    app_regex=popup_spec["app"],
+                    role_regex=popup_spec["role"],
+                    name_regex=popup_spec["name"],
+                    required_states=("SHOWING",),
+                )
+            except OSError:
+                pass
+            # If Super+S still did not show Quick Settings (e.g. Overview was open
+            # or Super+S toggled an already-opening menu closed), dismiss with ESC
+            # and click the top-bar System menu button directly.
+            rem2 = rem - super_wait
+            if (
+                wifi_popup_node is None
+                and rem2 >= 0.4
+                and wifi_tray.center is not None
+                and screen_size is not None
+            ):
+                try:
+                    injector.tap_key(KEY_ESC)
+                    time.sleep(0.2)
+                    injector.click_logical(
+                        wifi_tray.center[0], wifi_tray.center[1], screen_size[0], screen_size[1]
+                    )
+                    wifi_tray_info["triggered"] = True
+                    wifi_tray_info["trigger_method"] = "evdev_click_retry"
+                    wifi_popup_node = _wait_for_best_node(
+                        client,
+                        timeout=max(0.3, rem2 - 0.25),
+                        app_regex=popup_spec["app"],
+                        role_regex=popup_spec["role"],
+                        name_regex=popup_spec["name"],
+                        required_states=("SHOWING",),
+                    )
+                except OSError:
+                    pass
 
     # GNOME 50 two-step Quick Settings -> Wi-Fi submenu expansion when available.
     if wifi_popup_node is not None and "wifi_submenu" in profile:
@@ -790,7 +1071,7 @@ def _open_wifi_popup(
         if needs_submenu:
             sub = _wait_for_best_node(
                 client,
-                timeout=min(popup_timeout, 1.5),
+                timeout=min(popup_timeout, 2.0),
                 app_regex=sub_spec["app"],
                 role_regex=sub_spec["role"],
                 name_regex=sub_spec["name"],
@@ -802,7 +1083,7 @@ def _open_wifi_popup(
                     sub,
                     injector=injector,
                     screen_size=screen_size,
-                    deadline=time.monotonic() + min(popup_timeout, 1.5),
+                    deadline=time.monotonic() + min(popup_timeout, 2.0),
                 )
                 wifi_tray_info["submenu"] = sub_info
                 expanded_nodes = client.find_nodes(
@@ -810,7 +1091,8 @@ def _open_wifi_popup(
                     role_regex=popup_spec["role"],
                     name_regex=popup_spec["name"],
                     required_states=("SHOWING",),
-                    deadline=time.monotonic() + min(popup_timeout, 1.5),
+                    max_matches=12,
+                    deadline=time.monotonic() + min(popup_timeout, 2.0),
                 )
                 non_trigger = [
                     n for n in expanded_nodes
@@ -1269,7 +1551,7 @@ def run_startup_bench(
         init_grace=panel_init_grace,
     )
     if panel is not None and de == "kde":
-        suite_deadline = max(suite_deadline, time.monotonic() + min(timeout * 0.65, 10.0))
+        suite_deadline = max(suite_deadline, time.monotonic() + min(timeout * 0.85, 13.0))
     cosmic_launcher_fallback: Optional[A11yNode] = None
     cosmic_launcher_triggered = False
     if panel is None and de == "cosmic":
@@ -1329,12 +1611,15 @@ def run_startup_bench(
         # Dismiss overview/launcher before opening top-bar Quick Settings so it
         # does not intercept or cover the system menu on GNOME/KDE.
         if de in ("gnome", "kde") and launcher_info.get("triggered") and injector is not None:
-            try:
-                time.sleep(0.15)
-                injector.tap_key(KEY_ESC)
-                time.sleep(0.15)
-            except OSError:
-                pass
+            _dismiss_launcher_overlay(
+                client,
+                de,
+                launcher,
+                injector=injector,
+                panel_node=panel,
+                screen_size=screen_size,
+                timeout=_step_budget(suite_deadline, 1.0, floor=0.25),
+            )
 
     t_wifi_start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     wifi_tray_info, wifi_popup_node = _open_wifi_popup(
@@ -1344,7 +1629,10 @@ def run_startup_bench(
         injector=injector,
         screen_size=screen_size,
         tray_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.5)),
-        popup_timeout=_step_budget(suite_deadline, min(timeout * (0.35 if de == "kde" else 0.25), 4.5 if de == "kde" else 3.0)),
+        popup_timeout=_step_budget(
+            suite_deadline,
+            min(timeout * (0.5 if de == "kde" else 0.4), 7.5 if de == "kde" else 6.0),
+        ),
         panel_node=panel,
     )
     wifi_popup_ms = round((time.clock_gettime_ns(time.CLOCK_MONOTONIC) - t_wifi_start) / 1_000_000.0, 3)
@@ -1429,7 +1717,7 @@ def run_ui_smoke(
         init_grace=panel_init_grace,
     )
     if panel is not None and de == "kde":
-        suite_deadline = max(suite_deadline, time.monotonic() + min(timeout * 0.7, 11.0))
+        suite_deadline = max(suite_deadline, time.monotonic() + min(timeout * 0.85, 13.0))
     cosmic_launcher_fallback: Optional[A11yNode] = None
     cosmic_launcher_triggered = False
     if panel is None and de == "cosmic":
@@ -1479,24 +1767,27 @@ def run_ui_smoke(
     if not launcher_info["found"]:
         errors.append("start menu / launcher not found")
     elif de in ("gnome", "kde") and launcher_info.get("triggered") and injector is not None:
-        try:
-            time.sleep(0.15)
-            injector.tap_key(KEY_ESC)
-            time.sleep(0.15)
-        except OSError:
-            pass
+        _dismiss_launcher_overlay(
+            client,
+            de,
+            launcher,
+            injector=injector,
+            panel_node=panel,
+            screen_size=screen_size,
+            timeout=_step_budget(suite_deadline, 1.0, floor=0.25),
+        )
     trace.record("start_menu", "ok" if launcher_info["found"] else "fail", **launcher_info)
 
     # 3. Wi-Fi popup (with GNOME Quick Settings two-step + COSMIC AccessKit support)
-    wifi_popup_cap = 7.0 if de == "cosmic" else (4.5 if de == "kde" else 2.5)
+    wifi_popup_cap = 7.5 if de == "kde" else (7.0 if de == "cosmic" else 6.0)
     wifi_info, wifi_popup = _open_wifi_popup(
         client,
         profile,
         de=de,
         injector=injector,
         screen_size=screen_size,
-        tray_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.0)),
-        popup_timeout=_step_budget(suite_deadline, min(timeout * 0.45, wifi_popup_cap)),
+        tray_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.5)),
+        popup_timeout=_step_budget(suite_deadline, min(timeout * 0.5, wifi_popup_cap)),
         panel_node=panel,
     )
     popup_label: Optional[str] = None

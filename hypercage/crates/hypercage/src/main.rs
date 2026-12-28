@@ -56,6 +56,7 @@ Daemon options:
 }
 
 fn main() -> ExitCode {
+    hypercage_sys::raise_nofile_limit(4096);
     let raw_args: Vec<String> = std::env::args().collect();
     let argv0 = raw_args.first().map(String::as_str).unwrap_or("hypercage");
     let args = if raw_args.len() > 1 {
@@ -272,8 +273,12 @@ fn execute_hl_options(opts: HlRunOptions) -> ExitCode {
         }
     }
 
-    let canonical_elf = std::fs::canonicalize(&host_bin).unwrap_or(host_bin);
-    cfg.exe_path = Some(canonical_elf.to_string_lossy().into_owned());
+    if cfg.transparent_root {
+        let canonical_elf = std::fs::canonicalize(&host_bin).unwrap_or(host_bin);
+        cfg.exe_path = Some(canonical_elf.to_string_lossy().into_owned());
+    } else {
+        cfg.exe_path = Some(cmd_path.to_string_lossy().into_owned());
+    }
     match run_elf_live(&bin_bytes, &opts.guest_cmd, &envp, &cfg) {
         Ok(report) => {
             if opts.show_stats || opts.verbose {
@@ -531,7 +536,18 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
         let mut vars: Vec<String> = std::env::vars()
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
-        vars.extend(extra_env);
+        for entry in extra_env {
+            if let Some((key, _)) = entry.split_once('=') {
+                if let Some(pos) = vars
+                    .iter()
+                    .position(|existing| existing.split_once('=').is_some_and(|(k, _)| k == key))
+                {
+                    vars[pos] = entry;
+                    continue;
+                }
+            }
+            vars.push(entry);
+        }
         vars
     } else {
         let mut vars = vec!["PATH=/bin:/usr/bin".to_string(), "HOME=/".to_string()];
@@ -571,7 +587,18 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
             forward_if_unset("XDG_RUNTIME_DIR");
             forward_if_unset("DBUS_SESSION_BUS_ADDRESS");
         }
-        vars.extend(extra_env);
+        for entry in extra_env {
+            if let Some((key, _)) = entry.split_once('=') {
+                if let Some(pos) = vars
+                    .iter()
+                    .position(|existing| existing.split_once('=').is_some_and(|(k, _)| k == key))
+                {
+                    vars[pos] = entry;
+                    continue;
+                }
+            }
+            vars.push(entry);
+        }
         vars
     };
 

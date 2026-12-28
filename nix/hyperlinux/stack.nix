@@ -411,6 +411,7 @@ let
     sessionServices = session.package;
   };
   firefox = mkApp { name = "darwin-subsystem-linux-firefox"; program = guestApps.firefox; };
+  chromium = mkApp { name = "darwin-subsystem-linux-chromium"; program = guestApps.chromium; };
   # On Wayland Qt 6.11's generic Unix theme uses QDBusTrayIcon on the
   # session bus supplied by mkApp, including when the watcher starts late.
   copyq = mkApp {
@@ -707,6 +708,41 @@ let
     '';
     installPhase = ''
       cat "$TMPDIR/copy-result" "$TMPDIR/quiesce-result" "$TMPDIR/state-result" "$TMPDIR/client-result" "$TMPDIR/io-result" "$TMPDIR/sysv-result" "$TMPDIR/notify-result" > "$out"
+      cat "$out"
+    '';
+  };
+  chromium36bitIpaCheck = pkgs.stdenv.mkDerivation {
+    pname = "hl-chromium-36bit-ipa-check"; version = "0.1.0";
+    src = import ./source.nix;
+    patches = runtimeInputs.patches;
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    buildPhase = ''
+      python3 - <<'PYCODE'
+      from pathlib import Path
+      s = Path('src/guest.c').read_text()
+      a = s.index('/* ---------- Sparse high-VA VMA tracking ---------- */')
+      b = s.index('/* ---------- End sparse high-VA VMA tracking ---------- */', a)
+      c = s.index('int guest_map_high_va_commit(')
+      d = s.index('/* A high-VA unmap must preserve any private nonidentity backing. */', c)
+      Path('chromium-sparse-va.inc').write_text(s[a:b] + '\n' + s[c:d])
+      sh = Path('src/syscall_signal.h').read_text()
+      e = sh.index('typedef struct {\n    int32_t si_signo;')
+      f = sh.index('} linux_siginfo_t;', e) + len('} linux_siginfo_t;')
+      Path('chromium-seccomp-siginfo.inc').write_text(sh[e:f] + '\n')
+      fs = Path('src/syscall_fs.c').read_text()
+      g0 = fs.index('static int join_emulated_path(')
+      g1 = fs.index('static int emulated_dirfd(', g0)
+      p0 = fs.index('static int proc_listing_kind(const char *path) {')
+      p1 = fs.index('static void collect_tid(', p0)
+      Path('chromium-proc-at.inc').write_text(fs[g0:g1] + '\n' + fs[p0:p1])
+      PYCODE
+      cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I. -I${./.} \
+        ${./chromium-36bit-ipa-check.c} -o chromium-36bit-ipa-check
+      ./chromium-36bit-ipa-check > "$TMPDIR/chromium-result"
+    '';
+    installPhase = ''
+      cp "$TMPDIR/chromium-result" "$out"
       cat "$out"
     '';
   };
@@ -1144,8 +1180,8 @@ PLIST
     '';
   };
 in {
-  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu appleGpuKsystemstats androidIme;
-  inherit hl backend hostTools kosmickrisp session macosPipewire compositor firefox copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
+  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck chromium36bitIpaCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu appleGpuKsystemstats androidIme;
+  inherit hl backend hostTools kosmickrisp session macosPipewire compositor firefox chromium copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
   darwinRcodesign = native.rcodesign;
   darwin-subsystem-linux-podman = podmanContainer.podmanLauncher;
   darwin-subsystem-linux-podman-test = podmanContainer.testPodmanNixosDaemon;

@@ -62,6 +62,11 @@ void hl_container_unregister_fuse_mount(const char *dst);
 /* Resolve a path relative to an open container directory fd (cgroup dir).
  * Returns 1 if resolved into out_path, 0 if dirfd is not a container dir. */
 int hl_container_resolve_dirfd(int dirfd, const char *rel_path, char *out_path, size_t out_cap);
+/* Export/restore an open container virtual directory fd (e.g. /proc, /proc/<pid>,
+ * /sys/fs/cgroup/...) across fork()/clone() so dirfd-anchored *at() syscalls work
+ * in forked children and after chroot() confinement. */
+int hl_container_dirfd_export(int gfd, char *path_out, size_t path_cap, int *is_cgroup_out);
+int hl_container_dirfd_restore(int gfd, const char *path, int is_cgroup, int linux_flags);
 /* Rewrite /proc/<pid|self>/root and subpaths to / so peer inspection (PipeWire module-access, etc.) works. */
 int hl_container_rewrite_proc_root(const char *path, char *out_path, size_t out_cap);
 

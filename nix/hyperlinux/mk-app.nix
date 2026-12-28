@@ -147,7 +147,7 @@ let
       export XDG_RUNTIME_DIR="$guest_runtime" TMPDIR=/tmp
       export WAYLAND_DISPLAY=${lib.escapeShellArg waylandSocket}
       export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=waycompose
-      export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland MOZ_ENABLE_WAYLAND=1
+      export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland MOZ_ENABLE_WAYLAND=1 NIXOS_OZONE_WL=1
       export EGL_PLATFORM=wayland
       # Default to standard Wayland SSD handled by wc-compositor with zero
       # mutation of XDG_CONFIG_HOME or user Firefox profiles. Folded macOS

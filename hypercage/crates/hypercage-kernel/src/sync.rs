@@ -12,10 +12,19 @@ use hypercage_abi::memory::{GuestMemory, SharedGuestMemory};
 use hypercage_abi::structs::{GuestRegs, LinuxSigAction, LinuxSigInfo, LinuxUcontextX86_64};
 use hypercage_abi::syscall::{
     FUTEX_BITSET_MATCH_ANY, FUTEX_TID_MASK, FUTEX_WAITERS, SA_NODEFER, SA_ONSTACK, SA_RESETHAND,
-    SA_RESTART, SA_RESTORER, SEGV_ACCERR, SEGV_MAPERR, SIGALRM, SIGBUS, SIGCHLD, SIGFPE, SIGILL,
-    SIGCONT, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH,
-    SIG_DFL, SIG_IGN, SS_DISABLE,
+    SA_RESTART, SA_RESTORER, SEGV_ACCERR, SEGV_MAPERR, SIGABRT, SIGALRM, SIGBUS, SIGCHLD,
+    SIGCONT, SIGFPE, SIGILL, SIGKILL, SIGQUIT, SIGSEGV, SIGSTOP, SIGSYS, SIGTRAP, SIGTSTP,
+    SIGTTIN, SIGTTOU, SIGURG, SIGWINCH, SIGXCPU, SIGXFSZ, SIG_DFL, SIG_IGN, SS_DISABLE,
 };
+
+/// Returns `true` for POSIX/Linux signals whose default action produces a core dump.
+#[inline]
+pub fn signal_dumps_core(signum: u32) -> bool {
+    matches!(
+        signum,
+        SIGQUIT | SIGILL | SIGTRAP | SIGABRT | SIGBUS | SIGFPE | SIGSEGV | SIGXCPU | SIGXFSZ | SIGSYS
+    )
+}
 
 /// Lightweight generation-counted broadcast notification bus waking `poll`,
 /// `ppoll`, `epoll_wait`, `epoll_pwait`, and `signalfd` readers without spinning.
@@ -90,6 +99,9 @@ impl EventBus {
     /// finish the final sub-2ms window lock-free with `spin_loop` / `yield_now` so
     /// `nanosleep`, `poll`, `epoll_wait`, and `select` wake within a few microseconds.
     pub fn wait_until_precise(&self, since: u64, deadline: Instant) {
+        #[cfg(target_os = "macos")]
+        const SPIN_GUARD: Duration = Duration::from_millis(6);
+        #[cfg(not(target_os = "macos"))]
         const SPIN_GUARD: Duration = Duration::from_millis(3);
         if self.epoch.load(Ordering::Acquire) != since {
             return;
@@ -134,7 +146,9 @@ struct FutexWaiter {
     tid: u32,
     bitset: u32,
     woken: Mutex<bool>,
+    requeued: AtomicBool,
     cvar: Condvar,
+    waitv_slot: Option<(Arc<(Mutex<Option<usize>>, Condvar)>, usize)>,
 }
 
 impl FutexWaiter {
@@ -143,13 +157,44 @@ impl FutexWaiter {
             tid,
             bitset,
             woken: Mutex::new(false),
+            requeued: AtomicBool::new(false),
             cvar: Condvar::new(),
+            waitv_slot: None,
+        })
+    }
+
+    fn new_waitv(
+        tid: u32,
+        shared: Arc<(Mutex<Option<usize>>, Condvar)>,
+        index: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            tid,
+            bitset: FUTEX_BITSET_MATCH_ANY,
+            woken: Mutex::new(false),
+            requeued: AtomicBool::new(false),
+            cvar: Condvar::new(),
+            waitv_slot: Some((shared, index)),
         })
     }
 
     fn wake(&self) {
+        if let Some((ref shared, idx)) = self.waitv_slot {
+            let mut g = shared.0.lock().unwrap();
+            if g.is_none() {
+                *g = Some(idx);
+            }
+            shared.1.notify_all();
+        }
         let mut g = self.woken.lock().unwrap();
         *g = true;
+        self.cvar.notify_one();
+    }
+
+    fn notify_signal(&self) {
+        if let Some((ref shared, _)) = self.waitv_slot {
+            shared.1.notify_all();
+        }
         self.cvar.notify_one();
     }
 }
@@ -200,7 +245,7 @@ impl FutexTable {
         let qs = self.queues.lock().unwrap();
         for list in qs.values() {
             for w in list {
-                w.cvar.notify_one();
+                w.notify_signal();
             }
         }
     }
@@ -232,7 +277,28 @@ impl FutexTable {
         sigmask: u64,
     ) -> i64
     where
-        F: FnOnce() -> Result<u32, ()>,
+        F: Fn() -> Result<u32, ()>,
+    {
+        self.wait_ex(
+            read_word, uaddr, expected, bitset, timeout, signals, tid, sigmask, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_ex<F>(
+        &self,
+        read_word: F,
+        uaddr: u64,
+        expected: u32,
+        bitset: u32,
+        timeout: Option<Duration>,
+        signals: &SignalState,
+        tid: u32,
+        sigmask: u64,
+        poll_shared_mem: bool,
+    ) -> i64
+    where
+        F: Fn() -> Result<u32, ()>,
     {
         if bitset == 0 {
             return errno::neg(EINVAL);
@@ -268,6 +334,20 @@ impl FutexTable {
                 self.remove_waiter(uaddr, &waiter);
                 return errno::neg(EINTR);
             }
+            if poll_shared_mem && !waiter.requeued.load(Ordering::Acquire) {
+                if let Ok(cur) = read_word() {
+                    if cur != expected {
+                        drop(woken);
+                        self.remove_waiter(uaddr, &waiter);
+                        return 0;
+                    }
+                }
+            }
+            let poll_cap = if poll_shared_mem {
+                Duration::from_millis(2)
+            } else {
+                Duration::from_millis(10)
+            };
             match deadline {
                 Some(dl) => {
                     let now = Instant::now();
@@ -276,21 +356,149 @@ impl FutexTable {
                         self.remove_waiter(uaddr, &waiter);
                         return errno::neg(ETIMEDOUT);
                     }
-                    let slice = (dl - now).min(Duration::from_millis(10));
+                    let rem = dl - now;
+                    #[cfg(target_os = "macos")]
+                    const SPIN_GUARD: Duration = Duration::from_millis(6);
+                    #[cfg(not(target_os = "macos"))]
+                    const SPIN_GUARD: Duration = Duration::from_millis(0);
+                    if !SPIN_GUARD.is_zero() && rem <= SPIN_GUARD {
+                        drop(woken);
+                        while Instant::now() < dl {
+                            if self.is_exiting() || signals.has_unblocked_pending(tid, sigmask) {
+                                self.remove_waiter(uaddr, &waiter);
+                                return errno::neg(EINTR);
+                            }
+                            if poll_shared_mem && !waiter.requeued.load(Ordering::Acquire) {
+                                if let Ok(cur) = read_word() {
+                                    if cur != expected {
+                                        self.remove_waiter(uaddr, &waiter);
+                                        return 0;
+                                    }
+                                }
+                            }
+                            if *waiter.woken.lock().unwrap() {
+                                return 0;
+                            }
+                            std::thread::yield_now();
+                        }
+                        self.remove_waiter(uaddr, &waiter);
+                        return errno::neg(ETIMEDOUT);
+                    }
+                    let sleep_rem = if !SPIN_GUARD.is_zero() {
+                        rem - SPIN_GUARD
+                    } else {
+                        rem
+                    };
+                    let slice = sleep_rem.min(poll_cap);
                     let (g, _) = waiter.cvar.wait_timeout(woken, slice).unwrap();
                     woken = g;
                 }
                 None => {
-                    // Periodically re-check pending signals / exit_group if needed.
-                    let (g, _) = waiter
-                        .cvar
-                        .wait_timeout(woken, Duration::from_millis(25))
-                        .unwrap();
+                    let wait_dur = if poll_shared_mem {
+                        Duration::from_millis(2)
+                    } else {
+                        Duration::from_millis(25)
+                    };
+                    let (g, _) = waiter.cvar.wait_timeout(woken, wait_dur).unwrap();
                     woken = g;
                 }
             }
         }
         0
+    }
+
+    /// Linux 5.16+ `futex_waitv(2)`: atomically verify every `(uaddr, expected)` and wait
+    /// until any one of them is woken, returning the woken waiter index `0..entries.len()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn waitv<F>(
+        &self,
+        read_word: F,
+        entries: &[(u64, u32)],
+        timeout: Option<Duration>,
+        signals: &SignalState,
+        tid: u32,
+        sigmask: u64,
+        poll_shared_mem: bool,
+    ) -> i64
+    where
+        F: Fn(u64) -> Result<u32, ()>,
+    {
+        let shared = Arc::new((Mutex::new(None::<usize>), Condvar::new()));
+        let mut waiters: Vec<(u64, Arc<FutexWaiter>)> = Vec::with_capacity(entries.len());
+        {
+            let mut qs = self.queues.lock().unwrap();
+            if self.is_exiting() || signals.has_unblocked_pending(tid, sigmask) {
+                return errno::neg(EINTR);
+            }
+            for &(uaddr, expected) in entries {
+                let cur = match read_word(uaddr) {
+                    Ok(v) => v,
+                    Err(()) => return errno::neg(EFAULT),
+                };
+                if cur != expected {
+                    return errno::neg(EAGAIN);
+                }
+            }
+            for (idx, &(uaddr, _)) in entries.iter().enumerate() {
+                let w = FutexWaiter::new_waitv(tid, Arc::clone(&shared), idx);
+                qs.entry(uaddr).or_default().push(Arc::clone(&w));
+                waiters.push((uaddr, w));
+            }
+        }
+
+        let cleanup = |this: &Self, ws: &[(u64, Arc<FutexWaiter>)]| {
+            for (uaddr, w) in ws {
+                this.remove_waiter(*uaddr, w);
+            }
+        };
+
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let mut woken = shared.0.lock().unwrap();
+        loop {
+            if let Some(idx) = *woken {
+                drop(woken);
+                cleanup(self, &waiters);
+                return idx as i64;
+            }
+            if self.is_exiting() || signals.has_unblocked_pending(tid, sigmask) {
+                drop(woken);
+                cleanup(self, &waiters);
+                return errno::neg(EINTR);
+            }
+            if poll_shared_mem {
+                for (idx, &(uaddr, expected)) in entries.iter().enumerate() {
+                    if let Ok(cur) = read_word(uaddr) {
+                        if cur != expected {
+                            drop(woken);
+                            cleanup(self, &waiters);
+                            return idx as i64;
+                        }
+                    }
+                }
+            }
+            let poll_cap = if poll_shared_mem {
+                Duration::from_millis(2)
+            } else {
+                Duration::from_millis(10)
+            };
+            match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        drop(woken);
+                        cleanup(self, &waiters);
+                        return errno::neg(ETIMEDOUT);
+                    }
+                    let slice = (dl - now).min(poll_cap);
+                    let (g, _) = shared.1.wait_timeout(woken, slice).unwrap();
+                    woken = g;
+                }
+                None => {
+                    let (g, _) = shared.1.wait_timeout(woken, poll_cap).unwrap();
+                    woken = g;
+                }
+            }
+        }
     }
 
     fn remove_waiter(&self, uaddr: u64, waiter: &Arc<FutexWaiter>) {
@@ -388,7 +596,9 @@ impl FutexTable {
                     to_wake.push(list.remove(0));
                 }
                 while !list.is_empty() && (to_move.len() as u32) < nr_requeue {
-                    to_move.push(list.remove(0));
+                    let w = list.remove(0);
+                    w.requeued.store(true, Ordering::Release);
+                    to_move.push(w);
                 }
                 if list.is_empty() {
                     qs.remove(&uaddr);
@@ -408,6 +618,45 @@ impl FutexTable {
         } else {
             woken
         }
+    }
+
+    /// Requeue up to `nr_requeue` waiters from `uaddr` to `uaddr2` after waking up
+    /// to `nr_wake` waiters, returning `(woken, requeued)` without reading guest RAM.
+    pub fn requeue_counts(
+        &self,
+        uaddr: u64,
+        uaddr2: u64,
+        nr_wake: u32,
+        nr_requeue: u32,
+    ) -> (u32, u32) {
+        let mut to_wake = Vec::new();
+        let requeued: u32;
+        {
+            let mut qs = self.queues.lock().unwrap();
+            let mut to_move = Vec::new();
+            if let Some(list) = qs.get_mut(&uaddr) {
+                while !list.is_empty() && (to_wake.len() as u32) < nr_wake {
+                    to_wake.push(list.remove(0));
+                }
+                while !list.is_empty() && (to_move.len() as u32) < nr_requeue {
+                    let w = list.remove(0);
+                    w.requeued.store(true, Ordering::Release);
+                    to_move.push(w);
+                }
+                if list.is_empty() {
+                    qs.remove(&uaddr);
+                }
+            }
+            requeued = to_move.len() as u32;
+            if !to_move.is_empty() {
+                qs.entry(uaddr2).or_default().extend(to_move);
+            }
+        }
+        let woken = to_wake.len() as u32;
+        for w in to_wake {
+            w.wake();
+        }
+        (woken, requeued)
     }
 
     /// `FUTEX_TRYLOCK_PI`: non-blocking acquisition of a priority-inheritance futex word.
@@ -626,6 +875,29 @@ pub struct PendingSignal {
     pub si_pid: i32,
     pub si_uid: u32,
     pub si_value: Option<u64>,
+    /// Optional `SECCOMP_RET_TRAP` `SIGSYS` payload:
+    /// `(si_errno, si_call_addr, si_syscall, si_arch)`.
+    pub si_sigsys: Option<(i32, u64, i32, u32)>,
+}
+
+impl PendingSignal {
+    /// Construct a standard queued signal without `SIGSYS` seccomp metadata.
+    pub const fn new(
+        signum: u32,
+        si_code: i32,
+        si_pid: i32,
+        si_uid: u32,
+        si_value: Option<u64>,
+    ) -> Self {
+        Self {
+            signum,
+            si_code,
+            si_pid,
+            si_uid,
+            si_value,
+            si_sigsys: None,
+        }
+    }
 }
 
 /// Disposition when delivering a pending signal at a Ring-3 return boundary.
@@ -862,6 +1134,19 @@ impl SignalState {
         found
     }
 
+    /// Check whether `tid` has a pending `SECCOMP_RET_TRAP` `SIGSYS` queued.
+    pub fn has_pending_seccomp_sigsys(&self, tid: u32) -> bool {
+        if !self.has_any_pending_fast() {
+            return false;
+        }
+        if let Some(list) = self.pending_by_tid.lock().unwrap().get(&tid) {
+            if list.iter().any(|s| s.signum == SIGSYS && s.si_sigsys.is_some()) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Check whether `target_sig` is currently pending for `tid` or the process.
     pub fn has_pending_signal(&self, tid: u32, target_sig: u32) -> bool {
         if !self.has_any_pending_fast() {
@@ -1038,6 +1323,57 @@ impl SignalState {
         restartable_syscall_nr: Option<u64>,
         altstack: (u64, u64, u32),
     ) -> Result<Option<SignalDelivery>, i32> {
+        self.try_deliver_inner(
+            mem,
+            tid,
+            delivery_sigmask,
+            restore_sigmask,
+            interrupted_regs,
+            default_restorer,
+            restartable_syscall_nr,
+            altstack,
+            true,
+        )
+    }
+
+    /// Deliver an asynchronous signal that interrupted Ring-3 execution directly
+    /// (preserving `interrupted_regs.rip`, `rflags`, and `rcx` verbatim).
+    pub fn try_deliver_async_interrupt<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        tid: u32,
+        delivery_sigmask: u64,
+        restore_sigmask: u64,
+        interrupted_regs: &GuestRegs,
+        default_restorer: u64,
+        altstack: (u64, u64, u32),
+    ) -> Result<Option<SignalDelivery>, i32> {
+        self.try_deliver_inner(
+            mem,
+            tid,
+            delivery_sigmask,
+            restore_sigmask,
+            interrupted_regs,
+            default_restorer,
+            None,
+            altstack,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_deliver_inner<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        tid: u32,
+        delivery_sigmask: u64,
+        restore_sigmask: u64,
+        interrupted_regs: &GuestRegs,
+        default_restorer: u64,
+        restartable_syscall_nr: Option<u64>,
+        altstack: (u64, u64, u32),
+        from_syscall: bool,
+    ) -> Result<Option<SignalDelivery>, i32> {
         while let Some(sig) = self.pop_deliverable(tid, delivery_sigmask) {
             if sig.signum == SIGKILL {
                 return Ok(Some(SignalDelivery::Terminate(128 + SIGKILL as i32)));
@@ -1068,25 +1404,29 @@ impl SignalState {
             }
 
             let mut saved = *interrupted_regs;
-            // After `syscall`, hardware saved user RIP in RCX and user RFLAGS in R11.
-            // If an interruptible syscall returned `-EINTR` and this handler has `SA_RESTART`,
-            // rewind RIP by 2 bytes (the `0f 05` `syscall` instruction) and restore `rax` to
-            // the original syscall number so `rt_sigreturn` transparently restarts it.
-            if let Some(orig_nr) = restartable_syscall_nr {
-                if (act.sa_flags & SA_RESTART) != 0
-                    && interrupted_regs.rax == (errno::neg(EINTR) as u64)
-                    && interrupted_regs.rcx >= 2
-                {
-                    saved.rip = interrupted_regs.rcx - 2;
-                    saved.rcx = saved.rip;
-                    saved.rax = orig_nr;
+            if from_syscall {
+                // After `syscall`, hardware saved user RIP in RCX and user RFLAGS in R11.
+                // If an interruptible syscall returned `-EINTR` and this handler has `SA_RESTART`,
+                // rewind RIP by 2 bytes (the `0f 05` `syscall` instruction) and restore `rax` to
+                // the original syscall number so `rt_sigreturn` transparently restarts it.
+                if let Some(orig_nr) = restartable_syscall_nr {
+                    if (act.sa_flags & SA_RESTART) != 0
+                        && interrupted_regs.rax == (errno::neg(EINTR) as u64)
+                        && interrupted_regs.rcx >= 2
+                    {
+                        saved.rip = interrupted_regs.rcx - 2;
+                        saved.rcx = saved.rip;
+                        saved.rax = orig_nr;
+                    } else {
+                        saved.rip = interrupted_regs.rcx;
+                    }
                 } else {
                     saved.rip = interrupted_regs.rcx;
                 }
+                saved.rflags = interrupted_regs.r11 | 0x202;
             } else {
-                saved.rip = interrupted_regs.rcx;
+                saved.rflags |= 0x202;
             }
-            saved.rflags = interrupted_regs.r11 | 0x202;
 
             // Construct x86_64 rt_sigframe (using SA_ONSTACK altstack when configured):
             //   [frame_base + 0]   : pretcode (8 bytes) -> RSP on handler entry
@@ -1127,15 +1467,20 @@ impl SignalState {
                 oldmask: restore_sigmask,
                 cr2: 0,
             };
+            let (si_errno, si_sigsys) = match sig.si_sigsys {
+                Some((err_data, call_addr, sys_nr, arch)) => (err_data, Some((call_addr, sys_nr, arch))),
+                None => (0, None),
+            };
             let si = LinuxSigInfo {
                 si_signo: sig.signum as i32,
-                si_errno: 0,
+                si_errno,
                 si_code: sig.si_code,
                 si_pid: sig.si_pid,
                 si_uid: sig.si_uid,
                 si_status: 0,
                 si_addr: None,
                 si_value: sig.si_value,
+                si_sigsys,
             };
 
             mem.write_u64(frame_base, pretcode).map_err(|_| EFAULT)?;
@@ -1267,6 +1612,7 @@ impl SignalState {
             si_status: 0,
             si_addr: Some(cr2),
             si_value: None,
+            si_sigsys: None,
         };
 
         mem.write_u64(frame_base, pretcode).map_err(|_| EFAULT)?;
@@ -1392,15 +1738,20 @@ impl SignalState {
                 return Err(EFAULT);
             }
 
+            let (si_errno, si_sigsys) = match sig.si_sigsys {
+                Some((err_data, call_addr, sys_nr, arch)) => (err_data, Some((call_addr, sys_nr, arch))),
+                None => (0, None),
+            };
             let si = LinuxSigInfo {
                 si_signo: sig.signum as i32,
-                si_errno: 0,
+                si_errno,
                 si_code: sig.si_code,
                 si_pid: sig.si_pid,
                 si_uid: sig.si_uid,
                 si_status: 0,
                 si_addr: None,
                 si_value: sig.si_value,
+                si_sigsys,
             };
 
             let mut uc = [0u8; AARCH64_UCONTEXT_SIZE];
@@ -1536,6 +1887,7 @@ impl SignalState {
             si_status: 0,
             si_addr: Some(fault_addr),
             si_value: None,
+            si_sigsys: None,
         };
 
         let mut uc = [0u8; AARCH64_UCONTEXT_SIZE];
@@ -1613,27 +1965,40 @@ impl SignalState {
 struct AlarmState {
     deadline: Option<Instant>,
     interval: Duration,
+    cpu_soft_deadline: Option<Instant>,
+    cpu_hard_deadline: Option<Instant>,
     virt_timer: (Duration, Duration),
     prof_timer: (Duration, Duration),
     shutdown: bool,
     worker_started: bool,
 }
 
-/// Process-wide `alarm(2)` / `setitimer(ITIMER_REAL)` timer delivering `SIGALRM`
-/// into `SignalState` and waking blocked syscalls (`futex`/`poll`/`epoll`/`sigsuspend`).
+type KickCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Process-wide `alarm(2)` / `setitimer(ITIMER_REAL)` / `RLIMIT_CPU` timer delivering
+/// `SIGALRM` / `SIGXCPU` / `SIGKILL` into `SignalState`, waking blocked syscalls
+/// (`futex`/`poll`/`epoll`/`sigsuspend`), and kicking any spinning vCPU.
 pub struct AlarmTimer {
     inner: Arc<(Mutex<AlarmState>, Condvar)>,
     signals: Arc<SignalState>,
     futex: Arc<FutexTable>,
+    event_bus: Arc<EventBus>,
+    kicker: Arc<Mutex<Option<KickCallback>>>,
 }
 
 impl AlarmTimer {
-    pub fn new(signals: Arc<SignalState>, futex: Arc<FutexTable>) -> Arc<Self> {
+    pub fn new(
+        signals: Arc<SignalState>,
+        futex: Arc<FutexTable>,
+        event_bus: Arc<EventBus>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new((
                 Mutex::new(AlarmState {
                     deadline: None,
                     interval: Duration::ZERO,
+                    cpu_soft_deadline: None,
+                    cpu_hard_deadline: None,
                     virt_timer: (Duration::ZERO, Duration::ZERO),
                     prof_timer: (Duration::ZERO, Duration::ZERO),
                     shutdown: false,
@@ -1643,7 +2008,132 @@ impl AlarmTimer {
             )),
             signals,
             futex,
+            event_bus,
+            kicker: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Install a host vCPU kicker callback invoked whenever a timer queues a signal.
+    pub fn set_kicker(&self, kick: KickCallback) {
+        *self.kicker.lock().unwrap() = Some(kick);
+    }
+
+    fn ensure_worker_spawned(&self) {
+        let spawn_worker = {
+            let (lock, cvar) = &*self.inner;
+            let mut st = lock.lock().unwrap();
+            let has_any = st.deadline.is_some()
+                || st.cpu_soft_deadline.is_some()
+                || st.cpu_hard_deadline.is_some();
+            let need_spawn = has_any && !st.worker_started && !st.shutdown;
+            if need_spawn {
+                st.worker_started = true;
+            }
+            cvar.notify_all();
+            need_spawn
+        };
+        if !spawn_worker {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let signals = Arc::clone(&self.signals);
+        let futex = Arc::clone(&self.futex);
+        let event_bus = Arc::clone(&self.event_bus);
+        let kicker = Arc::clone(&self.kicker);
+        let _ = std::thread::Builder::new()
+            .name("hypercage-alarm".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*inner;
+                let mut st = lock.lock().unwrap();
+                loop {
+                    if st.shutdown {
+                        break;
+                    }
+                    let next_dl = [st.deadline, st.cpu_soft_deadline, st.cpu_hard_deadline]
+                        .into_iter()
+                        .flatten()
+                        .min();
+                    let Some(dl) = next_dl else {
+                        st = cvar.wait(st).unwrap();
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if now >= dl {
+                        let mut to_send: Vec<u32> = Vec::new();
+                        if st.deadline.is_some_and(|d| now >= d) {
+                            if !st.interval.is_zero() {
+                                st.deadline = Some(now + st.interval);
+                            } else {
+                                st.deadline = None;
+                            }
+                            to_send.push(SIGALRM);
+                        }
+                        if st.cpu_hard_deadline.is_some_and(|d| now >= d) {
+                            st.cpu_hard_deadline = None;
+                            st.cpu_soft_deadline = None;
+                            to_send.push(SIGKILL);
+                        } else if st.cpu_soft_deadline.is_some_and(|d| now >= d) {
+                            st.cpu_soft_deadline = Some(now + Duration::from_secs(1));
+                            to_send.push(SIGXCPU);
+                        }
+                        drop(st);
+                        for sig in to_send {
+                            signals.queue_to_process(PendingSignal {
+                                signum: sig,
+                                si_code: 0x80, // SI_KERNEL
+                                si_pid: 0,
+                                si_uid: 0,
+                                si_value: None,
+                                si_sigsys: None,
+                            });
+                        }
+                        futex.notify_signals();
+                        event_bus.notify();
+                        if let Some(ref k) = *kicker.lock().unwrap() {
+                            k();
+                        }
+                        st = lock.lock().unwrap();
+                        continue;
+                    }
+                    let wait_dur = dl.saturating_duration_since(now);
+                    let (g, _) = cvar.wait_timeout(st, wait_dur).unwrap();
+                    st = g;
+                }
+            });
+    }
+
+    /// Arm or clear `RLIMIT_CPU` soft (`SIGXCPU`) and hard (`SIGKILL`) timers.
+    pub fn set_cpu_limit(&self, cur_secs: u64, max_secs: u64) {
+        let now = Instant::now();
+        {
+            let (lock, cvar) = &*self.inner;
+            let mut st = lock.lock().unwrap();
+            let soft_dur = if cur_secs == u64::MAX {
+                None
+            } else if cur_secs == 0 {
+                Some(Duration::from_millis(50))
+            } else {
+                Some(Duration::from_secs(cur_secs))
+            };
+            st.cpu_soft_deadline = soft_dur.map(|d| now + d);
+            st.cpu_hard_deadline = if max_secs == u64::MAX {
+                None
+            } else {
+                let mut hard_dur = if max_secs == 0 {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_secs(max_secs)
+                };
+                if let Some(sd) = soft_dur {
+                    if max_secs > cur_secs {
+                        hard_dur = hard_dur.max(sd + Duration::from_secs(1));
+                    }
+                }
+                Some(now + hard_dur)
+            };
+            cvar.notify_all();
+        }
+        self.ensure_worker_spawned();
     }
 
     /// Query current `ITIMER_REAL` `(remaining, interval)`.
@@ -1694,7 +2184,7 @@ impl AlarmTimer {
     /// Schedule or cancel an `ITIMER_REAL` / `alarm()` timer, returning `(prev_remaining, prev_interval)`.
     pub fn set_real(&self, delay: Option<Duration>, interval: Duration) -> (Duration, Duration) {
         let now = Instant::now();
-        let (prev_rem, prev_int, spawn_worker) = {
+        let (prev_rem, prev_int) = {
             let (lock, cvar) = &*self.inner;
             let mut st = lock.lock().unwrap();
             let rem = st
@@ -1708,55 +2198,10 @@ impl AlarmTimer {
             } else {
                 Duration::ZERO
             };
-            let need_spawn = st.deadline.is_some() && !st.worker_started && !st.shutdown;
-            if need_spawn {
-                st.worker_started = true;
-            }
             cvar.notify_all();
-            (rem, old_int, need_spawn)
+            (rem, old_int)
         };
-        if spawn_worker {
-            let inner = Arc::clone(&self.inner);
-            let signals = Arc::clone(&self.signals);
-            let futex = Arc::clone(&self.futex);
-            let _ = std::thread::Builder::new()
-                .name("hypercage-alarm".to_string())
-                .spawn(move || {
-                    let (lock, cvar) = &*inner;
-                    let mut st = lock.lock().unwrap();
-                    loop {
-                        if st.shutdown {
-                            break;
-                        }
-                        let Some(dl) = st.deadline else {
-                            st = cvar.wait(st).unwrap();
-                            continue;
-                        };
-                        let now = Instant::now();
-                        if now >= dl {
-                            if !st.interval.is_zero() {
-                                st.deadline = Some(now + st.interval);
-                            } else {
-                                st.deadline = None;
-                            }
-                            drop(st);
-                            signals.queue_to_process(PendingSignal {
-                                signum: SIGALRM,
-                                si_code: 0x80, // SI_KERNEL
-                                si_pid: 0,
-                                si_uid: 0,
-                                si_value: None,
-                            });
-                            futex.notify_signals();
-                            st = lock.lock().unwrap();
-                            continue;
-                        }
-                        let wait_dur = dl.saturating_duration_since(now);
-                        let (g, _) = cvar.wait_timeout(st, wait_dur).unwrap();
-                        st = g;
-                    }
-                });
-        }
+        self.ensure_worker_spawned();
         (prev_rem, prev_int)
     }
 
@@ -1765,6 +2210,8 @@ impl AlarmTimer {
         let mut st = lock.lock().unwrap();
         st.shutdown = true;
         st.deadline = None;
+        st.cpu_soft_deadline = None;
+        st.cpu_hard_deadline = None;
         cvar.notify_all();
     }
 }

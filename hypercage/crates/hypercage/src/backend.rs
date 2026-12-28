@@ -39,9 +39,121 @@ use crate::hvf_fork::{
     HvfLocalRuntime, HvfProcessHooks, ParentCtrlLink,
 };
 use crate::{
-    build_kernel_config, read_interp_for_config, resolve_initial_shebang, RunReport, SandboxConfig,
-    SandboxError,
+    build_kernel_config, read_cached_host_interp, read_interp_for_config, resolve_initial_shebang,
+    RunReport, SandboxConfig, SandboxError,
 };
+
+struct PreparedExecve {
+    elf_bytes: Vec<u8>,
+    interp_bytes: Option<Vec<u8>>,
+    argv: Vec<String>,
+    envp: Vec<String>,
+    virtual_path: String,
+    exec_memfd_seals: Option<u32>,
+}
+
+/// Resolve up to 4 `#!` shebangs and validate BOTH the target ELF and any `PT_INTERP`
+/// dynamic linker BEFORE resetting the guest vCPU / address space. If anything fails
+/// (missing binary, missing interpreter, corrupt/wrong-arch ELF, or W^X violation),
+/// returns `Err(errno)` while leaving the caller's guest memory 100% intact!
+fn prepare_execve_elf<R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    config: Option<&SandboxConfig>,
+    arch: Arch,
+    req: hypercage_kernel::ExecveRequest,
+) -> Result<PreparedExecve, i32> {
+    use hypercage_abi::elf::{ParsedElf, PF_W, PF_X};
+    use hypercage_abi::errno::{ELOOP, ENOENT, ENOEXEC};
+    use hypercage_abi::syscall::AT_FDCWD;
+
+    let mut cur_host_path = req.host_path;
+    let mut cur_virtual_path = req.virtual_path;
+    let mut cur_argv = if req.argv.is_empty() {
+        vec![cur_virtual_path.clone()]
+    } else {
+        req.argv
+    };
+    let mut inline_first = req.inline_elf;
+    let mut elf_bytes = Vec::new();
+    for depth in 0..=4 {
+        let bytes = match inline_first.take() {
+            Some(b) => b,
+            None => std::fs::read(&cur_host_path).map_err(|_| ENOENT)?,
+        };
+        if let Some((interp_path, opt_arg)) = crate::parse_shebang(&bytes) {
+            if depth == 4 {
+                return Err(ELOOP);
+            }
+            let (vp, hp, _) = kernel.fs.resolve(AT_FDCWD, &interp_path)?;
+            let mut next_argv = Vec::with_capacity(cur_argv.len() + 2);
+            next_argv.push(interp_path);
+            if let Some(arg) = opt_arg {
+                next_argv.push(arg);
+            }
+            next_argv.push(cur_virtual_path);
+            if cur_argv.len() > 1 {
+                next_argv.extend_from_slice(&cur_argv[1..]);
+            }
+            cur_argv = next_argv;
+            cur_virtual_path = vp.to_string_lossy().into_owned();
+            cur_host_path = hp;
+            continue;
+        }
+        elf_bytes = bytes;
+        break;
+    }
+
+    let parsed = ParsedElf::parse_for_machine(&elf_bytes, Some(arch.elf_machine()))
+        .map_err(|_| ENOEXEC)?;
+    if parsed
+        .load_segments()
+        .any(|s| (s.p_flags & PF_W) != 0 && (s.p_flags & PF_X) != 0)
+    {
+        return Err(ENOEXEC);
+    }
+
+    let interp_bytes = if let Some(ref interp_path) = parsed.interp {
+        // Resolve PT_INTERP through the live `kernel.fs` first so `--bind`, dynamic
+        // `mount(MS_BIND)`, `chroot`, and `pivot_root` are always honored even across
+        // `fork()`, falling back to `SandboxConfig` if needed.
+        let bytes = match kernel.fs.resolve(AT_FDCWD, interp_path) {
+            Ok((_, hp, _)) => read_cached_host_interp(&hp, interp_path).map_err(|_| ENOENT)?,
+            Err(fs_err) => {
+                if let Some(c) = config {
+                    read_interp_for_config(c, interp_path).map_err(|_| {
+                        if fs_err == ENOENT {
+                            ENOENT
+                        } else {
+                            fs_err
+                        }
+                    })?
+                } else {
+                    return Err(fs_err);
+                }
+            }
+        };
+        let interp_elf = ParsedElf::parse_for_machine(&bytes, Some(arch.elf_machine()))
+            .map_err(|_| ENOEXEC)?;
+        if interp_elf
+            .load_segments()
+            .any(|s| (s.p_flags & PF_W) != 0 && (s.p_flags & PF_X) != 0)
+        {
+            return Err(ENOEXEC);
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+
+    Ok(PreparedExecve {
+        elf_bytes,
+        interp_bytes,
+        argv: cur_argv,
+        envp: req.envp,
+        virtual_path: cur_virtual_path,
+        exec_memfd_seals: req.exec_memfd_seals,
+    })
+}
 
 /// Selector for the active hypervisor backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,33 +403,29 @@ where
                             continue;
                         }
                     }
-                    let Ok(elf_bytes) = (match req.inline_elf {
-                        Some(b) => Ok(b),
-                        None => std::fs::read(&req.host_path),
-                    }) else {
-                        vcpu.complete_syscall(hypercage_abi::errno::neg(
-                            hypercage_abi::errno::ENOENT,
-                        ))
-                        .map_err(SandboxError::Backend)?;
-                        continue;
+                    let mut prep = match prepare_execve_elf(kernel, config, arch, req) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            vcpu.complete_syscall(hypercage_abi::errno::neg(e))
+                                .map_err(SandboxError::Backend)?;
+                            continue;
+                        }
                     };
                     let loaded = match load_elf64_for_arch_with_interp(
                         vcpu,
                         arch,
-                        &elf_bytes,
-                        &req.argv,
-                        &req.envp,
+                        &prep.elf_bytes,
+                        &prep.argv,
+                        &prep.envp,
                         kernel.config.uid,
                         kernel.config.gid,
                         |interp| {
-                            if let Some(c) = config {
-                                read_interp_for_config(c, interp)
-                            } else {
-                                std::fs::read(interp).map_err(|e| LoadError::InterpreterReadFailed {
+                            prep.interp_bytes.take().ok_or_else(|| {
+                                LoadError::InterpreterReadFailed {
                                     path: interp.to_string(),
-                                    detail: e.to_string(),
-                                })
-                            }
+                                    detail: "preloaded interpreter missing".to_string(),
+                                }
+                            })
                         },
                     ) {
                         Ok(img) => img,
@@ -336,9 +444,9 @@ where
                         kernel.config.pid,
                     );
                     kernel.fs.set_exec_memfd(
-                        req.exec_memfd_seals.map(|s| (s, elf_bytes.clone())),
+                        prep.exec_memfd_seals.map(|s| (s, prep.elf_bytes.clone())),
                     );
-                    kernel.apply_execve_image(&loaded, req.virtual_path, req.argv);
+                    kernel.apply_execve_image(&loaded, prep.virtual_path, prep.argv);
                     vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
                         .map_err(SandboxError::Backend)?;
                 }
@@ -574,6 +682,8 @@ pub(crate) fn run_hvf_aarch64_loop_internal<R: PrivilegeRatchet + Send + 'static
     let runtime = existing_runtime.unwrap_or_else(|| {
         Arc::new(HvfLocalRuntime {
             pid: kernel.config.pid,
+            ppid: Arc::new(AtomicU32::new(kernel.config.ppid)),
+            subreaper_pid: kernel.ancestor_subreaper_pid,
             uid: kernel.config.uid,
             pgid: Arc::new(AtomicU32::new(kernel.config.pgid)),
             signals: Arc::clone(&kernel.signals),
@@ -581,12 +691,23 @@ pub(crate) fn run_hvf_aarch64_loop_internal<R: PrivilegeRatchet + Send + 'static
             futex: Arc::clone(&kernel.futex),
             kicker: vcpu.kicker(),
             lock_backend: kernel.config.host_lock_backend.clone(),
+            fs: Some(kernel.fs.clone()),
+            child_wstatus: Some(Arc::clone(&kernel.known_child_wstatus)),
         })
     });
+    if let Some(ref p) = parent_ctrl {
+        let p_fwd = Arc::clone(p);
+        kernel
+            .fs
+            .set_inotify_forward(Arc::new(move |vp, mask, cookie| {
+                p_fwd.send_inotify(vp, mask, cookie);
+            }));
+    }
     children.attach_runtime(Arc::clone(&runtime), parent_ctrl.clone());
     kernel.process_hooks = Some(Arc::new(HvfProcessHooks {
         self_pid: kernel.config.pid as i32,
         local_pgid: Arc::clone(&runtime.pgid),
+        local_ppid: Arc::clone(&runtime.ppid),
         children: Arc::clone(&children),
         parent_ctrl: parent_ctrl.clone(),
     }));
@@ -864,10 +985,25 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     }
                 }
                 SyscallOutcome::Fork(req) => {
+                    if req.parent_tid_ptr != 0 {
+                        let _ = vcpu.write_u32(req.parent_tid_ptr, req.child_guest_pid as u32);
+                    }
                     match spawn_hvf_fork_child(vcpu, kernel, &req, *vvar_addr, children) {
                         Ok(gpid) => {
-                            if req.parent_tid_ptr != 0 {
+                            if req.parent_tid_ptr != 0 && gpid != req.child_guest_pid {
                                 let _ = vcpu.write_u32(req.parent_tid_ptr, gpid as u32);
+                            }
+                            if req.pidfd_ptr != 0 {
+                                let flag = kernel
+                                    .known_children
+                                    .lock()
+                                    .unwrap()
+                                    .get(&gpid)
+                                    .cloned()
+                                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                                if let Ok(pfd) = kernel.fs.pidfd_open(gpid, 0, flag) {
+                                    let _ = vcpu.write_u32(req.pidfd_ptr, pfd as u32);
+                                }
                             }
                             vcpu.complete_syscall(i64::from(gpid))
                                 .map_err(SandboxError::Backend)?;
@@ -881,6 +1017,7 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 SyscallOutcome::Wait4(req) => {
                     let ret = handle_hvf_wait4(vcpu, kernel, children, req);
                     if kernel.is_timed_out() {
+                        let _ = children.kill_all(9, kernel.config.pid as i32);
                         kernel.signal_process_exit(124);
                         return Ok(124);
                     }
@@ -913,6 +1050,7 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 SyscallOutcome::WaitId(req) => {
                     let ret = handle_hvf_waitid(vcpu, kernel, children, req);
                     if kernel.is_timed_out() {
+                        let _ = children.kill_all(9, kernel.config.pid as i32);
                         kernel.signal_process_exit(124);
                         return Ok(124);
                     }
@@ -1014,34 +1152,30 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                             continue;
                         }
                     }
-                    let Ok(elf_bytes) = (match req.inline_elf {
-                        Some(b) => Ok(b),
-                        None => std::fs::read(&req.host_path),
-                    }) else {
-                        vcpu.complete_syscall(hypercage_abi::errno::neg(
-                            hypercage_abi::errno::ENOENT,
-                        ))
-                        .map_err(SandboxError::Backend)?;
-                        continue;
+                    let mut prep = match prepare_execve_elf(kernel, config, Arch::Aarch64, req) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            vcpu.complete_syscall(hypercage_abi::errno::neg(e))
+                                .map_err(SandboxError::Backend)?;
+                            continue;
+                        }
                     };
                     let _ = vcpu.reset();
                     let loaded = match load_elf64_for_arch_with_interp(
                         vcpu,
                         Arch::Aarch64,
-                        &elf_bytes,
-                        &req.argv,
-                        &req.envp,
+                        &prep.elf_bytes,
+                        &prep.argv,
+                        &prep.envp,
                         kernel.config.uid,
                         kernel.config.gid,
                         |interp| {
-                            if let Some(c) = config {
-                                read_interp_for_config(c, interp)
-                            } else {
-                                std::fs::read(interp).map_err(|e| LoadError::InterpreterReadFailed {
+                            prep.interp_bytes.take().ok_or_else(|| {
+                                LoadError::InterpreterReadFailed {
                                     path: interp.to_string(),
-                                    detail: e.to_string(),
-                                })
-                            }
+                                    detail: "preloaded interpreter missing".to_string(),
+                                }
+                            })
                         },
                     ) {
                         Ok(img) => img,
@@ -1060,9 +1194,9 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                         kernel.config.pid,
                     );
                     kernel.fs.set_exec_memfd(
-                        req.exec_memfd_seals.map(|s| (s, elf_bytes.clone())),
+                        prep.exec_memfd_seals.map(|s| (s, prep.elf_bytes.clone())),
                     );
-                    kernel.apply_execve_image(&loaded, req.virtual_path, req.argv);
+                    kernel.apply_execve_image(&loaded, prep.virtual_path, prep.argv);
                     vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
                         .map_err(SandboxError::Backend)?;
                 }
@@ -1170,19 +1304,36 @@ pub(crate) fn run_darwin_x86_loop_internal<R: PrivilegeRatchet + Send + 'static>
     let runtime = existing_runtime.unwrap_or_else(|| {
         Arc::new(HvfLocalRuntime {
             pid: kernel.config.pid,
+            ppid: Arc::new(AtomicU32::new(kernel.config.ppid)),
+            subreaper_pid: kernel.ancestor_subreaper_pid,
             uid: kernel.config.uid,
             pgid: Arc::new(AtomicU32::new(kernel.config.pgid)),
             signals: Arc::clone(&kernel.signals),
             event_bus: kernel.fs.event_bus(),
             futex: Arc::clone(&kernel.futex),
-            kicker: hypercage_hvf::HvfVcpuKicker::noop(),
+            kicker: vcpu.kicker(),
             lock_backend: kernel.config.host_lock_backend.clone(),
+            fs: Some(kernel.fs.clone()),
+            child_wstatus: Some(Arc::clone(&kernel.known_child_wstatus)),
         })
     });
+    if let Some(ref p) = parent_ctrl {
+        let p_fwd = Arc::clone(p);
+        kernel
+            .fs
+            .set_inotify_forward(Arc::new(move |vp, mask, cookie| {
+                p_fwd.send_inotify(vp, mask, cookie);
+            }));
+    }
+    {
+        let k = runtime.kicker.clone();
+        kernel.alarm.set_kicker(Arc::new(move || k.kick()));
+    }
     children.attach_runtime(Arc::clone(&runtime), parent_ctrl.clone());
     kernel.process_hooks = Some(Arc::new(HvfProcessHooks {
         self_pid: kernel.config.pid as i32,
         local_pgid: Arc::clone(&runtime.pgid),
+        local_ppid: Arc::clone(&runtime.ppid),
         children: Arc::clone(&children),
         parent_ctrl: parent_ctrl.clone(),
     }));
@@ -1221,6 +1372,7 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
 ) -> Result<i32, SandboxError> {
     loop {
         if kernel.is_timed_out() {
+            let _ = children.kill_all(9, kernel.config.pid as i32);
             kernel.signal_process_exit(124);
             kernel.handle_thread_exit(vcpu);
             return Ok(124);
@@ -1423,10 +1575,25 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     }
                 }
                 SyscallOutcome::Fork(req) => {
+                    if req.parent_tid_ptr != 0 {
+                        let _ = vcpu.write_u32(req.parent_tid_ptr, req.child_guest_pid as u32);
+                    }
                     match spawn_hvf_fork_child(vcpu, kernel, &req, *vvar_addr, children) {
                         Ok(gpid) => {
-                            if req.parent_tid_ptr != 0 {
+                            if req.parent_tid_ptr != 0 && gpid != req.child_guest_pid {
                                 let _ = vcpu.write_u32(req.parent_tid_ptr, gpid as u32);
+                            }
+                            if req.pidfd_ptr != 0 {
+                                let flag = kernel
+                                    .known_children
+                                    .lock()
+                                    .unwrap()
+                                    .get(&gpid)
+                                    .cloned()
+                                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                                if let Ok(pfd) = kernel.fs.pidfd_open(gpid, 0, flag) {
+                                    let _ = vcpu.write_u32(req.pidfd_ptr, pfd as u32);
+                                }
                             }
                             vcpu.complete_syscall(i64::from(gpid))
                                 .map_err(SandboxError::Backend)?;
@@ -1440,6 +1607,7 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 SyscallOutcome::Wait4(req) => {
                     let ret = handle_hvf_wait4(vcpu, kernel, children, req);
                     if kernel.is_timed_out() {
+                        let _ = children.kill_all(9, kernel.config.pid as i32);
                         kernel.signal_process_exit(124);
                         return Ok(124);
                     }
@@ -1469,6 +1637,7 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 SyscallOutcome::WaitId(req) => {
                     let ret = handle_hvf_waitid(vcpu, kernel, children, req);
                     if kernel.is_timed_out() {
+                        let _ = children.kill_all(9, kernel.config.pid as i32);
                         kernel.signal_process_exit(124);
                         return Ok(124);
                     }
@@ -1626,56 +1795,31 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                             continue;
                         }
                     }
-                    let Ok(mut elf_bytes) = (match req.inline_elf {
-                        Some(b) => Ok(b),
-                        None => std::fs::read(&req.host_path),
-                    }) else {
-                        vcpu.complete_syscall(hypercage_abi::errno::neg(
-                            hypercage_abi::errno::ENOENT,
-                        ))
-                        .map_err(SandboxError::Backend)?;
-                        continue;
-                    };
-                    let mut final_argv = req.argv;
-                    let mut final_vpath = req.virtual_path;
-                    if let Some((interp_path, interp_arg)) = crate::parse_shebang(&elf_bytes) {
-                        if let Ok((ivp, ihp, _)) =
-                            kernel.fs.resolve(hypercage_abi::syscall::AT_FDCWD, &interp_path)
-                        {
-                            if let Ok(ibytes) = std::fs::read(&ihp) {
-                                let mut new_argv = vec![interp_path];
-                                if let Some(a) = interp_arg {
-                                    new_argv.push(a);
-                                }
-                                new_argv.push(final_vpath.clone());
-                                if final_argv.len() > 1 {
-                                    new_argv.extend_from_slice(&final_argv[1..]);
-                                }
-                                elf_bytes = ibytes;
-                                final_argv = new_argv;
-                                final_vpath = ivp.to_string_lossy().into_owned();
-                            }
+                    let mut prep = match prepare_execve_elf(kernel, config, Arch::X86_64, req) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            vcpu.complete_syscall(hypercage_abi::errno::neg(e))
+                                .map_err(SandboxError::Backend)?;
+                            continue;
                         }
-                    }
+                    };
                     let _ = vcpu.reset_arena_for_exec();
                     let _ = vcpu.set_fs_base(0);
                     let loaded = match load_elf64_for_arch_with_interp(
                         vcpu,
                         Arch::X86_64,
-                        &elf_bytes,
-                        &final_argv,
-                        &req.envp,
+                        &prep.elf_bytes,
+                        &prep.argv,
+                        &prep.envp,
                         kernel.config.uid,
                         kernel.config.gid,
                         |interp| {
-                            if let Some(c) = config {
-                                read_interp_for_config(c, interp)
-                            } else {
-                                std::fs::read(interp).map_err(|e| LoadError::InterpreterReadFailed {
+                            prep.interp_bytes.take().ok_or_else(|| {
+                                LoadError::InterpreterReadFailed {
                                     path: interp.to_string(),
-                                    detail: e.to_string(),
-                                })
-                            }
+                                    detail: "preloaded interpreter missing".to_string(),
+                                }
+                            })
                         },
                     ) {
                         Ok(img) => img,
@@ -1700,10 +1844,13 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                             mono_anchor,
                         );
                     }
-                    kernel
-                        .fs
-                        .set_exec_memfd(req.exec_memfd_seals.map(|s| (s, elf_bytes.clone())));
-                    kernel.apply_execve_image(&loaded, final_vpath, final_argv);
+                    kernel.fs.set_exec_memfd(
+                        prep.exec_memfd_seals.map(|s| (s, prep.elf_bytes.clone())),
+                    );
+                    kernel.apply_execve_image(&loaded, prep.virtual_path, prep.argv);
+                    if let Some(p) = parent_ctrl {
+                        p.send_execed();
+                    }
                     vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
                         .map_err(SandboxError::Backend)?;
                 }
@@ -1721,12 +1868,30 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 fault_addr,
                 error_code,
             } => {
+                // On macOS XNU x86_64, writes to `mprotect(PROT_READ)` pages raise `SIGBUS`
+                // (vector 17 here) whereas Linux raises `SIGSEGV`. Remap Darwin `SIGBUS` to
+                // Linux `SIGSEGV` (`vector = 14`, `SEGV_ACCERR`) unless the fault is past
+                // a file-backed `MAP_SHARED` EOF (real Linux `SIGBUS`).
+                let effective_vec = if kernel.vma.is_poisoned_page(fault_addr) {
+                    17u8 // SIGBUS (MADV_HWPOISON)
+                } else if vector == 17
+                    && !kernel.vma.is_shared_file_past_eof(fault_addr, 1)
+                {
+                    14u8
+                } else {
+                    vector
+                };
+                let effective_err = if effective_vec == 14 && vector == 17 {
+                    error_code | 1 // SEGV_ACCERR
+                } else {
+                    error_code
+                };
                 let fault_regs = vcpu.read_last_regs();
                 match kernel.try_deliver_fault_signal(
                     vcpu,
-                    vector,
+                    effective_vec,
                     fault_addr,
-                    error_code,
+                    effective_err,
                     &fault_regs,
                 ) {
                     Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
@@ -1737,9 +1902,27 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                         continue;
                     }
                     Ok(Some(SignalDelivery::Terminate(code))) => {
+                        if code > 128 {
+                            kernel.signal_process_exit_signal(code - 128);
+                        } else if !is_waitable_child {
+                            kernel.signal_process_exit(code);
+                        }
+                        kernel.handle_thread_exit(vcpu);
                         return Ok(code);
                     }
                     _ => {}
+                }
+                if parent_ctrl.is_some() {
+                    let sig = match effective_vec {
+                        0 => 8,  // SIGFPE
+                        3 => 5,  // SIGTRAP
+                        6 => 4,  // SIGILL
+                        17 => 7, // SIGBUS
+                        _ => 11, // SIGSEGV
+                    };
+                    kernel.signal_process_exit_signal(sig);
+                    kernel.handle_thread_exit(vcpu);
+                    return Ok(128 + sig);
                 }
                 let mut ibuf = [0u8; 15];
                 let insn_hex = if vcpu.read_bytes(pc, &mut ibuf).is_ok() {
@@ -1752,11 +1935,82 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 )));
             }
             HypervisorExit::Interrupted(vregs) => {
+                if kernel.is_timed_out() {
+                    let _ = children.kill_all(9, kernel.config.pid as i32);
+                    kernel.signal_process_exit(124);
+                    kernel.handle_thread_exit(vcpu);
+                    return Ok(124);
+                }
+                if !is_waitable_child && kernel.futex.is_exiting() {
+                    kernel.handle_thread_exit(vcpu);
+                    return Ok(kernel.exit_group_code.load(Ordering::Acquire).max(0));
+                }
+                if let hypercage_abi::hypervisor::VcpuRegs::X86_64(ref xregs) = vregs {
+                    match kernel.try_deliver_async_interrupt_signal(vcpu, xregs) {
+                        Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                            vcpu.enter_user_with_regs(
+                                &hypercage_abi::hypervisor::VcpuRegs::X86_64(handler_regs),
+                            )
+                            .map_err(SandboxError::Backend)?;
+                            continue;
+                        }
+                        Ok(Some(SignalDelivery::Stop(stop_sig))) => {
+                            if let Some(p) = parent_ctrl {
+                                p.send_stop(kernel.parent_ns_pid, stop_sig);
+                            }
+                            match kernel.signals.wait_for_continue(kernel.tid, || {
+                                kernel.is_timed_out() || kernel.futex.is_exiting()
+                            }) {
+                                Ok(()) => {
+                                    if let Some(p) = parent_ctrl {
+                                        p.send_cont(
+                                            kernel.parent_ns_pid,
+                                            hypercage_abi::syscall::SIGCONT,
+                                        );
+                                    }
+                                    if let Ok(Some(SignalDelivery::InvokeHandler {
+                                        handler_regs,
+                                        ..
+                                    })) = kernel.try_deliver_async_interrupt_signal(vcpu, xregs)
+                                    {
+                                        vcpu.enter_user_with_regs(
+                                            &hypercage_abi::hypervisor::VcpuRegs::X86_64(
+                                                handler_regs,
+                                            ),
+                                        )
+                                        .map_err(SandboxError::Backend)?;
+                                        continue;
+                                    }
+                                }
+                                Err(code) => {
+                                    if code > 128 {
+                                        kernel.signal_process_exit_signal(code - 128);
+                                    } else if !is_waitable_child {
+                                        kernel.signal_process_exit(code);
+                                    }
+                                    kernel.handle_thread_exit(vcpu);
+                                    return Ok(code);
+                                }
+                            }
+                        }
+                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                            if code > 128 {
+                                kernel.signal_process_exit_signal(code - 128);
+                            } else if !is_waitable_child {
+                                kernel.signal_process_exit(code);
+                            }
+                            kernel.handle_thread_exit(vcpu);
+                            return Ok(code);
+                        }
+                        _ => {}
+                    }
+                }
                 vcpu.enter_user_with_regs(&vregs)
                     .map_err(SandboxError::Backend)?;
             }
             HypervisorExit::Halted => {
                 if kernel.is_timed_out() {
+                    let _ = children.kill_all(9, kernel.config.pid as i32);
                     kernel.signal_process_exit(124);
                     kernel.handle_thread_exit(vcpu);
                     return Ok(124);

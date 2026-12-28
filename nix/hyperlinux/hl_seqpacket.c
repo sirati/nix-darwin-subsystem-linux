@@ -13,6 +13,8 @@
  * are never installed in the guest table or exported as application rights.
  */
 #include "hl_seqpacket.h"
+#include "hl_container.h"
+#include "hl_ns.h"
 #include "thread.h"
 #include "hl_seals.h"
 #include "syscall_proc.h"
@@ -161,8 +163,11 @@ ssize_t hl_wc_seqpacket_send(hl_open_file_t *of, int fd, const struct msghdr *me
     int backing = hl_wc_socket_private_file();
     if (backing < 0) return -1;
     int result_errno = 0;
+    uint32_t cred_uid = hl_container_vcred_active() ? hl_container_geteuid() : (uint32_t)geteuid();
+    uint32_t cred_gid = hl_container_vcred_active() ? hl_container_getegid() : (uint32_t)getegid();
     record_header header = { .magic = RECORD_MAGIC, .length = size,
-        .pid = (int32_t)proc_get_pid(), .uid = geteuid(), .gid = getegid() };
+        .pid = (int32_t)proc_get_pid(), .uid = cred_uid, .gid = cred_gid,
+        .reserved = (uint32_t)getpid() };
     if (fcntl(backing, F_SETFD, FD_CLOEXEC) < 0 ||
         marker_set(backing) < 0 || full_io(backing, &header, sizeof(header), 0, 1) < 0) goto fail;
     off_t offset = sizeof(header);
@@ -222,7 +227,12 @@ ssize_t hl_wc_seqpacket_recv_cred(hl_open_file_t *of, int fd, struct msghdr *mes
         copied += bytes;
     }
     if (copied < header.length) message->msg_flags |= MSG_TRUNC;
-    if (sender) *sender = (hl_wc_ucred){ .pid = header.pid, .uid = header.uid, .gid = header.gid };
+    if (sender) {
+        int32_t peer_pid = header.reserved
+            ? hl_ns_translate_host_pid((pid_t)header.reserved, header.pid)
+            : header.pid;
+        *sender = (hl_wc_ucred){ .pid = peer_pid, .uid = header.uid, .gid = header.gid };
+    }
     close(rights[0]); rights[0] = -1;
     unsigned published = 0;
     if (count > 1 && message->msg_control && message->msg_controllen >= CMSG_LEN(sizeof(int))) {

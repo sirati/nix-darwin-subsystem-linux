@@ -1076,7 +1076,11 @@ int hl_container_prctl(guest_t *g, int option, uint64_t a2, int64_t *result) {
         }
         return 1;
     }
-    if (option == LINUX_PR_SET_VMA || option == 0x59616d61 /* PR_SET_PTRACER */) {
+    if (option == LINUX_PR_SET_VMA) {
+        *result = (a2 == 0 /* PR_SET_VMA_ANON_NAME */) ? 0 : -LINUX_EINVAL;
+        return 1;
+    }
+    if (option == 0x59616d61 /* PR_SET_PTRACER */) {
         *result = 0;
         return 1;
     }
@@ -2284,6 +2288,316 @@ static int64_t rfkill_sysfs_vfs_open(const char *norm, int linux_flags) {
     return gfd;
 }
 
+/* =========================================================================
+ * Virtual /sys/devices/system/cpu topology & identification (for Chromium
+ * cpuinfo, XNNPACK, PyTorch, Wine, etc. in both standalone and container mode).
+ * ========================================================================= */
+static int cpu_sysfs_ncpu(void) {
+    int ncpu = 0;
+#ifdef __APPLE__
+    size_t sz = sizeof(ncpu);
+    if (sysctlbyname("hw.ncpu", &ncpu, &sz, NULL, 0) != 0) ncpu = 0;
+#endif
+    if (ncpu < 1) {
+        long sc = sysconf(_SC_NPROCESSORS_ONLN);
+        if (sc > 0) ncpu = (int)sc;
+    }
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 64) ncpu = 64;
+    return ncpu;
+}
+
+/* Returns:
+ *   0  = not /sys/devices/system[/cpu...]
+ *   1  = /sys/devices/system (dir)
+ *   2  = /sys/devices/system/cpu (dir)
+ *   3  = /sys/devices/system/cpu/cpu<i> (dir)
+ *   4  = /sys/devices/system/cpu/cpu<i>/topology (dir)
+ *   5  = /sys/devices/system/cpu/cpu<i>/regs (dir)
+ *   6  = /sys/devices/system/cpu/cpu<i>/regs/identification (dir)
+ *   7  = /sys/devices/system/cpu/cpu<i>/cpufreq (dir)
+ *   10 = /sys/devices/system/cpu/{possible,present,online,kernel_max,offline,isolated}
+ *   11 = /sys/devices/system/cpu/cpu<i>/online
+ *   12 = /sys/devices/system/cpu/cpu<i>/topology/<leaf>
+ *   13 = /sys/devices/system/cpu/cpu<i>/regs/identification/midr_el1
+ *   14 = /sys/devices/system/cpu/cpu<i>/cpufreq/<leaf>
+ */
+static int cpu_sysfs_classify_path(const char *norm, int *cpu_idx_out, const char **leaf_out) {
+    if (!norm || strncmp(norm, "/sys/devices/system", 19) != 0) return 0;
+    const char *p = norm + 19;
+    if (*p == '\0') return 1;
+    if (strncmp(p, "/cpu", 4) != 0) return 0;
+    p += 4;
+    if (*p == '\0') return 2;
+    if (*p != '/') return 0;
+    p++;
+
+    if (strcmp(p, "possible") == 0 || strcmp(p, "present") == 0 ||
+        strcmp(p, "online") == 0 || strcmp(p, "kernel_max") == 0 ||
+        strcmp(p, "offline") == 0 || strcmp(p, "isolated") == 0) {
+        if (leaf_out) *leaf_out = p;
+        return 10;
+    }
+
+    if (strncmp(p, "cpu", 3) != 0 || p[3] < '0' || p[3] > '9') return 0;
+    const char *num = p + 3;
+    if (num[0] == '0' && num[1] >= '0' && num[1] <= '9') return 0;
+    char *end = NULL;
+    unsigned long idx = strtoul(num, &end, 10);
+    if (!end || end == num || (*end != '\0' && *end != '/')) return 0;
+    int ncpu = cpu_sysfs_ncpu();
+    if (idx >= (unsigned long)ncpu) return 0;
+    if (cpu_idx_out) *cpu_idx_out = (int)idx;
+
+    if (*end == '\0') return 3;
+    const char *sub = end + 1;
+    if (strcmp(sub, "online") == 0) {
+        if (leaf_out) *leaf_out = sub;
+        return 11;
+    }
+    if (strcmp(sub, "topology") == 0) return 4;
+    if (strncmp(sub, "topology/", 9) == 0) {
+        const char *leaf = sub + 9;
+        if (strcmp(leaf, "physical_package_id") == 0 ||
+            strcmp(leaf, "core_id") == 0 ||
+            strcmp(leaf, "cluster_id") == 0 ||
+            strcmp(leaf, "core_siblings_list") == 0 ||
+            strcmp(leaf, "core_siblings") == 0 ||
+            strcmp(leaf, "thread_siblings_list") == 0 ||
+            strcmp(leaf, "thread_siblings") == 0 ||
+            strcmp(leaf, "package_cpus_list") == 0 ||
+            strcmp(leaf, "package_cpus") == 0 ||
+            strcmp(leaf, "cluster_cpus_list") == 0 ||
+            strcmp(leaf, "cluster_cpus") == 0) {
+            if (leaf_out) *leaf_out = leaf;
+            return 12;
+        }
+        return 0;
+    }
+    if (strcmp(sub, "regs") == 0) return 5;
+    if (strcmp(sub, "regs/identification") == 0) return 6;
+    if (strcmp(sub, "regs/identification/midr_el1") == 0) {
+        if (leaf_out) *leaf_out = "midr_el1";
+        return 13;
+    }
+    if (strcmp(sub, "cpufreq") == 0) return 7;
+    if (strncmp(sub, "cpufreq/", 8) == 0) {
+        const char *leaf = sub + 8;
+        if (strcmp(leaf, "cpuinfo_max_freq") == 0 ||
+            strcmp(leaf, "cpuinfo_min_freq") == 0 ||
+            strcmp(leaf, "scaling_cur_freq") == 0) {
+            if (leaf_out) *leaf_out = leaf;
+            return 14;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static int cpu_sysfs_format_mask(uint64_t mask, int ncpu, char *buf, size_t cap) {
+    if (ncpu <= 32) {
+        return snprintf(buf, cap, "%08x\n", (unsigned)(mask & 0xffffffffU));
+    }
+    return snprintf(buf, cap, "%08x,%08x\n",
+                    (unsigned)(mask >> 32), (unsigned)(mask & 0xffffffffU));
+}
+
+static int cpu_sysfs_format_file(int kind, int idx, const char *leaf, char *buf, size_t cap) {
+    int ncpu = cpu_sysfs_ncpu();
+    uint64_t all_mask = (ncpu >= 64) ? ~0ULL : ((1ULL << ncpu) - 1ULL);
+    int n = -1;
+    if (kind == 10) {
+        if (strcmp(leaf, "possible") == 0 || strcmp(leaf, "present") == 0 ||
+            strcmp(leaf, "online") == 0) {
+            n = (ncpu == 1) ? snprintf(buf, cap, "0\n")
+                            : snprintf(buf, cap, "0-%d\n", ncpu - 1);
+        } else if (strcmp(leaf, "kernel_max") == 0) {
+            n = snprintf(buf, cap, "%d\n", ncpu - 1);
+        } else {
+            n = snprintf(buf, cap, "\n");
+        }
+    } else if (kind == 11) {
+        n = snprintf(buf, cap, "1\n");
+    } else if (kind == 12) {
+        if (strcmp(leaf, "physical_package_id") == 0 || strcmp(leaf, "cluster_id") == 0) {
+            n = snprintf(buf, cap, "0\n");
+        } else if (strcmp(leaf, "core_id") == 0 || strcmp(leaf, "thread_siblings_list") == 0) {
+            n = snprintf(buf, cap, "%d\n", idx);
+        } else if (strcmp(leaf, "thread_siblings") == 0) {
+            n = cpu_sysfs_format_mask(1ULL << idx, ncpu, buf, cap);
+        } else if (strcmp(leaf, "core_siblings_list") == 0 ||
+                   strcmp(leaf, "package_cpus_list") == 0 ||
+                   strcmp(leaf, "cluster_cpus_list") == 0) {
+            n = (ncpu == 1) ? snprintf(buf, cap, "0\n")
+                            : snprintf(buf, cap, "0-%d\n", ncpu - 1);
+        } else {
+            n = cpu_sysfs_format_mask(all_mask, ncpu, buf, cap);
+        }
+    } else if (kind == 13) {
+        /* Matches /proc/cpuinfo: Apple (0x61), variant 1, arch 0xf, part 0x022, rev 1. */
+        n = snprintf(buf, cap, "0x00000000611f0221\n");
+    } else if (kind == 14) {
+        if (strcmp(leaf, "cpuinfo_min_freq") == 0) {
+            n = snprintf(buf, cap, "600000\n");
+        } else {
+            n = snprintf(buf, cap, "3200000\n");
+        }
+    }
+    if (n < 0) return -LINUX_ENOENT;
+    if ((size_t)n >= cap) n = (int)(cap - 1);
+    return n;
+}
+
+static uint64_t cpu_sysfs_ino(int kind, int idx, const char *leaf) {
+    uint64_t h = 0x55000000ULL + ((uint64_t)kind << 16) + ((uint64_t)(idx + 1) << 8);
+    if (leaf) {
+        for (const char *p = leaf; *p; p++) h = (h * 31ULL) ^ (uint8_t)*p;
+    }
+    return 0x55000000ULL | (h & 0x00ffffffULL);
+}
+
+static int cpu_sysfs_vfs_stat(const char *norm, struct stat *st) {
+    int idx = -1;
+    const char *leaf = NULL;
+    int kind = cpu_sysfs_classify_path(norm, &idx, &leaf);
+    if (kind == 0) return -2;
+    memset(st, 0, sizeof(*st));
+    st->st_dev = (dev_t)3;
+    st->st_ino = (ino_t)cpu_sysfs_ino(kind, idx, leaf);
+    if (kind <= 7) {
+        st->st_mode = S_IFDIR | 0555;
+        if (kind == 1) st->st_nlink = 3;
+        else if (kind == 2) st->st_nlink = (nlink_t)(2 + cpu_sysfs_ncpu());
+        else if (kind == 3) st->st_nlink = 5;
+        else if (kind == 5) st->st_nlink = 3;
+        else st->st_nlink = 2;
+        return 0;
+    }
+    char buf[64];
+    int n = cpu_sysfs_format_file(kind, idx, leaf, buf, sizeof(buf));
+    if (n < 0) { errno = ENOENT; return -1; }
+    st->st_mode = S_IFREG | 0444;
+    st->st_size = (off_t)n;
+    st->st_nlink = 1;
+    return 0;
+}
+
+static int64_t cpu_sysfs_vfs_open(const char *norm, int linux_flags) {
+    int idx = -1;
+    const char *leaf = NULL;
+    int kind = cpu_sysfs_classify_path(norm, &idx, &leaf);
+    if (kind == 0) return INT64_MIN;
+    const hl_fd_ops_t *cf_ops = get_container_file_ops();
+    if (kind <= 7) {
+        if ((linux_flags & 3) != 0 && !(linux_flags & LINUX_O_PATH))
+            return -LINUX_EISDIR;
+        int ncpu = cpu_sysfs_ncpu();
+        size_t cap = (kind == 2) ? (size_t)(ncpu + 8) : 16;
+        wc_hl_dir_entry *ents = calloc(cap, sizeof(*ents));
+        if (!ents) return -LINUX_ENOMEM;
+        size_t cnt = 0;
+        if (kind == 1) {
+            ents[cnt].ino = cpu_sysfs_ino(2, -1, NULL); ents[cnt].is_dir = 1;
+            snprintf(ents[cnt].name, sizeof(ents[cnt].name), "cpu"); cnt++;
+        } else if (kind == 2) {
+            static const char *const top_files[] = {
+                "possible", "present", "online", "kernel_max", "offline", "isolated"
+            };
+            for (size_t i = 0; i < sizeof(top_files) / sizeof(top_files[0]); i++) {
+                ents[cnt].ino = cpu_sysfs_ino(10, -1, top_files[i]);
+                ents[cnt].is_dir = 0;
+                snprintf(ents[cnt].name, sizeof(ents[cnt].name), "%s", top_files[i]);
+                cnt++;
+            }
+            for (int i = 0; i < ncpu; i++) {
+                ents[cnt].ino = cpu_sysfs_ino(3, i, NULL);
+                ents[cnt].is_dir = 1;
+                snprintf(ents[cnt].name, sizeof(ents[cnt].name), "cpu%d", i);
+                cnt++;
+            }
+        } else if (kind == 3) {
+            ents[cnt].ino = cpu_sysfs_ino(11, idx, "online"); ents[cnt].is_dir = 0;
+            snprintf(ents[cnt].name, sizeof(ents[cnt].name), "online"); cnt++;
+            ents[cnt].ino = cpu_sysfs_ino(4, idx, NULL); ents[cnt].is_dir = 1;
+            snprintf(ents[cnt].name, sizeof(ents[cnt].name), "topology"); cnt++;
+            ents[cnt].ino = cpu_sysfs_ino(5, idx, NULL); ents[cnt].is_dir = 1;
+            snprintf(ents[cnt].name, sizeof(ents[cnt].name), "regs"); cnt++;
+            ents[cnt].ino = cpu_sysfs_ino(7, idx, NULL); ents[cnt].is_dir = 1;
+            snprintf(ents[cnt].name, sizeof(ents[cnt].name), "cpufreq"); cnt++;
+        } else if (kind == 4) {
+            static const char *const topo_files[] = {
+                "physical_package_id", "core_id", "cluster_id",
+                "core_siblings_list", "core_siblings",
+                "thread_siblings_list", "thread_siblings",
+                "package_cpus_list", "package_cpus",
+                "cluster_cpus_list", "cluster_cpus"
+            };
+            for (size_t i = 0; i < sizeof(topo_files) / sizeof(topo_files[0]); i++) {
+                ents[cnt].ino = cpu_sysfs_ino(12, idx, topo_files[i]);
+                ents[cnt].is_dir = 0;
+                snprintf(ents[cnt].name, sizeof(ents[cnt].name), "%s", topo_files[i]);
+                cnt++;
+            }
+        } else if (kind == 5) {
+            ents[cnt].ino = cpu_sysfs_ino(6, idx, NULL); ents[cnt].is_dir = 1;
+            snprintf(ents[cnt].name, sizeof(ents[cnt].name), "identification"); cnt++;
+        } else if (kind == 6) {
+            ents[cnt].ino = cpu_sysfs_ino(13, idx, "midr_el1"); ents[cnt].is_dir = 0;
+            snprintf(ents[cnt].name, sizeof(ents[cnt].name), "midr_el1"); cnt++;
+        } else if (kind == 7) {
+            static const char *const freq_files[] = {
+                "cpuinfo_max_freq", "cpuinfo_min_freq", "scaling_cur_freq"
+            };
+            for (size_t i = 0; i < sizeof(freq_files) / sizeof(freq_files[0]); i++) {
+                ents[cnt].ino = cpu_sysfs_ino(14, idx, freq_files[i]);
+                ents[cnt].is_dir = 0;
+                snprintf(ents[cnt].name, sizeof(ents[cnt].name), "%s", freq_files[i]);
+                cnt++;
+            }
+        }
+        int host = make_synthetic_fd(NULL, 0);
+        if (host < 0) { free(ents); return linux_errno(); }
+        container_file_t *cf = container_file_alloc();
+        if (!cf) { free(ents); close(host); return -LINUX_ENOMEM; }
+        cf->is_dir = 1;
+        cf->is_sysfs = 1;
+        cf->ino = cpu_sysfs_ino(kind, idx, leaf);
+        cf->count = cnt;
+        cf->pos = 0;
+        cf->entries = ents;
+        snprintf(cf->path, sizeof(cf->path), "%s", norm);
+        hl_open_file_t *of = hl_open_file_create(FD_REGULAR, cf_ops,
+            (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+        if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+        int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+        if (gfd < 0) return -LINUX_EMFILE;
+        fd_table[gfd].linux_flags = linux_flags;
+        return gfd;
+    }
+
+    if (linux_flags & LINUX_O_DIRECTORY) return -LINUX_ENOTDIR;
+    if (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR)) return -LINUX_EACCES;
+    char buf[64];
+    int n = cpu_sysfs_format_file(kind, idx, leaf, buf, sizeof(buf));
+    if (n < 0) return n;
+    int host = make_synthetic_fd((const uint8_t *)buf, (size_t)n);
+    if (host < 0) return linux_errno();
+    container_file_t *cf = container_file_alloc();
+    if (!cf) { close(host); return -LINUX_ENOMEM; }
+    cf->is_dir = 0;
+    cf->is_sysfs = 1;
+    cf->file_size = (size_t)n;
+    cf->ino = cpu_sysfs_ino(kind, idx, leaf);
+    snprintf(cf->path, sizeof(cf->path), "%s", norm);
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, cf_ops,
+        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+    if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+    int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+    if (gfd < 0) return -LINUX_EMFILE;
+    fd_table[gfd].linux_flags = linux_flags;
+    return gfd;
+}
+
 /* Normalize /proc paths: collapse duplicate slashes, strip trailing '/' and '/.'. */
 static int normalize_proc_path(const char *path, char *out, size_t cap) {
     if (!path || path[0] != '/' || cap < 2) return 0;
@@ -2814,7 +3128,8 @@ int hl_container_resolve_dirfd(int dirfd, const char *rel_path, char *out_path, 
                 join_normalize_guest_path(cwd, rel_path, candidate, sizeof(candidate)) &&
                 (backlight_classify_path(candidate) != 0 ||
                  drm_sysfs_classify_path(candidate) != 0 ||
-                 rfkill_sysfs_classify_path(candidate, NULL, NULL) != 0)) {
+                 rfkill_sysfs_classify_path(candidate, NULL, NULL) != 0 ||
+                 cpu_sysfs_classify_path(candidate, NULL, NULL) != 0)) {
                 if ((size_t)snprintf(out_path, out_cap, "%s", candidate) < out_cap) {
                     return 1;
                 }
@@ -2830,20 +3145,35 @@ int hl_container_resolve_dirfd(int dirfd, const char *rel_path, char *out_path, 
     if (ref.of && ref.of->ops == &container_file_ops && ref.of->state) {
         container_file_t *cf = ref.of->state;
         if (cf->is_dir) {
+            size_t rlen = strlen(rel_path);
+            int want_trailing_slash = (rlen > 0 && rel_path[rlen - 1] == '/');
+            char base_buf[LINUX_PATH_MAX];
+            const char *base = NULL;
             if (cf->is_cgroup) {
                 if (strcmp(cf->path, "/") == 0) {
-                    snprintf(out_path, out_cap, "/sys/fs/cgroup/%s", rel_path);
+                    snprintf(base_buf, sizeof(base_buf), "/sys/fs/cgroup");
                 } else {
-                    snprintf(out_path, out_cap, "/sys/fs/cgroup%s/%s", cf->path, rel_path);
+                    snprintf(base_buf, sizeof(base_buf), "/sys/fs/cgroup%s", cf->path);
                 }
-                hit = 1;
+                base = base_buf;
             } else if (cf->path[0] == '/') {
-                if (strcmp(rel_path, ".") == 0 || rel_path[0] == '\0') {
-                    snprintf(out_path, out_cap, "%s", cf->path);
-                } else {
-                    snprintf(out_path, out_cap, "%s/%s", cf->path, rel_path);
+                base = cf->path;
+            }
+            if (base) {
+                char candidate[LINUX_PATH_MAX];
+                if (join_normalize_guest_path(base, rel_path, candidate, sizeof(candidate))) {
+                    int base_is_proc = (strcmp(base, "/proc") == 0 ||
+                                        strncmp(base, "/proc/", 6) == 0);
+                    int out_is_proc = (strcmp(candidate, "/proc") == 0 ||
+                                       strncmp(candidate, "/proc/", 6) == 0);
+                    if (!base_is_proc || out_is_proc || !hl_ns_path_confined()) {
+                        int n = (want_trailing_slash && strcmp(candidate, "/") != 0)
+                            ? snprintf(out_path, out_cap, "%s/", candidate)
+                            : snprintf(out_path, out_cap, "%s", candidate);
+                        if (n > 0 && (size_t)n < out_cap)
+                            hit = 1;
+                    }
                 }
-                hit = 1;
             }
         }
     } else if (hl_vfs_mode() == HL_FS_ROOTED && ref.host_fd >= 0) {
@@ -2855,7 +3185,8 @@ int hl_container_resolve_dirfd(int dirfd, const char *rel_path, char *out_path, 
             join_normalize_guest_path(base_gpath, rel_path, candidate, sizeof(candidate)) &&
             (backlight_classify_path(candidate) != 0 ||
              drm_sysfs_classify_path(candidate) != 0 ||
-             rfkill_sysfs_classify_path(candidate, NULL, NULL) != 0)) {
+             rfkill_sysfs_classify_path(candidate, NULL, NULL) != 0 ||
+             cpu_sysfs_classify_path(candidate, NULL, NULL) != 0)) {
             if ((size_t)snprintf(out_path, out_cap, "%s", candidate) < out_cap) {
                 hit = 1;
             }
@@ -2933,6 +3264,10 @@ int hl_container_stat(const char *path, struct stat *st) {
         if (rrc != -2) return rrc;
     }
     {
+        int crc = cpu_sysfs_vfs_stat(norm, st);
+        if (crc != -2) return crc;
+    }
+    {
         int nrc = net_vfs_stat(norm, st);
         if (nrc != -2) return nrc;
     }
@@ -2954,7 +3289,14 @@ int hl_container_stat(const char *path, struct stat *st) {
                                              : (0x20000000ULL + (uint64_t)pid));
                 st->st_dev = (dev_t)2;
                 st->st_mode = S_IFDIR | 0555;
-                st->st_nlink = 2;
+                if (strcmp(rest, "task") == 0) {
+                    int nt = (pid == (int32_t)proc_get_pid())
+                        ? thread_active_count() : info.num_threads;
+                    if (nt < 1) nt = 1;
+                    st->st_nlink = (nlink_t)(2 + nt);
+                } else {
+                    st->st_nlink = 2;
+                }
                 st->st_uid = info.euid;
                 st->st_gid = info.egid;
                 return 0;
@@ -3026,7 +3368,13 @@ int hl_container_stat(const char *path, struct stat *st) {
                 st->st_ino = (ino_t)(0x20000000ULL + (uint64_t)vpid);
                 st->st_dev = (dev_t)2;
                 st->st_mode = S_IFDIR | 0555;
-                st->st_nlink = 2;
+                if (strcmp(rest, "task") == 0) {
+                    int nt = (vpid == (int32_t)proc_get_pid()) ? thread_active_count() : 1;
+                    if (nt < 1) nt = 1;
+                    st->st_nlink = (nlink_t)(2 + nt);
+                } else {
+                    st->st_nlink = 2;
+                }
                 return 0;
             }
         }
@@ -3737,6 +4085,10 @@ int64_t hl_container_open(const char *path, int linux_flags) {
         if (rf_fd != INT64_MIN) return rf_fd;
     }
     {
+        int64_t cpu_fd = cpu_sysfs_vfs_open(norm, linux_flags);
+        if (cpu_fd != INT64_MIN) return cpu_fd;
+    }
+    {
         int64_t net_fd = net_vfs_open(norm, linux_flags);
         if (net_fd != INT64_MIN) return net_fd;
     }
@@ -3790,11 +4142,12 @@ int64_t hl_container_open(const char *path, int linux_flags) {
             return INT64_MIN;
         }
         if (is_pid_root || is_task_dir || is_tid_dir) {
+            int32_t query_pid = (pid == (int32_t)proc_get_pid()) ? (int32_t)getpid() : pid;
             host_proc_info_t info;
-            if (!host_query_proc(pid, &info)) return -LINUX_ENOENT;
+            if (!host_query_proc(query_pid, &info)) return -LINUX_ENOENT;
             wc_hl_dir_entry *ents = NULL;
             size_t cnt = 0;
-            int rrc = host_populate_pid_dir_entries(pid, is_task_dir, &ents, &cnt);
+            int rrc = host_populate_pid_dir_entries(query_pid, is_task_dir, &ents, &cnt);
             if (rrc < 0) return rrc;
             int host = make_synthetic_fd(NULL, 0);
             if (host < 0) { free(ents); return linux_errno(); }
@@ -3958,6 +4311,116 @@ int64_t hl_container_open(const char *path, int linux_flags) {
     if (gfd < 0) return -LINUX_EMFILE;
     fd_table[gfd].linux_flags = linux_flags;
     return gfd;
+}
+
+int hl_container_dirfd_export(int gfd, char *path_out, size_t path_cap, int *is_cgroup_out) {
+    if (gfd < 0 || gfd >= FD_TABLE_SIZE || !path_out || path_cap < 2)
+        return 0;
+    hl_fd_ref_t ref;
+    if (hl_fd_get(gfd, &ref) < 0) return 0;
+    int hit = 0;
+    if (ref.of && ref.of->ops == &container_file_ops && ref.of->state) {
+        container_file_t *cf = ref.of->state;
+        if (cf->is_dir && cf->path[0] == '/') {
+            if ((size_t)snprintf(path_out, path_cap, "%s", cf->path) < path_cap) {
+                if (is_cgroup_out) *is_cgroup_out = cf->is_cgroup ? 1 : 0;
+                hit = 1;
+            }
+        }
+    }
+    hl_fd_put(&ref);
+    return hit;
+}
+
+int hl_container_dirfd_restore(int gfd, const char *path, int is_cgroup, int linux_flags) {
+    if (gfd < 0 || gfd >= FD_TABLE_SIZE || !path || path[0] != '/')
+        return -1;
+    wc_hl_dir_entry *ents = NULL;
+    size_t cnt = 0;
+    uint64_t ino = 0;
+    if (is_cgroup) {
+        if (g_active) {
+            ents = calloc(256, sizeof(*ents));
+            if (ents) {
+                if (wc_hl_cgroup_readdir(path, ents, 256, &cnt) < 0) {
+                    free(ents); ents = NULL; cnt = 0;
+                } else if (cnt > 256) {
+                    cnt = 256;
+                }
+            }
+        }
+    } else if (strcmp(path, "/proc") == 0) {
+        ino = 1;
+        if (g_active) {
+            ents = calloc(2048, sizeof(*ents));
+            if (ents) {
+                if (wc_hl_proc_readdir("/proc", ents, 2048, &cnt) < 0) {
+                    free(ents); ents = NULL; cnt = 0;
+                } else if (cnt > 2048) {
+                    cnt = 2048;
+                }
+            }
+        } else {
+            if (host_populate_proc_root_entries(&ents, &cnt) < 0) {
+                ents = NULL; cnt = 0;
+            }
+        }
+    } else {
+        int32_t pid = 0;
+        const char *rest = NULL;
+        if (parse_proc_pid_path(path, &pid, &rest)) {
+            int is_task = (strcmp(rest, "task") == 0);
+            ino = is_task ? (0x28000000ULL + (uint64_t)pid)
+                          : (0x20000000ULL + (uint64_t)pid);
+            if (!g_active) {
+                int32_t qpid = (pid == (int32_t)proc_get_pid()) ? (int32_t)getpid() : pid;
+                if (host_populate_pid_dir_entries(qpid, is_task, &ents, &cnt) < 0) {
+                    ents = NULL; cnt = 0;
+                }
+            }
+        }
+    }
+    int host = make_synthetic_fd(NULL, 0);
+    if (host < 0) { free(ents); return -1; }
+    container_file_t *cf = container_file_alloc();
+    if (!cf) { free(ents); close(host); return -1; }
+    cf->is_cgroup = is_cgroup ? 1 : 0;
+    cf->is_dir = 1;
+    cf->ino = ino;
+    cf->count = cnt;
+    cf->pos = 0;
+    cf->entries = ents;
+    snprintf(cf->path, sizeof(cf->path), "%s", path);
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &container_file_ops,
+        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+    if (!of) { container_file_free(cf); close(host); return -1; }
+    uint32_t fdflags = (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0;
+    hl_descriptor_t *d = hl_descriptor_create(of, host, fdflags, FD_REGULAR, NULL);
+    if (!d) { hl_open_file_release(of); close(host); return -1; }
+
+    hl_descriptor_t *old_desc = NULL;
+    int old_host = -1;
+    void *old_vdir = NULL;
+    pthread_mutex_lock(&fd_lock);
+    if (fd_table[gfd].type != FD_CLOSED) {
+        old_desc = fd_table[gfd].desc;
+        if (!old_desc && fd_table[gfd].host_fd >= 0)
+            old_host = fd_table[gfd].host_fd;
+        if (fd_table[gfd].type == FD_VIRTUAL_DIR)
+            old_vdir = fd_table[gfd].dir;
+    }
+    fd_table[gfd].desc = d;
+    fd_table[gfd].of = of;
+    fd_table[gfd].type = FD_REGULAR;
+    fd_table[gfd].host_fd = host;
+    fd_table[gfd].dir = NULL;
+    fd_table[gfd].linux_flags = linux_flags;
+    pthread_mutex_unlock(&fd_lock);
+
+    if (old_desc) hl_descriptor_release(old_desc);
+    if (old_host >= 0) close(old_host);
+    if (old_vdir) hl_vdir_release(old_vdir);
+    return 0;
 }
 
 /* =========================================================================

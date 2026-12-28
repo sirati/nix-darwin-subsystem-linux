@@ -707,11 +707,15 @@ fn run_co_permission_dropping_child() {
     a.syscall();
     a.assert_rax_eq(-(EACCES as i64), 47);
 
-    // 9) seccomp(SECCOMP_SET_MODE_FILTER, 0, 0) -> mirrors DenyNetwork + DenyExec to outer VMM!
+    // 9) seccomp(SECCOMP_SET_MODE_FILTER, 0, &allow_fprog) -> mirrors DenyNetwork + DenyExec to outer VMM!
+    a.store_bytes_on_stack(0, &[1, 0, 0, 0, 0, 0, 0, 0]);
+    a.store_bytes_on_stack(16, &[0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x7F]);
+    a.emit(&[0x48, 0x8D, 0x44, 0x24, 16]); // lea rax, [rsp + 16]
+    a.emit(&[0x48, 0x89, 0x44, 0x24, 8]); // mov [rsp + 8], rax
     a.mov_rax_imm64(SYS_SECCOMP);
     a.mov_rdi_imm64(SECCOMP_SET_MODE_FILTER);
     a.mov_rsi_imm64(0);
-    a.mov_rdx_imm64(0);
+    a.lea_rdx_rsp_disp8(0);
     a.syscall();
     a.assert_rax_eq(0, 48);
 
@@ -814,10 +818,15 @@ fn test_live_co_drop_proc_status_no_new_privs_and_seccomp() {
         a.syscall();
         a.assert_rax_eq(0, 50);
 
+        a.sub_rsp_imm8(32);
+        a.store_bytes_on_stack(0, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        a.store_bytes_on_stack(16, &[0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x7F]);
+        a.emit(&[0x48, 0x8D, 0x44, 0x24, 16]); // lea rax, [rsp + 16]
+        a.emit(&[0x48, 0x89, 0x44, 0x24, 8]); // mov [rsp + 8], rax
         a.mov_rax_imm64(SYS_SECCOMP);
         a.mov_rdi_imm64(SECCOMP_SET_MODE_FILTER);
         a.mov_rsi_imm64(0);
-        a.mov_rdx_imm64(0);
+        a.lea_rdx_rsp_disp8(0);
         a.syscall();
         a.assert_rax_eq(0, 51);
         a.exit_group(0);
@@ -1976,9 +1985,9 @@ void _start(void) {
     n = read_all("/proc/cpuinfo", buf, sizeof(buf));
     if (n <= 0 || !contains(buf, n, "HyperCage")) sys4(231, 19, 0, 0, 0);
     n = read_all("/sys/devices/system/cpu/online", buf, sizeof(buf));
-    if (n != 2 || buf[0] != '0' || buf[1] != '\n') sys4(231, 20, 0, 0, 0);
+    if (n != 4 || !contains(buf, n, "0-1\n")) sys4(231, 20, 0, 0, 0);
     n = read_all("/sys/devices/system/cpu/present", buf, sizeof(buf));
-    if (n != 2 || buf[0] != '0' || buf[1] != '\n') sys4(231, 21, 0, 0, 0);
+    if (n != 4 || !contains(buf, n, "0-1\n")) sys4(231, 21, 0, 0, 0);
 
     /* 5) /dev/null, /dev/zero, /dev/urandom, /dev/full */
     fd = sys4(257, -100, (long)"/dev/null", 2 /* O_RDWR */, 0);
@@ -3283,7 +3292,9 @@ void _start(void) {
     /* 2) Drop privileges via PR_SET_NO_NEW_PRIVS + seccomp(SECCOMP_SET_MODE_FILTER) */
     if (sys6(157 /* prctl */, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0, 0) != 0)
         sys6(231, 14, 0, 0, 0, 0, 0);
-    if (sys6(317 /* seccomp */, 1 /* SET_MODE_FILTER */, 0, 0, 0, 0, 0) != 0)
+    unsigned char filt[8] = { 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x7F };
+    struct { unsigned short len; unsigned short pad[3]; void *filter; } fprog = { 1, {0, 0, 0}, filt };
+    if (sys6(317 /* seccomp */, 1 /* SET_MODE_FILTER */, 0, (long)&fprog, 0, 0, 0) != 0)
         sys6(231, 15, 0, 0, 0, 0, 0);
 
     /* 3) After privilege drop: external sendto on existing socket AND new connect BOTH fail with -EPERM */

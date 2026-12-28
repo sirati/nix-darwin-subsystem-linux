@@ -687,6 +687,138 @@ impl SeccompFilter {
         Self { insns }
     }
 
+    /// Build a seccomp-bpf filter denying all host network creation/addressing while
+    /// preserving already-open connected `AF_UNIX` IPC streams (`sendto`/`recvfrom` with
+    /// `addr == NULL`, which Rust's `UnixStream::{read,write}` emits on Linux) and anonymous
+    /// local `socketpair(AF_UNIX, ...)`.
+    pub fn deny_network(errno_val: u16) -> Self {
+        let mut insns = Self::arch_prologue();
+        let ret_deny = SECCOMP_RET_ERRNO | u32::from(errno_val);
+        let unconditional_deny = [
+            syscall::SYS_SOCKET as u32,
+            syscall::SYS_CONNECT as u32,
+            syscall::SYS_BIND as u32,
+            syscall::SYS_LISTEN as u32,
+            syscall::SYS_ACCEPT as u32,
+            syscall::SYS_ACCEPT4 as u32,
+        ];
+        for nr in unconditional_deny {
+            insns.push(SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: nr,
+            });
+            insns.push(SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: ret_deny,
+            });
+        }
+        // `socketpair`: allow only `domain == AF_UNIX (1)`.
+        insns.extend_from_slice(&[
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 6,
+                k: syscall::SYS_SOCKETPAIR as u32,
+            },
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARG0_LO,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 3,
+                k: u32::from(syscall::AF_UNIX),
+            },
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARG0_HI,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: 0,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: ret_deny,
+            },
+            // `sendto` / `recvfrom`: allow only when `addr` (`args[4]`) is NULL.
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1,
+                jf: 0,
+                k: syscall::SYS_SENDTO as u32,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 6,
+                k: syscall::SYS_RECVFROM as u32,
+            },
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARG4_LO,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 3,
+                k: 0,
+            },
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARG4_HI,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: 0,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: ret_deny,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ]);
+        Self { insns }
+    }
+
     /// Build a seccomp-bpf filter denying filesystem write/mutation syscalls,
     /// including `openat`/`open` calls carrying write/create/truncate flags.
     pub fn deny_fs_writes(errno_val: u16) -> Self {
@@ -1338,20 +1470,9 @@ impl PrivilegeRatchet for HostPrivilegeRatchet {
         #[cfg(target_os = "linux")]
         {
             let filter = match policy {
-                OuterSeccompTightening::DenyNetwork => SeccompFilter::denylist(
-                    &[
-                        syscall::SYS_SOCKET as u32,
-                        syscall::SYS_CONNECT as u32,
-                        syscall::SYS_BIND as u32,
-                        syscall::SYS_LISTEN as u32,
-                        syscall::SYS_ACCEPT as u32,
-                        syscall::SYS_ACCEPT4 as u32,
-                        syscall::SYS_SENDTO as u32,
-                        syscall::SYS_RECVFROM as u32,
-                        syscall::SYS_SOCKETPAIR as u32,
-                    ],
-                    EPERM as u16,
-                ),
+                OuterSeccompTightening::DenyNetwork => {
+                    SeccompFilter::deny_network(EPERM as u16)
+                }
                 OuterSeccompTightening::DenyExec => SeccompFilter::denylist(
                     &[syscall::SYS_EXECVE as u32, syscall::SYS_EXECVEAT as u32],
                     EPERM as u16,

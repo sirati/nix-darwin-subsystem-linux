@@ -53,6 +53,7 @@ mod imp {
     const SIGBUS: i32 = 10;
     const SIGSEGV: i32 = 11;
     const SIGSYS: i32 = 12;
+    const SIGUSR2: i32 = 31;
     const SA_ONSTACK: i32 = 0x0001;
     const SA_SIGINFO: i32 = 0x0040;
     const ALTSTACK_SIZE: usize = 64 * 1024;
@@ -60,6 +61,7 @@ mod imp {
     // Pipe command/event tags exchanged between guest signal handler and VMM thread.
     const EV_SYSCALL: u8 = 1;
     const EV_FAULT: u8 = 2;
+    const EV_INTERRUPT: u8 = 3;
 
     const CMD_RESUME_RET: u8 = 1;
     const CMD_SET_REGS: u8 = 2;
@@ -169,7 +171,8 @@ mod imp {
         ram_va_base: u64,
         ram_len: u64,
         fs_base: AtomicU64,
-        guest_tid: AtomicU64,
+        guest_tid: Arc<AtomicU64>,
+        in_guest: AtomicBool,
         abort_requested: AtomicBool,
         initial_boot: AtomicBool,
         host_exit_rsp: AtomicU64,
@@ -247,10 +250,10 @@ mod imp {
         let tid = unsafe { pthread_self() } as u64;
         let ch_ptr = lookup_channel(tid);
         if ch_ptr.is_null() || ucontext.is_null() {
-            // Never reset `SIGSYS` to `SIG_DFL` (a harmless late teardown `pthread_kill`
-            // on an already-unregistered worker must not disable Linux syscall trapping
-            // for sibling vCPU threads). Only restore `SIG_DFL` for fatal host faults.
-            if sig == SIGSYS {
+            // Never reset `SIGSYS` or `SIGUSR2` to `SIG_DFL` (a harmless late teardown
+            // `pthread_kill` on an already-unregistered worker must not terminate the
+            // host process or disable Linux syscall trapping for sibling vCPU threads).
+            if sig == SIGSYS || sig == SIGUSR2 {
                 return;
             }
             let dfl = SigAction {
@@ -278,6 +281,7 @@ mod imp {
         // Abort/timeout request from VMM thread (e.g. deadline exceeded or Drop):
         // unwind cleanly back to the worker host stack without touching pipes.
         if ch.abort_requested.load(Ordering::Acquire) {
+            ch.in_guest.store(false, Ordering::Release);
             ss.rip = ch.host_exit_rip.load(Ordering::Acquire);
             ss.rsp = ch.host_exit_rsp.load(Ordering::Acquire);
             return;
@@ -307,7 +311,19 @@ mod imp {
             ss.r15 = init.r15;
             ss.rip = init.rip;
             ss.rflags = if init.rflags != 0 { init.rflags } else { 0x202 };
+            ch.in_guest.store(true, Ordering::Release);
             return;
+        }
+
+        // Asynchronous vCPU kick (`SIGUSR2`): only trap into the VMM when the worker
+        // is actually executing guest Ring-3 code (`in_guest == true`). A kick that
+        // races with a syscall/fault trap or teardown is harmlessly ignored.
+        if sig == SIGUSR2 {
+            if !ch.in_guest.swap(false, Ordering::AcqRel) {
+                return;
+            }
+        } else {
+            ch.in_guest.store(false, Ordering::Release);
         }
 
         let mut captured = GuestRegs {
@@ -396,6 +412,7 @@ mod imp {
                     ss.r15 = captured.r15;
                     ss.rflags = captured.rflags;
                     ss.rip = ss.rip.wrapping_add(insn_len as u64);
+                    ch.in_guest.store(true, Ordering::Release);
                     return;
                 }
             }
@@ -413,11 +430,13 @@ mod imp {
 
         let ev = if sig == SIGSYS {
             EV_SYSCALL
+        } else if sig == SIGUSR2 {
+            EV_INTERRUPT
         } else {
             let vec = match sig {
-                SIGILL => 6u8,  // #UD
+                SIGILL => 6u8,   // #UD
                 SIGSEGV => 14u8, // #PF
-                SIGBUS => 13u8,  // #GP / bus
+                SIGBUS => 17u8,  // #AC / SIGBUS
                 _ => 14u8,
             };
             ch.fault_vector.store(vec, Ordering::Release);
@@ -433,6 +452,7 @@ mod imp {
                 // SAFETY: VMM finished writing the syscall return value before sending `CMD_RESUME_RET`.
                 let updated = unsafe { *ch.regs.get() };
                 ss.rax = updated.rax;
+                ch.in_guest.store(true, Ordering::Release);
             }
             CMD_SET_REGS => {
                 // SAFETY: VMM finished writing the full register state before sending `CMD_SET_REGS`.
@@ -455,6 +475,7 @@ mod imp {
                 ss.r15 = updated.r15;
                 ss.rip = updated.rip;
                 ss.rflags = updated.rflags;
+                ch.in_guest.store(true, Ordering::Release);
             }
             _ => {
                 // Clean unwind back to the host worker thread stack on exit/teardown.
@@ -468,10 +489,10 @@ mod imp {
         INSTALL_HANDLERS.call_once(|| {
             let sa = SigAction {
                 sa_sigaction: darwin_trap_handler as *const () as usize,
-                sa_mask: 0,
+                sa_mask: 1u32 << ((SIGUSR2 - 1) as u32),
                 sa_flags: SA_SIGINFO | SA_ONSTACK,
             };
-            for sig in [SIGSYS, SIGSEGV, SIGBUS, SIGILL] {
+            for sig in [SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGUSR2] {
                 // SAFETY: `sa` points to a valid `SigAction` referencing `darwin_trap_handler`.
                 unsafe {
                     let _ = sigaction(sig, &sa, core::ptr::null_mut());
@@ -529,7 +550,7 @@ mod imp {
         base: *mut u8,
         va_base: u64,
         len: usize,
-        page_perms: std::sync::Mutex<Vec<u8>>,
+        page_perms: std::sync::RwLock<Vec<u8>>,
         shared_ranges: std::sync::Mutex<Vec<(u64, u64)>>,
     }
 
@@ -586,7 +607,7 @@ mod imp {
                 base: ptr,
                 va_base: ptr as u64,
                 len: aligned as usize,
-                page_perms: std::sync::Mutex::new(vec![(PROT_READ | PROT_WRITE) as u8; num_pages]),
+                page_perms: std::sync::RwLock::new(vec![(PROT_READ | PROT_WRITE) as u8; num_pages]),
                 shared_ranges: std::sync::Mutex::new(Vec::new()),
             })
         }
@@ -626,12 +647,14 @@ mod imp {
             if perms.exec {
                 prot |= PROT_EXEC;
             }
-            // SAFETY: `[self.base + off, +len)` is page-aligned inside our `mmap` arena.
+            let mut pp = self.page_perms.write().unwrap();
+            // SAFETY: `[self.base + off, +len)` is page-aligned inside our `mmap` arena,
+            // and holding the `page_perms` write lock prevents concurrent VMM `read_bytes`/
+            // `write_bytes` from racing against `mprotect(PROT_NONE)` (`signal06` SIGBUS).
             let rc = unsafe { mprotect(self.base.add(off).cast(), len as usize, prot) };
             if rc == 0 {
                 let first_page = off / (PAGE_SIZE as usize);
                 let count = (len / PAGE_SIZE) as usize;
-                let mut pp = self.page_perms.lock().unwrap();
                 for slot in &mut pp[first_page..first_page + count] {
                     *slot = prot as u8;
                 }
@@ -644,13 +667,18 @@ mod imp {
             }
         }
 
-        fn check_access(&self, off: usize, len: usize, need_prot: i32, addr: u64) -> Result<(), MemoryError> {
+        fn check_access_locked(
+            pp: &[u8],
+            off: usize,
+            len: usize,
+            need_prot: i32,
+            addr: u64,
+        ) -> Result<(), MemoryError> {
             if len == 0 {
                 return Ok(());
             }
             let first = off / (PAGE_SIZE as usize);
             let last = (off + len - 1) / (PAGE_SIZE as usize);
-            let pp = self.page_perms.lock().unwrap();
             for &p in &pp[first..=last] {
                 if (i32::from(p) & need_prot) != need_prot {
                     return Err(MemoryError::OutOfBounds { addr, len });
@@ -721,6 +749,7 @@ mod imp {
                 MAP_PRIVATE | MAP_FIXED
             };
             // SAFETY: `[self.base + off, +len)` is page-aligned and strictly inside our live `ArenaRam`.
+            let mut pp = self.page_perms.write().unwrap();
             let res = unsafe {
                 mmap(
                     self.base.add(off),
@@ -736,12 +765,10 @@ mod imp {
             }
             let first_page = off / (PAGE_SIZE as usize);
             let count = (len / PAGE_SIZE) as usize;
-            {
-                let mut pp = self.page_perms.lock().unwrap();
-                for slot in &mut pp[first_page..first_page + count] {
-                    *slot = prot as u8;
-                }
+            for slot in &mut pp[first_page..first_page + count] {
+                *slot = prot as u8;
             }
+            drop(pp);
             self.record_shared_range(addr, addr.saturating_add(len));
             Ok(true)
         }
@@ -754,6 +781,7 @@ mod imp {
                 return Ok(());
             }
             let off = self.translate(addr, len as usize)?;
+            let mut pp = self.page_perms.write().unwrap();
             // SAFETY: Restores fresh zero-filled private anonymous RW pages inside `ArenaRam`.
             let res = unsafe {
                 mmap(
@@ -773,7 +801,6 @@ mod imp {
             }
             let first_page = off / (PAGE_SIZE as usize);
             let count = (len / PAGE_SIZE) as usize;
-            let mut pp = self.page_perms.lock().unwrap();
             for slot in &mut pp[first_page..first_page + count] {
                 *slot = (PROT_READ | PROT_WRITE) as u8;
             }
@@ -788,8 +815,9 @@ mod imp {
 
         fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
             let off = self.translate(addr, buf.len())?;
-            self.check_access(off, buf.len(), PROT_READ, addr)?;
-            // SAFETY: Bounds and readability verified by `translate` and `check_access`.
+            let pp = self.page_perms.read().unwrap();
+            Self::check_access_locked(&pp, off, buf.len(), PROT_READ, addr)?;
+            // SAFETY: Bounds and readability verified while holding `page_perms` read lock.
             unsafe {
                 core::ptr::copy_nonoverlapping(self.base.add(off), buf.as_mut_ptr(), buf.len());
             }
@@ -798,8 +826,9 @@ mod imp {
 
         fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
             let off = self.translate(addr, data.len())?;
-            self.check_access(off, data.len(), PROT_WRITE, addr)?;
-            // SAFETY: Bounds and writability verified by `translate` and `check_access`.
+            let pp = self.page_perms.read().unwrap();
+            Self::check_access_locked(&pp, off, data.len(), PROT_WRITE, addr)?;
+            // SAFETY: Bounds and writability verified while holding `page_perms` read lock.
             unsafe {
                 core::ptr::copy_nonoverlapping(data.as_ptr(), self.base.add(off), data.len());
             }
@@ -811,7 +840,9 @@ mod imp {
                 return Err(MemoryError::Unaligned { addr });
             }
             let off = self.translate(addr, 4)?;
-            // SAFETY: 4-byte aligned address inside arena.
+            let pp = self.page_perms.read().unwrap();
+            Self::check_access_locked(&pp, off, 4, PROT_READ, addr)?;
+            // SAFETY: 4-byte aligned readable address inside arena under `page_perms` read lock.
             let word = unsafe { &*(self.base.add(off) as *const AtomicU32) };
             Ok(word.load(order))
         }
@@ -821,7 +852,9 @@ mod imp {
                 return Err(MemoryError::Unaligned { addr });
             }
             let off = self.translate(addr, 4)?;
-            // SAFETY: 4-byte aligned address inside arena.
+            let pp = self.page_perms.read().unwrap();
+            Self::check_access_locked(&pp, off, 4, PROT_WRITE, addr)?;
+            // SAFETY: 4-byte aligned writable address inside arena under `page_perms` read lock.
             let word = unsafe { &*(self.base.add(off) as *const AtomicU32) };
             word.store(val, order);
             Ok(())
@@ -837,7 +870,9 @@ mod imp {
                 return Err(MemoryError::Unaligned { addr });
             }
             let off = self.translate(addr, 4)?;
-            // SAFETY: 4-byte aligned address inside arena.
+            let pp = self.page_perms.read().unwrap();
+            Self::check_access_locked(&pp, off, 4, PROT_READ | PROT_WRITE, addr)?;
+            // SAFETY: 4-byte aligned RW address inside arena under `page_perms` read lock.
             let word = unsafe { &*(self.base.add(off) as *const AtomicU32) };
             Ok(word.fetch_or(val, order))
         }
@@ -852,7 +887,9 @@ mod imp {
                 return Err(MemoryError::Unaligned { addr });
             }
             let off = self.translate(addr, 4)?;
-            // SAFETY: 4-byte aligned address inside arena.
+            let pp = self.page_perms.read().unwrap();
+            Self::check_access_locked(&pp, off, 4, PROT_READ | PROT_WRITE, addr)?;
+            // SAFETY: 4-byte aligned RW address inside arena under `page_perms` read lock.
             let word = unsafe { &*(self.base.add(off) as *const AtomicU32) };
             Ok(word.fetch_and(val, order))
         }
@@ -900,7 +937,8 @@ mod imp {
                 ram_va_base: self.ram.va_base,
                 ram_len: self.ram.len as u64,
                 fs_base: AtomicU64::new(0),
-                guest_tid: AtomicU64::new(0),
+                guest_tid: Arc::new(AtomicU64::new(0)),
+                in_guest: AtomicBool::new(false),
                 abort_requested: AtomicBool::new(false),
                 initial_boot: AtomicBool::new(true),
                 host_exit_rsp: AtomicU64::new(0),
@@ -1193,6 +1231,7 @@ mod imp {
             let regs = unsafe { *self.channel.regs.get() };
             match ev {
                 EV_SYSCALL => Ok(HypervisorExit::Syscall(VcpuRegs::X86_64(regs))),
+                EV_INTERRUPT => Ok(HypervisorExit::Interrupted(VcpuRegs::X86_64(regs))),
                 EV_FAULT => {
                     let vector = self.channel.fault_vector.load(Ordering::Acquire);
                     let fault_addr = self.channel.fault_addr.load(Ordering::Acquire);
@@ -1201,6 +1240,7 @@ mod imp {
                         6 => "#UD",
                         13 => "#GP",
                         14 => "#PF",
+                        17 => "#AC",
                         _ => "#FAULT",
                     };
                     Ok(HypervisorExit::GuestFault {
@@ -1232,6 +1272,10 @@ mod imp {
 
         pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
             self.deadline = deadline;
+        }
+
+        pub fn kicker(&self) -> crate::HvfVcpuKicker {
+            crate::HvfVcpuKicker::from_darwin_x86_tid(Arc::clone(&self.channel.guest_tid))
         }
 
         pub fn reset_arena_for_exec(&mut self) -> Result<(), String> {
@@ -1582,6 +1626,17 @@ impl DarwinUserX86Vcpu {
         #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
         {
             let _ = deadline;
+        }
+    }
+
+    pub fn kicker(&self) -> crate::HvfVcpuKicker {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            self.inner.kicker()
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            crate::HvfVcpuKicker::noop()
         }
     }
 

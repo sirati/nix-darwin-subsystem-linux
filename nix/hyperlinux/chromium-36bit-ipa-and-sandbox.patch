@@ -1,0 +1,2657 @@
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+index 29ea449..3bd3c51 100644
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -20,6 +20,7 @@
+ #include "syscall_time.h"    /* posix_timers_shutdown */
+ #include "syscall_poll.h"    /* wakeup_pipe_signal */
+ #include "syscall_fd.h"      /* eventfd_fork_export/import */
++#include "syscall_fs.h"      /* hl_vdir_fork_export/restore */
+ #include "hv_util.h"         /* HV_CHECK, SCTLR_* constants */
+ #include "guest.h"           /* guest_t, guest_init, guest_destroy, guest_get_used_regions, etc. */
+ #include "hl_seccomp.h"
+@@ -210,6 +211,15 @@ typedef struct {
+     char guest_path_hint[108];
+ } ipc_abstract_sock_t;
+ 
++typedef struct {
++    int32_t guest_fd;
++    int32_t linux_flags;
++    uint8_t kind;      /* 1 = container_file_ops dir, 2 = FD_VIRTUAL_DIR */
++    uint8_t is_cgroup;
++    uint16_t pad;
++    char path[LINUX_PATH_MAX];
++} ipc_vdir_fd_t;
++
+ /* ---------- IPC I/O helpers ---------- */
+ 
+ /* Write exactly len bytes to fd (retry on EINTR/short writes) */
+@@ -2524,6 +2534,33 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+             }
+         }
+     }
++    /* Virtual directory fds (/proc, /proc/self/fd, cgroup dirs) so openat/
++     * fstatat/readlinkat(proc_fd, "self/...") work in forked/cloned children. */
++    {
++        uint32_t num_vdirs = 0;
++        if (ipc_read_all(ipc_fd, &num_vdirs, sizeof(num_vdirs)) < 0 ||
++            num_vdirs > FD_TABLE_SIZE) {
++            fprintf(stderr, "hl: fork-child: bad virtual dirfd count=%u\n", num_vdirs);
++            guest_destroy(&g); return 1;
++        }
++        for (uint32_t i = 0; i < num_vdirs; i++) {
++            ipc_vdir_fd_t vrec;
++            if (ipc_read_all(ipc_fd, &vrec, sizeof(vrec)) < 0) {
++                fprintf(stderr, "hl: fork-child: failed to read virtual dirfd %u\n", i);
++                guest_destroy(&g); return 1;
++            }
++            vrec.path[sizeof(vrec.path) - 1] = '\0';
++            if (vrec.guest_fd >= 0 && vrec.guest_fd < FD_TABLE_SIZE &&
++                vrec.path[0] == '/') {
++                if (vrec.kind == 1)
++                    (void)hl_container_dirfd_restore(vrec.guest_fd, vrec.path,
++                                                     vrec.is_cgroup, vrec.linux_flags);
++                else if (vrec.kind == 2)
++                    (void)hl_vdir_fork_restore(vrec.guest_fd, vrec.path,
++                                               vrec.linux_flags);
++            }
++        }
++    }
+     /* Epoll registrations arrived before shared socket metadata. */
+     if (hl_epoll_refresh_socket_states() < 0) {
+         fprintf(stderr, "hl: fork-child: hl_epoll_refresh_socket_states failed errno=%d\n", errno);
+@@ -2706,6 +2743,50 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+     }
+     g.npreannounced = (int)num_preannounced;
+ 
++    /* Step 6b4: Read sparse high-VA VMA tracking (PartitionAlloc / V8 cages) */
++    uint32_t num_sparse_vas;
++    if (ipc_read_all(ipc_fd, &num_sparse_vas, sizeof(num_sparse_vas)) < 0) {
++        fprintf(stderr, "hl: fork-child: failed to read sparse VA count\n");
++        guest_destroy(&g);
++        return 1;
++    }
++    if (num_sparse_vas > GUEST_MAX_SPARSE_VAS) {
++        fprintf(stderr, "hl: fork-child: too many sparse VA entries: %u (max %d)\n",
++                num_sparse_vas, GUEST_MAX_SPARSE_VAS);
++        guest_destroy(&g);
++        return 1;
++    }
++    if (num_sparse_vas > 0) {
++        if (ipc_read_all(ipc_fd, g.sparse_vas,
++                         num_sparse_vas * sizeof(guest_sparse_va_t)) < 0) {
++            fprintf(stderr, "hl: fork-child: failed to read sparse VA entries\n");
++            guest_destroy(&g);
++            return 1;
++        }
++    }
++    g.nsparse_vas = (int)num_sparse_vas;
++
++    /* MADV_WIPEONFORK on sparse high-VA VMAs (e.g. BoringSSL CSPRNG inside
++     * PartitionAlloc GigaCage): wipe committed backing pages in forked child. */
++    if (!hdr.share_vm) {
++        for (int si = 0; si < g.nsparse_vas; si++) {
++            const guest_sparse_va_t *sv = &g.sparse_vas[si];
++            if (!(sv->flags & HL_REGION_WIPEONFORK)) continue;
++            if ((sv->flags & LINUX_MAP_SHARED) || !(sv->flags & LINUX_MAP_ANONYMOUS)) continue;
++            for (int ri = 0; ri < g.nregions; ri++) {
++                const guest_region_t *r = &g.regions[ri];
++                if (r->display_va == 0) continue;
++                uint64_t rva_s = r->display_va;
++                uint64_t rva_e = rva_s + (r->end - r->start);
++                if (rva_e <= sv->start || rva_s >= sv->end) continue;
++                uint64_t zs = (sv->start > rva_s) ? sv->start : rva_s;
++                uint64_t ze = (sv->end < rva_e) ? sv->end : rva_e;
++                if (ze > zs)
++                    guest_zero_gpa_range(&g, r->start + (zs - rva_s), ze - zs);
++            }
++        }
++    }
++
+     /* Step 6c: Read signal state (shifted to accommodate region tracking) */
+     signal_state_t sig;
+     if (ipc_read_all(ipc_fd, &sig, sizeof(sig)) < 0) {
+@@ -2903,10 +2984,10 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+         const uint64_t max_sync = 32ULL * 1024 * 1024;
+         for (int ri = 0; ri < g.nregions && total_sent < max_sync; ri++) {
+             const guest_region_t *r = &g.regions[ri];
+-            if (r->display_va != 0) continue;
+             if (!(r->prot & LINUX_PROT_WRITE)) continue;
+             if (r->end <= r->start || r->start < BLOCK_2MB || r->end > g.guest_size) continue;
+-            if (hl_wc_overlaps(g.ipa_base + r->start, r->end - r->start)) continue;
++            uint64_t chk_va = r->display_va ? r->display_va : (g.ipa_base + r->start);
++            if (hl_wc_overlaps(chk_va, r->end - r->start)) continue;
+             uint64_t rstart = r->start & ~4095ULL;
+             uint64_t rend = (r->end + 4095ULL) & ~4095ULL;
+             if (rend > g.guest_size) rend = g.guest_size;
+@@ -4838,6 +4919,40 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         free(abs_recs);
+         if (aerr < 0) { close(ipc_sock); return -LINUX_ENOMEM; }
+     }
++    /* Export open virtual directory fds (/proc, /proc/self/fd, cgroup dirs)
++     * so forked/cloned children retain dirfd-anchored *at() semantics. */
++    {
++        ipc_vdir_fd_t *vdir_recs = calloc(FD_TABLE_SIZE, sizeof(*vdir_recs));
++        if (!vdir_recs) { close(ipc_sock); return -LINUX_ENOMEM; }
++        uint32_t num_vdirs = 0;
++        for (int fd = 0; fd < FD_TABLE_SIZE; fd++) {
++            char vpath[LINUX_PATH_MAX];
++            int is_cg = 0;
++            int lflags = 0;
++            uint8_t kind = 0;
++            if (hl_container_dirfd_export(fd, vpath, sizeof(vpath), &is_cg)) {
++                kind = 1;
++            } else if (hl_vdir_fork_export(fd, vpath, sizeof(vpath))) {
++                kind = 2;
++            }
++            if (kind == 0) continue;
++            pthread_mutex_lock(&fd_lock);
++            lflags = fd_table[fd].linux_flags;
++            pthread_mutex_unlock(&fd_lock);
++            ipc_vdir_fd_t *vr = &vdir_recs[num_vdirs++];
++            vr->guest_fd = fd;
++            vr->linux_flags = lflags;
++            vr->kind = kind;
++            vr->is_cgroup = (uint8_t)(is_cg ? 1 : 0);
++            snprintf(vr->path, sizeof(vr->path), "%s", vpath);
++        }
++        int verr = ipc_write_all(ipc_sock, &num_vdirs, sizeof(num_vdirs));
++        if (verr == 0 && num_vdirs > 0)
++            verr = ipc_write_all(ipc_sock, vdir_recs,
++                                 (size_t)num_vdirs * sizeof(*vdir_recs));
++        free(vdir_recs);
++        if (verr < 0) { close(ipc_sock); return -LINUX_ENOMEM; }
++    }
+     /* Sysroot path (for dynamic linker library resolution) */
+     char sysroot_ipc[LINUX_PATH_MAX] = {0};
+     const char *sr = proc_get_sysroot();
+@@ -4927,6 +5042,20 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         }
+     }
+ 
++    /* Sparse high-VA VMAs (PartitionAlloc GigaCage / V8 sandbox) */
++    uint32_t num_sparse_vas = (uint32_t)g->nsparse_vas;
++    if (ipc_write_all(ipc_sock, &num_sparse_vas, sizeof(num_sparse_vas)) < 0) {
++        close(ipc_sock);
++        return -LINUX_ENOMEM;
++    }
++    if (num_sparse_vas > 0) {
++        if (ipc_write_all(ipc_sock, g->sparse_vas,
++                          num_sparse_vas * sizeof(guest_sparse_va_t)) < 0) {
++            close(ipc_sock);
++            return -LINUX_ENOMEM;
++        }
++    }
++
+     /* Signal state */
+     const signal_state_t *sig = signal_get_state();
+     if (ipc_write_all(ipc_sock, sig, sizeof(signal_state_t)) < 0) {
+@@ -5006,7 +5135,9 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     thread_quiesce_end(); quiesced = 0;
+ 
+     /* Step 7: For CLONE_VFORK, wait until the child execs or dies. Both
+-     * close the release pipe; a COW-less legacy child still waits for exit. */
++     * close the release pipe; a COW-less legacy child still waits for exit.
++     * Park outside guest while waiting on release_read so a sibling thread's
++     * concurrent fork()/clone() quiesce never stalls on this suspended vfork. */
+     if (is_vfork && release_read >= 0) {
+         if (vfork_sync_vm) {
+             struct { uint64_t off, len; } ch;
+@@ -5014,17 +5145,20 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+             for (;;) {
+                 ssize_t got = 0;
+                 uint8_t *chp = (uint8_t *)&ch;
++                thread_guest_leave();
+                 while (got < (ssize_t)sizeof(ch)) {
+                     ssize_t nr = read(release_read, chp + got, sizeof(ch) - (size_t)got);
+                     if (nr < 0 && errno == EINTR) continue;
+                     if (nr <= 0) { got = -1; break; }
+                     got += nr;
+                 }
+-                if (got < (ssize_t)sizeof(ch)) break;
++                if (got < (ssize_t)sizeof(ch)) { thread_guest_enter(); break; }
+                 if (ch.len == 0 || ch.len > sizeof(sync_buf) ||
+                     ch.off < BLOCK_2MB || ch.off > g->guest_size ||
+-                    ch.len > g->guest_size - ch.off)
++                    ch.len > g->guest_size - ch.off) {
++                    thread_guest_enter();
+                     break;
++                }
+                 ssize_t dgot = 0;
+                 while (dgot < (ssize_t)ch.len) {
+                     ssize_t nr = read(release_read, sync_buf + dgot,
+@@ -5033,6 +5167,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+                     if (nr <= 0) { dgot = -1; break; }
+                     dgot += nr;
+                 }
++                thread_guest_enter();
+                 if (dgot < (ssize_t)ch.len) break;
+                 pthread_mutex_lock(&mmap_lock);
+                 if (!hl_wc_overlaps(g->ipa_base + ch.off, ch.len))
+@@ -5041,7 +5176,9 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+             }
+         } else {
+             char byte;
++            thread_guest_leave();
+             while (read(release_read, &byte, 1) < 0 && errno == EINTR) {}
++            thread_guest_enter();
+         }
+     } else if (is_vfork) (void)proc_wait_child_cached(child_host_pid,child_guest_pid);
+ 
+@@ -5066,6 +5203,11 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+                 return -LINUX_EAGAIN;
+         }
+     }
++    /* Linux copy_process(): CLONE_PIDFD (0x1000) cannot be combined with
++     * CLONE_PARENT_SETTID (both write to ptid) or CLONE_THREAD. */
++    if ((flags & 0x1000ULL) &&
++        (flags & (HL_CLONE_PARENT_SETTID | LINUX_CLONE_THREAD)))
++        return -LINUX_EINVAL;
+     /* A vfork child has a separate host stack allocator but still shares
+      * its parent's EL1 memory. It cannot allocate more slots until exec. */
+     if (g->vm_shared) return -LINUX_EAGAIN;
+diff --git a/src/guest.c b/src/guest.c
+index e9da09b..a38626c 100644
+--- a/src/guest.c
++++ b/src/guest.c
+@@ -1943,8 +1943,418 @@ int guest_region_set_flag_range(guest_t *g, uint64_t start, uint64_t end,
+ void guest_region_clear(guest_t *g) {
+     g->nregions = 0;
+     g->npreannounced = 0;
++    g->nsparse_vas = 0;
+ }
+ 
++/* ---------- Sparse high-VA VMA tracking ---------- */
++
++static int sparse_vas_mergeable(const guest_sparse_va_t *a,
++                                const guest_sparse_va_t *b) {
++    if (a->end != b->start) return 0;
++    if (a->prot != b->prot) return 0;
++    if (a->flags != b->flags) return 0;
++    if (strcmp(a->name, b->name) != 0) return 0;
++    return 1;
++}
++
++static int sparse_va_try_merge_right(guest_t *g, int i) {
++    if (i < 0 || i + 1 >= g->nsparse_vas) return 0;
++    if (!sparse_vas_mergeable(&g->sparse_vas[i], &g->sparse_vas[i + 1])) return 0;
++    g->sparse_vas[i].end = g->sparse_vas[i + 1].end;
++    memmove(&g->sparse_vas[i + 1], &g->sparse_vas[i + 2],
++            (size_t)(g->nsparse_vas - i - 2) * sizeof(guest_sparse_va_t));
++    g->nsparse_vas--;
++    return 1;
++}
++
++static int sparse_va_try_merge_left(guest_t *g, int i) {
++    if (i <= 0 || i >= g->nsparse_vas) return 0;
++    if (!sparse_vas_mergeable(&g->sparse_vas[i - 1], &g->sparse_vas[i])) return 0;
++    g->sparse_vas[i - 1].end = g->sparse_vas[i].end;
++    memmove(&g->sparse_vas[i], &g->sparse_vas[i + 1],
++            (size_t)(g->nsparse_vas - i - 1) * sizeof(guest_sparse_va_t));
++    g->nsparse_vas--;
++    return 1;
++}
++
++void guest_sparse_va_remove(guest_t *g, uint64_t start, uint64_t end) {
++    start &= ~4095ULL;
++    end = (end <= UINT64_MAX - 4095ULL) ? ((end + 4095ULL) & ~4095ULL) : end;
++    if (end <= start) return;
++
++    int i = 0;
++    while (i < g->nsparse_vas) {
++        guest_sparse_va_t *r = &g->sparse_vas[i];
++        if (r->end <= start) { i++; continue; }
++        if (r->start >= end) break;
++
++        if (r->start >= start && r->end <= end) {
++            memmove(&g->sparse_vas[i], &g->sparse_vas[i + 1],
++                    (size_t)(g->nsparse_vas - i - 1) * sizeof(guest_sparse_va_t));
++            g->nsparse_vas--;
++            continue;
++        }
++        if (r->start >= start && r->start < end && r->end > end) {
++            r->start = end;
++            i++;
++            continue;
++        }
++        if (r->start < start && r->end > start && r->end <= end) {
++            r->end = start;
++            i++;
++            continue;
++        }
++        if (r->start < start && r->end > end) {
++            if (g->nsparse_vas >= GUEST_MAX_SPARSE_VAS) {
++                r->end = start;
++                i++;
++                continue;
++            }
++            memmove(&g->sparse_vas[i + 2], &g->sparse_vas[i + 1],
++                    (size_t)(g->nsparse_vas - i - 1) * sizeof(guest_sparse_va_t));
++            guest_sparse_va_t *right = &g->sparse_vas[i + 1];
++            *right = *r;
++            right->start = end;
++            r->end = start;
++            g->nsparse_vas++;
++            i += 2;
++            continue;
++        }
++        i++;
++    }
++}
++
++int guest_sparse_va_add(guest_t *g, uint64_t start, uint64_t end,
++                        int prot, int flags, const char *name) {
++    start &= ~4095ULL;
++    end = (end <= UINT64_MAX - 4095ULL) ? ((end + 4095ULL) & ~4095ULL) : end;
++    if (end <= start) return -1;
++
++    guest_sparse_va_remove(g, start, end);
++    if (g->nsparse_vas >= GUEST_MAX_SPARSE_VAS) {
++        fprintf(stderr, "guest: sparse VA table full (%d/%d), "
++                "cannot track [0x%llx-0x%llx)\n",
++                g->nsparse_vas, GUEST_MAX_SPARSE_VAS,
++                (unsigned long long)start, (unsigned long long)end);
++        return -1;
++    }
++
++    int i = g->nsparse_vas;
++    while (i > 0 && g->sparse_vas[i - 1].start > start) {
++        g->sparse_vas[i] = g->sparse_vas[i - 1];
++        i--;
++    }
++
++    guest_sparse_va_t *r = &g->sparse_vas[i];
++    if (prot != 0) flags |= HL_REGION_EVER_MAPPED;
++    r->start = start;
++    r->end = end;
++    r->prot = prot;
++    r->flags = flags;
++    if (name && name[0]) {
++        strncpy(r->name, name, sizeof(r->name) - 1);
++        r->name[sizeof(r->name) - 1] = '\0';
++    } else {
++        r->name[0] = '\0';
++    }
++    g->nsparse_vas++;
++
++    sparse_va_try_merge_right(g, i);
++    sparse_va_try_merge_left(g, i);
++    return 0;
++}
++
++void guest_sparse_va_set_prot(guest_t *g, uint64_t start, uint64_t end, int prot) {
++    start &= ~4095ULL;
++    end = (end <= UINT64_MAX - 4095ULL) ? ((end + 4095ULL) & ~4095ULL) : end;
++    if (end <= start) return;
++
++    int first_modified = -1, last_modified = -1;
++    for (int i = 0; i < g->nsparse_vas; i++) {
++        guest_sparse_va_t *r = &g->sparse_vas[i];
++        if (r->end <= start) continue;
++        if (r->start >= end) break;
++
++        if (r->start < start) {
++            if (g->nsparse_vas >= GUEST_MAX_SPARSE_VAS) continue;
++            memmove(&g->sparse_vas[i + 1], &g->sparse_vas[i],
++                    (size_t)(g->nsparse_vas - i) * sizeof(guest_sparse_va_t));
++            g->nsparse_vas++;
++            g->sparse_vas[i].end = start;
++            g->sparse_vas[i + 1].start = start;
++            i++;
++            r = &g->sparse_vas[i];
++        }
++        if (r->end > end) {
++            if (g->nsparse_vas >= GUEST_MAX_SPARSE_VAS) {
++                if (prot != 0 || r->prot != 0) r->flags |= HL_REGION_EVER_MAPPED;
++                r->prot = prot;
++                if (first_modified < 0) first_modified = i;
++                last_modified = i;
++                continue;
++            }
++            memmove(&g->sparse_vas[i + 1], &g->sparse_vas[i],
++                    (size_t)(g->nsparse_vas - i) * sizeof(guest_sparse_va_t));
++            g->nsparse_vas++;
++            g->sparse_vas[i].end = end;
++            if (prot != 0 || g->sparse_vas[i].prot != 0)
++                g->sparse_vas[i].flags |= HL_REGION_EVER_MAPPED;
++            g->sparse_vas[i].prot = prot;
++            g->sparse_vas[i + 1].start = end;
++            if (first_modified < 0) first_modified = i;
++            last_modified = i;
++            break;
++        }
++
++        if (prot != 0 || r->prot != 0) r->flags |= HL_REGION_EVER_MAPPED;
++        r->prot = prot;
++        if (first_modified < 0) first_modified = i;
++        last_modified = i;
++    }
++
++    if (first_modified >= 0) {
++        sparse_va_try_merge_right(g, last_modified);
++        for (int i = last_modified; i > first_modified; i--)
++            sparse_va_try_merge_left(g, i);
++        sparse_va_try_merge_left(g, first_modified);
++    }
++}
++
++int guest_sparse_va_set_flag_range(guest_t *g, uint64_t start, uint64_t end,
++                                   int flag, int set, int require_priv_anon) {
++    start &= ~4095ULL;
++    end = (end <= UINT64_MAX - 4095ULL) ? ((end + 4095ULL) & ~4095ULL) : end;
++    if (end <= start) return 0;
++
++    if (require_priv_anon) {
++        int found = 0;
++        for (int i = 0; i < g->nsparse_vas; i++) {
++            const guest_sparse_va_t *r = &g->sparse_vas[i];
++            if (r->end <= start) continue;
++            if (r->start >= end) break;
++            found = 1;
++            if (!(r->flags & LINUX_MAP_ANONYMOUS) || (r->flags & LINUX_MAP_SHARED))
++                return -1;
++        }
++        if (!found) return -1;
++    }
++
++    int first_modified = -1, last_modified = -1;
++    for (int i = 0; i < g->nsparse_vas; i++) {
++        guest_sparse_va_t *r = &g->sparse_vas[i];
++        if (r->end <= start) continue;
++        if (r->start >= end) break;
++
++        if (r->start < start) {
++            if (g->nsparse_vas >= GUEST_MAX_SPARSE_VAS) continue;
++            memmove(&g->sparse_vas[i + 1], &g->sparse_vas[i],
++                    (size_t)(g->nsparse_vas - i) * sizeof(guest_sparse_va_t));
++            g->nsparse_vas++;
++            g->sparse_vas[i].end = start;
++            g->sparse_vas[i + 1].start = start;
++            i++;
++            r = &g->sparse_vas[i];
++        }
++        if (r->end > end) {
++            if (g->nsparse_vas >= GUEST_MAX_SPARSE_VAS) {
++                if (set) r->flags |= flag;
++                else r->flags &= ~flag;
++                if (first_modified < 0) first_modified = i;
++                last_modified = i;
++                continue;
++            }
++            memmove(&g->sparse_vas[i + 1], &g->sparse_vas[i],
++                    (size_t)(g->nsparse_vas - i) * sizeof(guest_sparse_va_t));
++            g->nsparse_vas++;
++            g->sparse_vas[i].end = end;
++            if (set) g->sparse_vas[i].flags |= flag;
++            else g->sparse_vas[i].flags &= ~flag;
++            g->sparse_vas[i + 1].start = end;
++            if (first_modified < 0) first_modified = i;
++            last_modified = i;
++            break;
++        }
++
++        if (set) r->flags |= flag;
++        else r->flags &= ~flag;
++        if (first_modified < 0) first_modified = i;
++        last_modified = i;
++    }
++
++    if (first_modified >= 0) {
++        sparse_va_try_merge_right(g, last_modified);
++        for (int i = last_modified; i > first_modified; i--)
++            sparse_va_try_merge_left(g, i);
++        sparse_va_try_merge_left(g, first_modified);
++    }
++    return 0;
++}
++
++const guest_sparse_va_t *guest_sparse_va_find(const guest_t *g, uint64_t va) {
++    int lo = 0, hi = g->nsparse_vas - 1;
++    while (lo <= hi) {
++        int mid = lo + (hi - lo) / 2;
++        if (va < g->sparse_vas[mid].start)
++            hi = mid - 1;
++        else if (va >= g->sparse_vas[mid].end)
++            lo = mid + 1;
++        else
++            return &g->sparse_vas[mid];
++    }
++    return NULL;
++}
++
++int guest_sparse_va_overlaps(const guest_t *g, uint64_t start, uint64_t end) {
++    if (end <= start) return 0;
++    int lo = 0, hi = g->nsparse_vas;
++    while (lo < hi) {
++        int mid = lo + (hi - lo) / 2;
++        if (g->sparse_vas[mid].end <= start)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    return lo < g->nsparse_vas && g->sparse_vas[lo].start < end;
++}
++
++int guest_sparse_va_range_covered(const guest_t *g, uint64_t start, uint64_t len) {
++    if (!len) return 1;
++    if (len > UINT64_MAX - start) return 0;
++    uint64_t cur = start & ~4095ULL;
++    uint64_t end = (start + len + 4095ULL) & ~4095ULL;
++    if (end < cur) return 0;
++
++    int lo = 0, hi = g->nsparse_vas;
++    while (lo < hi) {
++        int mid = lo + (hi - lo) / 2;
++        if (g->sparse_vas[mid].end <= cur)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    for (int i = lo; i < g->nsparse_vas && cur < end; i++) {
++        const guest_sparse_va_t *r = &g->sparse_vas[i];
++        if (r->start > cur) return 0;
++        if (r->end > cur) cur = r->end;
++    }
++    return cur >= end;
++}
++
++int guest_sparse_va_block_has_committed(const guest_t *g, uint64_t bva) {
++    bva &= ~(BLOCK_2MB - 1);
++    uint64_t bend = bva + BLOCK_2MB;
++    int lo = 0, hi = g->nsparse_vas;
++    while (lo < hi) {
++        int mid = lo + (hi - lo) / 2;
++        if (g->sparse_vas[mid].end <= bva)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    for (int i = lo; i < g->nsparse_vas && g->sparse_vas[i].start < bend; i++) {
++        const guest_sparse_va_t *r = &g->sparse_vas[i];
++        if (r->prot != 0 || (r->flags & HL_REGION_EVER_MAPPED))
++            return 1;
++    }
++    return 0;
++}
++
++static uint64_t sparse_va_external_conflict_end(const guest_t *g,
++                                                uint64_t start, uint64_t end) {
++    for (int i = 0; i < g->naliases; i++) {
++        const guest_va_alias_t *a = &g->va_aliases[i];
++        uint64_t ae = a->va_start + a->size;
++        if (a->va_start < end && ae > start)
++            return (ae + 4095ULL) & ~4095ULL;
++    }
++    for (int i = 0; i < g->nregions; i++) {
++        const guest_region_t *r = &g->regions[i];
++        uint64_t rs = r->display_va ? r->display_va : r->start;
++        uint64_t re = r->display_va
++            ? (r->display_end ? r->display_end : r->display_va + (r->end - r->start))
++            : r->end;
++        if (rs < g->guest_size) continue;
++        if (rs < end && re > start)
++            return (re + 4095ULL) & ~4095ULL;
++    }
++    return 0;
++}
++
++static uint64_t sparse_va_gap_scan(const guest_t *g, uint64_t length,
++                                   uint64_t align, uint64_t min_va,
++                                   uint64_t max_va) {
++    if (length == 0 || max_va <= min_va || length > max_va - min_va)
++        return UINT64_MAX;
++    if (align < 4096ULL) align = 4096ULL;
++    uint64_t cand = (min_va + align - 1) & ~(align - 1);
++    if (cand < min_va || cand > max_va - length)
++        return UINT64_MAX;
++
++    for (int guard = 0; guard < GUEST_MAX_SPARSE_VAS + GUEST_MAX_REGIONS + 32; guard++) {
++        int bumped = 0;
++        for (int i = 0; i < g->nsparse_vas; i++) {
++            const guest_sparse_va_t *r = &g->sparse_vas[i];
++            if (r->end <= cand) continue;
++            if (r->start >= cand + length) break;
++            uint64_t next = (r->end + align - 1) & ~(align - 1);
++            if (next < r->end || next > max_va - length) return UINT64_MAX;
++            cand = next;
++            bumped = 1;
++        }
++        if (cand > max_va - length) return UINT64_MAX;
++        uint64_t ext_end = sparse_va_external_conflict_end(g, cand, cand + length);
++        if (ext_end != 0) {
++            uint64_t next = (ext_end + align - 1) & ~(align - 1);
++            if (next < ext_end || next > max_va - length) return UINT64_MAX;
++            cand = next;
++            bumped = 1;
++        }
++        if (!bumped) return cand;
++    }
++    return UINT64_MAX;
++}
++
++uint64_t guest_sparse_va_find_gap(const guest_t *g, uint64_t length,
++                                  uint64_t hint, uint64_t min_va,
++                                  uint64_t max_va) {
++    if (length == 0 || length > UINT64_MAX - 4095ULL) return UINT64_MAX;
++    length = (length + 4095ULL) & ~4095ULL;
++    if (min_va < g->ipa_base + g->guest_size)
++        min_va = g->ipa_base + g->guest_size;
++    if (max_va > HL_SPARSE_VA_LIMIT)
++        max_va = HL_SPARSE_VA_LIMIT;
++    if (max_va <= min_va || length > max_va - min_va)
++        return UINT64_MAX;
++
++    /* Honor an explicit non-fixed high-VA hint (e.g. PartitionAlloc
++     * GetRandomPageBase()) if the exact requested range is free. */
++    if (hint != 0) {
++        uint64_t h = hint & ~4095ULL;
++        if (h >= min_va && h <= max_va - length &&
++            !guest_sparse_va_overlaps(g, h, h + length) &&
++            sparse_va_external_conflict_end(g, h, h + length) == 0) {
++            return h;
++        }
++    }
++
++    /* Prefer natural power-of-two alignment for large cage reservations
++     * (2 MiB .. 1 TiB) so PartitionAlloc (16 GiB) and V8 (4 GiB / 1 TiB)
++     * succeed on their first aligned probe without over-allocating. */
++    uint64_t align = BLOCK_2MB;
++    if ((length & (length - 1)) == 0 &&
++        length >= BLOCK_2MB && length <= 0x10000000000ULL) {
++        align = length;
++    }
++    uint64_t res = sparse_va_gap_scan(g, length, align, min_va, max_va);
++    if (res == UINT64_MAX && align != BLOCK_2MB)
++        res = sparse_va_gap_scan(g, length, BLOCK_2MB, min_va, max_va);
++    if (res == UINT64_MAX)
++        res = sparse_va_gap_scan(g, length, 4096ULL, min_va, max_va);
++    return res;
++}
++
++/* ---------- End sparse high-VA VMA tracking ---------- */
++
+ /* ---------- Page table builder ---------- */
+ 
+ /* Build block descriptor for a 2MB block at the given GPA with perms. */
+@@ -2202,12 +2612,16 @@ int guest_region_overlaps(const guest_t *g, uint64_t start, uint64_t end) {
+     return 0;
+ }
+ 
++static void shared_tlbi(guest_t *g);
++
+ static int guest_unmap_va_range_impl(guest_t *g, uint64_t va_start,
+                                      uint64_t va_end, int collapse)
+ {
+     HL_PT_WRITE_SCOPE;
+     uint64_t base = g->ipa_base;
+     int cleared = 0;
++    uint64_t recycle[64];
++    unsigned nrecycle = 0;
+     for (uint64_t va = va_start; va < va_end; va += BLOCK_2MB) {
+         uint64_t *l0 = pt_at(g, g->ttbr0 - base);
+         unsigned l0_idx = (unsigned)(va / (512ULL * BLOCK_1GB));
+@@ -2223,14 +2637,17 @@ static int guest_unmap_va_range_impl(guest_t *g, uint64_t va_start,
+         if (l2[l2_idx] & PT_TABLE) {
+             /* L3-split block. Non-collapse callers (generic unmap) leave it
+              * intact — a mixed-perm region may still use its other pages.
+-             * A SHM detach owns the whole 2MB block, so collapse: free the
+-             * L3 page and clear the L2 entry, else the stale table
+-             * descriptor makes the slot read "mapped" forever (permanent
+-             * shmat EINVAL) and the pool leaks a page every mprotect. */
++             * A SHM detach owns the whole 2MB block, so collapse: flush TLBs
++             * before recycling the L3 page back to the pool so sibling vCPUs
++             * can never walk a reallocated/zeroed table page. */
+             if (collapse) {
+                 uint64_t l3_ipa = l2[l2_idx] & 0xFFFFFFFFF000ULL;
+                 l2[l2_idx] = 0;              /* clear before freeing the page */
+-                pt_free_page(g, l3_ipa);
++                if (nrecycle == sizeof(recycle) / sizeof(recycle[0])) {
++                    shared_tlbi(g);
++                    while (nrecycle) pt_free_page(g, recycle[--nrecycle]);
++                }
++                recycle[nrecycle++] = l3_ipa;
+                 cleared = 1;
+             }
+         } else {
+@@ -2238,6 +2655,10 @@ static int guest_unmap_va_range_impl(guest_t *g, uint64_t va_start,
+             cleared = 1;
+         }
+     }
++    if (nrecycle) {
++        shared_tlbi(g);
++        while (nrecycle) pt_free_page(g, recycle[--nrecycle]);
++    }
+     if (cleared)
+         g->need_tlbi = 1;
+     return 0;
+@@ -2864,6 +3285,77 @@ int guest_ensure_high_va_pte(guest_t *g, uint64_t va, uint64_t gpa, int perms) {
+     return 0;
+ }
+ 
++int guest_map_high_va_commit(guest_t *g, uint64_t bva, uint64_t gpa,
++                             uint64_t active_start, uint64_t active_end,
++                             int perms) {
++    bva &= ~(BLOCK_2MB - 1);
++    gpa &= ~(BLOCK_2MB - 1);
++    if (guest_control_gpa_overlap(g, gpa, BLOCK_2MB)) return -1;
++
++    uint64_t blk_end = bva + BLOCK_2MB;
++    if (active_start < bva) active_start = bva;
++    if (active_end > blk_end) active_end = blk_end;
++    active_start &= ~(PAGE_SIZE - 1);
++    active_end = (active_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
++    if (active_end > blk_end) active_end = blk_end;
++    if (active_end <= active_start) return 0;
++
++    HL_PT_WRITE_SCOPE;
++    uint64_t *l2 = ensure_l2(g, bva);
++    if (!l2) return -1;
++
++    if (!(*l2 & PT_VALID)) {
++        if (perms != 0 && active_start == bva && active_end == blk_end) {
++            __atomic_store_n(l2, make_block_desc(g->ipa_base + gpa, perms),
++                             __ATOMIC_RELEASE);
++            g->need_tlbi = 1;
++            return 0;
++        }
++        uint64_t l3_gpa = pt_alloc_page(g);
++        if (!l3_gpa) return -1;
++        uint64_t *l3 = pt_at(g, l3_gpa);
++        for (unsigned i = 0; i < 512; i++) {
++            uint64_t pva = bva + (uint64_t)i * PAGE_SIZE;
++            uint64_t page_ipa = g->ipa_base + gpa + (uint64_t)i * PAGE_SIZE;
++            if (perms != 0 && pva >= active_start && pva < active_end)
++                l3[i] = make_page_desc(page_ipa, perms);
++            else
++                l3[i] = page_ipa & 0xFFFFFFFFF000ULL;
++        }
++        __atomic_store_n(l2, (g->ipa_base + l3_gpa) | PT_VALID | PT_TABLE,
++                         __ATOMIC_RELEASE);
++        g->need_tlbi = 1;
++        return 0;
++    }
++
++    if ((*l2 & 3) == 1) {
++        if (perms != 0 && active_start == bva && active_end == blk_end) {
++            uint64_t existing_ipa = *l2 & 0xFFFFFFE00000ULL;
++            *l2 = make_block_desc(existing_ipa, perms);
++            g->need_tlbi = 1;
++            return 0;
++        }
++        if (split_l2_block(g, l2, 1) < 0) return -1;
++    }
++
++    uint64_t *l3 = pt_at(g, (*l2 & 0xFFFFFFFFF000ULL) - g->ipa_base);
++    for (uint64_t pva = active_start; pva < active_end; pva += PAGE_SIZE) {
++        unsigned idx = (unsigned)((pva - bva) / PAGE_SIZE);
++        uint64_t page_ipa = l3[idx] & 0xFFFFFFFFF000ULL;
++        if (page_ipa == 0) {
++            uint64_t page_gpa = gpa + (pva - bva);
++            guest_zero_backing_page(g, page_gpa);
++            page_ipa = g->ipa_base + page_gpa;
++        }
++        if (perms != 0)
++            l3[idx] = make_page_desc(page_ipa, perms);
++        else
++            l3[idx] = page_ipa & 0xFFFFFFFFF000ULL;
++    }
++    g->need_tlbi = 1;
++    return 0;
++}
++
+ /* A high-VA unmap must preserve any private nonidentity backing. */
+ static int shared_whole_block(guest_t *g, uint64_t at, uint64_t end,
+                               uint64_t out, int perms) {
+diff --git a/src/guest.h b/src/guest.h
+index 8911a21..94d0dab 100644
+--- a/src/guest.h
++++ b/src/guest.h
+@@ -73,6 +73,15 @@
+ #define INTERP_LOAD_DEFAULT  0xF00000000ULL  /* Default dynamic linker base for 36-bit IPA (60GB) */
+ #define BLOCK_2MB            (2ULL * 1024 * 1024)
+ 
++/* Sparse high-VA reservation arena: 47-bit-safe user VA above both 36-bit
++ * (64 GiB) and 40-bit (1 TiB) primary buffers and below Rosetta's 128 TiB.
++ * PROT_NONE reservations placed here consume zero IPA, zero page-table pages,
++ * and zero host RAM until sub-ranges are committed via mprotect/MAP_FIXED. */
++#define HL_SPARSE_VA_BASE    0x0000020000000000ULL /* 2 TiB (1 TiB aligned) */
++#define HL_SPARSE_VA_LIMIT   0x0000700000000000ULL /* 112 TiB (< 47-bit 128 TiB) */
++#define HL_SPARSE_VA_MIN_LEN (16ULL * 1024 * 1024) /* 16 MiB threshold */
++#define GUEST_MAX_SPARSE_VAS 4096
++
+ /* ---------- Kernel VA space (TTBR1) ---------- */
+ /* Rosetta uses MAP_FIXED at kernel-space addresses (bit 63 set, e.g.,
+  * 0xFFFFFFFFFFFFA000) for internal allocations: file mappings, JIT code
+@@ -215,6 +224,17 @@ typedef struct {
+     char     name[64];    /* Label: "[heap]", "[stack]", ELF path, etc. */
+ } guest_region_t;
+ 
++/* A sparse virtual-address reservation / VMA in high guest VA (>= guest_size).
++ * Kept sorted by start address in guest_t.sparse_vas[]. Untouched PROT_NONE
++ * entries hold zero backing GPA, zero page-table pages, and zero host RAM. */
++typedef struct {
++    uint64_t start;       /* Guest VA start (page-aligned) */
++    uint64_t end;         /* Guest VA end (exclusive, page-aligned) */
++    int      prot;        /* LINUX_PROT_* flags */
++    int      flags;       /* LINUX_MAP_* | HL_REGION_* flags */
++    char     name[64];    /* Optional label */
++} guest_sparse_va_t;
++
+ /* ---------- Guest state ---------- */
+ typedef struct guest {
+     void       *host_base;    /* Host pointer to allocated guest memory */
+@@ -269,6 +289,9 @@ typedef struct guest {
+      * See GUEST_MAX_PREANNOUNCED comment above. */
+     guest_region_t preannounced[GUEST_MAX_PREANNOUNCED];
+     int            npreannounced;
++    /* Sparse high-VA VMAs (PartitionAlloc GigaCage, V8 sandbox, Wasm cages) */
++    guest_sparse_va_t sparse_vas[GUEST_MAX_SPARSE_VAS];
++    int               nsparse_vas;
+     int            verbose;       /* Non-zero: print debug diagnostics to stderr */
+     /* Overflow segments for high-VA GPA exhaustion (rosetta on M2).
+      * When find_free_gap() can't allocate from the primary buffer's
+@@ -512,9 +535,32 @@ int guest_bind_high_va_l3_slots(guest_t *g, uint64_t bva, uint64_t gpa,
+ /* Materialize a single 4KB L3 PTE for a high VA backed by 2MB-aligned gpa
+  * when its L2 or L3 slot is empty/zeroed (e.g. after hl_wc_unmap). */
+ int guest_ensure_high_va_pte(guest_t *g, uint64_t va, uint64_t gpa, int perms);
++/* Race-free L2/L3 commit for a high-VA 2MB block backed by 2MB-aligned gpa.
++ * Whole-block commits install a single L2 block descriptor; partial commits
++ * populate an L3 table with only [active_start, active_end) valid and sibling
++ * pages invalid with retained output GPA. Caller must exclude hl_shared pages
++ * before invoking (HL_PT_WRITE_SCOPE must never acquire external locks). */
++int guest_map_high_va_commit(guest_t *g, uint64_t bva, uint64_t gpa,
++                             uint64_t active_start, uint64_t active_end,
++                             int perms);
+ /* Resolve a private backing GPA (primary or overflow) to a host pointer. */
+ void *guest_backing_gpa_ptr(const guest_t *g, uint64_t gpa, uint64_t *avail);
+ 
++/* ---------- Sparse high-VA VMA tracking API ---------- */
++int guest_sparse_va_add(guest_t *g, uint64_t start, uint64_t end,
++                        int prot, int flags, const char *name);
++void guest_sparse_va_remove(guest_t *g, uint64_t start, uint64_t end);
++void guest_sparse_va_set_prot(guest_t *g, uint64_t start, uint64_t end, int prot);
++int guest_sparse_va_set_flag_range(guest_t *g, uint64_t start, uint64_t end,
++                                   int flag, int set, int require_priv_anon);
++const guest_sparse_va_t *guest_sparse_va_find(const guest_t *g, uint64_t va);
++int guest_sparse_va_overlaps(const guest_t *g, uint64_t start, uint64_t end);
++int guest_sparse_va_range_covered(const guest_t *g, uint64_t start, uint64_t len);
++int guest_sparse_va_block_has_committed(const guest_t *g, uint64_t bva);
++uint64_t guest_sparse_va_find_gap(const guest_t *g, uint64_t length,
++                                  uint64_t hint, uint64_t min_va,
++                                  uint64_t max_va);
++
+ /* Add a preannounced region (appears in /proc/self/maps but is NOT checked
+  * by MAP_FIXED_NOREPLACE). Used for x86_64/rosetta mode where the binary
+  * is pre-mapped by hl but Rosetta still needs to do its own MAP_FIXED.
+diff --git a/src/proc_emulation.c b/src/proc_emulation.c
+index 0ba66ac..e064b0d 100644
+--- a/src/proc_emulation.c
++++ b/src/proc_emulation.c
+@@ -52,23 +52,34 @@
+ #include <sys/sysctl.h>
+ #include <sys/param.h>
+ 
+-/* Rewrite "/proc/<own_pid>/<rest>" to "/proc/self/<rest>" so callers that
+- * access their own process via numeric PID get the exact same self emulation
+- * (maps, exe, cwd, fd, mounts, mountinfo, etc.). */
++/* Rewrite "/proc/<own_pid>/<rest>" and "/proc/thread-self/<rest>" to
++ * "/proc/self/<rest>" and strip trailing slashes so callers like Chromium's
++ * fstatat(proc_fd, "self/task/", &st, 0) hit the exact same self emulation. */
+ const char *proc_alias_own_pid(const char *path, char *buf, size_t cap) {
+     if (!path || strncmp(path, "/proc/", 6) != 0) return path;
+-    if (!strcmp(path, "/proc/thread-self/mountinfo")) return "/proc/self/mountinfo";
+-    if (strcmp(path, "/proc/thread-self/exe") == 0) return "/proc/self/exe";
+-    if (!strcmp(path, "/proc/thread-self/oom_score_adj")) return "/proc/self/oom_score_adj";
+-    if (strncmp(path, "/proc/thread-self/fd/", 21) == 0) {
+-        snprintf(buf, cap, "/proc/self/fd/%s", path + 21);
+-        return buf;
+-    }
+-    char prefix[48];
+-    int plen = snprintf(prefix, sizeof(prefix), "/proc/%lld/", (long long)proc_get_pid());
+-    if (plen > 0 && strncmp(path, prefix, (size_t)plen) == 0) {
+-        snprintf(buf, cap, "/proc/self/%s", path + plen);
++    size_t plen_raw = strlen(path);
++    while (plen_raw > 1 && path[plen_raw - 1] == '/') plen_raw--;
++    char trimmed[LINUX_PATH_MAX];
++    if (plen_raw < sizeof(trimmed) && path[plen_raw] == '/') {
++        memcpy(trimmed, path, plen_raw);
++        trimmed[plen_raw] = '\0';
++        path = trimmed;
++    }
++    if (strncmp(path, "/proc/thread-self/", 18) == 0) {
++        snprintf(buf, cap, "/proc/self/%s", path + 18);
+         path = buf;
++    } else {
++        char prefix[48];
++        int plen = snprintf(prefix, sizeof(prefix), "/proc/%lld", (long long)proc_get_pid());
++        if (plen > 0 && strncmp(path, prefix, (size_t)plen) == 0) {
++            if (path[plen] == '\0') {
++                snprintf(buf, cap, "/proc/self");
++                path = buf;
++            } else if (path[plen] == '/') {
++                snprintf(buf, cap, "/proc/self/%s", path + plen + 1);
++                path = buf;
++            }
++        }
+     }
+     /* Rewrite /proc/self/task/<own_tid>/comm -> /proc/self/comm (prctl05). */
+     if (strncmp(path, "/proc/self/task/", 16) == 0) {
+@@ -81,6 +92,10 @@ const char *proc_alias_own_pid(const char *path, char *buf, size_t cap) {
+             return "/proc/self/comm";
+         }
+     }
++    if (path == trimmed) {
++        snprintf(buf, cap, "%s", trimmed);
++        return buf;
++    }
+     return path;
+ }
+ 
+@@ -1152,7 +1167,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+     if (strcmp(path, "/proc/cpuinfo") == 0) {
+         int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
+         if (ncpu < 1) ncpu = 1;
+-        char buf[4096];
++        if (ncpu > 64) ncpu = 64;
++        char buf[16384];
+         int off = 0;
+         for (int i = 0; i < ncpu && off < (int)sizeof(buf) - 256; i++) {
+             off += snprintf(buf + off, sizeof(buf) - off,
+@@ -1172,17 +1188,25 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+     if (strcmp(path, "/proc/self/status") == 0) {
+         /* Compute VmSize from region tracking (total virtual memory) */
+         uint64_t vm_size_kb = 0;
+-        for (int i = 0; i < g->nregions; i++)
+-            vm_size_kb += (g->regions[i].end - g->regions[i].start);
+-        vm_size_kb /= 1024;
+-
+-        /* VmRSS: approximate as non-PROT_NONE regions (we can't query
+-         * actual residency from HVF, but mapped != PROT_NONE is close) */
+         uint64_t vm_rss_kb = 0;
+         for (int i = 0; i < g->nregions; i++) {
+-            if (g->regions[i].prot != 0)  /* PROT_NONE = 0 */
+-                vm_rss_kb += (g->regions[i].end - g->regions[i].start);
++            const guest_region_t *r = &g->regions[i];
++            if (r->display_va != 0) {
++                uint64_t rva_end = r->display_end ? r->display_end
++                                                  : (r->display_va + (r->end - r->start));
++                if (guest_sparse_va_overlaps(g, r->display_va, rva_end))
++                    continue;
++            }
++            uint64_t sz = r->end - r->start;
++            vm_size_kb += sz;
++            if (r->prot != 0) vm_rss_kb += sz;
++        }
++        for (int i = 0; i < g->nsparse_vas; i++) {
++            uint64_t sz = g->sparse_vas[i].end - g->sparse_vas[i].start;
++            vm_size_kb += sz;
++            if (g->sparse_vas[i].prot != 0) vm_rss_kb += sz;
+         }
++        vm_size_kb /= 1024;
+         vm_rss_kb /= 1024;
+ 
+         /* Extract basename from ELF path for the Name field (Linux uses
+@@ -1305,6 +1329,10 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+                 start = r->display_va;
+                 end = r->display_end ? r->display_end
+                                      : (start + (r->end - r->start));
++                /* Sparse high-VA VMAs carry exact page-granular bounds and
++                 * protections; skip the 2MB backing block to avoid duplicates. */
++                if (guest_sparse_va_overlaps(g, start, end))
++                    continue;
+             } else {
+                 for (int j = 0; j < g->naliases; j++) {
+                     const guest_va_alias_t *a = &g->va_aliases[j];
+@@ -1350,6 +1378,23 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+             }
+         }
+ 
++        /* Add sparse high-VA reservations/VMAs (PartitionAlloc / V8 cages) */
++        for (int si = 0; si < g->nsparse_vas && nentries < MAPS_ENTRY_MAX - 1; si++) {
++            const guest_sparse_va_t *sv = &g->sparse_vas[si];
++            maps_entry_t *e = &entries[nentries++];
++            e->start = sv->start & ~0xFFFULL;
++            e->end = (sv->end + 0xFFF) & ~0xFFFULL;
++            e->prot = sv->prot;
++            e->flags = sv->flags;
++            e->offset = 0;
++            if (sv->name[0]) {
++                strncpy(e->name, sv->name, sizeof(e->name) - 1);
++                e->name[sizeof(e->name) - 1] = '\0';
++            } else {
++                e->name[0] = '\0';
++            }
++        }
++
+         /* Add preannounced entries (if any) */
+         for (int pi = 0; pi < g->npreannounced && nentries < MAPS_ENTRY_MAX - 1; pi++) {
+             const guest_region_t *r = &g->preannounced[pi];
+@@ -1464,9 +1509,21 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+     if (strcmp(path, "/proc/self/statm") == 0) {
+         uint64_t vsize = 0, rss = 0;
+         for (int i = 0; i < g->nregions; i++) {
+-            uint64_t sz = g->regions[i].end - g->regions[i].start;
++            const guest_region_t *r = &g->regions[i];
++            if (r->display_va != 0) {
++                uint64_t rva_end = r->display_end ? r->display_end
++                                                  : (r->display_va + (r->end - r->start));
++                if (guest_sparse_va_overlaps(g, r->display_va, rva_end))
++                    continue;
++            }
++            uint64_t sz = r->end - r->start;
+             vsize += sz;
+-            if (g->regions[i].prot != 0) rss += sz;
++            if (r->prot != 0) rss += sz;
++        }
++        for (int i = 0; i < g->nsparse_vas; i++) {
++            uint64_t sz = g->sparse_vas[i].end - g->sparse_vas[i].start;
++            vsize += sz;
++            if (g->sparse_vas[i].prot != 0) rss += sz;
+         }
+         char buf[128];
+         int len = snprintf(buf, sizeof(buf), "%llu %llu 0 0 0 0 0\n",
+@@ -1779,9 +1836,22 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+         long page_size = sysconf(_SC_PAGESIZE);
+         if (page_size <= 0) page_size = 4096;
+         for (int i = 0; i < g->nregions; i++) {
+-            uint64_t sz = g->regions[i].end - g->regions[i].start;
++            const guest_region_t *r = &g->regions[i];
++            if (r->display_va != 0) {
++                uint64_t rva_end = r->display_end ? r->display_end
++                                                  : (r->display_va + (r->end - r->start));
++                if (guest_sparse_va_overlaps(g, r->display_va, rva_end))
++                    continue;
++            }
++            uint64_t sz = r->end - r->start;
++            vsize += sz;
++            if (r->prot != 0)  /* non-PROT_NONE = resident */
++                rss_pages += sz / (uint64_t)page_size;
++        }
++        for (int i = 0; i < g->nsparse_vas; i++) {
++            uint64_t sz = g->sparse_vas[i].end - g->sparse_vas[i].start;
+             vsize += sz;
+-            if (g->regions[i].prot != 0)  /* non-PROT_NONE = resident */
++            if (g->sparse_vas[i].prot != 0)
+                 rss_pages += sz / (uint64_t)page_size;
+         }
+ 
+@@ -2023,20 +2093,33 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+ }
+ 
+ int proc_intercept_stat(const char *path, int follow, struct stat *st) {
++    size_t raw_len = path ? strlen(path) : 0;
++    int had_trailing_slash = (raw_len > 1 && path[raw_len - 1] == '/');
+     char self_alias[LINUX_PATH_MAX];
+     path = proc_alias_own_pid(path, self_alias, sizeof(self_alias));
+     if (strcmp(path, "/proc/self") == 0 || strcmp(path, "/proc/thread-self") == 0) {
++        int as_dir = follow || had_trailing_slash;
+         memset(st, 0, sizeof(*st));
+-        st->st_mode = follow ? (S_IFDIR | 0555) : (S_IFLNK | 0777);
+-        st->st_nlink = follow ? 4 : 1;
++        st->st_mode = as_dir ? (S_IFDIR | 0555) : (S_IFLNK | 0777);
++        st->st_nlink = as_dir ? 4 : 1;
+         st->st_blksize = 4096;
+         st->st_uid = geteuid();
+         st->st_gid = getegid();
+         return 0;
+     }
+     if (strcmp(path, "/proc/self/task") == 0 ||
+-        strcmp(path, "/proc/thread-self/task") == 0 ||
+-        strcmp(path, "/proc/self/fd") == 0 ||
++        strcmp(path, "/proc/thread-self/task") == 0) {
++        int nt = thread_active_count();
++        if (nt < 1) nt = 1;
++        memset(st, 0, sizeof(*st));
++        st->st_mode = S_IFDIR | 0555;
++        st->st_nlink = (nlink_t)(2 + nt);
++        st->st_blksize = 4096;
++        st->st_uid = geteuid();
++        st->st_gid = getegid();
++        return 0;
++    }
++    if (strcmp(path, "/proc/self/fd") == 0 ||
+         strcmp(path, "/proc/thread-self/fd") == 0 ||
+         strcmp(path, "/proc/self/fdinfo") == 0 ||
+         strcmp(path, "/proc/thread-self/fdinfo") == 0) {
+@@ -2336,6 +2419,12 @@ int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
+             memcpy(buf, vp, len);
+             return (int)len;
+         }
++        if (hl_container_resolve_dirfd((int)n, ".", fdpath, sizeof(fdpath))) {
++            size_t len = strlen(fdpath);
++            if (len > bufsiz) len = bufsiz;
++            memcpy(buf, fdpath, len);
++            return (int)len;
++        }
+         if (hl_fs_opath_sock_path((int)n, fdpath, sizeof(fdpath))) {
+             if (hl_vfs_mode() == HL_FS_ROOTED) {
+                 char guestpath[LINUX_PATH_MAX];
+diff --git a/src/syscall.c b/src/syscall.c
+index 25cc555..5207256 100644
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -852,8 +852,24 @@ static uint64_t find_free_gap_topdown(const guest_t *g, uint64_t length,
+ static uint64_t guest_total_mapped_bytes(const guest_t *g) {
+     uint64_t total = 0;
+     for (int i = 0; i < g->nregions; i++) {
+-        uint64_t start = g->regions[i].start;
+-        uint64_t end = g->regions[i].end;
++        const guest_region_t *r = &g->regions[i];
++        uint64_t start = r->start;
++        uint64_t end = r->end;
++        if (r->display_va != 0 && end > start) {
++            uint64_t rva_end = r->display_end ? r->display_end
++                                              : (r->display_va + (end - start));
++            if (guest_sparse_va_overlaps(g, r->display_va, rva_end))
++                continue;
++        }
++        if (end > start) {
++            uint64_t len = end - start;
++            if (UINT64_MAX - total < len) return UINT64_MAX;
++            total += len;
++        }
++    }
++    for (int i = 0; i < g->nsparse_vas; i++) {
++        uint64_t start = g->sparse_vas[i].start;
++        uint64_t end = g->sparse_vas[i].end;
+         if (end > start) {
+             uint64_t len = end - start;
+             if (UINT64_MAX - total < len) return UINT64_MAX;
+@@ -1002,12 +1018,135 @@ static void zero_mapped_low_va_range(guest_t *g, uint64_t off, uint64_t len,
+     }
+ }
+ 
++/* Reclaim a 2MB high-VA backing GPA block when no live VMAs or shared views
++ * remain inside it, freeing both its GPA slot and its L3 page-table page. */
++static void reclaim_high_va_backing_block(guest_t *g, uint64_t bva) {
++    bva &= ~(BLOCK_2MB - 1);
++    uint64_t bend = bva + BLOCK_2MB;
++    if (hl_wc_overlaps(bva, BLOCK_2MB)) return;
++    uint64_t bgpa = guest_high_va_backing_gpa(g, bva);
++    if (bgpa == UINT64_MAX) return;
++    guest_unmap_va_range_collapse(g, bva, bend);
++    guest_region_remove(g, bgpa, bgpa + BLOCK_2MB);
++    uint64_t rw_floor = mmap_rw_aslr_base ? mmap_rw_aslr_base : MMAP_BASE;
++    if (bgpa >= rw_floor && bgpa < mmap_rw_gap_hint)
++        mmap_rw_gap_hint = bgpa;
++}
++
++/* Allocate 2MB backing GPA blocks on demand for [va_start, va_end) in high VA
++ * and install race-free L2/L3 PTEs ONLY for the committed pages (leaving
++ * sibling guard pages invalid / PROT_NONE). Skips any hl_shared sub-pages
++ * before entering HL_PT_WRITE_SCOPE. Returns 0 on success or -LINUX_ENOMEM. */
++static int64_t commit_high_va_range(guest_t *g, uint64_t va_start,
++                                    uint64_t va_end, int prot,
++                                    int page_perms) {
++    va_start &= ~4095ULL;
++    va_end = (va_end + 4095ULL) & ~4095ULL;
++    if (va_end <= va_start) return 0;
++
++    uint64_t blk_start = va_start & ~(BLOCK_2MB - 1);
++    uint64_t blk_end = (va_end + BLOCK_2MB - 1) & ~(BLOCK_2MB - 1);
++    for (uint64_t bva = blk_start; bva < blk_end; bva += BLOCK_2MB) {
++        uint64_t lo = (va_start > bva) ? va_start : bva;
++        uint64_t hi = (va_end < bva + BLOCK_2MB) ? va_end : (bva + BLOCK_2MB);
++        uint64_t bgpa = guest_high_va_backing_gpa(g, bva);
++        if (bgpa == UINT64_MAX) {
++            uint64_t raw_off = find_free_gap(g, BLOCK_2MB * 2, MMAP_BASE,
++                                             g->mmap_limit);
++            if (raw_off != UINT64_MAX) {
++                bgpa = (raw_off + BLOCK_2MB - 1) & ~(BLOCK_2MB - 1);
++            } else {
++                bgpa = guest_overflow_alloc(g);
++                if (bgpa == UINT64_MAX) return -LINUX_ENOMEM;
++            }
++            if (guest_region_add_high_va(g, bgpa, bgpa + BLOCK_2MB, prot,
++                                         LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS |
++                                         HL_REGION_EVER_MAPPED, bva, 0) < 0)
++                return -LINUX_ENOMEM;
++            if (bgpa < g->guest_size && bgpa + BLOCK_2MB > g->mmap_next)
++                g->mmap_next = bgpa + BLOCK_2MB;
++        }
++        if (!hl_wc_overlaps(lo, hi - lo)) {
++            if (guest_map_high_va_commit(g, bva, bgpa, lo, hi, page_perms) < 0)
++                return -LINUX_ENOMEM;
++        } else {
++            uint64_t pva = lo;
++            while (pva < hi) {
++                while (pva < hi && hl_wc_contains(pva)) pva += 4096ULL;
++                uint64_t run_lo = pva;
++                while (pva < hi && !hl_wc_contains(pva)) pva += 4096ULL;
++                if (pva > run_lo) {
++                    if (guest_map_high_va_commit(g, bva, bgpa, run_lo, pva,
++                                                 page_perms) < 0)
++                        return -LINUX_ENOMEM;
++                }
++            }
++        }
++        guest_high_va_mark_mapped(g, bva, prot);
++    }
++    return 0;
++}
++
++/* Unmap a high-VA range [unmap_addr, va_end) in O(committed blocks) without
++ * scanning gigabytes of virgin PROT_NONE reservations. */
++static void unmap_high_va_range(guest_t *g, uint64_t unmap_addr,
++                                uint64_t va_end) {
++    /* Zero and invalidate only actually-committed 2MB backing blocks and
++     * legacy VA aliases that overlap [unmap_addr, va_end). */
++    for (int i = 0; i < g->nregions; i++) {
++        const guest_region_t *r = &g->regions[i];
++        if (r->display_va == 0) continue;
++        uint64_t rva_start = r->display_va;
++        uint64_t rva_block_end = rva_start + (r->end - r->start);
++        if (rva_block_end <= unmap_addr || rva_start >= va_end) continue;
++        uint64_t zs = (unmap_addr > rva_start) ? unmap_addr : rva_start;
++        uint64_t ze = (va_end < rva_block_end) ? va_end : rva_block_end;
++        if (ze > zs) {
++            if ((r->flags & HL_REGION_EVER_MAPPED) || r->prot != LINUX_PROT_NONE)
++                guest_zero_gpa_range(g, r->start + (zs - rva_start), ze - zs);
++            guest_invalidate_ptes(g, zs, ze);
++        }
++    }
++    for (int j = 0; j < g->naliases; j++) {
++        const guest_va_alias_t *a = &g->va_aliases[j];
++        uint64_t ae = a->va_start + a->size;
++        if (ae <= unmap_addr || a->va_start >= va_end) continue;
++        uint64_t zs = (unmap_addr > a->va_start) ? unmap_addr : a->va_start;
++        uint64_t ze = (va_end < ae) ? va_end : ae;
++        if (ze > zs) {
++            guest_zero_gpa_range(g, a->gpa_start + (zs - a->va_start), ze - zs);
++            guest_invalidate_ptes(g, zs, ze);
++        }
++    }
++
++    guest_sparse_va_remove(g, unmap_addr, va_end);
++
++    for (int i = g->nregions - 1; i >= 0; i--) {
++        guest_region_t *r = &g->regions[i];
++        if (r->display_va == 0) continue;
++        uint64_t rva_start = r->display_va;
++        uint64_t rva_block_end = rva_start + (r->end - r->start);
++        uint64_t rva_end = r->display_end ? r->display_end : rva_block_end;
++        if (rva_block_end <= unmap_addr || rva_start >= va_end) continue;
++        int fully_gone = (unmap_addr <= rva_start && va_end >= rva_end) ||
++                         !guest_sparse_va_overlaps(g, rva_start, rva_block_end);
++        if (fully_gone && !hl_wc_overlaps(rva_start, rva_block_end - rva_start)) {
++            uint64_t freed_gpa = r->start;
++            guest_unmap_va_range_collapse(g, rva_start, rva_block_end);
++            guest_region_remove(g, r->start, r->end);
++            uint64_t rw_floor = mmap_rw_aslr_base ? mmap_rw_aslr_base : MMAP_BASE;
++            if (freed_gpa >= rw_floor && freed_gpa < mmap_rw_gap_hint)
++                mmap_rw_gap_hint = freed_gpa;
++        }
++    }
++    g->need_tlbi = 1;
++}
++
+ /* Handle MAP_FIXED at high virtual addresses (above primary guest buffer).
+  * Rosetta's JIT translator mmaps its internal data structures (slab allocator,
+- * translation cache) at high VAs like 0xf00000000000 (240TB). We allocate
+- * backing memory from the mmap RW region in the primary buffer, create
+- * non-identity page table entries (VA→GPA), and register a VA alias so
+- * syscall handlers can resolve the high VA to a host pointer. */
++ * translation cache) at high VAs like 0xf00000000000 (240TB). Native ARM64
++ * guests (Chromium PartitionAlloc GigaCage, V8 sandbox) also reserve sparse
++ * high-VA ranges here and commit sub-ranges on demand. */
+ static int64_t sys_mmap_high_va(guest_t *g, uint64_t va, uint64_t length,
+                                 int prot, int flags, int host_fd, int64_t offset) {
+     int is_anon = (flags & LINUX_MAP_ANONYMOUS) != 0;
+@@ -1026,21 +1165,88 @@ static int64_t sys_mmap_high_va(guest_t *g, uint64_t va, uint64_t length,
+                  (unsigned long long)offset, guest_path);
+     }
+ 
++    if (va > UINT64_MAX - length) return -LINUX_ENOMEM;
++    uint64_t va_end = va + length;
++
++    /* Sparse high-VA PROT_NONE (e.g. Chromium PartitionAlloc / V8 decommit or
++     * large reservations): record a zero-cost sparse VMA first, reclaim any
++     * 2MB backing GPA blocks that no longer hold committed pages (collapsing
++     * L2 directly without needless L3 splits), and zero/invalidate only
++     * remaining partial blocks. Never allocate GPAs or PTEs for untouched
++     * PROT_NONE space. */
++    if (prot == LINUX_PROT_NONE && (!g->is_rosetta || length >= HL_SPARSE_VA_MIN_LEN)) {
++        int track_flags = is_anon ? (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS)
++                                  : LINUX_MAP_PRIVATE;
++        if (guest_sparse_va_add(g, va, va_end, LINUX_PROT_NONE, track_flags, NULL) < 0)
++            return -LINUX_ENOMEM;
++        for (int i = g->nregions - 1; i >= 0; i--) {
++            const guest_region_t *r = &g->regions[i];
++            if (r->display_va == 0) continue;
++            uint64_t rva_start = r->display_va;
++            uint64_t rva_block_end = rva_start + (r->end - r->start);
++            if (rva_block_end <= va || rva_start >= va_end) continue;
++            uint64_t zs = (va > rva_start) ? va : rva_start;
++            uint64_t ze = (va_end < rva_block_end) ? va_end : rva_block_end;
++            if (ze > zs && ((r->flags & HL_REGION_EVER_MAPPED) || r->prot != LINUX_PROT_NONE))
++                guest_zero_gpa_range(g, r->start + (zs - rva_start), ze - zs);
++            if (!guest_sparse_va_block_has_committed(g, rva_start)) {
++                reclaim_high_va_backing_block(g, rva_start);
++            } else if (ze > zs) {
++                guest_invalidate_ptes(g, zs, ze);
++            }
++        }
++        g->need_tlbi = 1;
++        return (int64_t)va;
++    }
++
+     /* Determine page table permissions */
+     int page_perms = MEM_PERM_R;
+     if (prot & LINUX_PROT_WRITE) page_perms |= MEM_PERM_W;
+     if (prot & LINUX_PROT_EXEC)  page_perms |= MEM_PERM_X;
+ 
+-    /* Allocate GPA blocks for each 2MB VA block this range spans.
+-     *
+-     * guest_map_va_range uses 2MB L2 block descriptors. If a 2MB VA block
+-     * is already mapped (from a previous mmap), it keeps the existing L2
+-     * entry — so the existing GPA is reused. We only allocate new GPA
+-     * space for blocks that don't have L2 entries yet.
+-     *
+-     * The GPA must be 2MB-aligned because the L2 block descriptor maps
+-     * the entire 2MB VA-aligned range to the 2MB GPA-aligned range. */
+-    if (va > UINT64_MAX - length) return -LINUX_ENOMEM;
++    /* Native ARM64 (or sparse-VA overlay) MAP_FIXED commit: allocate backing
++     * GPAs only for the touched 2MB blocks and install page-granular L3 PTEs
++     * so adjacent PROT_NONE guard pages inside the same 2MB block still fault.
++     * Zero/populate in 2MB block chunks (not 4KB per-page mincore loops) so
++     * multi-MiB commits never stall mmap_lock or thread_quiesce_begin(). */
++    if (prot != LINUX_PROT_NONE &&
++        (!g->is_rosetta || guest_sparse_va_overlaps(g, va, va_end))) {
++        int64_t crc = commit_high_va_range(g, va, va_end, prot, page_perms);
++        if (crc < 0) return crc;
++        int track_flags = is_anon ? (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS)
++                                  : LINUX_MAP_PRIVATE;
++        if (guest_sparse_va_add(g, va, va_end, prot,
++                                track_flags | HL_REGION_EVER_MAPPED, NULL) < 0)
++            return -LINUX_ENOMEM;
++
++        uint64_t blk_start = va & ~(BLOCK_2MB - 1);
++        uint64_t blk_end = (va_end + BLOCK_2MB - 1) & ~(BLOCK_2MB - 1);
++        for (uint64_t bva = blk_start; bva < blk_end; bva += BLOCK_2MB) {
++            uint64_t lo = (va > bva) ? va : bva;
++            uint64_t hi = (va_end < bva + BLOCK_2MB) ? va_end : (bva + BLOCK_2MB);
++            uint64_t chunk = hi - lo;
++            if (chunk == 0) continue;
++            uint64_t bgpa = guest_high_va_backing_gpa(g, bva);
++            if (bgpa == UINT64_MAX) return -LINUX_ENOMEM;
++            uint64_t dst_gpa = bgpa + (lo - bva);
++            if (is_anon) {
++                guest_zero_gpa_range(g, dst_gpa, chunk);
++            } else {
++                if (host_fd < 0) return -LINUX_EBADF;
++                uint64_t avail = chunk;
++                void *ptr = guest_backing_gpa_ptr(g, dst_gpa, &avail);
++                if (!ptr || avail < chunk) return -LINUX_ENOMEM;
++                guest_zero_gpa_range(g, dst_gpa, chunk);
++                ssize_t nr = private_file_read(host_fd, ptr, chunk,
++                                               offset + (int64_t)(lo - va));
++                if (nr < 0) return linux_errno();
++            }
++        }
++        g->need_tlbi = 1;
++        return (int64_t)va;
++    }
++
++    /* Allocate GPA blocks for each 2MB VA block this range spans (Rosetta). */
+     uint64_t va_block_start = va & ~(BLOCK_2MB - 1);
+     uint64_t va_block_end   = (va + length + BLOCK_2MB - 1) & ~(BLOCK_2MB - 1);
+ 
+@@ -1501,8 +1707,13 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+          * back to read-only private guest RAM copy (anonymous VM backing, zero
+          * host file COW pages) when not requesting PROT_WRITE. */
+         if ((sr != -LINUX_ENODEV && sr != -LINUX_ENOMEM) || (prot & LINUX_PROT_WRITE)) {
+-            if (sr >= 0 && (flags & LINUX_MAP_LOCKED))
+-                hl_mlock_add((uint64_t)sr, (length + 4095ULL) & ~4095ULL);
++            if (sr >= 0) {
++                uint64_t alen = (length + 4095ULL) & ~4095ULL;
++                if ((uint64_t)sr >= g->ipa_base + g->guest_size)
++                    guest_sparse_va_remove(g, (uint64_t)sr, (uint64_t)sr + alen);
++                if (flags & LINUX_MAP_LOCKED)
++                    hl_mlock_add((uint64_t)sr, alen);
++            }
+             return sr;
+         }
+     }
+@@ -1514,8 +1725,13 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+          * read-only or read-exec (never HV_MEMORY_WRITE, SPTM-safe), Stage-1
+          * stays RO/RX, and first write copies into private guest RAM. */
+         int64_t cr = hl_wc_mmap_cow(g, addr, length, prot, flags, fd, offset);
+-        if (cr != -LINUX_ENODEV && cr != -LINUX_ENOMEM && cr != -LINUX_EACCES)
++        if (cr != -LINUX_ENODEV && cr != -LINUX_ENOMEM && cr != -LINUX_EACCES) {
++            if (cr >= 0 && (uint64_t)cr >= g->ipa_base + g->guest_size) {
++                uint64_t alen = (length + 4095ULL) & ~4095ULL;
++                guest_sparse_va_remove(g, (uint64_t)cr, (uint64_t)cr + alen);
++            }
+             return cr;
++        }
+     }
+     /* Keep one native identity through every metadata read and pread. A
+      * guest close/dup2 must not redirect any part of this mapping to a
+@@ -1620,7 +1836,9 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+             /* sys_mmap_high_va modifies page tables, regions, and
+              * overflow segments — thread-safe because the caller
+              * (syscall_dispatch) holds mmap_lock around sys_mmap. */
+-            if (is_noreplace && guest_region_overlaps(g, addr, addr + length))
++            if (is_noreplace &&
++                (guest_sparse_va_overlaps(g, addr, addr + length) ||
++                 guest_region_overlaps(g, addr, addr + length)))
+                 return -LINUX_EEXIST;
+             if (hl_wc_unmap(g, addr, length) < 0) return -LINUX_ENOMEM;
+             return sys_mmap_high_va(g, addr, length, prot, flags, host_fd, offset);
+@@ -1758,6 +1976,34 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+              * the cached bump cursor), and clamp low-4GB hints (e.g. Android
+              * ART's 0x12c00000 heap probe) into [MMAP_RX_INITIAL_END, 4GB) so
+              * 32-bit compressed-OOP mappings succeed on the first try. */
++            /* Multi-GiB private anonymous PROT_NONE cage reservations
++             * (PartitionAlloc 16/32 GiB GigaCage pools, V8 1 TiB sandbox) and
++             * explicit high-VA hinted PROT_NONE reservations go directly into
++             * the 47-bit sparse high-VA arena so they consume zero IPA, zero
++             * page-table pages, and zero host RAM even on 36-bit IPA Macs.
++             * Smaller reservations (Go's 64 MiB heap arenas, Android 13 Scudo
++             * 8.25 GiB primary & Bionic 2 GiB CFI shadow, ART low-4GB probes)
++             * try identity-mapped low VA first and fall back to sparse high VA
++             * below if low VA is genuinely full. */
++            uint64_t sparse_direct_min = (g->mmap_limit > MMAP_BASE)
++                ? ((g->mmap_limit - MMAP_BASE) / 4ULL)
++                : (16ULL * 1024 * 1024 * 1024);
++            if (is_prot_none && is_anon && !(flags & LINUX_MAP_SHARED) &&
++                g->tango_mmap_base == 0 &&
++                (((addr == 0 || addr >= (1ULL << 32)) && length >= sparse_direct_min) ||
++                 (addr >= HL_SPARSE_VA_BASE && addr < HL_SPARSE_VA_LIMIT))) {
++                uint64_t sva = guest_sparse_va_find_gap(
++                    g, length, addr, HL_SPARSE_VA_BASE, HL_SPARSE_VA_LIMIT);
++                if (sva != UINT64_MAX) {
++                    if (guest_sparse_va_add(g, sva, sva + length, LINUX_PROT_NONE,
++                                            LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS,
++                                            NULL) < 0)
++                        return -LINUX_ENOMEM;
++                    if (flags & LINUX_MAP_LOCKED)
++                        hl_mlock_add(sva, length);
++                    return (int64_t)sva;
++                }
++            }
+             result_off = UINT64_MAX;
+             if (addr == 0 && g->tango_mmap_base != 0) {
+                 result_off = find_free_gap_topdown(g, length,
+@@ -1800,6 +2046,20 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+                     }
+                 }
+             }
++            if (result_off == UINT64_MAX && is_prot_none && is_anon &&
++                !(flags & LINUX_MAP_SHARED) && g->tango_mmap_base == 0) {
++                uint64_t sva = guest_sparse_va_find_gap(
++                    g, length, addr, HL_SPARSE_VA_BASE, HL_SPARSE_VA_LIMIT);
++                if (sva != UINT64_MAX) {
++                    if (guest_sparse_va_add(g, sva, sva + length, LINUX_PROT_NONE,
++                                            LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS,
++                                            NULL) < 0)
++                        return -LINUX_ENOMEM;
++                    if (flags & LINUX_MAP_LOCKED)
++                        hl_mlock_add(sva, length);
++                    return (int64_t)sva;
++                }
++            }
+             if (result_off == UINT64_MAX) {
+                 if (hl_verbose)
+                     fprintf(stderr, "hl: mmap: RW address space exhausted "
+@@ -1926,15 +2186,23 @@ static int64_t sys_madvise(guest_t *g, uint64_t addr, uint64_t len, int advice)
+         if (addr < g->ipa_base || addr > GUEST_USER_VA_MAX) return -LINUX_ENOMEM;
+         if (len > GUEST_USER_VA_MAX - addr + 1)
+             len = (GUEST_USER_VA_MAX - addr + 1) & ~4095ULL;
++        int set = (advice == LINUX_MADV_WIPEONFORK) ? 1 : 0;
+         uint64_t off_start = addr - g->ipa_base;
++        uint64_t va_end = addr + len;
+         if (off_start < g->guest_size) {
+             uint64_t off_end = (len > g->guest_size - off_start)
+                              ? g->guest_size : (off_start + len);
+-            int set = (advice == LINUX_MADV_WIPEONFORK) ? 1 : 0;
+             if (guest_region_set_flag_range(g, off_start, off_end,
+                                             HL_REGION_WIPEONFORK, set, 1) < 0)
+                 return -LINUX_EINVAL;
+         }
++        uint64_t hi_base = g->ipa_base + g->guest_size;
++        uint64_t hi_start = (addr > hi_base) ? addr : hi_base;
++        if (hi_start < va_end) {
++            if (guest_sparse_va_set_flag_range(g, hi_start, va_end,
++                                               HL_REGION_WIPEONFORK, set, 1) < 0)
++                return -LINUX_EINVAL;
++        }
+         return 0;
+     }
+     if (advice != LINUX_MADV_DONTNEED) return 0;
+@@ -1965,38 +2233,36 @@ static int64_t sys_madvise(guest_t *g, uint64_t addr, uint64_t len, int advice)
+         }
+     }
+ 
+-    /* High-VA portion (>= guest_size): walk allocated 2MB backing blocks and
+-     * zero private anonymous ever-mapped ranges sparsely, skipping any
+-     * external shared/COW sub-pages. */
++    /* High-VA portion (>= guest_size): walk ONLY committed 2MB backing blocks
++     * overlapping [hi_start, va_end) so MADV_DONTNEED over multi-GiB sparse
++     * reservations completes in O(committed blocks). */
+     uint64_t hi_base = g->ipa_base + g->guest_size;
+     uint64_t hi_start = (addr > hi_base) ? addr : hi_base;
+     if (hi_start < va_end) {
+-        for (uint64_t va = hi_start; va < va_end; ) {
+-            uint64_t bva = va & ~(BLOCK_2MB - 1);
+-            uint64_t block_end = bva + BLOCK_2MB;
+-            uint64_t zs_va = va;
++        for (int i = 0; i < g->nregions; i++) {
++            const guest_region_t *er = &g->regions[i];
++            if (er->display_va == 0) continue;
++            uint64_t bva = er->display_va;
++            uint64_t block_end = bva + (er->end - er->start);
++            if (block_end <= hi_start || bva >= va_end) continue;
++            if (!(er->flags & LINUX_MAP_ANONYMOUS) ||
++                (er->flags & LINUX_MAP_SHARED))
++                continue;
++            if (!(er->flags & HL_REGION_EVER_MAPPED) &&
++                er->prot == LINUX_PROT_NONE)
++                continue;
++            uint64_t zs_va = (hi_start > bva) ? hi_start : bva;
+             uint64_t ze_va = (va_end < block_end) ? va_end : block_end;
+-            uint64_t existing_gpa = guest_high_va_backing_gpa(g, bva);
+-            if (existing_gpa != UINT64_MAX) {
+-                const guest_region_t *er = guest_region_find(g, existing_gpa);
+-                if (er &&
+-                    (er->flags & LINUX_MAP_ANONYMOUS) &&
+-                    !(er->flags & LINUX_MAP_SHARED) &&
+-                    ((er->flags & HL_REGION_EVER_MAPPED) ||
+-                     er->prot != LINUX_PROT_NONE)) {
+-                    if (!hl_wc_overlaps(zs_va, ze_va - zs_va)) {
+-                        guest_zero_gpa_range(g, existing_gpa + (zs_va - bva),
+-                                             ze_va - zs_va);
+-                    } else {
+-                        for (uint64_t pva = zs_va; pva < ze_va; pva += 4096) {
+-                            if (hl_wc_contains(pva)) continue;
+-                            guest_zero_gpa_range(g, existing_gpa + (pva - bva),
+-                                                 4096);
+-                        }
+-                    }
++            if (ze_va <= zs_va) continue;
++            if (!hl_wc_overlaps(zs_va, ze_va - zs_va)) {
++                guest_zero_gpa_range(g, er->start + (zs_va - bva),
++                                     ze_va - zs_va);
++            } else {
++                for (uint64_t pva = zs_va; pva < ze_va; pva += 4096) {
++                    if (hl_wc_contains(pva)) continue;
++                    guest_zero_gpa_range(g, er->start + (pva - bva), 4096);
+                 }
+             }
+-            va = ze_va;
+         }
+     }
+     return 0;
+@@ -2022,12 +2288,107 @@ static int64_t sys_mremap(guest_t *g, uint64_t old_addr, uint64_t old_size,
+     new_size = (new_size + 4095ULL) & ~4095ULL;
+     if (old_addr < g->ipa_base || old_addr > GUEST_USER_VA_MAX)
+         return -LINUX_EFAULT;
+-    uint64_t old_off = old_addr - g->ipa_base;
+-    if (old_off > g->guest_size || old_size > g->guest_size - old_off)
+-        return -LINUX_EFAULT;
+     int fixed = (flags & LINUX_MREMAP_FIXED) != 0;
+     int maymove = (flags & LINUX_MREMAP_MAYMOVE) != 0;
+     int dontunmap = (flags & LINUX_MREMAP_DONTUNMAP) != 0;
++    uint64_t old_off = old_addr - g->ipa_base;
++    if (old_off >= g->guest_size || old_size > g->guest_size - old_off) {
++        /* Sparse high-VA mremap (e.g. resizing or relocating a range inside a
++         * PartitionAlloc / V8 sparse reservation). */
++        if (old_size == 0 || old_size > GUEST_USER_VA_MAX - old_addr + 1)
++            return -LINUX_EFAULT;
++        if (hl_wc_overlaps(old_addr, old_size) ||
++            !guest_sparse_va_range_covered(g, old_addr, old_size))
++            return -LINUX_EFAULT;
++        const guest_sparse_va_t *sv0 = guest_sparse_va_find(g, old_addr);
++        int prot = sv0 ? sv0->prot : LINUX_PROT_NONE;
++        int sflags = sv0 ? sv0->flags : (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS);
++        if (!fixed && !dontunmap) {
++            if (new_size == old_size) return (int64_t)old_addr;
++            if (new_size < old_size) {
++                unmap_high_va_range(g, old_addr + new_size, old_addr + old_size);
++                return (int64_t)old_addr;
++            }
++            uint64_t ext_va = old_addr + old_size;
++            uint64_t ext_len = new_size - old_size;
++            if (ext_len <= HL_SPARSE_VA_LIMIT - ext_va &&
++                !guest_sparse_va_overlaps(g, ext_va, ext_va + ext_len) &&
++                !hl_wc_overlaps(ext_va, ext_len)) {
++                if (prot != LINUX_PROT_NONE) {
++                    int page_perms = MEM_PERM_R;
++                    if (prot & LINUX_PROT_WRITE) page_perms |= MEM_PERM_W;
++                    if (prot & LINUX_PROT_EXEC)  page_perms |= MEM_PERM_X;
++                    int64_t crc = commit_high_va_range(g, ext_va, ext_va + ext_len,
++                                                       prot, page_perms);
++                    if (crc < 0) return crc;
++                }
++                if (guest_sparse_va_add(g, ext_va, ext_va + ext_len, prot,
++                                        sflags, NULL) < 0)
++                    return -LINUX_ENOMEM;
++                g->need_tlbi = 1;
++                return (int64_t)old_addr;
++            }
++            if (!maymove) return -LINUX_ENOMEM;
++        }
++        uint64_t dst_va = 0;
++        if (fixed) {
++            if (new_addr & 4095ULL) return -LINUX_EINVAL;
++            if (new_addr < g->ipa_base + g->guest_size ||
++                new_addr > HL_SPARSE_VA_LIMIT ||
++                new_size > HL_SPARSE_VA_LIMIT - new_addr)
++                return -LINUX_ENOMEM;
++            if (old_addr < new_addr + new_size && new_addr < old_addr + old_size)
++                return -LINUX_EINVAL;
++            if (hl_wc_unmap(g, new_addr, new_size) < 0) return -LINUX_ENOMEM;
++            unmap_high_va_range(g, new_addr, new_addr + new_size);
++            dst_va = new_addr;
++        } else {
++            dst_va = guest_sparse_va_find_gap(g, new_size, 0,
++                                              HL_SPARSE_VA_BASE, HL_SPARSE_VA_LIMIT);
++            if (dst_va == UINT64_MAX) return -LINUX_ENOMEM;
++        }
++        if (prot != LINUX_PROT_NONE) {
++            int page_perms = MEM_PERM_R;
++            if (prot & LINUX_PROT_WRITE) page_perms |= MEM_PERM_W;
++            if (prot & LINUX_PROT_EXEC)  page_perms |= MEM_PERM_X;
++            int64_t crc = commit_high_va_range(g, dst_va, dst_va + new_size,
++                                               prot, page_perms);
++            if (crc < 0) return crc;
++        }
++        uint64_t copy_len = old_size < new_size ? old_size : new_size;
++        uint64_t old_end = old_addr + copy_len;
++        for (int i = 0; i < g->nregions; i++) {
++            const guest_region_t *r = &g->regions[i];
++            if (r->display_va == 0) continue;
++            uint64_t rva_s = r->display_va;
++            uint64_t rva_e = rva_s + (r->end - r->start);
++            if (rva_e <= old_addr || rva_s >= old_end) continue;
++            if (!(r->flags & HL_REGION_EVER_MAPPED) && r->prot == LINUX_PROT_NONE)
++                continue;
++            uint64_t cs = (old_addr > rva_s) ? old_addr : rva_s;
++            uint64_t ce = (old_end < rva_e) ? old_end : rva_e;
++            uint64_t copied = 0;
++            while (cs + copied < ce) {
++                uint64_t sav = 0, dav = 0;
++                void *sp = guest_backing_gpa_ptr(g, r->start + (cs + copied - rva_s), &sav);
++                uint64_t dva = dst_va + (cs + copied - old_addr);
++                void *dp = guest_private_backing_ptr(g, dva, &dav);
++                if (!sp || !dp) break;
++                uint64_t ch = ce - (cs + copied);
++                if (ch > sav) ch = sav;
++                if (ch > dav) ch = dav;
++                memcpy(dp, sp, (size_t)ch);
++                copied += ch;
++            }
++        }
++        if (guest_sparse_va_add(g, dst_va, dst_va + new_size, prot, sflags, NULL) < 0)
++            return -LINUX_ENOMEM;
++        if (!dontunmap) {
++            unmap_high_va_range(g, old_addr, old_addr + old_size);
++        }
++        g->need_tlbi = 1;
++        return (int64_t)dst_va;
++    }
+ 
+     if (hl_wc_overlaps(old_addr, old_size ? old_size : 1)) {
+         if (old_size == 0)
+@@ -2381,6 +2742,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+     case 0x00030000U: { /* TRAP preserves original X0 in the signal frame. */
+         int delivered=signal_force_seccomp(vcpu,g,exit_code,verdict & 0xffffU,
+                                             seccomp_pc,(int32_t)x8,HL_AUDIT_ARCH_AARCH64);
++        if (delivered >= 0) hv_vcpu_set_reg(vcpu, HV_REG_X8, 0);
+         return delivered < 0 ? 1 : SYSCALL_EXEC_HAPPENED;
+     }
+     case 0x00000000U: /* KILL_THREAD */
+@@ -2639,71 +3001,11 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+                 if (unmap_off >= rx_floor && unmap_off < MMAP_BASE && unmap_off < mmap_rx_gap_hint)
+                     mmap_rx_gap_hint = unmap_off;
+             } else {
+-                /* High-VA path: address above primary buffer (Wine reserved
+-                 * arenas at ~128TB, rosetta JIT slab allocator, thread stacks,
+-                 * PIE mappings at ~85TB, etc.). Walk allocated 2MB backing
+-                 * blocks directly so pages hidden by mprotect(PROT_NONE) are
+-                 * still zeroed sparsely before release, and unallocated 2MB
+-                 * holes skip in O(1). */
+-                uint64_t va_end = unmap_addr + unmap_len;
+-                for (uint64_t va = unmap_addr; va < va_end; ) {
+-                    uint64_t bva = va & ~(BLOCK_2MB - 1);
+-                    uint64_t block_end = bva + BLOCK_2MB;
+-                    uint64_t zero_end = (va_end < block_end) ? va_end : block_end;
+-                    uint64_t zero_len = zero_end - va;
+-                    uint64_t existing_gpa = guest_high_va_backing_gpa(g, bva);
+-                    if (existing_gpa != UINT64_MAX) {
+-                        const guest_region_t *er = guest_region_find(g, existing_gpa);
+-                        if (!er || (er->flags & HL_REGION_EVER_MAPPED) ||
+-                            er->prot != LINUX_PROT_NONE) {
+-                            guest_zero_gpa_range(g, existing_gpa + (va - bva), zero_len);
+-                        }
+-                        va = zero_end;
+-                        continue;
+-                    }
+-                    /* Legacy VA aliases (e.g. rosetta segments without a
+-                     * 2MB display_va region). */
+-                    int alias_hit = 0;
+-                    for (int j = 0; j < g->naliases; j++) {
+-                        const guest_va_alias_t *a = &g->va_aliases[j];
+-                        if (va < a->va_start + a->size && zero_end > a->va_start) {
+-                            uint64_t zs = va > a->va_start ? va : a->va_start;
+-                            uint64_t ze = zero_end < (a->va_start + a->size)
+-                                        ? zero_end : (a->va_start + a->size);
+-                            if (ze > zs)
+-                                guest_zero_gpa_range(g, a->gpa_start + (zs - a->va_start),
+-                                                     ze - zs);
+-                            alias_hit = 1;
+-                        }
+-                    }
+-                    (void)alias_hit;
+-                    va = zero_end;
+-                }
+-                guest_invalidate_ptes(g, unmap_addr, va_end);
+-                for (int i = g->nregions - 1; i >= 0; i--) {
+-                    guest_region_t *r = &g->regions[i];
+-                    if (r->display_va == 0) continue;
+-                    uint64_t rva_start = r->display_va;
+-                    uint64_t rva_block_end = rva_start + (r->end - r->start);
+-                    uint64_t rva_end = r->display_end ? r->display_end : rva_block_end;
+-                    /* Only remove the 2MB backing region when the unmap covers
+-                     * the entire tracked block and no shared views remain in it. */
+-                    if (unmap_addr <= rva_start && va_end >= rva_end) {
+-                        int has_shared = 0;
+-                        for (uint64_t sva = rva_start; sva < rva_block_end; sva += 4096) {
+-                            if (hl_wc_contains(sva)) { has_shared = 1; break; }
+-                        }
+-                        if (!has_shared) {
+-                            uint64_t freed_gpa = r->start;
+-                            guest_unmap_va_range_collapse(g, rva_start, rva_block_end);
+-                            guest_region_remove(g, r->start, r->end);
+-                            uint64_t rw_floor = mmap_rw_aslr_base ? mmap_rw_aslr_base : MMAP_BASE;
+-                            if (freed_gpa >= rw_floor && freed_gpa < mmap_rw_gap_hint)
+-                                mmap_rw_gap_hint = freed_gpa;
+-                        }
+-                    }
+-                }
+-                g->need_tlbi = 1;
++                /* High-VA path: address above primary buffer (PartitionAlloc /
++                 * V8 sparse reservations, Wine reserved arenas, rosetta JIT).
++                 * Walk only committed 2MB backing blocks + VA aliases so
++                 * trimming multi-GiB sparse reservations runs in O(1). */
++                unmap_high_va_range(g, unmap_addr, unmap_addr + unmap_len);
+             }
+         }
+         pthread_mutex_unlock(&mmap_lock);
+@@ -2770,19 +3072,30 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+                 }
+             }
+         } else {
+-            uint64_t va_end = mprot_addr + mprot_len;
+-            int unmapped = 0;
+-            for (uint64_t va = mprot_addr; va < va_end; va += 4096) {
+-                if (hl_wc_contains(va)) continue;
+-                if (guest_private_backing_ptr(g, va, NULL) != NULL) continue;
+-                if (guest_high_va_backing_gpa(g, va & ~(BLOCK_2MB - 1)) != UINT64_MAX) continue;
+-                unmapped = 1;
+-                break;
+-            }
+-            if (unmapped) {
+-                result = -LINUX_ENOMEM;
+-                pthread_mutex_unlock(&mmap_lock);
+-                break;
++            if (!guest_sparse_va_range_covered(g, mprot_addr, mprot_len)) {
++                uint64_t va_end = mprot_addr + mprot_len;
++                int unmapped = 0;
++                for (uint64_t va = mprot_addr; va < va_end; ) {
++                    const guest_sparse_va_t *sv = guest_sparse_va_find(g, va);
++                    if (sv && sv->end > va) {
++                        va = (sv->end < va_end) ? sv->end : va_end;
++                        continue;
++                    }
++                    if (hl_wc_contains(va)) { va += 4096; continue; }
++                    if (guest_private_backing_ptr(g, va, NULL) != NULL) { va += 4096; continue; }
++                    if (guest_high_va_backing_gpa(g, va & ~(BLOCK_2MB - 1)) != UINT64_MAX) {
++                        uint64_t bend = (va & ~(BLOCK_2MB - 1)) + BLOCK_2MB;
++                        va = (bend < va_end) ? bend : va_end;
++                        continue;
++                    }
++                    unmapped = 1;
++                    break;
++                }
++                if (unmapped) {
++                    result = -LINUX_ENOMEM;
++                    pthread_mutex_unlock(&mmap_lock);
++                    break;
++                }
+             }
+         }
+ 
+@@ -2856,30 +3169,56 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+                 }
+                 g->need_tlbi = 1;
+             } else {
+-                /* High VA: above primary buffer, mapped non-identity (VA→low
+-                 * GPA) by sys_mmap_high_va/guest_map_va_range.
+-                 *
+-                 * The page-table helpers walk TTBR0 KEYED BY VA and preserve
+-                 * the descriptor's stored output GPA. So we must pass the high
+-                 * VA itself — NOT its backing GPA. The old code resolved VA→GPA
+-                 * and passed the GPA, which made split/update operate on the
+-                 * WRONG page (the low identity alias at VA==GPA) and left the
+-                 * intended high-VA page's permissions unchanged — so rosetta's
+-                 * mprotect on its JIT/data pages silently no-oped. */
++                /* High VA: above primary buffer (sparse PartitionAlloc / V8
++                 * reservations or rosetta non-identity mappings). */
+                 uint64_t va_end = mprot_addr + mprot_len;
+                 int page_perms = MEM_PERM_R;
+                 if (mprot_prot & LINUX_PROT_WRITE) page_perms |= MEM_PERM_W;
+                 if (mprot_prot & LINUX_PROT_EXEC)  page_perms |= MEM_PERM_X;
+ 
+-                for (uint64_t va = mprot_addr & ~4095ULL;
+-                     va < va_end; va += 4096) {
+-                    if (hl_wc_contains(va)) continue;  /* handled by hl_wc_protect */
+-                    uint64_t bva = va & ~(BLOCK_2MB - 1);
+-
+-                    if (mprot_prot == LINUX_PROT_NONE) {
+-                        if (guest_private_backing_ptr(g, va, NULL))
+-                            guest_invalidate_ptes(g, va, va + 4096);
+-                    } else {
++                if (mprot_prot == LINUX_PROT_NONE) {
++                    guest_sparse_va_set_prot(g, mprot_addr, va_end, LINUX_PROT_NONE);
++                    /* O(committed blocks): invalidate only existing backing
++                     * blocks overlapping [mprot_addr, va_end). */
++                    for (int ri = 0; ri < g->nregions; ri++) {
++                        const guest_region_t *r = &g->regions[ri];
++                        if (r->display_va == 0) continue;
++                        uint64_t rva_s = r->display_va;
++                        uint64_t rva_e = rva_s + (r->end - r->start);
++                        if (rva_e <= mprot_addr || rva_s >= va_end) continue;
++                        uint64_t is = (mprot_addr > rva_s) ? mprot_addr : rva_s;
++                        uint64_t ie = (va_end < rva_e) ? va_end : rva_e;
++                        if (!hl_wc_overlaps(is, ie - is)) {
++                            guest_invalidate_ptes(g, is, ie);
++                        } else {
++                            for (uint64_t pva = is; pva < ie; pva += 4096) {
++                                if (!hl_wc_contains(pva))
++                                    guest_invalidate_ptes(g, pva, pva + 4096);
++                            }
++                        }
++                    }
++                    for (int j = 0; j < g->naliases; j++) {
++                        const guest_va_alias_t *a = &g->va_aliases[j];
++                        uint64_t ae = a->va_start + a->size;
++                        if (ae <= mprot_addr || a->va_start >= va_end) continue;
++                        uint64_t is = (mprot_addr > a->va_start) ? mprot_addr : a->va_start;
++                        uint64_t ie = (va_end < ae) ? va_end : ae;
++                        guest_invalidate_ptes(g, is, ie);
++                    }
++                } else if (guest_sparse_va_overlaps(g, mprot_addr, va_end)) {
++                    int64_t crc = commit_high_va_range(g, mprot_addr, va_end,
++                                                       mprot_prot, page_perms);
++                    if (crc < 0) {
++                        pthread_mutex_unlock(&mmap_lock);
++                        result = crc;
++                        goto mprotect_done;
++                    }
++                    guest_sparse_va_set_prot(g, mprot_addr, va_end, mprot_prot);
++                } else {
++                    for (uint64_t va = mprot_addr & ~4095ULL;
++                         va < va_end; va += 4096) {
++                        if (hl_wc_contains(va)) continue;
++                        uint64_t bva = va & ~(BLOCK_2MB - 1);
+                         if (!guest_private_backing_ptr(g, va, NULL)) {
+                             uint64_t bgpa = guest_high_va_backing_gpa(g, bva);
+                             if (bgpa == UINT64_MAX) continue;
+@@ -4092,7 +4431,13 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         }
+         int host_fd = fd_to_host((int)x0);
+         if (host_fd < 0) { result = -LINUX_EBADF; break; }
+-        result = flock(host_fd, op) < 0 ? linux_errno() : 0;
++        int blocking_flock = !(op & 4 /* LOCK_NB */) && (base_op == 1 || base_op == 2);
++        if (blocking_flock) thread_guest_leave();
++        int frc = flock(host_fd, op);
++        int ferr = errno;
++        if (blocking_flock) thread_guest_enter();
++        if (frc < 0) { errno = ferr; result = linux_errno(); }
++        else result = 0;
+         break;
+     }
+     case SYS_setuid: {
+@@ -4768,13 +5113,24 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+             if (!guest_low_va_range_mapped(g, ms_addr - g->ipa_base, aligned_len, 0))
+                 ms_unmapped = 1;
+         } else {
+-            uint64_t va_end = ms_addr + aligned_len;
+-            for (uint64_t va = ms_addr; va < va_end; va += 4096) {
+-                if (hl_wc_contains(va)) continue;
+-                if (guest_private_backing_ptr(g, va, NULL) != NULL) continue;
+-                if (guest_high_va_backing_gpa(g, va & ~(BLOCK_2MB - 1)) != UINT64_MAX) continue;
+-                ms_unmapped = 1;
+-                break;
++            if (!guest_sparse_va_range_covered(g, ms_addr, aligned_len)) {
++                uint64_t va_end = ms_addr + aligned_len;
++                for (uint64_t va = ms_addr; va < va_end; ) {
++                    const guest_sparse_va_t *sv = guest_sparse_va_find(g, va);
++                    if (sv && sv->end > va) {
++                        va = (sv->end < va_end) ? sv->end : va_end;
++                        continue;
++                    }
++                    if (hl_wc_contains(va)) { va += 4096; continue; }
++                    if (guest_private_backing_ptr(g, va, NULL) != NULL) { va += 4096; continue; }
++                    if (guest_high_va_backing_gpa(g, va & ~(BLOCK_2MB - 1)) != UINT64_MAX) {
++                        uint64_t bend = (va & ~(BLOCK_2MB - 1)) + BLOCK_2MB;
++                        va = (bend < va_end) ? bend : va_end;
++                        continue;
++                    }
++                    ms_unmapped = 1;
++                    break;
++                }
+             }
+         }
+         if (ms_unmapped) {
+@@ -4813,17 +5169,23 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         uint64_t end = mc_addr + aligned_len;
+         int unmapped = 0;
+ 
++        int is_sparse_range = 0;
+         pthread_mutex_lock(&mmap_lock);
+-        for (uint64_t va = mc_addr; va < end; ) {
+-            uint64_t avail = 0;
+-            void *ptr = guest_ptr_avail(g, va, &avail);
+-            if (!ptr || avail < 4096ULL) {
+-                unmapped = 1;
+-                break;
++        if (mc_addr >= g->ipa_base + g->guest_size &&
++            guest_sparse_va_range_covered(g, mc_addr, aligned_len)) {
++            is_sparse_range = 1;
++        } else {
++            for (uint64_t va = mc_addr; va < end; ) {
++                uint64_t avail = 0;
++                void *ptr = guest_ptr_avail(g, va, &avail);
++                if (!ptr || avail < 4096ULL) {
++                    unmapped = 1;
++                    break;
++                }
++                uint64_t step = avail & ~4095ULL;
++                if (step > end - va) step = end - va;
++                va += step;
+             }
+-            uint64_t step = avail & ~4095ULL;
+-            if (step > end - va) step = end - va;
+-            va += step;
+         }
+         pthread_mutex_unlock(&mmap_lock);
+ 
+@@ -4850,14 +5212,23 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+             }
+         }
+ 
+-        uint8_t ones[4096];
+-        memset(ones, 1, sizeof(ones));
++        uint8_t chunk_vec[4096];
+         uint64_t written = 0;
+         int fault = 0;
+         while (written < npages) {
+             uint64_t chunk = npages - written;
+-            if (chunk > sizeof(ones)) chunk = sizeof(ones);
+-            if (guest_write(g, mc_vec + written, ones, (size_t)chunk) < 0) {
++            if (chunk > sizeof(chunk_vec)) chunk = sizeof(chunk_vec);
++            if (is_sparse_range) {
++                pthread_mutex_lock(&mmap_lock);
++                for (uint64_t pi = 0; pi < chunk; pi++) {
++                    uint64_t pva = mc_addr + ((written + pi) << 12);
++                    chunk_vec[pi] = (guest_ptr(g, pva) != NULL) ? 1 : 0;
++                }
++                pthread_mutex_unlock(&mmap_lock);
++            } else {
++                memset(chunk_vec, 1, (size_t)chunk);
++            }
++            if (guest_write(g, mc_vec + written, chunk_vec, (size_t)chunk) < 0) {
+                 fault = 1;
+                 break;
+             }
+diff --git a/src/syscall_fs.c b/src/syscall_fs.c
+index 9fe2392..25b6c94 100644
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -519,6 +519,56 @@ static int is_dev_pts_dir(const char *path) {
+     return *p == '\0';
+ }
+ 
++/* Normalize base + rel into out (collapsing //, resolving . and ..).
++ * When base is under /proc and the process is confined (post-chroot), clamp
++ * ".." so an open /proc dirfd cannot escape /proc. Preserve a single trailing
++ * '/' when rel ends with '/' so fstatat(proc_fd, "self/", AT_SYMLINK_NOFOLLOW)
++ * keeps POSIX symlink-follow semantics. */
++static int join_emulated_path(const char *base, const char *rel,
++                              char *out, size_t cap) {
++    if (!base || base[0] != '/' || !out || cap < 2) return 0;
++    size_t rlen = rel ? strlen(rel) : 0;
++    int want_slash = (rlen > 0 && rel[rlen - 1] == '/');
++    const char *parts[2] = { base, (rel && rel[0]) ? rel : NULL };
++    char tmp[LINUX_PATH_MAX];
++    size_t out_len = 0;
++    for (int pi = 0; pi < 2; pi++) {
++        const char *p = parts[pi];
++        if (!p) continue;
++        while (*p) {
++            while (*p == '/') p++;
++            if (!*p) break;
++            const char *seg = p;
++            while (*p && *p != '/') p++;
++            size_t seg_len = (size_t)(p - seg);
++            if (seg_len == 1 && seg[0] == '.') continue;
++            if (seg_len == 2 && seg[0] == '.' && seg[1] == '.') {
++                while (out_len > 0 && tmp[out_len - 1] != '/') out_len--;
++                if (out_len > 0) out_len--;
++                continue;
++            }
++            if (out_len + 1 + seg_len >= sizeof(tmp)) return 0;
++            tmp[out_len++] = '/';
++            memcpy(tmp + out_len, seg, seg_len);
++            out_len += seg_len;
++        }
++    }
++    if (out_len == 0) {
++        tmp[0] = '/';
++        tmp[1] = '\0';
++    } else {
++        tmp[out_len] = '\0';
++    }
++    int base_is_proc = (strcmp(base, "/proc") == 0 || strncmp(base, "/proc/", 6) == 0);
++    int out_is_proc = (strcmp(tmp, "/proc") == 0 || strncmp(tmp, "/proc/", 6) == 0);
++    if (base_is_proc && !out_is_proc && hl_ns_path_confined())
++        return 0;
++    int n = (want_slash && strcmp(tmp, "/") != 0)
++        ? snprintf(out, cap, "%s/", tmp)
++        : snprintf(out, cap, "%s", tmp);
++    return (n > 0 && (size_t)n < cap) ? 1 : 0;
++}
++
+ static int emulated_dirfd(int dirfd, const char *path, char *out, size_t cap) {
+     if (hl_container_resolve_dirfd(dirfd, path, out, cap)) return 1;
+     if (hl_fuse_resolve_dirfd(dirfd, path, out, cap)) return 1;
+@@ -527,26 +577,27 @@ static int emulated_dirfd(int dirfd, const char *path, char *out, size_t cap) {
+     pthread_mutex_lock(&fd_lock);
+     if (fd_table[dirfd].type == FD_VIRTUAL_DIR && fd_table[dirfd].dir) {
+         const char *base = hl_vdir_path(fd_table[dirfd].dir);
+-        if (base && base[0] == '/') {
+-            if (strcmp(path, ".") == 0 || path[0] == '\0')
+-                hit = (size_t)snprintf(out, cap, "%s", base) < cap;
+-            else if (strcmp(base, "/") == 0)
+-                hit = (size_t)snprintf(out, cap, "/%s", path) < cap;
+-            else
+-                hit = (size_t)snprintf(out, cap, "%s/%s", base, path) < cap;
+-        }
++        if (base && base[0] == '/')
++            hit = join_emulated_path(base, path, out, cap);
+     }
+     pthread_mutex_unlock(&fd_lock);
+     return hit;
+ }
+ 
+ /* A relative lookup on an emulated directory fd can still name a
+- * mounted procfs after pivot_root. Ordinary dirfds go through the VFS. */
++ * mounted procfs after pivot_root or chroot (e.g. Chromium's sandbox
++ * opens proc_fd = open("/proc/"), calls fchdir(proc_fd) + chroot("self/fdinfo")
++ * + chdir("/"), then accesses openat/fstatat/readlinkat(proc_fd, "self/...")).
++ * On Linux, an already-open /proc dirfd legally grants relative access under
++ * /proc even after chroot confinement. Ordinary dirfds go through the VFS. */
+ static int emulate_at(int dirfd, const char *path) {
+     char abs[LINUX_PATH_MAX];
+-    if (path[0] != '/' && dirfd >= 0 &&
+-        emulated_dirfd(dirfd, path, abs, sizeof(abs)))
++    if (path[0] != '/' && dirfd >= 0 && dirfd != LINUX_AT_FDCWD &&
++        emulated_dirfd(dirfd, path, abs, sizeof(abs))) {
++        if (strcmp(abs, "/proc") == 0 || strncmp(abs, "/proc/", 6) == 0)
++            return 1;
+         return hl_vfs_emulates(abs);
++    }
+     return hl_vfs_emulates(path);
+ }
+ 
+@@ -1330,12 +1381,19 @@ static uint64_t vdir_ino(const char *guest_path) {
+     return h;
+ }
+ 
++static int proc_listing_kind(const char *path);
++
+ /* stat() for a synthetic directory: a read-only, execute-searchable dir
+  * with no host inode behind it. */
+ static void vdir_init_stat(const char *guest_path, struct stat *st) {
+     memset(st, 0, sizeof(*st));
+     st->st_mode  = S_IFDIR | (is_dev_pts_dir(guest_path) ? 0755 : 0555);
+-    st->st_nlink = 2;
++    if (guest_path && proc_listing_kind(guest_path) == 3) {
++        int nt = thread_active_count();
++        st->st_nlink = (nlink_t)(2 + (nt > 0 ? nt : 1));
++    } else {
++        st->st_nlink = 2;
++    }
+     st->st_uid   = getuid();
+     st->st_gid   = getgid();
+     st->st_size  = 512;
+@@ -1447,6 +1505,11 @@ static int64_t proc_listing_open(const char *path, int kind, int linux_flags) {
+     if (!vd) return -LINUX_ENOMEM;
+     vd->refcount = 1;
+     snprintf(vd->guest_path, sizeof(vd->guest_path), "%s", path);
++    {
++        size_t glen = strlen(vd->guest_path);
++        while (glen > 1 && vd->guest_path[glen - 1] == '/')
++            vd->guest_path[--glen] = '\0';
++    }
+     vd->nums = calloc(kind == 3 ? MAX_THREADS : FD_TABLE_SIZE, sizeof(int));
+     if (!vd->nums) { free(vd); return -LINUX_ENOMEM; }
+     if (kind == 3) {
+@@ -1473,6 +1536,82 @@ static int64_t proc_listing_open(const char *path, int kind, int linux_flags) {
+     return guest_fd;
+ }
+ 
++int hl_vdir_fork_export(int gfd, char *path_out, size_t path_cap) {
++    if (gfd < 0 || gfd >= FD_TABLE_SIZE || !path_out || path_cap < 2)
++        return 0;
++    int hit = 0;
++    pthread_mutex_lock(&fd_lock);
++    if (fd_table[gfd].type == FD_VIRTUAL_DIR && fd_table[gfd].dir) {
++        const char *gp = hl_vdir_path(fd_table[gfd].dir);
++        if (gp && gp[0] == '/' && (size_t)snprintf(path_out, path_cap, "%s", gp) < path_cap)
++            hit = 1;
++    }
++    pthread_mutex_unlock(&fd_lock);
++    return hit;
++}
++
++int hl_vdir_fork_restore(int gfd, const char *path, int linux_flags) {
++    if (gfd < 0 || gfd >= FD_TABLE_SIZE || !path || path[0] != '/')
++        return -1;
++    hl_vdir_t *vd = calloc(1, sizeof(*vd));
++    if (!vd) return -1;
++    vd->refcount = 1;
++    snprintf(vd->guest_path, sizeof(vd->guest_path), "%s", path);
++    int kind = proc_listing_kind(path);
++    if (kind > 0) {
++        vd->nums = calloc(kind == 3 ? MAX_THREADS : FD_TABLE_SIZE, sizeof(int));
++        if (!vd->nums) { free(vd); return -1; }
++        if (kind == 3) {
++            vd->num_type = DT_DIR;
++            thread_for_each(collect_tid, vd);
++        } else {
++            vd->num_type = (kind == 1) ? DT_LNK : DT_REG;
++            pthread_mutex_lock(&fd_lock);
++            for (int i = 0; i < FD_TABLE_SIZE; i++)
++                if (fd_table[i].type != FD_CLOSED) vd->nums[vd->nnum++] = i;
++            pthread_mutex_unlock(&fd_lock);
++        }
++    } else if (proc_sys_dir(path)) {
++        int cursor = 0, is_dir = 0;
++        const char *child;
++        while ((child = proc_sys_child(path, &cursor, &is_dir))) {
++            if (vd->n >= HL_VFS_SYNTH_MAX) break;
++            snprintf(vd->names[vd->n], HL_VFS_NAME_MAX, "%s", child);
++            vd->types[vd->n++] = is_dir ? DT_DIR : DT_REG;
++        }
++    } else if (strcmp(path, "/proc/pressure") == 0) {
++        static const char *const psi_names[] = { "cpu", "io", "memory" };
++        for (size_t i = 0; i < 3; i++) {
++            snprintf(vd->names[vd->n], HL_VFS_NAME_MAX, "%s", psi_names[i]);
++            vd->types[vd->n++] = DT_REG;
++        }
++    }
++
++    hl_descriptor_t *old_desc = NULL;
++    int old_host = -1;
++    void *old_vdir = NULL;
++    pthread_mutex_lock(&fd_lock);
++    if (fd_table[gfd].type != FD_CLOSED) {
++        old_desc = fd_table[gfd].desc;
++        if (!old_desc && fd_table[gfd].host_fd >= 0)
++            old_host = fd_table[gfd].host_fd;
++        if (fd_table[gfd].type == FD_VIRTUAL_DIR)
++            old_vdir = fd_table[gfd].dir;
++    }
++    fd_table[gfd].desc = NULL;
++    fd_table[gfd].of = NULL;
++    fd_table[gfd].type = FD_VIRTUAL_DIR;
++    fd_table[gfd].host_fd = -1;
++    fd_table[gfd].dir = vd;
++    fd_table[gfd].linux_flags = linux_flags;
++    pthread_mutex_unlock(&fd_lock);
++
++    if (old_desc) hl_descriptor_release(old_desc);
++    if (old_host >= 0) close(old_host);
++    if (old_vdir) hl_vdir_release(old_vdir);
++    return 0;
++}
++
+ /* Only genuinely pollable Linux procfs/sysfs virtual files implement .poll
+  * and are valid epoll_ctl targets. Ordinary procfs regular files such as
+  * /proc/self/maps must still return -EPERM (LTP epoll_ctl06). */
+@@ -1573,6 +1712,16 @@ static int64_t sys_openat_cstr(guest_t *g, int dirfd, const char *path_in,
+     char ct_path[LINUX_PATH_MAX];
+     const char *eff = (!confined && emulated_dirfd(dirfd, path, ct_path, sizeof(ct_path)))
+                     ? ct_path : path;
++    if (!confined && !proc_rel && eff != path) {
++        int rel_base = proc_fd_base(&fd_scope, eff,
++            linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR | LINUX_O_CREAT | LINUX_O_TRUNC),
++            &proc_rel);
++        if (rel_base < 0) return rel_base;
++        if (proc_rel) {
++            proc_base = rel_base;
++            confined = 1;
++        }
++    }
+     /* Sysctl directories share the normal virtual-dir lifecycle. Leave
+      * per-interface conf and neigh listings to the network backend. */
+     if (!confined && proc_sys_dir(eff)) {
+@@ -3592,8 +3741,21 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
+ 
+         int mac_cmd = (cmd == 5 || cmd == 36) ? F_GETLK
+                     : (cmd == 6 || cmd == 37) ? F_SETLK : F_SETLKW;
+-        if (fcntl(host_fd, mac_cmd, &mac_fl) < 0)
++        int fcntl_rc;
++        int fcntl_err = 0;
++        if (mac_cmd == F_SETLKW) {
++            thread_guest_leave();
++            fcntl_rc = fcntl(host_fd, mac_cmd, &mac_fl);
++            fcntl_err = errno;
++            thread_guest_enter();
++        } else {
++            fcntl_rc = fcntl(host_fd, mac_cmd, &mac_fl);
++            fcntl_err = errno;
++        }
++        if (fcntl_rc < 0) {
++            errno = fcntl_err;
+             return linux_errno();
++        }
+ 
+         /* For F_GETLK / F_OFD_GETLK, write back the result.
+          * Per POSIX/Linux: if no conflicting lock exists (F_UNLCK), ONLY
+@@ -4179,7 +4341,7 @@ int64_t sys_readlinkat(guest_t *g, int dirfd, uint64_t path_gva,
+     char link[LINUX_PATH_MAX];
+     char ct_rlpath[LINUX_PATH_MAX];
+     int rl_confined = !emulate_at(dirfd, path);
+-    const char *eff_rl = (!rl_confined && hl_container_resolve_dirfd(dirfd, path, ct_rlpath, sizeof(ct_rlpath)))
++    const char *eff_rl = (!rl_confined && emulated_dirfd(dirfd, path, ct_rlpath, sizeof(ct_rlpath)))
+                        ? ct_rlpath : path;
+     int intercepted = rl_confined ? -2 : hl_fuse_readlink(eff_rl, link, sizeof(link));
+     if (intercepted == -2)
+diff --git a/src/syscall_fs.h b/src/syscall_fs.h
+index b406c70..751fac9 100644
+--- a/src/syscall_fs.h
++++ b/src/syscall_fs.h
+@@ -17,6 +17,8 @@
+ 
+ int parse_proc_self_fd_path(const char *path);
+ int hl_fs_opath_sock_path(int gfd, char *out, size_t out_sz);
++int hl_vdir_fork_export(int gfd, char *path_out, size_t path_cap);
++int hl_vdir_fork_restore(int gfd, const char *path, int linux_flags);
+ 
+ /* stat/fstat family */
+ int64_t sys_fstat(guest_t *g, int fd, uint64_t stat_gva);
+diff --git a/src/syscall_io.c b/src/syscall_io.c
+index ba089aa..11370da 100644
+--- a/src/syscall_io.c
++++ b/src/syscall_io.c
+@@ -489,6 +489,52 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+             };
+             hl_wc_socket_dgram_write_cred(io_ref.of, &cred);
+         }
++        /* Park outside guest before a blocking write on a full pipe/socket/FIFO
++         * so concurrent fork()/clone() quiesce never times out with EAGAIN.
++         * Regular disk files always return POLLOUT immediately from poll(0). */
++        if (original_count > 0) {
++            int fl = fcntl(host_fd, F_GETFL);
++            if (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY)
++                return -LINUX_EBADF;
++            if (fl >= 0 && !(fl & O_NONBLOCK)) {
++                if (atomic_load(&exit_group_requested) || thread_seccomp_terminated())
++                    return -LINUX_EINTR;
++                struct pollfd pfds[2] = {
++                    { .fd = host_fd, .events = POLLOUT, .revents = 0 },
++                    { .fd = wakeup_pipe_rd, .events = POLLIN, .revents = 0 },
++                };
++                if (poll(&pfds[0], 1, 0) == 0) {
++                    nfds_t npfds = (wakeup_pipe_rd >= 0) ? 2 : 1;
++                    if (npfds == 2) wakeup_pipe_waiter_enter();
++                    for (;;) {
++                        pfds[0].revents = 0;
++                        pfds[1].revents = 0;
++                        thread_guest_leave();
++                        int prc = poll(pfds, npfds, -1);
++                        int pe = errno;
++                        thread_guest_enter();
++                        if (prc < 0) {
++                            if (npfds == 2) wakeup_pipe_waiter_leave();
++                            errno = pe;
++                            return linux_errno();
++                        }
++                        if (npfds == 2 && (pfds[1].revents & POLLIN)) {
++                            uint8_t drain;
++                            (void)read(wakeup_pipe_rd, &drain, 1);
++                            if (pfds[0].revents != 0) break;
++                            if (atomic_load(&exit_group_requested) || thread_seccomp_terminated() ||
++                                signal_wait_interrupt_pending()) {
++                                wakeup_pipe_waiter_leave();
++                                return -LINUX_EINTR;
++                            }
++                            continue;
++                        }
++                        break;
++                    }
++                    if (npfds == 2) wakeup_pipe_waiter_leave();
++                }
++            }
++        }
+     }
+     ssize_t ret;
+     if (record_socket) {
+@@ -661,10 +707,7 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+         return ret;
+     }
+ 
+-    if (!record_socket && !named_seqp &&
+-        ((io_ref.of && (io_ref.of->kind == FD_PIPE || io_ref.of->kind == FD_SOCKET)) ||
+-         (fd >= 0 && fd < FD_TABLE_SIZE &&
+-          (fd_table[fd].type == FD_PIPE || fd_table[fd].type == FD_SOCKET)))) {
++    if (!record_socket && !named_seqp && original_count > 0) {
+         int fl = fcntl(host_fd, F_GETFL);
+         if (fl >= 0 && (fl & O_ACCMODE) == O_WRONLY)
+             return -LINUX_EBADF;
+@@ -964,6 +1007,50 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+     int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov, &host_count, 1);
+     if (err < 0) return err;
+ 
++    if (!record_socket && !named_seqp && host_count > 0) {
++        int fl = fcntl(host_fd, F_GETFL);
++        if (fl >= 0 && (fl & O_ACCMODE) == O_WRONLY)
++            return -LINUX_EBADF;
++        if (fl >= 0 && !(fl & O_NONBLOCK)) {
++            if (atomic_load(&exit_group_requested) || thread_seccomp_terminated())
++                return -LINUX_EINTR;
++            struct pollfd pfds[2] = {
++                { .fd = host_fd, .events = POLLIN, .revents = 0 },
++                { .fd = wakeup_pipe_rd, .events = POLLIN, .revents = 0 },
++            };
++            if (poll(&pfds[0], 1, 0) == 0) {
++                nfds_t npfds = (wakeup_pipe_rd >= 0) ? 2 : 1;
++                if (npfds == 2) wakeup_pipe_waiter_enter();
++                for (;;) {
++                    pfds[0].revents = 0;
++                    pfds[1].revents = 0;
++                    thread_guest_leave();
++                    int prc = poll(pfds, npfds, -1);
++                    int pe = errno;
++                    thread_guest_enter();
++                    if (prc < 0) {
++                        if (npfds == 2) wakeup_pipe_waiter_leave();
++                        errno = pe;
++                        return linux_errno();
++                    }
++                    if (npfds == 2 && (pfds[1].revents & POLLIN)) {
++                        uint8_t drain;
++                        (void)read(wakeup_pipe_rd, &drain, 1);
++                        if (pfds[0].revents != 0) break;
++                        if (atomic_load(&exit_group_requested) || thread_seccomp_terminated() ||
++                            signal_wait_interrupt_pending()) {
++                            wakeup_pipe_waiter_leave();
++                            return -LINUX_EINTR;
++                        }
++                        continue;
++                    }
++                    break;
++                }
++                if (npfds == 2) wakeup_pipe_waiter_leave();
++            }
++        }
++    }
++
+     ssize_t ret = record_socket
+         ? hl_wc_seqpacket_io(io_ref.of, host_fd, host_iov, host_count, 0)
+         : (named_seqp
+@@ -1129,6 +1216,47 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+             };
+             hl_wc_socket_dgram_write_cred(io_ref.of, &cred);
+         }
++        int fl = fcntl(host_fd, F_GETFL);
++        if (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY)
++            return -LINUX_EBADF;
++        if (fl >= 0 && !(fl & O_NONBLOCK)) {
++            if (atomic_load(&exit_group_requested) || thread_seccomp_terminated())
++                return -LINUX_EINTR;
++            struct pollfd pfds[2] = {
++                { .fd = host_fd, .events = POLLOUT, .revents = 0 },
++                { .fd = wakeup_pipe_rd, .events = POLLIN, .revents = 0 },
++            };
++            if (poll(&pfds[0], 1, 0) == 0) {
++                nfds_t npfds = (wakeup_pipe_rd >= 0) ? 2 : 1;
++                if (npfds == 2) wakeup_pipe_waiter_enter();
++                for (;;) {
++                    pfds[0].revents = 0;
++                    pfds[1].revents = 0;
++                    thread_guest_leave();
++                    int prc = poll(pfds, npfds, -1);
++                    int pe = errno;
++                    thread_guest_enter();
++                    if (prc < 0) {
++                        if (npfds == 2) wakeup_pipe_waiter_leave();
++                        errno = pe;
++                        return linux_errno();
++                    }
++                    if (npfds == 2 && (pfds[1].revents & POLLIN)) {
++                        uint8_t drain;
++                        (void)read(wakeup_pipe_rd, &drain, 1);
++                        if (pfds[0].revents != 0) break;
++                        if (atomic_load(&exit_group_requested) || thread_seccomp_terminated() ||
++                            signal_wait_interrupt_pending()) {
++                            wakeup_pipe_waiter_leave();
++                            return -LINUX_EINTR;
++                        }
++                        continue;
++                    }
++                    break;
++                }
++                if (npfds == 2) wakeup_pipe_waiter_leave();
++            }
++        }
+     }
+ 
+     ssize_t ret = record_socket
+diff --git a/src/syscall_net.c b/src/syscall_net.c
+index 5f6d48f..dfc029b 100644
+--- a/src/syscall_net.c
++++ b/src/syscall_net.c
+@@ -1230,8 +1230,11 @@ static int64_t do_accept(guest_t *g, int fd, uint64_t addr_gva,
+     if (isolated_inet_socket(host_fd)) {
+         int fl = fcntl(host_fd, F_GETFL);
+         if (fl >= 0 && (fl & O_NONBLOCK)) return -LINUX_EAGAIN;
+-        while (!atomic_load(&exit_group_requested) && !signal_wait_interrupt_pending())
++        thread_guest_leave();
++        while (!atomic_load(&exit_group_requested) && !thread_seccomp_terminated() &&
++               !signal_wait_interrupt_pending())
+             usleep(20000);
++        thread_guest_enter();
+         return -LINUX_EINTR;
+     }
+ 
+@@ -1405,8 +1408,12 @@ int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+                                         &rel_un, &rel_len, &cf);
+             if (cc < 0) return cc;                 /* refuse: escapes the bind */
+             if (cc == 1) {
++                int fl = fcntl(host_fd, F_GETFL);
++                int blocking = (fl >= 0 && !(fl & O_NONBLOCK));
++                if (blocking) thread_guest_leave();
+                 int r = connect(host_fd, (struct sockaddr *)&rel_un, rel_len);
+                 int e = errno;
++                if (blocking) thread_guest_enter();
+                 if (r == 0 && description && host_fd_is_dgram(host_fd)) {
+                     struct stat dst;
+                     if (stat(rel_un.sun_path, &dst) == 0 && S_ISSOCK(dst.st_mode))
+@@ -1420,10 +1427,19 @@ int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+         }
+     }
+ 
+-    if (connect(host_fd, (struct sockaddr *)&mac_sa, (socklen_t)mac_len) < 0) {
+-        /* An unbound abstract name has no stand-in file: Linux refuses. */
+-        if (was_abstract && errno == ENOENT) return -LINUX_ECONNREFUSED;
+-        return linux_errno();
++    {
++        int fl = fcntl(host_fd, F_GETFL);
++        int blocking = (fl >= 0 && !(fl & O_NONBLOCK));
++        if (blocking) thread_guest_leave();
++        int crc = connect(host_fd, (struct sockaddr *)&mac_sa, (socklen_t)mac_len);
++        int cerr = errno;
++        if (blocking) thread_guest_enter();
++        if (crc < 0) {
++            errno = cerr;
++            /* An unbound abstract name has no stand-in file: Linux refuses. */
++            if (was_abstract && errno == ENOENT) return -LINUX_ECONNREFUSED;
++            return linux_errno();
++        }
+     }
+     if (mac_sa.ss_family == AF_UNIX && description && host_fd_is_dgram(host_fd)) {
+         const char *upath = ((const struct sockaddr_un *)&mac_sa)->sun_path;
+@@ -3288,6 +3304,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+     ssize_t ret;
+     int named_got_record = 0;
+     if (seqpacket) {
++        peer.pid = -1;
+         ret = hl_wc_seqpacket_recv_cred(description, host_fd, &msg, mac_flags, !!(flags & 0x20), &peer);
+     } else if (named_seqpacket) {
+         ret = hl_wc_named_seqpacket_recv(description, host_fd, &msg, mac_flags, !!(flags & 0x20), &named_got_record);
+@@ -3302,7 +3319,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+     if (ret < 0) return linux_errno();
+     if (ret == 0 && !(msg.msg_flags & MSG_TRUNC) && is_netlink)
+         return netlink_handle_zero_recv(host_fd, description, flags);
+-    int record = seqpacket ? (peer.pid != 0)
++    int record = seqpacket ? (peer.pid >= 0)
+                            : (named_seqpacket ? named_got_record
+                                               : (is_dgram_passcred ? (ret >= 0) : (ret > 0)));
+     if (passcred && record && is_dgram_passcred && !(flags & 2)) {
+@@ -3392,12 +3409,15 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+                 memcpy(linux_ctrl + lpos, &size, 8);
+                 memcpy(linux_ctrl + lpos + 8, &level, 4);
+                 memcpy(linux_ctrl + lpos + 12, &type, 4);
+-                /* Credentials as the receiver's user namespace (or virtual root mode) maps them. */
++                /* Credentials as the receiver's user namespace (or virtual root mode) maps them.
++                 * For SOCK_SEQPACKET, hl_wc_seqpacket_recv_cred() already translated
++                 * peer.pid into the receiver's PID namespace (never pass a guest PID
++                 * into hl_container_get_peer_cred which expects a host Darwin PID). */
+                 hl_wc_ucred shown = peer;
+                 if (!peer_is_guest_cred) {
+                     int32_t vpid_out = 0;
+                     uint32_t vuid_out = 0, vgid_out = 0;
+-                    if ((hl_container_active() || hl_container_vcred_active()) &&
++                    if (!seqpacket && (hl_container_active() || hl_container_vcred_active()) &&
+                         hl_container_get_peer_cred((int32_t)peer.pid, &vpid_out, &vuid_out, &vgid_out)) {
+                         shown.pid = (pid_t)vpid_out;
+                         if (hl_container_vcred_active()) {
+diff --git a/src/thread.c b/src/thread.c
+index b9bb976..a210e03 100644
+--- a/src/thread.c
++++ b/src/thread.c
+@@ -968,6 +968,7 @@ void thread_notify_exit_locked(void) { pthread_cond_broadcast(&thread_exit_cond)
+ 
+ static _Atomic int quiesce_requested;
+ static pthread_mutex_t quiesce_lock = PTHREAD_MUTEX_INITIALIZER; /* one forker */
++static _Atomic(thread_entry_t *) quiesce_owner;
+ static pthread_mutex_t park_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t park_cond = PTHREAD_COND_INITIALIZER;
+ 
+@@ -1079,11 +1080,44 @@ void thread_guest_leave(void) {
+ }
+ 
+ int thread_quiesce_begin(void) {
+-    /* A second forker must not wait in an active syscall cycle and prevent
+-     * the first from reaching quiescence. Let its guest retry instead. */
+-    if (pthread_mutex_trylock(&quiesce_lock)) return -1;
++    /* A re-entrant call from the active forker fails immediately without
++     * dropping its park. A distinct sibling thread calling fork()/clone()
++     * concurrently temporarily leaves guest (in_guest=0) so the first forker
++     * reaches quiescence promptly, then retries once quiesce_lock is free
++     * instead of returning spurious EAGAIN to runtimes (like Go) that never
++     * retry clone() on EAGAIN. */
+     struct timespec start;
+     clock_gettime(CLOCK_MONOTONIC, &start);
++    const time_t timeout_sec = 2;
++    int left_guest = 0;
++    while (pthread_mutex_trylock(&quiesce_lock) != 0) {
++        if (atomic_load(&quiesce_owner) == current_thread)
++            return -1;
++        struct timespec now;
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        if (now.tv_sec - start.tv_sec > timeout_sec ||
++            (now.tv_sec - start.tv_sec == timeout_sec && now.tv_nsec >= start.tv_nsec)) {
++            if (left_guest) thread_guest_enter();
++            fprintf(stderr, "hl: thread_quiesce_begin timeout: quiesce_lock held\n");
++            return -1;
++        }
++        if (!left_guest) {
++            thread_guest_leave_ex(0);
++            left_guest = 1;
++        }
++        struct timespec deadline;
++        clock_gettime(CLOCK_REALTIME, &deadline);
++        deadline.tv_nsec += 1000000;
++        if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
++        pthread_mutex_lock(&park_lock);
++        if (atomic_load(&quiesce_requested))
++            pthread_cond_timedwait(&park_cond, &park_lock, &deadline);
++        pthread_mutex_unlock(&park_lock);
++    }
++    if (left_guest && current_thread)
++        atomic_store(&current_thread->in_guest, 1);
++    atomic_store(&quiesce_owner, current_thread);
++    clock_gettime(CLOCK_MONOTONIC, &start);
+     atomic_store(&quiesce_requested, 1);
+     for (;;) {
+         int busy = 0;
+@@ -1103,8 +1137,17 @@ int thread_quiesce_begin(void) {
+         if (!busy) return 0;
+         struct timespec now;
+         clock_gettime(CLOCK_MONOTONIC, &now);
+-        if (now.tv_sec - start.tv_sec > 1 ||
+-            (now.tv_sec - start.tv_sec == 1 && now.tv_nsec >= start.tv_nsec)) {
++        if (now.tv_sec - start.tv_sec > timeout_sec ||
++            (now.tv_sec - start.tv_sec == timeout_sec && now.tv_nsec >= start.tv_nsec)) {
++            pthread_mutex_lock(&thread_lock);
++            for (int i = 0; i < MAX_THREADS; i++) {
++                thread_entry_t *t = &thread_table[i];
++                if (!t->active || t == current_thread || !atomic_load(&t->in_guest)) continue;
++                fprintf(stderr, "hl: thread_quiesce_begin timeout: busy tid=%lld "
++                        "vcpu_valid=%d\n",
++                        (long long)t->guest_tid, t->vcpu_valid);
++            }
++            pthread_mutex_unlock(&thread_lock);
+             thread_quiesce_end();
+             return -1;
+         }
+@@ -1121,6 +1164,7 @@ int thread_quiesce_begin(void) {
+ void thread_quiesce_end(void) {
+     pthread_mutex_lock(&park_lock);
+     atomic_store(&quiesce_requested, 0);
++    atomic_store(&quiesce_owner, NULL);
+     pthread_cond_broadcast(&park_cond);
+     pthread_mutex_unlock(&park_lock);
+     pthread_mutex_unlock(&quiesce_lock);
+diff --git a/src/vfs.c b/src/vfs.c
+index 786bb1f..dc346b6 100644
+--- a/src/vfs.c
++++ b/src/vfs.c
+@@ -11,6 +11,7 @@
+ #include "fd_object.h"
+ #include "hl_fd_lifecycle.h"
+ #include "hl_ns.h"
++#include "hl_container.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -1932,6 +1933,13 @@ int hl_vfs_chdir(const char *guest_path) {
+ }
+ 
+ int hl_vfs_fchdir(int guest_fd) {
++    if (hl_vfs_mode() != HL_FS_LEGACY) {
++        char ct_dir[HL_VFS_PATH_MAX];
++        if (hl_container_resolve_dirfd(guest_fd, ".", ct_dir, sizeof(ct_dir))) {
++            hl_vfs_set_cwd(ct_dir);
++            return 0;
++        }
++    }
+     vfs_dirfd_snapshot_t s;
+     int rc = vfs_dirfd_snapshot(guest_fd, &s);
+     if (rc < 0) return rc;

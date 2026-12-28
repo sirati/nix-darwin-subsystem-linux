@@ -608,6 +608,42 @@ pub enum ProcWritableKind {
     GidMap,
     Setgroups,
     IoUringDisabled,
+    PipeMaxSize,
+    NrOpen,
+    PidMax,
+    DomainName,
+    InotifyMaxUserInstances,
+    CoredumpFilter,
+    CorePattern,
+    NetIpv4ConfLoTag,
+    NetIpv4ConfDefaultTag,
+    VmDropCaches,
+    LeaseBreakTime,
+}
+
+/// Pure-Rust in-VMM virtual loopback block device state (`/dev/loop0..7`).
+/// Never opens or touches any host block or loop device.
+#[derive(Debug, Clone)]
+pub struct LoopDeviceSlot {
+    pub attached: bool,
+    pub backing_size: u64,
+    pub lo_offset: u64,
+    pub lo_sizelimit: u64,
+    pub lo_flags: u32,
+    pub lo_name: [u8; 64],
+}
+
+impl Default for LoopDeviceSlot {
+    fn default() -> Self {
+        Self {
+            attached: false,
+            backing_size: 0,
+            lo_offset: 0,
+            lo_sizelimit: 0,
+            lo_flags: 0,
+            lo_name: [0u8; 64],
+        }
+    }
 }
 
 /// Pluggable virtual character device instance (e.g. `/dev/fuse`).
@@ -658,6 +694,7 @@ pub struct ProcSnapshot {
     pub cap_permitted: u64,
     pub cap_inheritable: u64,
     pub cap_bounding: u64,
+    pub cap_ambient: u64,
     pub no_new_privs: bool,
     pub seccomp_mode: u32,
     pub seccomp_filters: usize,
@@ -676,6 +713,7 @@ pub struct ProcSnapshot {
     pub sid: u32,
     pub known_child_pids: Vec<i32>,
     pub known_child_host_pids: Vec<(i32, i32)>,
+    pub child_proc_states: Vec<(i32, char)>,
     pub live_tids: Vec<u32>,
     pub sleeping_tids: Vec<u32>,
     pub host_ppid: Option<u32>,
@@ -708,6 +746,7 @@ impl Default for ProcSnapshot {
             cap_permitted: 0,
             cap_inheritable: 0,
             cap_bounding: (1u64 << 41) - 1,
+            cap_ambient: 0,
             no_new_privs: false,
             seccomp_mode: 0,
             seccomp_filters: 0,
@@ -730,6 +769,7 @@ impl Default for ProcSnapshot {
             sid: 1000,
             known_child_pids: Vec::new(),
             known_child_host_pids: Vec::new(),
+            child_proc_states: Vec::new(),
             live_tids: vec![1000],
             sleeping_tids: Vec::new(),
             host_ppid: None,
@@ -745,18 +785,23 @@ impl ProcSnapshot {
     /// or `/dev/fd` (avoids all mutex locks, string formatting, and host `/proc` reads).
     #[inline]
     pub fn empty_fast() -> Self {
+        Self::empty_fast_for(0, 0)
+    }
+
+    #[inline]
+    pub fn empty_fast_for(uid: u32, gid: u32) -> Self {
         Self {
             pid: 0,
             tid: 0,
             ppid: 0,
-            uid: 0,
-            euid: 0,
-            suid: 0,
-            fsuid: 0,
-            gid: 0,
-            egid: 0,
-            sgid: 0,
-            fsgid: 0,
+            uid,
+            euid: uid,
+            suid: uid,
+            fsuid: uid,
+            gid,
+            egid: gid,
+            sgid: gid,
+            fsgid: gid,
             groups: Vec::new(),
             umask: 0,
             exe_path: String::new(),
@@ -767,6 +812,7 @@ impl ProcSnapshot {
             cap_permitted: 0,
             cap_inheritable: 0,
             cap_bounding: 0,
+            cap_ambient: 0,
             no_new_privs: false,
             seccomp_mode: 0,
             seccomp_filters: 0,
@@ -785,6 +831,7 @@ impl ProcSnapshot {
             sid: 0,
             known_child_pids: Vec::new(),
             known_child_host_pids: Vec::new(),
+            child_proc_states: Vec::new(),
             live_tids: Vec::new(),
             sleeping_tids: Vec::new(),
             host_ppid: None,
@@ -815,6 +862,17 @@ pub struct VirtualFsState {
     pub oom_score_adj: i32,
     pub oom_score_adj_min: i32,
     pub io_uring_disabled: u8,
+    pub pipe_max_size: u64,
+    pub nr_open: u64,
+    pub pid_max: u64,
+    pub domainname: String,
+    pub inotify_max_user_instances: u64,
+    pub coredump_filter: u32,
+    pub core_pattern: String,
+    pub net_ipv4_conf_lo_tag: i32,
+    pub net_ipv4_conf_default_tag: i32,
+    pub lease_break_time: u32,
+    pub loop_devices: Arc<Mutex<[LoopDeviceSlot; 8]>>,
     pub user_ns: Arc<Mutex<UserNsState>>,
     pub custom_devices: BTreeMap<PathBuf, Arc<dyn VirtualDeviceFactory>>,
     pub virt_net: Option<VirtNetContext>,
@@ -827,6 +885,17 @@ impl Clone for VirtualFsState {
             oom_score_adj: self.oom_score_adj,
             oom_score_adj_min: self.oom_score_adj_min,
             io_uring_disabled: self.io_uring_disabled,
+            pipe_max_size: self.pipe_max_size,
+            nr_open: self.nr_open,
+            pid_max: self.pid_max,
+            domainname: self.domainname.clone(),
+            inotify_max_user_instances: self.inotify_max_user_instances,
+            coredump_filter: self.coredump_filter,
+            core_pattern: self.core_pattern.clone(),
+            net_ipv4_conf_lo_tag: self.net_ipv4_conf_lo_tag,
+            net_ipv4_conf_default_tag: self.net_ipv4_conf_default_tag,
+            lease_break_time: self.lease_break_time,
+            loop_devices: Arc::clone(&self.loop_devices),
             user_ns: Arc::clone(&self.user_ns),
             custom_devices: self.custom_devices.clone(),
             virt_net: self.virt_net.clone(),
@@ -879,6 +948,77 @@ impl VirtualFsState {
             ProcWritableKind::IoUringDisabled => {
                 format!("{}\n", self.io_uring_disabled).into_bytes()
             }
+            ProcWritableKind::PipeMaxSize => {
+                let v = if self.pipe_max_size == 0 {
+                    1_048_576
+                } else {
+                    self.pipe_max_size
+                };
+                format!("{v}\n").into_bytes()
+            }
+            ProcWritableKind::NrOpen => {
+                let v = if self.nr_open == 0 {
+                    1_048_576
+                } else {
+                    self.nr_open
+                };
+                format!("{v}\n").into_bytes()
+            }
+            ProcWritableKind::PidMax => {
+                let v = if self.pid_max == 0 {
+                    4_194_304
+                } else {
+                    self.pid_max
+                };
+                format!("{v}\n").into_bytes()
+            }
+            ProcWritableKind::DomainName => {
+                let s = if self.domainname.is_empty() {
+                    "(none)"
+                } else {
+                    &self.domainname
+                };
+                format!("{s}\n").into_bytes()
+            }
+            ProcWritableKind::InotifyMaxUserInstances => {
+                let v = if self.inotify_max_user_instances == 0 {
+                    128
+                } else {
+                    self.inotify_max_user_instances
+                };
+                format!("{v}\n").into_bytes()
+            }
+            ProcWritableKind::CoredumpFilter => {
+                let v = if self.coredump_filter == 0 {
+                    0x33
+                } else {
+                    self.coredump_filter
+                };
+                format!("{v:08x}\n").into_bytes()
+            }
+            ProcWritableKind::CorePattern => {
+                let s = if self.core_pattern.is_empty() {
+                    "core"
+                } else {
+                    &self.core_pattern
+                };
+                format!("{s}\n").into_bytes()
+            }
+            ProcWritableKind::NetIpv4ConfLoTag => {
+                format!("{}\n", self.net_ipv4_conf_lo_tag).into_bytes()
+            }
+            ProcWritableKind::NetIpv4ConfDefaultTag => {
+                format!("{}\n", self.net_ipv4_conf_default_tag).into_bytes()
+            }
+            ProcWritableKind::VmDropCaches => b"0\n".to_vec(),
+            ProcWritableKind::LeaseBreakTime => {
+                let v = if self.lease_break_time == 0 {
+                    45
+                } else {
+                    self.lease_break_time
+                };
+                format!("{v}\n").into_bytes()
+            }
         }
     }
 
@@ -902,6 +1042,87 @@ impl VirtualFsState {
                 self.io_uring_disabled = val;
                 Ok(data.len())
             }
+            ProcWritableKind::PipeMaxSize => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u64 = text.parse().map_err(|_| EINVAL)?;
+                if val < 4096 {
+                    return Err(EINVAL);
+                }
+                self.pipe_max_size = val;
+                Ok(data.len())
+            }
+            ProcWritableKind::NrOpen => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u64 = text.parse().map_err(|_| EINVAL)?;
+                if val < 8 {
+                    return Err(EINVAL);
+                }
+                self.nr_open = val;
+                Ok(data.len())
+            }
+            ProcWritableKind::PidMax => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u64 = text.parse().map_err(|_| EINVAL)?;
+                if val < 301 || val > 4_194_304 {
+                    return Err(EINVAL);
+                }
+                self.pid_max = val;
+                Ok(data.len())
+            }
+            ProcWritableKind::DomainName => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim_end_matches('\n');
+                self.domainname = text.to_string();
+                Ok(data.len())
+            }
+            ProcWritableKind::InotifyMaxUserInstances => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u64 = text.parse().map_err(|_| EINVAL)?;
+                if val == 0 {
+                    return Err(EINVAL);
+                }
+                self.inotify_max_user_instances = val;
+                Ok(data.len())
+            }
+            ProcWritableKind::CoredumpFilter => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let clean = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+                let val = u32::from_str_radix(clean, 16)
+                    .or_else(|_| text.parse::<u32>())
+                    .map_err(|_| EINVAL)?;
+                self.coredump_filter = val;
+                Ok(data.len())
+            }
+            ProcWritableKind::CorePattern => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim_end_matches('\n');
+                self.core_pattern = text.to_string();
+                Ok(data.len())
+            }
+            ProcWritableKind::NetIpv4ConfLoTag => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: i32 = text.parse().map_err(|_| EINVAL)?;
+                self.net_ipv4_conf_lo_tag = val;
+                Ok(data.len())
+            }
+            ProcWritableKind::NetIpv4ConfDefaultTag => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: i32 = text.parse().map_err(|_| EINVAL)?;
+                self.net_ipv4_conf_default_tag = val;
+                Ok(data.len())
+            }
+            ProcWritableKind::VmDropCaches => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u32 = text.parse().map_err(|_| EINVAL)?;
+                if val > 4 {
+                    return Err(EINVAL);
+                }
+                Ok(data.len())
+            }
+            ProcWritableKind::LeaseBreakTime => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u32 = text.parse().map_err(|_| EINVAL)?;
+                self.lease_break_time = val.max(1);
+                Ok(data.len())
+            }
         }
     }
 }
@@ -923,6 +1144,9 @@ pub enum VirtualTarget {
     DevZero,
     DevUrandom,
     DevFull,
+    /// Pure-Rust in-VMM `/dev/loop-control` and `/dev/loop0..7` virtual block devices.
+    DevLoopControl,
+    DevLoop(u8),
     /// Pluggable character device (e.g. `/dev/fuse`).
     CustomCharDevice(Arc<dyn VirtualDeviceFactory>),
     /// Explicitly denied virtual path (e.g. `/proc/self/mem`, `/proc/<pid>/mem`,
@@ -1059,7 +1283,7 @@ pub fn lookup_virtual_path(
                 .to_vec(),
         )),
         "/proc/stat" => Some(VirtualTarget::ReadOnlyFile(
-            b"cpu  1 0 1 100 0 0 0 0 0 0\ncpu0 1 0 1 100 0 0 0 0 0 0\nintr 0\nctxt 1\nbtime 1700000000\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n"
+            b"cpu  2 0 2 200 0 0 0 0 0 0\ncpu0 1 0 1 100 0 0 0 0 0 0\ncpu1 1 0 1 100 0 0 0 0 0 0\nintr 0\nctxt 1\nbtime 1700000000\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n"
                 .to_vec(),
         )),
         "/proc/mounts" | "/proc/self/mounts" => Some(VirtualTarget::ReadOnlyFile(
@@ -1106,7 +1330,9 @@ pub fn lookup_virtual_path(
             (112, 8, "status".to_string()),
             (113, 8, "maps".to_string()),
             (141, 8, "smaps".to_string()),
+            (144, 8, "pagemap".to_string()),
             (143, 8, "timerslack_ns".to_string()),
+            (150, 4, "ns".to_string()),
             (114, 8, "oom_score_adj".to_string()),
             (115, 4, "fd".to_string()),
             (126, 4, "fdinfo".to_string()),
@@ -1210,10 +1436,34 @@ pub fn lookup_virtual_path(
         "/proc/self/smaps" => Some(VirtualTarget::ReadOnlyFile(
             proc_snap.smaps_text.as_bytes().to_vec(),
         )),
+        "/proc/self/pagemap" => Some(VirtualTarget::ReadOnlyFile(Vec::new())),
         "/proc/self/timerslack_ns" => Some(VirtualTarget::ReadOnlyFile(
             format!("{}\n", proc_snap.timer_slack_ns).into_bytes(),
         )),
         "/proc/self/oom_score_adj" => Some(VirtualTarget::WritableProc(ProcWritableKind::OomScoreAdj)),
+        "/proc/self/coredump_filter" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::CoredumpFilter))
+        }
+        "/proc/self/ns" => Some(VirtualTarget::Directory(vec![
+            (150, 4, ".".to_string()),
+            (101, 4, "..".to_string()),
+            (151, 10, "pid".to_string()),
+            (152, 10, "uts".to_string()),
+            (153, 10, "user".to_string()),
+            (154, 10, "mnt".to_string()),
+            (155, 10, "net".to_string()),
+            (156, 10, "ipc".to_string()),
+            (157, 10, "cgroup".to_string()),
+        ])),
+        "/proc/self/ns/pid" => Some(VirtualTarget::ReadOnlyFile(b"pid:[4026531836]\n".to_vec())),
+        "/proc/self/ns/uts" => Some(VirtualTarget::ReadOnlyFile(b"uts:[4026531838]\n".to_vec())),
+        "/proc/self/ns/user" => Some(VirtualTarget::ReadOnlyFile(b"user:[4026531837]\n".to_vec())),
+        "/proc/self/ns/mnt" => Some(VirtualTarget::ReadOnlyFile(b"mnt:[4026531840]\n".to_vec())),
+        "/proc/self/ns/net" => Some(VirtualTarget::ReadOnlyFile(b"net:[4026531992]\n".to_vec())),
+        "/proc/self/ns/ipc" => Some(VirtualTarget::ReadOnlyFile(b"ipc:[4026531839]\n".to_vec())),
+        "/proc/self/ns/cgroup" => {
+            Some(VirtualTarget::ReadOnlyFile(b"cgroup:[4026531835]\n".to_vec()))
+        }
         "/proc/self/uid_map" => Some(VirtualTarget::WritableProc(ProcWritableKind::UidMap)),
         "/proc/self/gid_map" => Some(VirtualTarget::WritableProc(ProcWritableKind::GidMap)),
         "/proc/self/setgroups" => Some(VirtualTarget::WritableProc(ProcWritableKind::Setgroups)),
@@ -1223,22 +1473,69 @@ pub fn lookup_virtual_path(
             (120, 4, "kernel".to_string()),
             (133, 4, "fs".to_string()),
             (146, 4, "vm".to_string()),
+            (160, 4, "net".to_string()),
         ])),
+        "/proc/sys/net" => Some(VirtualTarget::Directory(vec![
+            (160, 4, ".".to_string()),
+            (103, 4, "..".to_string()),
+            (161, 4, "ipv4".to_string()),
+        ])),
+        "/proc/sys/net/ipv4" => Some(VirtualTarget::Directory(vec![
+            (161, 4, ".".to_string()),
+            (160, 4, "..".to_string()),
+            (162, 4, "conf".to_string()),
+        ])),
+        "/proc/sys/net/ipv4/conf" => Some(VirtualTarget::Directory(vec![
+            (162, 4, ".".to_string()),
+            (161, 4, "..".to_string()),
+            (163, 4, "lo".to_string()),
+            (164, 4, "default".to_string()),
+        ])),
+        "/proc/sys/net/ipv4/conf/lo" => Some(VirtualTarget::Directory(vec![
+            (163, 4, ".".to_string()),
+            (162, 4, "..".to_string()),
+            (165, 8, "tag".to_string()),
+        ])),
+        "/proc/sys/net/ipv4/conf/default" => Some(VirtualTarget::Directory(vec![
+            (164, 4, ".".to_string()),
+            (162, 4, "..".to_string()),
+            (166, 8, "tag".to_string()),
+        ])),
+        "/proc/sys/net/ipv4/conf/lo/tag" => Some(VirtualTarget::WritableProc(
+            ProcWritableKind::NetIpv4ConfLoTag,
+        )),
+        "/proc/sys/net/ipv4/conf/default/tag" => Some(VirtualTarget::WritableProc(
+            ProcWritableKind::NetIpv4ConfDefaultTag,
+        )),
         "/proc/sys/fs" => Some(VirtualTarget::Directory(vec![
             (133, 4, ".".to_string()),
             (103, 4, "..".to_string()),
             (134, 4, "inotify".to_string()),
             (143, 8, "pipe-max-size".to_string()),
             (144, 8, "nr_open".to_string()),
+            (171, 8, "lease-break-time".to_string()),
+            (172, 8, "pipe-user-pages-soft".to_string()),
+            (173, 8, "pipe-user-pages-hard".to_string()),
         ])),
-        "/proc/sys/fs/pipe-max-size" => Some(VirtualTarget::ReadOnlyFile(b"1048576\n".to_vec())),
-        "/proc/sys/fs/nr_open" => Some(VirtualTarget::ReadOnlyFile(b"1048576\n".to_vec())),
+        "/proc/sys/fs/pipe-max-size" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::PipeMaxSize))
+        }
+        "/proc/sys/fs/pipe-user-pages-soft" => Some(VirtualTarget::ReadOnlyFile(b"16384\n".to_vec())),
+        "/proc/sys/fs/pipe-user-pages-hard" => Some(VirtualTarget::ReadOnlyFile(b"0\n".to_vec())),
+        "/proc/sys/fs/nr_open" => Some(VirtualTarget::WritableProc(ProcWritableKind::NrOpen)),
+        "/proc/sys/fs/lease-break-time" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::LeaseBreakTime))
+        }
         "/proc/sys/vm" => Some(VirtualTarget::Directory(vec![
             (146, 4, ".".to_string()),
             (103, 4, "..".to_string()),
             (147, 8, "min_free_kbytes".to_string()),
+            (170, 8, "drop_caches".to_string()),
         ])),
         "/proc/sys/vm/min_free_kbytes" => Some(VirtualTarget::ReadOnlyFile(b"67584\n".to_vec())),
+        "/proc/sys/vm/drop_caches" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::VmDropCaches))
+        }
         "/proc/sys/fs/inotify" => Some(VirtualTarget::Directory(vec![
             (134, 4, ".".to_string()),
             (133, 4, "..".to_string()),
@@ -1249,9 +1546,9 @@ pub fn lookup_virtual_path(
         "/proc/sys/fs/inotify/max_queued_events" => {
             Some(VirtualTarget::ReadOnlyFile(b"16384\n".to_vec()))
         }
-        "/proc/sys/fs/inotify/max_user_instances" => {
-            Some(VirtualTarget::ReadOnlyFile(b"128\n".to_vec()))
-        }
+        "/proc/sys/fs/inotify/max_user_instances" => Some(VirtualTarget::WritableProc(
+            ProcWritableKind::InotifyMaxUserInstances,
+        )),
         "/proc/sys/fs/inotify/max_user_watches" => {
             Some(VirtualTarget::ReadOnlyFile(b"65536\n".to_vec()))
         }
@@ -1267,10 +1564,34 @@ pub fn lookup_virtual_path(
             (142, 8, "io_uring_disabled".to_string()),
             (145, 8, "pid_max".to_string()),
             (148, 8, "core_pattern".to_string()),
+            (167, 4, "random".to_string()),
+            (178, 8, "shmmax".to_string()),
+            (179, 8, "shmmni".to_string()),
+            (180, 8, "shmall".to_string()),
+            (181, 8, "msgmax".to_string()),
+            (182, 8, "msgmnb".to_string()),
+            (183, 8, "msgmni".to_string()),
+            (184, 8, "sem".to_string()),
         ])),
+        "/proc/sys/kernel/random" => Some(VirtualTarget::Directory(vec![
+            (167, 4, ".".to_string()),
+            (120, 4, "..".to_string()),
+            (168, 8, "entropy_avail".to_string()),
+            (169, 8, "poolsize".to_string()),
+        ])),
+        "/proc/sys/kernel/random/entropy_avail" => {
+            Some(VirtualTarget::ReadOnlyFile(b"256\n".to_vec()))
+        }
+        "/proc/sys/kernel/random/poolsize" => {
+            Some(VirtualTarget::ReadOnlyFile(b"256\n".to_vec()))
+        }
         "/proc/sys/kernel/tainted" => Some(VirtualTarget::ReadOnlyFile(b"0\n".to_vec())),
-        "/proc/sys/kernel/pid_max" => Some(VirtualTarget::ReadOnlyFile(b"4194304\n".to_vec())),
-        "/proc/sys/kernel/core_pattern" => Some(VirtualTarget::ReadOnlyFile(b"core\n".to_vec())),
+        "/proc/sys/kernel/pid_max" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::PidMax))
+        }
+        "/proc/sys/kernel/core_pattern" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::CorePattern))
+        }
         "/proc/sys/kernel/io_uring_disabled" => {
             Some(VirtualTarget::WritableProc(ProcWritableKind::IoUringDisabled))
         }
@@ -1279,14 +1600,39 @@ pub fn lookup_virtual_path(
             Some(VirtualTarget::ReadOnlyFile(b"6.18.0-hypercage\n".to_vec()))
         }
         "/proc/sys/kernel/version" => Some(VirtualTarget::ReadOnlyFile(
-            b"#1 HyperCage KVM Rust Sandbox\n".to_vec(),
+            b"#1 HyperCage Rust Sandbox\n".to_vec(),
+        )),
+        "/proc/sys/kernel/shmmax" => Some(VirtualTarget::ReadOnlyFile(b"134217728\n".to_vec())),
+        "/proc/sys/kernel/shmmni" => Some(VirtualTarget::ReadOnlyFile(b"4096\n".to_vec())),
+        "/proc/sys/kernel/shmall" => Some(VirtualTarget::ReadOnlyFile(b"2097152\n".to_vec())),
+        "/proc/sys/kernel/msgmax" => Some(VirtualTarget::ReadOnlyFile(b"8192\n".to_vec())),
+        "/proc/sys/kernel/msgmnb" => Some(VirtualTarget::ReadOnlyFile(b"16384\n".to_vec())),
+        "/proc/sys/kernel/msgmni" => Some(VirtualTarget::ReadOnlyFile(b"32000\n".to_vec())),
+        "/proc/sys/kernel/sem" => {
+            Some(VirtualTarget::ReadOnlyFile(b"32000\t1024000000\t500\t32000\n".to_vec()))
+        }
+        "/proc/sysvipc" => Some(VirtualTarget::Directory(vec![
+            (174, 4, ".".to_string()),
+            (100, 4, "..".to_string()),
+            (175, 8, "shm".to_string()),
+            (176, 8, "sem".to_string()),
+            (177, 8, "msg".to_string()),
+        ])),
+        "/proc/sysvipc/shm" => Some(VirtualTarget::ReadOnlyFile(
+            b"       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n".to_vec(),
+        )),
+        "/proc/sysvipc/sem" => Some(VirtualTarget::ReadOnlyFile(
+            b"       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n".to_vec(),
+        )),
+        "/proc/sysvipc/msg" => Some(VirtualTarget::ReadOnlyFile(
+            b"       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n".to_vec(),
         )),
         "/proc/sys/kernel/hostname" => Some(VirtualTarget::ReadOnlyFile(
             format!("{}\n", proc_snap.uts_nodename).into_bytes(),
         )),
-        "/proc/sys/kernel/domainname" => Some(VirtualTarget::ReadOnlyFile(
-            format!("{}\n", proc_snap.uts_domainname).into_bytes(),
-        )),
+        "/proc/sys/kernel/domainname" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::DomainName))
+        }
         "/proc/cpuinfo" => Some(VirtualTarget::ReadOnlyFile(
             render_cpuinfo().into_bytes(),
         )),
@@ -1334,7 +1680,7 @@ pub fn lookup_virtual_path(
             (205, 8, "present".to_string()),
         ])),
         "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/present" => {
-            Some(VirtualTarget::ReadOnlyFile(b"0\n".to_vec()))
+            Some(VirtualTarget::ReadOnlyFile(b"0-1\n".to_vec()))
         }
         "/dev" => {
             let mut entries = vec![
@@ -1349,6 +1695,15 @@ pub fn lookup_virtual_path(
                 (306, 10, "stdin".to_string()),
                 (307, 10, "stdout".to_string()),
                 (308, 10, "stderr".to_string()),
+                (360, 2, "loop-control".to_string()),
+                (361, 6, "loop0".to_string()),
+                (362, 6, "loop1".to_string()),
+                (363, 6, "loop2".to_string()),
+                (364, 6, "loop3".to_string()),
+                (365, 6, "loop4".to_string()),
+                (366, 6, "loop5".to_string()),
+                (367, 6, "loop6".to_string()),
+                (368, 6, "loop7".to_string()),
             ];
             let mut ino = 310u64;
             let mut has_dri = false;
@@ -1388,6 +1743,15 @@ pub fn lookup_virtual_path(
         "/dev/zero" => Some(VirtualTarget::DevZero),
         "/dev/urandom" | "/dev/random" => Some(VirtualTarget::DevUrandom),
         "/dev/full" => Some(VirtualTarget::DevFull),
+        "/dev/loop-control" => Some(VirtualTarget::DevLoopControl),
+        "/dev/loop0" => Some(VirtualTarget::DevLoop(0)),
+        "/dev/loop1" => Some(VirtualTarget::DevLoop(1)),
+        "/dev/loop2" => Some(VirtualTarget::DevLoop(2)),
+        "/dev/loop3" => Some(VirtualTarget::DevLoop(3)),
+        "/dev/loop4" => Some(VirtualTarget::DevLoop(4)),
+        "/dev/loop5" => Some(VirtualTarget::DevLoop(5)),
+        "/dev/loop6" => Some(VirtualTarget::DevLoop(6)),
+        "/dev/loop7" => Some(VirtualTarget::DevLoop(7)),
         "/dev/stdin" => Some(VirtualTarget::FdLink {
             fd: 0,
             target: "/proc/self/fd/0".to_string(),
@@ -1508,18 +1872,64 @@ pub fn lookup_virtual_path(
                                     (116, 8, "comm".to_string()),
                                     (117, 8, "stat".to_string()),
                                     (112, 8, "status".to_string()),
+                                    (114, 8, "oom_score_adj".to_string()),
+                                    (123, 4, "task".to_string()),
+                                    (150, 4, "ns".to_string()),
                                 ]));
+                            }
+                            Some("oom_score_adj") => {
+                                return Some(VirtualTarget::WritableProc(
+                                    ProcWritableKind::OomScoreAdj,
+                                ));
+                            }
+                            Some("task") => {
+                                return Some(VirtualTarget::Directory(vec![
+                                    (123, 4, ".".to_string()),
+                                    (30_000 + cpid as u64, 4, "..".to_string()),
+                                    (20_000 + cpid as u64, 4, cpid.to_string()),
+                                ]));
+                            }
+                            Some("ns") => {
+                                return Some(VirtualTarget::Directory(vec![
+                                    (150, 4, ".".to_string()),
+                                    (30_000 + cpid as u64, 4, "..".to_string()),
+                                    (151, 10, "pid".to_string()),
+                                    (152, 10, "uts".to_string()),
+                                    (153, 10, "user".to_string()),
+                                    (154, 10, "mnt".to_string()),
+                                    (155, 10, "net".to_string()),
+                                    (156, 10, "ipc".to_string()),
+                                    (157, 10, "cgroup".to_string()),
+                                ]));
+                            }
+                            Some(
+                                ns_sub @ ("ns/pid" | "ns/uts" | "ns/user" | "ns/mnt" | "ns/net"
+                                | "ns/ipc" | "ns/cgroup"),
+                            ) => {
+                                let ns_kind = ns_sub.strip_prefix("ns/").unwrap_or("pid");
+                                let ns_ino = 4_026_532_000u64 + (cpid as u64) * 16;
+                                return Some(VirtualTarget::ReadOnlyFile(
+                                    format!("{ns_kind}:[{ns_ino}]\n").into_bytes(),
+                                ));
                             }
                             Some("stat") => {
                                 let state_ch = if is_parent {
                                     read_host_proc_state(proc_snap.host_ppid).unwrap_or('S')
                                 } else if is_child {
-                                    let child_hpid = proc_snap
-                                        .known_child_host_pids
+                                    if let Some(&(_, ch)) = proc_snap
+                                        .child_proc_states
                                         .iter()
                                         .find(|&&(gp, _)| gp == cpid)
-                                        .map(|&(_, hp)| hp as u32);
-                                    read_host_proc_state(child_hpid).unwrap_or('S')
+                                    {
+                                        ch
+                                    } else {
+                                        let child_hpid = proc_snap
+                                            .known_child_host_pids
+                                            .iter()
+                                            .find(|&&(gp, _)| gp == cpid)
+                                            .map(|&(_, hp)| hp as u32);
+                                        read_host_proc_state(child_hpid).unwrap_or('S')
+                                    }
                                 } else if is_live_tid {
                                     if proc_snap.sleeping_tids.contains(&(cpid as u32)) {
                                         'S'
@@ -1567,6 +1977,18 @@ pub fn lookup_virtual_path(
                             }
                             _ => {}
                         }
+                    } else if cpid >= 1000 && sub_opt == Some("oom_score_adj") {
+                        // Grandchild guest processes (e.g. Chromium renderers forked by Zygote)
+                        // must hit HyperCage's virtual oom_score_adj instead of leaking host `/proc/<pid>`.
+                        return Some(VirtualTarget::WritableProc(
+                            ProcWritableKind::OomScoreAdj,
+                        ));
+                    } else if cpid >= 1000 && sub_opt == Some("task") {
+                        return Some(VirtualTarget::Directory(vec![
+                            (123, 4, ".".to_string()),
+                            (30_000 + cpid as u64, 4, "..".to_string()),
+                            (20_000 + cpid as u64, 4, cpid.to_string()),
+                        ]));
                     }
                 }
             }
@@ -1668,6 +2090,17 @@ pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) 
                 ProcWritableKind::GidMap => 131,
                 ProcWritableKind::Setgroups => 132,
                 ProcWritableKind::IoUringDisabled => 142,
+                ProcWritableKind::PipeMaxSize => 143,
+                ProcWritableKind::NrOpen => 144,
+                ProcWritableKind::PidMax => 145,
+                ProcWritableKind::DomainName => 129,
+                ProcWritableKind::InotifyMaxUserInstances => 136,
+                ProcWritableKind::CoredumpFilter => 149,
+                ProcWritableKind::CorePattern => 148,
+                ProcWritableKind::NetIpv4ConfLoTag => 165,
+                ProcWritableKind::NetIpv4ConfDefaultTag => 166,
+                ProcWritableKind::VmDropCaches => 170,
+                ProcWritableKind::LeaseBreakTime => 171,
             };
             LinuxStat {
                 st_dev: 4,
@@ -1690,19 +2123,38 @@ pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) 
                 ..Default::default()
             }
         }
-        VirtualTarget::Directory(_) => LinuxStat {
-            st_dev: 4,
-            st_ino: 100,
-            st_nlink: 2,
-            st_mode: 0o040555, // S_IFDIR | 0555
-            st_size: 0,
-            st_blksize: 4096,
-            ..Default::default()
-        },
+        VirtualTarget::Directory(entries) => {
+            // POSIX / Linux procfs convention (relied upon by Chromium's
+            // `ThreadHelpers::IsSingleThreaded` checking `stat("/proc/self/task").st_nlink == 3`):
+            // directory `st_nlink` equals `2 + number_of_subdirectories` (`d_type == DT_DIR (4)`).
+            let subdirs = entries
+                .iter()
+                .filter(|(_, d_type, name)| *d_type == 4 && name != "." && name != "..")
+                .count() as u64;
+            LinuxStat {
+                st_dev: 4,
+                st_ino: 100,
+                st_nlink: 2 + subdirs,
+                st_mode: 0o040555, // S_IFDIR | 0555
+                st_size: 0,
+                st_blksize: 4096,
+                ..Default::default()
+            }
+        }
         VirtualTarget::DevNull => char_dev_stat(301, 1, 3),
         VirtualTarget::DevZero => char_dev_stat(302, 1, 5),
         VirtualTarget::DevFull => char_dev_stat(304, 1, 7),
         VirtualTarget::DevUrandom => char_dev_stat(303, 1, 9),
+        VirtualTarget::DevLoopControl => char_dev_stat(360, 10, 237),
+        VirtualTarget::DevLoop(idx) => LinuxStat {
+            st_dev: 5,
+            st_ino: 361 + u64::from(*idx),
+            st_nlink: 1,
+            st_mode: 0o060660, // S_IFBLK | 0660
+            st_rdev: (7 << 8) | u64::from(*idx),
+            st_blksize: 4096,
+            ..Default::default()
+        },
         VirtualTarget::CustomCharDevice(_) => char_dev_stat(310, 10, 229), // misc/fuse minor
         VirtualTarget::Denied(_) => LinuxStat::default(),
     }
@@ -1780,7 +2232,7 @@ fn render_proc_status_for_tid(p: &ProcSnapshot, tid_override: Option<u32>) -> St
          CapPrm:\t{cap_prm:016x}\n\
          CapEff:\t{cap_eff:016x}\n\
          CapBnd:\t{cap_bnd:016x}\n\
-         CapAmb:\t0000000000000000\n\
+         CapAmb:\t{cap_amb:016x}\n\
          NoNewPrivs:\t{nnp}\n\
          Seccomp:\t{seccomp}\n\
          Seccomp_filters:\t{seccomp_filters}\n",
@@ -1806,6 +2258,7 @@ fn render_proc_status_for_tid(p: &ProcSnapshot, tid_override: Option<u32>) -> St
         cap_prm = p.cap_permitted,
         cap_eff = p.cap_effective,
         cap_bnd = p.cap_bounding,
+        cap_amb = p.cap_ambient,
         nnp = if p.no_new_privs { 1 } else { 0 },
         seccomp = p.seccomp_mode,
         seccomp_filters = p.seccomp_filters,
@@ -1827,23 +2280,28 @@ fn render_meminfo(p: &ProcSnapshot) -> String {
 }
 
 fn render_cpuinfo() -> String {
-    "processor\t: 0\n\
-     vendor_id\t: HyperCage\n\
-     cpu family\t: 6\n\
-     model\t\t: 1\n\
-     model name\t: HyperCage Virtual x86_64 CPU\n\
-     stepping\t: 0\n\
-     cpu MHz\t\t: 3000.000\n\
-     cache size\t: 16384 KB\n\
-     physical id\t: 0\n\
-     siblings\t: 1\n\
-     core id\t\t: 0\n\
-     cpu cores\t: 1\n\
-     fpu\t\t: yes\n\
-     fpu_exception\t: yes\n\
-     cpuid level\t: 13\n\
-     wp\t\t: yes\n\
-     flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm constant_tsc rep_good nopl cpuid pni pclmulqdq ssse3 cx16 sse4_1 sse4_2 popcnt aes\n\
-     address sizes\t: 48 bits physical, 48 bits virtual\n\n"
-        .to_string()
+    let mut out = String::new();
+    for cpu in 0..2 {
+        out.push_str(&format!(
+            "processor\t: {cpu}\n\
+             vendor_id\t: HyperCage\n\
+             cpu family\t: 6\n\
+             model\t\t: 1\n\
+             model name\t: HyperCage Virtual x86_64 CPU\n\
+             stepping\t: 0\n\
+             cpu MHz\t\t: 3000.000\n\
+             cache size\t: 16384 KB\n\
+             physical id\t: 0\n\
+             siblings\t: 2\n\
+             core id\t\t: {cpu}\n\
+             cpu cores\t: 2\n\
+             fpu\t\t: yes\n\
+             fpu_exception\t: yes\n\
+             cpuid level\t: 13\n\
+             wp\t\t: yes\n\
+             flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm constant_tsc rep_good nopl cpuid pni pclmulqdq ssse3 cx16 sse4_1 sse4_2 popcnt aes\n\
+             address sizes\t: 48 bits physical, 48 bits virtual\n\n"
+        ));
+    }
+    out
 }

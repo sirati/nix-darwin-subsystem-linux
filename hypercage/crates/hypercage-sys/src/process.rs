@@ -192,7 +192,6 @@ extern "C" {
     fn waitpid(pid: i32, wstatus: *mut i32, options: i32) -> i32;
     fn sendmsg(sockfd: i32, msg: *const MsgHdr, flags: i32) -> isize;
     fn recvmsg(sockfd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
-    #[cfg(target_os = "linux")]
     fn setsockopt(
         sockfd: i32,
         level: i32,
@@ -210,6 +209,8 @@ extern "C" {
     fn _exit(status: i32) -> !;
     #[cfg(target_os = "linux")]
     fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    #[cfg(target_os = "linux")]
+    fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;
     #[cfg(target_os = "linux")]
     fn syscall(number: i64, ...) -> i64;
     #[cfg(target_os = "linux")]
@@ -1095,12 +1096,79 @@ pub fn unix_sendmsg_fds(
         host_flags |= MSG_DONTWAIT;
     }
     // SAFETY: `msg`, `iov`, and `cbuf` remain valid for the duration of `sendmsg`.
-    let rc = unsafe { sendmsg(sock_fd, &msg as *const MsgHdr, host_flags) };
-    if rc >= 0 {
-        Ok(rc as usize)
-    } else {
-        Err(last_errno())
+    loop {
+        let rc = unsafe { sendmsg(sock_fd, &msg as *const MsgHdr, host_flags) };
+        if rc >= 0 {
+            return Ok(rc as usize);
+        }
+        let err = last_errno();
+        if err == 4 /* EINTR */ {
+            continue;
+        }
+        return Err(err);
     }
+}
+
+/// Create a native non-blocking `AF_UNIX` `SOCK_SEQPACKET` socketpair on Linux.
+/// Returns `Err(ENOSYS)` on non-Linux hosts (which fall back to framed `UnixStream::pair`).
+pub fn unix_socketpair_seqpacket() -> Result<(std::fs::File, std::fs::File), i32> {
+    #[cfg(target_os = "linux")]
+    {
+        const AF_UNIX: i32 = 1;
+        const SOCK_SEQPACKET: i32 = 5;
+        const SOCK_NONBLOCK: i32 = 0o4000;
+        const SOCK_CLOEXEC: i32 = 0o2000000;
+        let mut sv = [-1i32; 2];
+        // SAFETY: `sv` is a valid writable 2-element `i32` array.
+        let rc = unsafe {
+            socketpair(
+                AF_UNIX,
+                SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                0,
+                sv.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(last_errno());
+        }
+        // SAFETY: Both descriptors were newly allocated by `socketpair` and are owned here.
+        let f0 = unsafe { std::fs::File::from_raw_fd(sv[0]) };
+        // SAFETY: Both descriptors were newly allocated by `socketpair` and are owned here.
+        let f1 = unsafe { std::fs::File::from_raw_fd(sv[1]) };
+        Ok((f0, f1))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(38 /* ENOSYS */)
+    }
+}
+
+/// Inspect a received host FD (e.g. from `SCM_RIGHTS`), returning `(so_type, f_getfl_flags)`.
+/// `so_type` is `Some(SO_TYPE)` if `raw_fd` is a socket (`SOCK_STREAM=1`, `SOCK_DGRAM=2`,
+/// `SOCK_SEQPACKET=5`), or `None` if it is not a socket.
+pub fn inspect_fd_kind(raw_fd: i32) -> (Option<i32>, i32) {
+    #[cfg(target_os = "linux")]
+    const SO_TYPE: i32 = 3;
+    #[cfg(target_os = "macos")]
+    const SO_TYPE: i32 = 0x1008;
+    const F_GETFL: i32 = 3;
+
+    let mut so_type: i32 = 0;
+    let mut optlen: u32 = std::mem::size_of::<i32>() as u32;
+    // SAFETY: `so_type` and `optlen` point to valid stack variables for `getsockopt`.
+    let sock_rc = unsafe {
+        getsockopt(
+            raw_fd,
+            SOL_SOCKET,
+            SO_TYPE,
+            &mut so_type as *mut i32 as *mut u8,
+            &mut optlen as *mut u32,
+        )
+    };
+    let sock_ty = if sock_rc == 0 { Some(so_type) } else { None };
+    // SAFETY: `fcntl(F_GETFL)` takes no pointer argument and is safe on any FD.
+    let fl = unsafe { fcntl(raw_fd, F_GETFL) };
+    (sock_ty, if fl >= 0 { fl } else { 0 })
 }
 
 /// Enable or disable `SO_PASSCRED` on a Linux `AF_UNIX` socket (no-op on macOS).
@@ -1189,10 +1257,17 @@ pub fn unix_recvmsg_ancillary(
         host_flags |= MSG_TRUNC;
     }
     // SAFETY: `msg`, `iov`, and `cbuf` are valid writable buffers for `recvmsg`.
-    let rc = unsafe { recvmsg(sock_fd, &mut msg as *mut MsgHdr, host_flags) };
-    if rc < 0 {
-        return Err(last_errno());
-    }
+    let rc = loop {
+        let r = unsafe { recvmsg(sock_fd, &mut msg as *mut MsgHdr, host_flags) };
+        if r >= 0 {
+            break r;
+        }
+        let err = last_errno();
+        if err == 4 /* EINTR */ {
+            continue;
+        }
+        return Err(err);
+    };
     let mut files = Vec::new();
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut cred: Option<(i32, u32, u32)> = None;
@@ -1304,6 +1379,74 @@ pub fn unix_get_peercred(sock_fd: i32) -> Option<(i32, u32, u32)> {
             return None;
         }
         Some((pid, uid, gid))
+    }
+}
+
+/// Raise the host process's soft `RLIMIT_NOFILE` up to `min(target, rlim_max)` so
+/// macOS's default 256-FD limit never starves Linux guests expecting 1024+ open FDs.
+pub fn raise_nofile_limit(target: u64) {
+    #[repr(C)]
+    struct Rlimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+    #[cfg(target_os = "macos")]
+    const RLIMIT_NOFILE_HOST: i32 = 8;
+    #[cfg(not(target_os = "macos"))]
+    const RLIMIT_NOFILE_HOST: i32 = 7;
+    extern "C" {
+        fn getrlimit(resource: i32, rlp: *mut Rlimit) -> i32;
+        fn setrlimit(resource: i32, rlp: *const Rlimit) -> i32;
+    }
+    let mut rl = Rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `rl` is a valid aligned `Rlimit` struct matching the host C ABI.
+    if unsafe { getrlimit(RLIMIT_NOFILE_HOST, &mut rl) } != 0 {
+        return;
+    }
+    let desired = if rl.rlim_max == u64::MAX {
+        target
+    } else {
+        target.min(rl.rlim_max)
+    };
+    if desired > rl.rlim_cur {
+        rl.rlim_cur = desired;
+        // SAFETY: `rl` holds a valid `rlim_cur <= rlim_max` soft limit.
+        unsafe {
+            let _ = setrlimit(RLIMIT_NOFILE_HOST, &rl);
+        }
+    }
+}
+
+/// Tune `SO_SNDBUF` and `SO_RCVBUF` on a host Unix stream socket backing a guest pipe
+/// so macOS `UnixStream::pair()` matches Linux's 64 KiB+ pipe capacity.
+pub fn set_unix_socket_buf_size(raw_fd: i32, size: usize) {
+    #[cfg(target_os = "macos")]
+    const SOL_SOCKET_HOST: i32 = 0xffff;
+    #[cfg(target_os = "macos")]
+    const SO_SNDBUF_HOST: i32 = 0x1001;
+    #[cfg(target_os = "macos")]
+    const SO_RCVBUF_HOST: i32 = 0x1002;
+    #[cfg(not(target_os = "macos"))]
+    const SOL_SOCKET_HOST: i32 = 1;
+    #[cfg(not(target_os = "macos"))]
+    const SO_SNDBUF_HOST: i32 = 7;
+    #[cfg(not(target_os = "macos"))]
+    const SO_RCVBUF_HOST: i32 = 8;
+    let val = size.min(i32::MAX as usize) as i32;
+    for opt in [SO_SNDBUF_HOST, SO_RCVBUF_HOST] {
+        // SAFETY: `val` is a valid stack `i32` with size 4 matching `setsockopt`.
+        unsafe {
+            let _ = setsockopt(
+                raw_fd,
+                SOL_SOCKET_HOST,
+                opt,
+                (&val as *const i32).cast::<u8>(),
+                core::mem::size_of::<i32>() as u32,
+            );
+        }
     }
 }
 

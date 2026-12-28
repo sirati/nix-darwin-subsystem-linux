@@ -12,8 +12,8 @@ pub mod trampoline;
 use hypercage_safety::{PagePerms, SafetyError};
 
 pub use trampoline::{
-    trampoline_image, TrampolineLayout, PORT_FAULT_DE, PORT_FAULT_DF, PORT_FAULT_GP,
-    PORT_FAULT_OTHER, PORT_FAULT_PF, PORT_FAULT_UD, PORT_SYSCALL,
+    trampoline_image, TrampolineLayout, PORT_FAULT_BP, PORT_FAULT_DE, PORT_FAULT_DF,
+    PORT_FAULT_GP, PORT_FAULT_OTHER, PORT_FAULT_PF, PORT_FAULT_UD, PORT_SYSCALL,
 };
 
 pub const PAGE_SIZE: u64 = 4096;
@@ -34,6 +34,14 @@ pub const PT_POOL_END: u64 = 0x0020_0000;
 pub const USER_MIN_ADDR: u64 = 0x0020_0000;
 /// Read-only shared memory slot GPA (16 GiB, leaving up to 16 GiB sparse VA for JIT runtimes).
 pub const RO_SHARED_GPA: u64 = 0x0000_0004_0000_0000;
+/// Supervisor-only overflow page-table pool GPA (24 GiB, mapped in KVM slot 2 for 48-bit sparse VAs).
+pub const PT_EXT_GPA: u64 = 0x0000_0006_0000_0000;
+/// On-demand physical frame pool GPA backing sparse 48-bit high VAs (`[SPARSE_VA_MIN .. SPARSE_VA_TOP)`).
+pub const SPARSE_POOL_GPA: u64 = 0x0000_0008_0000_0000;
+/// Minimum virtual address for sparse 48-bit reservations (64 GiB).
+pub const SPARSE_VA_MIN: u64 = 0x0000_0010_0000_0000;
+/// Exclusive upper bound for sparse 48-bit reservations (64 TiB).
+pub const SPARSE_VA_TOP: u64 = 0x0000_4000_0000_0000;
 
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITABLE: u64 = 1 << 1;
@@ -82,20 +90,38 @@ pub const fn encode_leaf_pte(pa: u64, perms: PagePerms) -> u64 {
     (pa & PTE_ADDR_MASK) | flags
 }
 
-/// Bump allocator for 4 KiB page-table frames inside supervisor-only RAM.
+/// Bump allocator for 4 KiB page-table frames inside supervisor-only RAM
+/// (with optional supervisor overflow pool at `ext_pool_base` for multi-GiB sparse 48-bit VAs).
 #[derive(Debug)]
 pub struct PageTableManager {
     pub pml4_gpa: u64,
     next_pt_gpa: u64,
+    ext_pool_base: u64,
+    ext_pool_end: u64,
+    next_ext_pt_gpa: u64,
 }
 
 impl PageTableManager {
     /// Initialize an empty PML4 and map all supervisor-only pages (`0x1000..0x200000`).
     /// Page `0x0000` is deliberately left unmapped as a null-pointer guard.
     pub fn init(ram: &mut [u8]) -> Result<Self, PageTableError> {
+        Self::init_with_ext_pool(ram, 0, 0)
+    }
+
+    /// Initialize an empty PML4 with an additional supervisor-only overflow PT pool
+    /// `[ext_pool_base .. ext_pool_base + ext_pool_size)` (used by KVM for large 48-bit
+    /// sparse VA address spaces such as Chromium PartitionAlloc + V8 cages).
+    pub fn init_with_ext_pool(
+        ram: &mut [u8],
+        ext_pool_base: u64,
+        ext_pool_size: u64,
+    ) -> Result<Self, PageTableError> {
         let mut mgr = Self {
             pml4_gpa: PT_POOL_START,
             next_pt_gpa: PT_POOL_START + PAGE_SIZE,
+            ext_pool_base,
+            ext_pool_end: ext_pool_base.saturating_add(ext_pool_size),
+            next_ext_pt_gpa: ext_pool_base,
         };
         zero_page(ram, mgr.pml4_gpa)?;
 
@@ -120,20 +146,51 @@ impl PageTableManager {
         Ok(mgr)
     }
 
-    fn alloc_table(&mut self, ram: &mut [u8]) -> Result<u64, PageTableError> {
-        if self.next_pt_gpa + PAGE_SIZE > PT_POOL_END {
-            return Err(PageTableError::PageTableExhausted);
+    /// Bytes currently allocated from the overflow PT pool (for `MADV_DONTNEED` on VM reset).
+    pub fn ext_pool_used_bytes(&self) -> u64 {
+        self.next_ext_pt_gpa.saturating_sub(self.ext_pool_base)
+    }
+
+    fn alloc_table_ext(
+        &mut self,
+        ram: &mut [u8],
+        ext: &mut [u8],
+    ) -> Result<u64, PageTableError> {
+        if self.next_pt_gpa + PAGE_SIZE <= PT_POOL_END {
+            let gpa = self.next_pt_gpa;
+            self.next_pt_gpa += PAGE_SIZE;
+            zero_page(ram, gpa)?;
+            return Ok(gpa);
         }
-        let gpa = self.next_pt_gpa;
-        self.next_pt_gpa += PAGE_SIZE;
-        zero_page(ram, gpa)?;
-        Ok(gpa)
+        if self.ext_pool_base != 0 && self.next_ext_pt_gpa + PAGE_SIZE <= self.ext_pool_end {
+            let gpa = self.next_ext_pt_gpa;
+            self.next_ext_pt_gpa += PAGE_SIZE;
+            let rel = (gpa - self.ext_pool_base) as usize;
+            if rel + PAGE_SIZE as usize > ext.len() {
+                return Err(PageTableError::PageTableExhausted);
+            }
+            ext[rel..rel + PAGE_SIZE as usize].fill(0);
+            return Ok(gpa);
+        }
+        Err(PageTableError::PageTableExhausted)
     }
 
     /// Map a single 4 KiB page (`va` -> `pa`) with strict W^X enforcement.
     pub fn map_page(
         &mut self,
         ram: &mut [u8],
+        va: u64,
+        pa: u64,
+        perms: PagePerms,
+    ) -> Result<(), PageTableError> {
+        self.map_page_ext(ram, &mut [], va, pa, perms)
+    }
+
+    /// Map a single 4 KiB page (`va` -> `pa`) with optional overflow PT pool `ext`.
+    pub fn map_page_ext(
+        &mut self,
+        ram: &mut [u8],
+        ext: &mut [u8],
         va: u64,
         pa: u64,
         perms: PagePerms,
@@ -148,7 +205,7 @@ impl PageTableManager {
         // page-table frames (so large virtual arenas like V8's `PROT_NONE` reserves
         // consume zero page tables until pages are actually committed via `mprotect`).
         if perms.is_none() {
-            return self.unmap_page(ram, va);
+            return self.unmap_page_ext(ram, ext, va);
         }
 
         let pml4_idx = ((va >> 39) & 0x1FF) as usize;
@@ -162,14 +219,12 @@ impl PageTableManager {
         let pdpt_user = PTE_USER;
         let pd_user = if perms.is_user() { PTE_USER } else { 0 };
 
-        let pdpt_gpa = self.ensure_next_table(ram, self.pml4_gpa, pml4_idx, pml4_user)?;
-        let pd_gpa = self.ensure_next_table(ram, pdpt_gpa, pdpt_idx, pdpt_user)?;
-        let pt_gpa = self.ensure_next_table(ram, pd_gpa, pd_idx, pd_user)?;
+        let pdpt_gpa = self.ensure_next_table_ext(ram, ext, self.pml4_gpa, pml4_idx, pml4_user)?;
+        let pd_gpa = self.ensure_next_table_ext(ram, ext, pdpt_gpa, pdpt_idx, pdpt_user)?;
+        let pt_gpa = self.ensure_next_table_ext(ram, ext, pd_gpa, pd_idx, pd_user)?;
 
         let pte = encode_leaf_pte(pa, perms);
-        let prev = read_entry(ram, pt_gpa, pt_idx)?;
-        write_entry(ram, pt_gpa, pt_idx, pte)?;
-        let _ = prev;
+        write_entry_ext(ram, self.ext_pool_base, ext, pt_gpa, pt_idx, pte)?;
         Ok(())
     }
 
@@ -182,11 +237,27 @@ impl PageTableManager {
         pa: u64,
         perms: PagePerms,
     ) -> Result<bool, PageTableError> {
+        self.map_page_check_tlb_ext(ram, &mut [], va, pa, perms)
+    }
+
+    /// Map a single 4 KiB page using optional overflow PT pool `ext` and report whether
+    /// a previously-present PTE changed (requiring a hardware TLB shootdown).
+    pub fn map_page_check_tlb_ext(
+        &mut self,
+        ram: &mut [u8],
+        ext: &mut [u8],
+        va: u64,
+        pa: u64,
+        perms: PagePerms,
+    ) -> Result<bool, PageTableError> {
         if (va & 0xFFF) != 0 || (pa & 0xFFF) != 0 {
             return Err(PageTableError::Unaligned { addr: va });
         }
         if perms.can_write() && perms.can_exec() {
             return Err(PageTableError::WxViolation);
+        }
+        if perms.is_none() {
+            return self.unmap_page_check_tlb_ext(ram, ext, va);
         }
 
         let pml4_idx = ((va >> 39) & 0x1FF) as usize;
@@ -198,20 +269,41 @@ impl PageTableManager {
         let pdpt_user = if perms.is_user() { PTE_USER } else { 0 };
         let pd_user = if perms.is_user() { PTE_USER } else { 0 };
 
-        let pdpt_gpa = self.ensure_next_table(ram, self.pml4_gpa, pml4_idx, pml4_user)?;
-        let pd_gpa = self.ensure_next_table(ram, pdpt_gpa, pdpt_idx, pdpt_user)?;
-        let pt_gpa = self.ensure_next_table(ram, pd_gpa, pd_idx, pd_user)?;
+        let pdpt_gpa = self.ensure_next_table_ext(ram, ext, self.pml4_gpa, pml4_idx, pml4_user)?;
+        let pd_gpa = self.ensure_next_table_ext(ram, ext, pdpt_gpa, pdpt_idx, pdpt_user)?;
+        let pt_gpa = self.ensure_next_table_ext(ram, ext, pd_gpa, pd_idx, pd_user)?;
 
         let pte = encode_leaf_pte(pa, perms);
-        let prev = read_entry(ram, pt_gpa, pt_idx)?;
+        let prev = read_entry_ext(ram, self.ext_pool_base, ext, pt_gpa, pt_idx)?;
         if prev != pte {
-            write_entry(ram, pt_gpa, pt_idx, pte)?;
+            write_entry_ext(ram, self.ext_pool_base, ext, pt_gpa, pt_idx, pte)?;
         }
         Ok((prev & PTE_PRESENT) != 0 && prev != pte)
     }
 
     /// Unmap a single 4 KiB virtual page.
     pub fn unmap_page(&mut self, ram: &mut [u8], va: u64) -> Result<(), PageTableError> {
+        self.unmap_page_ext(ram, &mut [], va)
+    }
+
+    /// Unmap a single 4 KiB virtual page using optional overflow PT pool `ext`.
+    pub fn unmap_page_ext(
+        &mut self,
+        ram: &mut [u8],
+        ext: &mut [u8],
+        va: u64,
+    ) -> Result<(), PageTableError> {
+        let _ = self.unmap_page_check_tlb_ext(ram, ext, va)?;
+        Ok(())
+    }
+
+    /// Unmap a single 4 KiB virtual page and return `true` if a present PTE was cleared.
+    pub fn unmap_page_check_tlb_ext(
+        &mut self,
+        ram: &mut [u8],
+        ext: &mut [u8],
+        va: u64,
+    ) -> Result<bool, PageTableError> {
         if (va & 0xFFF) != 0 {
             return Err(PageTableError::Unaligned { addr: va });
         }
@@ -220,23 +312,38 @@ impl PageTableManager {
         let pd_idx = ((va >> 21) & 0x1FF) as usize;
         let pt_idx = ((va >> 12) & 0x1FF) as usize;
 
-        let pml4e = read_entry(ram, self.pml4_gpa, pml4_idx)?;
+        let pml4e = read_entry_ext(ram, self.ext_pool_base, ext, self.pml4_gpa, pml4_idx)?;
         if (pml4e & PTE_PRESENT) == 0 {
-            return Ok(());
+            return Ok(false);
         }
-        let pdpte = read_entry(ram, pml4e & PTE_ADDR_MASK, pdpt_idx)?;
+        let pdpte = read_entry_ext(ram, self.ext_pool_base, ext, pml4e & PTE_ADDR_MASK, pdpt_idx)?;
         if (pdpte & PTE_PRESENT) == 0 {
-            return Ok(());
+            return Ok(false);
         }
-        let pde = read_entry(ram, pdpte & PTE_ADDR_MASK, pd_idx)?;
+        let pde = read_entry_ext(ram, self.ext_pool_base, ext, pdpte & PTE_ADDR_MASK, pd_idx)?;
         if (pde & PTE_PRESENT) == 0 {
-            return Ok(());
+            return Ok(false);
         }
-        write_entry(ram, pde & PTE_ADDR_MASK, pt_idx, 0)
+        let pt_gpa = pde & PTE_ADDR_MASK;
+        let prev = read_entry_ext(ram, self.ext_pool_base, ext, pt_gpa, pt_idx)?;
+        if prev != 0 {
+            write_entry_ext(ram, self.ext_pool_base, ext, pt_gpa, pt_idx, 0)?;
+        }
+        Ok((prev & PTE_PRESENT) != 0)
     }
 
     /// Inspect current mapped permissions of a 4 KiB virtual page, or `None` if unmapped.
     pub fn lookup_page(&self, ram: &[u8], va: u64) -> Option<PagePerms> {
+        self.lookup_page_ext(ram, &[], va)
+    }
+
+    /// Inspect current mapped permissions of a 4 KiB virtual page with overflow PT pool `ext`.
+    pub fn lookup_page_ext(&self, ram: &[u8], ext: &[u8], va: u64) -> Option<PagePerms> {
+        self.lookup_page_pa_ext(ram, ext, va).map(|(_, perms)| perms)
+    }
+
+    /// Inspect current mapped `(pa, perms)` of a 4 KiB virtual page with overflow PT pool `ext`.
+    pub fn lookup_page_pa_ext(&self, ram: &[u8], ext: &[u8], va: u64) -> Option<(u64, PagePerms)> {
         if (va & 0xFFF) != 0 {
             return None;
         }
@@ -245,48 +352,61 @@ impl PageTableManager {
         let pd_idx = ((va >> 21) & 0x1FF) as usize;
         let pt_idx = ((va >> 12) & 0x1FF) as usize;
 
-        let pml4e = read_entry(ram, self.pml4_gpa, pml4_idx).ok()?;
+        let pml4e = read_entry_ext(ram, self.ext_pool_base, ext, self.pml4_gpa, pml4_idx).ok()?;
         if (pml4e & PTE_PRESENT) == 0 {
             return None;
         }
-        let pdpte = read_entry(ram, pml4e & PTE_ADDR_MASK, pdpt_idx).ok()?;
+        let pdpte =
+            read_entry_ext(ram, self.ext_pool_base, ext, pml4e & PTE_ADDR_MASK, pdpt_idx).ok()?;
         if (pdpte & PTE_PRESENT) == 0 {
             return None;
         }
-        let pde = read_entry(ram, pdpte & PTE_ADDR_MASK, pd_idx).ok()?;
+        let pde =
+            read_entry_ext(ram, self.ext_pool_base, ext, pdpte & PTE_ADDR_MASK, pd_idx).ok()?;
         if (pde & PTE_PRESENT) == 0 {
             return None;
         }
-        let pte = read_entry(ram, pde & PTE_ADDR_MASK, pt_idx).ok()?;
+        let pte = read_entry_ext(ram, self.ext_pool_base, ext, pde & PTE_ADDR_MASK, pt_idx).ok()?;
         if (pte & PTE_PRESENT) == 0 {
             return None;
         }
-        PagePerms::new(
+        let perms = PagePerms::new(
             true,
             (pte & PTE_WRITABLE) != 0,
             (pte & PTE_NX) == 0,
             (pte & PTE_USER) != 0,
         )
-        .ok()
+        .ok()?;
+        Some((pte & PTE_ADDR_MASK, perms))
     }
 
-    fn ensure_next_table(
+    fn ensure_next_table_ext(
         &mut self,
         ram: &mut [u8],
+        ext: &mut [u8],
         table_gpa: u64,
         idx: usize,
         extra_flags: u64,
     ) -> Result<u64, PageTableError> {
-        let existing = read_entry(ram, table_gpa, idx)?;
+        let existing = read_entry_ext(ram, self.ext_pool_base, ext, table_gpa, idx)?;
         if (existing & PTE_PRESENT) != 0 {
             if (existing & extra_flags) != extra_flags {
-                write_entry(ram, table_gpa, idx, existing | extra_flags)?;
+                write_entry_ext(
+                    ram,
+                    self.ext_pool_base,
+                    ext,
+                    table_gpa,
+                    idx,
+                    existing | extra_flags,
+                )?;
             }
             return Ok(existing & PTE_ADDR_MASK);
         }
-        let child = self.alloc_table(ram)?;
-        write_entry(
+        let child = self.alloc_table_ext(ram, ext)?;
+        write_entry_ext(
             ram,
+            self.ext_pool_base,
+            ext,
             table_gpa,
             idx,
             (child & PTE_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE | extra_flags,
@@ -308,7 +428,23 @@ fn zero_page(ram: &mut [u8], gpa: u64) -> Result<(), PageTableError> {
     Ok(())
 }
 
-fn read_entry(ram: &[u8], table_gpa: u64, idx: usize) -> Result<u64, PageTableError> {
+fn read_entry_ext(
+    ram: &[u8],
+    ext_base: u64,
+    ext: &[u8],
+    table_gpa: u64,
+    idx: usize,
+) -> Result<u64, PageTableError> {
+    if ext_base != 0 && table_gpa >= ext_base {
+        let off = (table_gpa - ext_base) as usize + idx * 8;
+        if off + 8 > ext.len() {
+            return Err(PageTableError::OutOfBounds {
+                addr: table_gpa.saturating_add((idx * 8) as u64),
+                len: 8,
+            });
+        }
+        return Ok(u64::from_le_bytes(ext[off..off + 8].try_into().unwrap()));
+    }
     let off = table_gpa as usize + idx * 8;
     if off + 8 > ram.len() {
         return Err(PageTableError::OutOfBounds {
@@ -319,7 +455,25 @@ fn read_entry(ram: &[u8], table_gpa: u64, idx: usize) -> Result<u64, PageTableEr
     Ok(u64::from_le_bytes(ram[off..off + 8].try_into().unwrap()))
 }
 
-fn write_entry(ram: &mut [u8], table_gpa: u64, idx: usize, val: u64) -> Result<(), PageTableError> {
+fn write_entry_ext(
+    ram: &mut [u8],
+    ext_base: u64,
+    ext: &mut [u8],
+    table_gpa: u64,
+    idx: usize,
+    val: u64,
+) -> Result<(), PageTableError> {
+    if ext_base != 0 && table_gpa >= ext_base {
+        let off = (table_gpa - ext_base) as usize + idx * 8;
+        if off + 8 > ext.len() {
+            return Err(PageTableError::OutOfBounds {
+                addr: table_gpa.saturating_add((idx * 8) as u64),
+                len: 8,
+            });
+        }
+        ext[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        return Ok(());
+    }
     let off = table_gpa as usize + idx * 8;
     if off + 8 > ram.len() {
         return Err(PageTableError::OutOfBounds {
@@ -386,6 +540,7 @@ pub fn write_descriptor_tables(
     for vector in 0..256usize {
         let handler_off = match vector {
             0 => tramp.fault_de_off,
+            3 => tramp.fault_bp_off,
             6 => tramp.fault_ud_off,
             8 => tramp.fault_df_off,
             13 => tramp.fault_gp_off,

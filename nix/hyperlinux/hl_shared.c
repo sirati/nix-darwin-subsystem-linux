@@ -1728,6 +1728,9 @@ static int cow_materialize_page_locked(guest_t *g, uint64_t page_va, int require
     } else {
         guest_region_remove(g, page_va, page_va + 4096);
         guest_high_va_mark_mapped(g, page_va & ~(BLOCK - 1), effective_prot);
+        guest_sparse_va_add(g, page_va, page_va + 4096, effective_prot,
+                            LINUX_MAP_PRIVATE | HL_REGION_EVER_MAPPED,
+                            saved_path[0] ? saved_path : NULL);
     }
     g->need_tlbi = 1;
     return 1;

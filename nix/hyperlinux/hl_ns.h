@@ -127,6 +127,11 @@ int hl_ns_fork_receive(int sock, int64_t *pid, int64_t *ppid);
 /* Allocate the guest pid for a new child in the caller's active pid
  * namespace, or 0 to use the process-local allocator. */
 int64_t hl_ns_alloc_pid(void);
+/* Translate a peer's host PID into the calling process's active PID namespace
+ * (for SOCK_SEQPACKET SCM_CREDENTIALS across PID namespaces). Returns the
+ * translated PID, 0 if invisible in our PID namespace, or fallback_pid if
+ * sender_host is not a known task in our namespace registry. */
+int32_t hl_ns_translate_host_pid(pid_t sender_host, int32_t fallback_pid);
 /* After exec: recompute capabilities (no file capabilities, no setuid). */
 void hl_ns_exec_commit(int no_new_privs);
 /* Before exit: an init process takes its pid namespace down. */

@@ -2057,9 +2057,21 @@ class AtspiClient:
             role_id, role_name = self._get_role(bus, path, deadline=deadline)
 
             # Skip unmapped top-level dialogs/frames (e.g. KDE Plasma's pre-created
-            # hidden popup windows) when the caller requires SHOWING nodes.
+            # hidden popup windows) and hidden shallow GNOME Shell containers (e.g.
+            # unmapped Overview/DateMenu subtrees) when the caller requires SHOWING.
             cached_states: Optional[Set[str]] = None
-            if root_refs is None and depth == 1 and "SHOWING" in req_states and role_name in ("frame", "window", "dialog"):
+            if (
+                root_refs is None
+                and "SHOWING" in req_states
+                and (
+                    (depth == 1 and role_name in ("frame", "window", "dialog"))
+                    or (
+                        2 <= depth <= 4
+                        and "gnome-shell" in app_name.lower()
+                        and role_name in ("panel", "filler", "menu", "popup menu", "dialog", "frame", "window")
+                    )
+                )
+            ):
                 cached_states = self.get_states(bus, path, deadline=deadline)
                 if "SHOWING" not in cached_states:
                     continue
@@ -2082,7 +2094,21 @@ class AtspiClient:
                         desc = ""
                 if desc and name_pat.search(desc):
                     name_ok = True
-                else:
+                elif role_name not in (
+                    "panel",
+                    "filler",
+                    "frame",
+                    "window",
+                    "grouping",
+                    "scroll pane",
+                    "viewport",
+                    "split pane",
+                    "separator",
+                    "scroll bar",
+                    "tool bar",
+                    "menu bar",
+                    "application",
+                ):
                     t = self._eff_timeout(deadline)
                     if t is not None:
                         try:

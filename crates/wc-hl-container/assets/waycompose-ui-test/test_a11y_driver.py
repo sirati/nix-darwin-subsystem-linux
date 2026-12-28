@@ -45,7 +45,9 @@ from a11y_driver import (
     EVDEV_INJECT_BUTTON,
     EVDEV_INJECT_KEY,
     EvdevInjector,
+    KEY_ESC,
     KEY_LEFTMETA,
+    KEY_S,
     MSG_TYPE_ERROR,
     MSG_TYPE_METHOD_CALL,
     MSG_TYPE_METHOD_RETURN,
@@ -2596,6 +2598,647 @@ class TestAtspiDriverAndSuite(unittest.TestCase):
             self.assertIsNotNone(pop_repo)
             assert pop_repo is not None
             self.assertEqual(pop_repo.extents, (680, 708, 440, 440))
+
+    def test_kde_wifi_popup_handles_lingering_kickoff_cached_geometry_and_idle_retry(self) -> None:
+        """Mirror Wave 89 R2 KDE Plasma 6 (1766x1103) failure modes:
+        1) Kickoff [8,550,649,501] still SHOWING after start_menu's first ESC is dismissed before Networks click.
+        2) Cached [1318,611,440,440] frame lacking SHOWING on outer frame still matches SHOWING inner controls
+           while closed inner controls never false-positive.
+        3) Dropped atspi:click while plasmashell is responsive retries once via evdev_click at [1606,1077]."""
+        import suite as suite_mod
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "kde-w89-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "kde-w89-a11y.sock")
+        mgr_sock = os.path.join(tmp.name, "kde-w89-mgr.sock")
+
+        showing_word = (1 << 25) | (1 << 30) | (1 << 8)
+        hidden_word = 1 << 8
+
+        state: Dict[str, Any] = {
+            "mode": "lingering_kickoff",
+            "kickoff_open": False,
+            "esc_seen": 0,
+            "net_open": False,
+            "last_abs": [0, 0],
+        }
+
+        def on_evdev(ev: Tuple[Any, ...]) -> None:
+            if ev[0] == "abs":
+                state["last_abs"] = [ev[1], ev[2]]
+            elif ev[0] == "key" and ev[1] == KEY_ESC and ev[2]:
+                state["esc_seen"] += 1
+                if state["mode"] == "lingering_kickoff":
+                    # First ESC lands before Kickoff finishes mapping; second ESC dismisses Kickoff.
+                    if state["esc_seen"] >= 2:
+                        state["kickoff_open"] = False
+                else:
+                    state["kickoff_open"] = False
+            elif ev[0] == "btn" and ev[1] == BTN_LEFT and ev[2]:
+                lx = state["last_abs"][0] * 1766.0 / 65535.0
+                ly = state["last_abs"][1] * 1103.0 / 65535.0
+                if 1585 <= lx <= 1625 and 1055 <= ly <= 1095:
+                    if not state["kickoff_open"]:
+                        state["net_open"] = True
+
+        stop_mgr = self._start_mock_evdev_manager(mgr_sock, on_evdev)
+        self.addCleanup(stop_mgr)
+
+        def build_nodes() -> Dict[Tuple[str, str], Dict[str, Any]]:
+            mode = state["mode"]
+            kickoff_states = [showing_word, 0] if state["kickoff_open"] else [hidden_word, 0]
+            if mode == "cached_unflagged_open":
+                net_frame_states = [hidden_word, 0]
+                net_frame_extents: Optional[Tuple[int, int, int, int]] = (1318, 611, 440, 440)
+                child_states = [showing_word, 0] if state["net_open"] else [hidden_word, 0]
+                net_children = [(":1.9", "/nm_configure")]
+            elif mode == "cached_unflagged_closed":
+                net_frame_states = [hidden_word, 0]
+                net_frame_extents = (1318, 611, 440, 440)
+                child_states = [hidden_word, 0]
+                net_children = [(":1.9", "/nm_configure")]
+            else:
+                net_frame_states = [showing_word, 0] if state["net_open"] else [hidden_word, 0]
+                net_frame_extents = (1318, 611, 440, 440) if state["net_open"] else None
+                child_states = [showing_word, 0]
+                net_children = [(":1.9", "/nm_configure")] if state["net_open"] else []
+
+            return {
+                (":1.9", "/org/a11y/atspi/accessible/root"): {
+                    "name": "plasmashell",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (0, 0, 1766, 1103),
+                    "children": [
+                        (":1.9", "/desktop"),
+                        (":1.9", "/panel"),
+                        (":1.9", "/kickoff"),
+                        (":1.9", "/net_popup"),
+                    ],
+                },
+                (":1.9", "/desktop"): {
+                    "name": "Desktop @ QRect(0,0 1766x1103) ",
+                    "role_id": 23,
+                    "role_name": "frame",
+                    "states": [showing_word, 0],
+                    "extents": (0, 0, 1766, 1103),
+                    "children": [],
+                },
+                (":1.9", "/panel"): {
+                    "name": "",
+                    "role_id": 23,
+                    "role_name": "frame",
+                    "states": [showing_word, 0],
+                    "extents": (0, 1051, 1766, 52),
+                    "children": [(":1.9", "/launcher"), (":1.9", "/net_btn")],
+                },
+                (":1.9", "/launcher"): {
+                    "name": "Application Launcher",
+                    "role_id": 43,
+                    "role_name": "push button",
+                    "states": [showing_word, 0],
+                    "extents": (15, 1063, 28, 28),
+                    "actions": [("click", "Open Application Launcher", "")],
+                    "children": [],
+                },
+                (":1.9", "/net_btn"): {
+                    "name": "Networks",
+                    "role_id": 43,
+                    "role_name": "push button",
+                    "states": [showing_word, 0],
+                    "extents": (1595, 1066, 22, 22),
+                    "actions": [("click", "Open Networks", "")],
+                    "children": [],
+                },
+                (":1.9", "/kickoff"): {
+                    "name": "",
+                    "role_id": 23,
+                    "role_name": "frame",
+                    "states": kickoff_states,
+                    "extents": (8, 550, 649, 501),
+                    "children": [],
+                },
+                (":1.9", "/net_popup"): {
+                    "name": "",
+                    "role_id": 23,
+                    "role_name": "frame",
+                    "states": net_frame_states,
+                    "extents": net_frame_extents,
+                    "children": net_children,
+                },
+                (":1.9", "/nm_configure"): {
+                    "name": "Configure Network Connections...",
+                    "role_id": 43,
+                    "role_name": "push button",
+                    "states": child_states,
+                    "extents": (1689, 615, 30, 30),
+                    "actions": [("click", "Configure", "")],
+                    "children": [],
+                },
+                (":1.apps", "/app"): {
+                    "name": "macOS Apps Manager",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (100, 100, 640, 480),
+                    "children": [],
+                },
+                (":1.hw", "/app"): {
+                    "name": "macOS Hardware Settings",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (120, 120, 640, 480),
+                    "children": [],
+                },
+                (":1.term", "/app"): {
+                    "name": "konsole",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (140, 140, 720, 460),
+                    "children": [],
+                },
+            }
+
+        def sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            if msg.destination == "org.kde.KWin" and msg.member == "supportInformation":
+                return "s", ("Screen 0:\nGeometry: 0,0,1766x1103\n",)
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", (
+                    [
+                        (":1.9", "/org/a11y/atspi/accessible/root"),
+                        (":1.apps", "/app"),
+                        (":1.hw", "/app"),
+                        (":1.term", "/app"),
+                    ],
+                )
+            nodes = build_nodes()
+            node = nodes[(msg.destination or "", msg.path or "")]
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                return "v", (DbusVariant("s", node.get(msg.body[1].lower(), "")),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    return "a(so)", (list(node.get("children", [])),)
+                if msg.member == "GetRole":
+                    return "u", (node["role_id"],)
+                if msg.member == "GetRoleName":
+                    return "s", (node["role_name"],)
+                if msg.member == "GetState":
+                    return "au", (node["states"],)
+                if msg.member == "GetInterfaces":
+                    ifaces = [ATSPI_ACCESSIBLE_IFACE]
+                    if node.get("extents") is not None:
+                        ifaces.append(ATSPI_COMPONENT_IFACE)
+                    if node.get("actions"):
+                        ifaces.append(ATSPI_ACTION_IFACE)
+                    return "as", (ifaces,)
+            if msg.interface == ATSPI_COMPONENT_IFACE:
+                if msg.member == "GetExtents":
+                    ext = node.get("extents")
+                    if ext is None:
+                        raise KeyError("no extents")
+                    return "(iiii)", (ext,)
+                if msg.member == "GrabFocus":
+                    return "b", (True,)
+            if msg.interface == ATSPI_ACTION_IFACE:
+                if msg.member == "GetActions":
+                    return "a(sss)", (node.get("actions", []),)
+                if msg.member == "DoAction":
+                    if msg.path == "/launcher":
+                        state["kickoff_open"] = True
+                    elif msg.path == "/net_btn":
+                        if state["mode"] == "dropped_atspi_click":
+                            # Simulate dropped atspi:click; retry via evdev_click opens it.
+                            return "b", (True,)
+                        if state["kickoff_open"]:
+                            # Clicking Networks while Kickoff is open only dismisses Kickoff.
+                            state["kickoff_open"] = False
+                        elif state["mode"] != "cached_unflagged_closed":
+                            state["net_open"] = True
+                    return "b", (True,)
+            raise KeyError(f"{msg.interface}.{msg.member}")
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        with AtspiClient(
+            session_bus_address=f"unix:path={sess_sock}",
+            enable_screen_reader=False,
+            timeout=3.0,
+            call_timeout=0.25,
+        ) as client, EvdevInjector(mgr_sock) as inj:
+            # Subtest A: Lingering Kickoff dismissed before clicking Networks -> full ui_smoke PASS.
+            state.update({"mode": "lingering_kickoff", "kickoff_open": False, "esc_seen": 0, "net_open": False})
+            smoke_res = run_ui_smoke(
+                client,
+                "kde",
+                timeout=5.0,
+                report_dir=os.path.join(tmp.name, "w89-kde-fail"),
+                capture_screenshot=False,
+                injector=inj,
+                allow_launch=False,
+            )
+            self.assertTrue(smoke_res["passed"], smoke_res)
+            self.assertEqual(smoke_res["checks"]["wifi_popup"]["tray"]["popup_frame_bounds"], [1318, 611, 440, 440])
+            self.assertEqual(smoke_res["checks"]["wifi_popup"]["popup_name"], "Configure Network Connections...")
+
+            # Subtest B1: Cached [1318,611,440,440] frame lacks SHOWING, inner child IS SHOWING -> PASS.
+            state.update({"mode": "cached_unflagged_open", "kickoff_open": False, "esc_seen": 0, "net_open": False})
+            tray_b1, pop_b1 = suite_mod._open_wifi_popup(
+                client,
+                suite_mod.DE_PROFILES["kde"],
+                de="kde",
+                injector=inj,
+                screen_size=(1766, 1103),
+                tray_timeout=1.0,
+                popup_timeout=1.5,
+            )
+            self.assertIsNotNone(pop_b1)
+            assert pop_b1 is not None
+            self.assertEqual(pop_b1.name, "Configure Network Connections...")
+            self.assertEqual(tray_b1.get("popup_frame_bounds"), [1318, 611, 440, 440])
+
+            # Subtest B2: Cached [1318,611,440,440] frame with NON-SHOWING inner child -> MUST NOT false-positive.
+            state.update({"mode": "cached_unflagged_closed", "kickoff_open": False, "esc_seen": 0, "net_open": False})
+            _, pop_b2 = suite_mod._open_wifi_popup(
+                client,
+                suite_mod.DE_PROFILES["kde"],
+                de="kde",
+                injector=inj,
+                screen_size=(1766, 1103),
+                tray_timeout=1.0,
+                popup_timeout=0.7,
+            )
+            self.assertIsNone(pop_b2, "closed cached frame with non-showing children must not false-positive")
+
+            # Subtest C: Dropped atspi:click while plasmashell stays responsive -> single evdev_click retry opens it.
+            state.update({"mode": "dropped_atspi_click", "kickoff_open": False, "esc_seen": 0, "net_open": False})
+            tray_c, pop_c = suite_mod._open_wifi_popup(
+                client,
+                suite_mod.DE_PROFILES["kde"],
+                de="kde",
+                injector=inj,
+                screen_size=(1766, 1103),
+                tray_timeout=1.0,
+                popup_timeout=2.2,
+            )
+            self.assertIsNotNone(pop_c, f"expected evdev_click retry to open popup: {tray_c}")
+            self.assertEqual(tray_c.get("retry_method"), "evdev_click")
+            self.assertEqual(tray_c.get("popup_frame_bounds"), [1318, 611, 440, 440])
+
+    def test_gnome50_wifi_popup_overview_dismissal_pruned_bfs_and_super_s_toggle_recovery(self) -> None:
+        """Mirror Wave 89 R2 GNOME 50.4 (1536x960, System [1432,0,104,32]) failure modes:
+        1) Hidden Overview subtree is pruned by find_nodes(..., required_states=('SHOWING',)).
+        2) Overview still CHECKED after start_menu's first ESC is cleanly dismissed before System click.
+        3) System already CHECKED/EXPANDED on slow scan never sends Super+S to toggle Quick Settings closed.
+        4) When both initial click and Super+S fail (e.g. Overview open), ESC + evdev_click_retry recovers."""
+        import suite as suite_mod
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "g50-w89-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "g50-w89-a11y.sock")
+        mgr_sock = os.path.join(tmp.name, "g50-w89-mgr.sock")
+
+        showing_word = (1 << 25) | (1 << 30) | (1 << 8)
+        checked_showing_word = showing_word | (1 << 4)
+        hidden_word = 1 << 8
+
+        state: Dict[str, Any] = {
+            "mode": "overview_dismiss",
+            "overview_open": False,
+            "qs_open": False,
+            "qs_visible_at": 0.0,
+            "wifi_open": False,
+            "esc_seen": 0,
+            "super_held": False,
+            "super_s_count": 0,
+            "last_abs": [0, 0],
+            "hidden_decoy_visits": 0,
+        }
+
+        def on_evdev(ev: Tuple[Any, ...]) -> None:
+            if ev[0] == "abs":
+                state["last_abs"] = [ev[1], ev[2]]
+            elif ev[0] == "key":
+                code, pressed = ev[1], ev[2]
+                if code == KEY_LEFTMETA:
+                    state["super_held"] = pressed
+                elif code == KEY_S and pressed and state["super_held"]:
+                    state["super_s_count"] += 1
+                    # Super+S toggles Quick Settings; ignored if Overview is stuck open in retry test.
+                    if state["mode"] != "click_retry_after_super_s":
+                        state["qs_open"] = not state["qs_open"]
+                elif code == KEY_ESC and pressed:
+                    state["esc_seen"] += 1
+                    if state["mode"] == "overview_dismiss":
+                        # First ESC lands during Overview animation; second ESC dismisses Overview.
+                        if state["esc_seen"] >= 2:
+                            state["overview_open"] = False
+                    else:
+                        state["overview_open"] = False
+                        state["qs_open"] = False
+            elif ev[0] == "btn" and ev[1] == BTN_LEFT and ev[2]:
+                lx = state["last_abs"][0] * 1536.0 / 65535.0
+                ly = state["last_abs"][1] * 960.0 / 65535.0
+                if 0 <= lx <= 72 and 0 <= ly <= 32:
+                    state["overview_open"] = not state["overview_open"]
+                elif 1432 <= lx <= 1536 and 0 <= ly <= 32:
+                    if state["mode"] == "click_retry_after_super_s" and state["overview_open"]:
+                        # First click absorbed while Overview is still open.
+                        return
+                    state["qs_open"] = not state["qs_open"]
+                    if state["mode"] == "slow_checked_qs" and state["qs_open"]:
+                        # System flips CHECKED immediately, Quick Settings actors map after first_wait.
+                        state["qs_visible_at"] = time.monotonic() + 0.95
+                elif state["qs_open"] and 1475 <= lx <= 1511 and 307 <= ly <= 355:
+                    state["wifi_open"] = True
+
+        stop_mgr = self._start_mock_evdev_manager(mgr_sock, on_evdev)
+        self.addCleanup(stop_mgr)
+
+        hidden_decoys = [f"/ov_decoy_{i}" for i in range(60)]
+
+        def build_nodes() -> Dict[Tuple[str, str], Dict[str, Any]]:
+            ov_states = [showing_word, 0] if state["overview_open"] else [hidden_word, 0]
+            act_states = [checked_showing_word, 0] if state["overview_open"] else [showing_word, 0]
+            sys_states = [checked_showing_word, 0] if state["qs_open"] else [showing_word, 0]
+            qs_mapped = state["qs_open"] and time.monotonic() >= state["qs_visible_at"]
+            qs_states = [showing_word, 0] if qs_mapped else [hidden_word, 0]
+
+            nodes: Dict[Tuple[str, str], Dict[str, Any]] = {
+                (":1.0", "/app"): {
+                    "name": "gnome-shell",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (0, 0, 1536, 960),
+                    "children": [(":1.0", "/stage")],
+                },
+                (":1.0", "/stage"): {
+                    "name": "Main stage",
+                    "role_id": 69,
+                    "role_name": "window",
+                    "states": [showing_word, 0],
+                    "extents": (0, 54, 88, 55),
+                    "children": [(":1.0", "/uigroup")],
+                },
+                (":1.0", "/uigroup"): {
+                    "name": "uiGroup",
+                    "role_id": 21,
+                    "role_name": "filler",
+                    "states": [showing_word, 0],
+                    "extents": (0, 0, 1536, 960),
+                    "children": [(":1.0", "/overview"), (":1.0", "/panelBox"), (":1.0", "/qs")],
+                },
+                (":1.0", "/overview"): {
+                    "name": "Overview",
+                    "role_id": 38,
+                    "role_name": "panel",
+                    "states": ov_states,
+                    "extents": (0, 0, 1536, 960),
+                    "children": [(":1.0", p) for p in hidden_decoys],
+                },
+                (":1.0", "/panelBox"): {
+                    "name": "panelBox",
+                    "role_id": 38,
+                    "role_name": "panel",
+                    "states": [showing_word, 0],
+                    "extents": (0, 0, 1536, 32),
+                    "children": [(":1.0", "/activities"), (":1.0", "/system")],
+                },
+                (":1.0", "/activities"): {
+                    "name": "Activities",
+                    "role_id": 62,
+                    "role_name": "toggle button",
+                    "states": act_states,
+                    "extents": (0, 0, 72, 32),
+                    "actions": [],
+                    "children": [],
+                },
+                (":1.0", "/system"): {
+                    "name": "System",
+                    "role_id": 33,
+                    "role_name": "menu bar",
+                    "states": sys_states,
+                    "extents": (1432, 0, 104, 32),
+                    "actions": [],
+                    "children": [],
+                },
+                (":1.0", "/qs"): {
+                    "name": "Quick Settings",
+                    "role_id": 38,
+                    "role_name": "panel",
+                    "states": qs_states,
+                    "extents": (1140, 36, 380, 340),
+                    "actions": [],
+                    "children": [(":1.0", "/open_menu"), (":1.0", "/airplane")] if qs_mapped else [],
+                },
+                (":1.0", "/open_menu"): {
+                    "name": "Open menu",
+                    "role_id": 43,
+                    "role_name": "push button",
+                    "states": [showing_word, 0],
+                    "extents": (1475, 307, 36, 48),
+                    "actions": [],
+                    "children": [],
+                },
+                (":1.0", "/airplane"): {
+                    "name": "Airplane Mode",
+                    "role_id": 62,
+                    "role_name": "toggle button",
+                    "states": [showing_word, 0],
+                    "extents": (1187, 321, 104, 19),
+                    "actions": [],
+                    "children": [],
+                },
+                (":1.apps", "/app"): {
+                    "name": "macOS Apps Manager",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (0, 0, 1094, 600),
+                    "children": [],
+                },
+                (":1.hw", "/app"): {
+                    "name": "macOS Hardware Settings",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (0, 0, 620, 560),
+                    "children": [],
+                },
+                (":1.term", "/app"): {
+                    "name": "kgx",
+                    "role_id": 75,
+                    "role_name": "application",
+                    "states": [showing_word, 0],
+                    "extents": (0, 0, 720, 460),
+                    "children": [],
+                },
+            }
+            for p in hidden_decoys:
+                nodes[(":1.0", p)] = {
+                    "name": "Hidden App Tile",
+                    "role_id": 43,
+                    "role_name": "push button",
+                    "states": [hidden_word, 0],
+                    "extents": (0, 0, 64, 64),
+                    "actions": [],
+                    "children": [],
+                }
+            return nodes
+
+        def sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            if msg.interface == "org.gnome.Mutter.DisplayConfig" and msg.member == "GetCurrentState":
+                monitors = [
+                    (
+                        ("eDP-1", "WCP", "Waycompose", "1"),
+                        [("2560x1600@60", 2560, 1600, 60.0, 1.6666667, [1.0, 1.6666667, 2.0], {"is-current": DbusVariant("b", True)})],
+                        {},
+                    )
+                ]
+                logical_monitors = [
+                    (0, 0, 2560.0 / 1536.0, 0, True, [("eDP-1", "WCP", "Waycompose", "1")], {})
+                ]
+                return "ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv}", (1, monitors, logical_monitors, {})
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", (
+                    [(":1.0", "/app"), (":1.apps", "/app"), (":1.hw", "/app"), (":1.term", "/app")],
+                )
+            if msg.path and msg.path.startswith("/ov_decoy_"):
+                state["hidden_decoy_visits"] += 1
+            nodes = build_nodes()
+            node = nodes[(msg.destination or "", msg.path or "")]
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                return "v", (DbusVariant("s", node.get(msg.body[1].lower(), "")),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    return "a(so)", (list(node.get("children", [])),)
+                if msg.member == "GetRole":
+                    return "u", (node["role_id"],)
+                if msg.member == "GetRoleName":
+                    return "s", (node["role_name"],)
+                if msg.member == "GetState":
+                    return "au", (node["states"],)
+                if msg.member == "GetInterfaces":
+                    return "as", ([ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE],)
+            if msg.interface == ATSPI_COMPONENT_IFACE and msg.member == "GetExtents":
+                return "(iiii)", (node["extents"],)
+            raise KeyError(f"{msg.interface}.{msg.member}")
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        with AtspiClient(session_bus_address=f"unix:path={sess_sock}", timeout=3.0) as client, EvdevInjector(mgr_sock) as inj:
+            # Subtest A: Overview dismissed cleanly + hidden Overview decoys pruned during SHOWING BFS.
+            state.update(
+                {
+                    "mode": "overview_dismiss",
+                    "overview_open": False,
+                    "qs_open": False,
+                    "qs_visible_at": 0.0,
+                    "wifi_open": False,
+                    "esc_seen": 0,
+                    "super_s_count": 0,
+                    "hidden_decoy_visits": 0,
+                }
+            )
+            smoke_res = run_ui_smoke(
+                client,
+                "gnome",
+                timeout=5.0,
+                report_dir=os.path.join(tmp.name, "g50-w89-fail"),
+                capture_screenshot=False,
+                injector=inj,
+                allow_launch=False,
+            )
+            self.assertTrue(smoke_res["passed"], smoke_res)
+            self.assertEqual(smoke_res["checks"]["wifi_popup"]["tray"]["trigger_method"], "evdev_click")
+            self.assertEqual(smoke_res["checks"]["wifi_popup"]["popup_name"], "Airplane Mode")
+            self.assertEqual(state["super_s_count"], 0)
+            self.assertFalse(state["overview_open"])
+            # Hidden Overview subtree (60 decoys) should be pruned when searching SHOWING nodes!
+            state["hidden_decoy_visits"] = 0
+            client.find_nodes(
+                app_regex="gnome-shell",
+                role_regex=suite_mod.DE_PROFILES["gnome"]["wifi_popup"]["role"],
+                name_regex=suite_mod.DE_PROFILES["gnome"]["wifi_popup"]["name"],
+                required_states=("SHOWING",),
+                deadline=time.monotonic() + 1.0,
+            )
+            self.assertEqual(state["hidden_decoy_visits"], 0, "hidden Overview subtree should be pruned")
+
+            # Subtest B: System already CHECKED while Quick Settings finishes mapping -> must NOT send Super+S!
+            state.update(
+                {
+                    "mode": "slow_checked_qs",
+                    "overview_open": False,
+                    "qs_open": False,
+                    "qs_visible_at": 0.0,
+                    "wifi_open": False,
+                    "esc_seen": 0,
+                    "super_s_count": 0,
+                }
+            )
+            tray_b, pop_b = suite_mod._open_wifi_popup(
+                client,
+                suite_mod.DE_PROFILES["gnome"],
+                de="gnome",
+                injector=inj,
+                screen_size=(1536, 960),
+                tray_timeout=1.0,
+                popup_timeout=1.5,
+            )
+            self.assertIsNotNone(pop_b, f"expected slow CHECKED Quick Settings to succeed: {tray_b}")
+            self.assertEqual(state["super_s_count"], 0, "must not toggle already-CHECKED Quick Settings closed with Super+S")
+            self.assertEqual(tray_b.get("trigger_method"), "evdev_click")
+
+            # Subtest C: Overview stuck open blocks click #1 AND Super+S -> ESC + evdev_click_retry recovers!
+            state.update(
+                {
+                    "mode": "click_retry_after_super_s",
+                    "overview_open": True,
+                    "qs_open": False,
+                    "qs_visible_at": 0.0,
+                    "wifi_open": False,
+                    "esc_seen": 0,
+                    "super_s_count": 0,
+                }
+            )
+            tray_c, pop_c = suite_mod._open_wifi_popup(
+                client,
+                suite_mod.DE_PROFILES["gnome"],
+                de="gnome",
+                injector=inj,
+                screen_size=(1536, 960),
+                tray_timeout=1.0,
+                popup_timeout=2.4,
+            )
+            self.assertIsNotNone(pop_c, f"expected ESC + evdev_click_retry recovery: {tray_c}")
+            self.assertEqual(tray_c.get("trigger_method"), "evdev_click_retry")
+            self.assertFalse(state["overview_open"])
 
 
 if __name__ == "__main__":

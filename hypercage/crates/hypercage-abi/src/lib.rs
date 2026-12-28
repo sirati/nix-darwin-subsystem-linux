@@ -65,6 +65,9 @@ pub trait HostFileLockBackend: Send + Sync {
         default_events
     }
 
+    /// Tune host OS socket buffer sizes for an OS-backed pipe pair (`r_fd`, `w_fd`).
+    fn tune_pipe_fds(&self, _r_fd: i32, _w_fd: i32, _size: usize) {}
+
     /// Record a `(host_pid, guest_pid)` mapping in the cross-fork shared PID table so
     /// `F_GETLK` translates host PIDs back to guest PIDs across parent/child/sibling VMs.
     fn register_pid_mapping(&self, _host_pid: i32, _guest_pid: i32) {}
@@ -121,6 +124,17 @@ pub trait HostFileLockBackend: Send + Sync {
     /// translating the host peer PID via the cross-fork PID map when present.
     fn unix_get_peercred(&self, _sock_fd: i32) -> Option<(i32, u32, u32)> {
         None
+    }
+
+    /// Create a native non-blocking `AF_UNIX` `SOCK_SEQPACKET` socketpair on hosts that
+    /// support it (Linux), so cross-process `SCM_RIGHTS` and `SO_PASSCRED` work natively.
+    fn unix_socketpair_seqpacket(&self) -> Result<(std::fs::File, std::fs::File), i32> {
+        Err(errno::ENOSYS)
+    }
+
+    /// Inspect a received host FD (`SCM_RIGHTS`), returning `(so_type, f_getfl_flags)`.
+    fn inspect_fd_kind(&self, _raw_fd: i32) -> (Option<i32>, i32) {
+        (None, 0)
     }
 }
 

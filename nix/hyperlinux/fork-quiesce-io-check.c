@@ -6,21 +6,50 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 #define MAX_THREADS 2
+#define SP_EL1_WORDS 1
 typedef uintptr_t hv_vcpu_t;
+typedef int hv_return_t;
+#define HV_SUCCESS 0
 typedef struct {int unused;} hv_vcpu_exit_t;
 typedef struct {
-    int active, vcpu_valid; uintptr_t vcpu; pthread_t host_thread; _Atomic int in_guest;
+    int active, vcpu_valid, vcpu_parked, host_thread_valid;
+    uint64_t vcpu_park_count;
+    int parked_state;
+    uintptr_t vcpu; pthread_t host_thread; _Atomic int in_guest;
     int64_t guest_tid, seccomp_tgid; hv_vcpu_exit_t *vexit;
-    uint64_t clear_child_tid, sp_el1; int altstack_flags, on_altstack;
+    uint64_t clear_child_tid, sp_el1, robust_list_head, robust_list_len;
+    uint64_t timer_slack_ns, default_timer_slack_ns;
+    void *files; char comm[16];
+    int altstack_flags, on_altstack;
 } thread_entry_t;
 #define GUEST_IPA_BASE 0ULL
 #define SHIM_DATA_BASE 0x200000ULL
 #define BLOCK_2MB 0x200000ULL
 #define LINUX_SS_DISABLE 2
-static uint64_t sp_el1_allocated;
+static uint64_t sp_el1_allocated[SP_EL1_WORDS];
+static uint64_t sp_el1_top_addr;
+static int live_vcpu_count, vcpu_park_threshold = 4, vcpu_pool_limit = 8;
+static _Atomic int live_vcpu_atomic, vcpu_waiters, active_thread_count, exit_group_requested;
+static int thread_seccomp_terminated(void) { return 0; }
+static void thread_vcpu_slot_acquire(void) {}
+static void thread_vcpu_slot_release(void) {}
+static hv_return_t hv_vcpu_create(hv_vcpu_t *v, hv_vcpu_exit_t **e, void *c) { *v = 0; *e = NULL; (void)c; return HV_SUCCESS; }
+static void vcpu_save_state(hv_vcpu_t v, void *s) { (void)v; (void)s; }
+static void vcpu_restore_state(hv_vcpu_t v, const void *s) { (void)v; (void)s; }
+static void thread_publish_vcpu(thread_entry_t *t, hv_vcpu_t v, hv_vcpu_exit_t *e) { t->vcpu = v; t->vexit = e; t->vcpu_valid = 1; }
+static void thread_retire_vcpu(thread_entry_t *t) { t->vcpu_valid = 0; }
+static void *hl_fd_current(void) { return NULL; }
+static const char *proc_get_elf_path(void) { return "hl"; }
+static int pthread_cond_timedwait_relative_np(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *r) {
+    struct timespec d; clock_gettime(CLOCK_REALTIME, &d);
+    d.tv_sec += r->tv_sec; d.tv_nsec += r->tv_nsec;
+    if (d.tv_nsec >= 1000000000L) { d.tv_sec++; d.tv_nsec -= 1000000000L; }
+    return pthread_cond_timedwait(c, m, &d);
+}
 static void thread_ptrace_init(thread_entry_t *t) {(void)t;}
 static thread_entry_t thread_table[MAX_THREADS];
 static pthread_mutex_t thread_lock = PTHREAD_MUTEX_INITIALIZER;

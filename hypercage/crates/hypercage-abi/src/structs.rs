@@ -297,6 +297,9 @@ pub struct LinuxSigInfo {
     pub si_addr: Option<u64>,
     /// Optional RT/sigqueue `union sigval` (`_sifields._rt.si_sigval`, bytes 24..32).
     pub si_value: Option<u64>,
+    /// Optional `SIGSYS` (`SECCOMP_RET_TRAP`) `_sifields._sigsys` payload:
+    /// `(si_call_addr, si_syscall, si_arch)` serialized at bytes 16..24, 24..28, 28..32.
+    pub si_sigsys: Option<(u64, i32, u32)>,
 }
 
 impl LinuxSigInfo {
@@ -307,8 +310,12 @@ impl LinuxSigInfo {
         out[0..4].copy_from_slice(&self.si_signo.to_le_bytes());
         out[4..8].copy_from_slice(&self.si_errno.to_le_bytes());
         out[8..12].copy_from_slice(&self.si_code.to_le_bytes());
-        // 12..16: x86_64 padding before _sifields union
-        if let Some(addr) = self.si_addr {
+        // 12..16: x86_64/arm64 64-bit alignment padding before _sifields union
+        if let Some((call_addr, syscall_nr, arch)) = self.si_sigsys {
+            out[16..24].copy_from_slice(&call_addr.to_le_bytes());
+            out[24..28].copy_from_slice(&syscall_nr.to_le_bytes());
+            out[28..32].copy_from_slice(&arch.to_le_bytes());
+        } else if let Some(addr) = self.si_addr {
             out[16..24].copy_from_slice(&addr.to_le_bytes());
         } else {
             out[16..20].copy_from_slice(&self.si_pid.to_le_bytes());
@@ -721,9 +728,9 @@ impl LinuxStatfs {
         Self {
             f_type: 0x0102_1994, // TMPFS_MAGIC
             f_bsize: 4096,
-            f_blocks: 1_048_576,
-            f_bfree: 524_288,
-            f_bavail: 524_288,
+            f_blocks: 4_194_304,
+            f_bfree: 2_097_152,
+            f_bavail: 2_097_152,
             f_files: 1_048_576,
             f_ffree: 524_288,
             f_fsid: [0, 0],

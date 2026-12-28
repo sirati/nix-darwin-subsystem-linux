@@ -16,8 +16,8 @@ use hypercage_abi::hypervisor::{Arch, HypervisorBackend, HypervisorExit, Hypervi
 use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms, SharedGuestMemory};
 use hypercage_x86_pt::{
     trampoline_image, write_descriptor_tables, PageTableManager, GDT_GPA, IDT_GPA, PAGE_SIZE,
-    PORT_FAULT_DE, PORT_FAULT_DF, PORT_FAULT_GP, PORT_FAULT_OTHER, PORT_FAULT_PF, PORT_FAULT_UD,
-    PORT_SYSCALL, TRAMPOLINE_GPA, TSS_GPA, USER_MIN_ADDR,
+    PORT_FAULT_BP, PORT_FAULT_DE, PORT_FAULT_DF, PORT_FAULT_GP, PORT_FAULT_OTHER, PORT_FAULT_PF,
+    PORT_FAULT_UD, PORT_SYSCALL, TRAMPOLINE_GPA, TSS_GPA, USER_MIN_ADDR,
 };
 
 use crate::HvfError;
@@ -138,6 +138,7 @@ pub const fn decode_vmx_io_qualification(qual: u64) -> (u16, bool) {
 pub const fn fault_port_info(port: u16) -> Option<(u8, &'static str)> {
     match port {
         PORT_FAULT_DE => Some((0, "#DE Divide Error")),
+        PORT_FAULT_BP => Some((3, "#BP Breakpoint")),
         PORT_FAULT_UD => Some((6, "#UD Invalid Opcode")),
         PORT_FAULT_DF => Some((8, "#DF Double Fault")),
         PORT_FAULT_GP => Some((13, "#GP General Protection Fault")),

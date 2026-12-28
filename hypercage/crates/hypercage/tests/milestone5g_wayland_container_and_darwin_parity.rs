@@ -127,6 +127,7 @@ fn test_milestone5g_hvf_fork_snapshot_roundtrip_preserves_container_namespaces_a
                 ],
             }],
             shared_vmas: Vec::new(),
+            ..HvfForkContainerState::default()
         },
     };
 

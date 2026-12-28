@@ -197,6 +197,13 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
 }
 
 impl PipeReader {
+    pub fn os_raw_fd(&self) -> Option<i32> {
+        match &self.kind {
+            PipeReaderKind::Os(r) => Some(r.stream.as_raw_fd()),
+            PipeReaderKind::InMem(_) => None,
+        }
+    }
+
     pub fn ino(&self) -> u64 {
         match &self.kind {
             PipeReaderKind::Os(r) => r.ino,
@@ -355,7 +362,10 @@ impl PipeReader {
                             return Ok(n);
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || errno::from_io_error(&e) == hypercage_abi::errno::ENOBUFS =>
+                        {
                             if nonblocking {
                                 return Err(EAGAIN);
                             }
@@ -533,6 +543,13 @@ impl Drop for PipeReader {
 }
 
 impl PipeWriter {
+    pub fn os_raw_fd(&self) -> Option<i32> {
+        match &self.kind {
+            PipeWriterKind::Os(w) => Some(w.stream.as_raw_fd()),
+            PipeWriterKind::InMem(_) => None,
+        }
+    }
+
     pub fn ino(&self) -> u64 {
         match &self.kind {
             PipeWriterKind::Os(w) => w.ino,
@@ -678,7 +695,10 @@ impl PipeWriter {
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == ErrorKind::BrokenPipe => return Err(EPIPE),
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || errno::from_io_error(&e) == hypercage_abi::errno::ENOBUFS =>
+                        {
                             if nonblocking {
                                 return Err(EAGAIN);
                             }
@@ -1408,12 +1428,14 @@ struct UnixEndInner {
 
 struct HostUnixClient {
     is_dgram: bool,
+    is_seqpacket: bool,
     passcred: AtomicBool,
     listening: AtomicBool,
     bound_vpath: Mutex<Option<Vec<u8>>>,
     stream: Mutex<Option<UnixStream>>,
     listener: Mutex<Option<UnixListener>>,
     dgram: Mutex<Option<UnixDatagram>>,
+    inet_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
     bus: Arc<EventBus>,
 }
 
@@ -1427,11 +1449,15 @@ enum UnixSocketKind {
 }
 
 type RightsQueue = Arc<Mutex<VecDeque<Vec<Box<dyn Any + Send>>>>>;
+type CredQueue = Arc<Mutex<VecDeque<(i32, u32, u32)>>>;
 
 pub struct UnixSocketEnd {
     kind: UnixSocketKind,
+    passcred: Arc<AtomicBool>,
     tx_rights: RightsQueue,
     rx_rights: RightsQueue,
+    tx_creds: CredQueue,
+    rx_creds: CredQueue,
 }
 
 pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocketEnd, UnixSocketEnd) {
@@ -1445,6 +1471,8 @@ pub fn create_unix_socketpair_typed(
 ) -> (UnixSocketEnd, UnixSocketEnd) {
     let a_to_b_rights: RightsQueue = Arc::new(Mutex::new(VecDeque::new()));
     let b_to_a_rights: RightsQueue = Arc::new(Mutex::new(VecDeque::new()));
+    let a_to_b_creds: CredQueue = Arc::new(Mutex::new(VecDeque::new()));
+    let b_to_a_creds: CredQueue = Arc::new(Mutex::new(VecDeque::new()));
     if is_dgram && !is_seqpacket {
         if let Ok((a, b)) = UnixDatagram::pair() {
             if a.set_nonblocking(true).is_ok() && b.set_nonblocking(true).is_ok() {
@@ -1457,8 +1485,11 @@ pub fn create_unix_socketpair_typed(
                         seq: AtomicU64::new(0),
                         bus: Arc::clone(&bus),
                     })),
+                    passcred: Arc::new(AtomicBool::new(false)),
                     tx_rights: Arc::clone(&a_to_b_rights),
                     rx_rights: Arc::clone(&b_to_a_rights),
+                    tx_creds: Arc::clone(&a_to_b_creds),
+                    rx_creds: Arc::clone(&b_to_a_creds),
                 };
                 let end_b = UnixSocketEnd {
                     kind: UnixSocketKind::OsDgram(Arc::new(OsUnixDgramEnd {
@@ -1469,8 +1500,11 @@ pub fn create_unix_socketpair_typed(
                         seq: AtomicU64::new(0),
                         bus,
                     })),
+                    passcred: Arc::new(AtomicBool::new(false)),
                     tx_rights: b_to_a_rights,
                     rx_rights: a_to_b_rights,
+                    tx_creds: b_to_a_creds,
+                    rx_creds: a_to_b_creds,
                 };
                 return (end_a, end_b);
             }
@@ -1488,8 +1522,11 @@ pub fn create_unix_socketpair_typed(
                     seq: AtomicU64::new(0),
                     bus: Arc::clone(&bus),
                 })),
+                passcred: Arc::new(AtomicBool::new(false)),
                 tx_rights: Arc::clone(&a_to_b_rights),
                 rx_rights: Arc::clone(&b_to_a_rights),
+                tx_creds: Arc::clone(&a_to_b_creds),
+                rx_creds: Arc::clone(&b_to_a_creds),
             };
             let end_b = UnixSocketEnd {
                 kind: UnixSocketKind::OsStream(Arc::new(OsUnixStreamEnd {
@@ -1502,8 +1539,11 @@ pub fn create_unix_socketpair_typed(
                     seq: AtomicU64::new(0),
                     bus,
                 })),
+                passcred: Arc::new(AtomicBool::new(false)),
                 tx_rights: b_to_a_rights,
                 rx_rights: a_to_b_rights,
+                tx_creds: b_to_a_creds,
+                rx_creds: a_to_b_creds,
             };
             return (end_a, end_b);
         }
@@ -1517,8 +1557,11 @@ pub fn create_unix_socketpair_typed(
             tx: Arc::clone(&a_to_b),
             refs: Mutex::new(1),
         })),
+        passcred: Arc::new(AtomicBool::new(false)),
         tx_rights: Arc::clone(&a_to_b_rights),
         rx_rights: Arc::clone(&b_to_a_rights),
+        tx_creds: Arc::clone(&a_to_b_creds),
+        rx_creds: Arc::clone(&b_to_a_creds),
     };
     let end_b = UnixSocketEnd {
         kind: UnixSocketKind::InMem(Arc::new(UnixEndInner {
@@ -1526,8 +1569,11 @@ pub fn create_unix_socketpair_typed(
             tx: b_to_a,
             refs: Mutex::new(1),
         })),
+        passcred: Arc::new(AtomicBool::new(false)),
         tx_rights: b_to_a_rights,
         rx_rights: a_to_b_rights,
+        tx_creds: b_to_a_creds,
+        rx_creds: a_to_b_creds,
     };
     (end_a, end_b)
 }
@@ -1538,34 +1584,75 @@ impl UnixSocketEnd {
         Self {
             kind: UnixSocketKind::HostClient(Arc::new(HostUnixClient {
                 is_dgram,
+                is_seqpacket: false,
                 passcred: AtomicBool::new(false),
                 listening: AtomicBool::new(false),
                 bound_vpath: Mutex::new(None),
                 stream: Mutex::new(None),
                 listener: Mutex::new(None),
                 dgram: Mutex::new(None),
+                inet_addrs: None,
                 bus,
             })),
+            passcred: Arc::new(AtomicBool::new(false)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            tx_creds: Arc::new(Mutex::new(VecDeque::new())),
+            rx_creds: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
     pub fn from_host_stream(stream: UnixStream, bus: Arc<EventBus>) -> Self {
+        Self::from_host_stream_typed(stream, false, bus)
+    }
+
+    pub fn from_host_stream_typed(
+        stream: UnixStream,
+        is_seqpacket: bool,
+        bus: Arc<EventBus>,
+    ) -> Self {
         let _ = stream.set_nonblocking(true);
         Self {
             kind: UnixSocketKind::HostClient(Arc::new(HostUnixClient {
                 is_dgram: false,
+                is_seqpacket,
                 passcred: AtomicBool::new(false),
                 listening: AtomicBool::new(false),
                 bound_vpath: Mutex::new(None),
                 stream: Mutex::new(Some(stream)),
                 listener: Mutex::new(None),
                 dgram: Mutex::new(None),
+                inet_addrs: None,
                 bus,
             })),
+            passcred: Arc::new(AtomicBool::new(false)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            tx_creds: Arc::new(Mutex::new(VecDeque::new())),
+            rx_creds: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    pub fn from_host_dgram(dgram: UnixDatagram, bus: Arc<EventBus>) -> Self {
+        let _ = dgram.set_nonblocking(true);
+        Self {
+            kind: UnixSocketKind::HostClient(Arc::new(HostUnixClient {
+                is_dgram: true,
+                is_seqpacket: false,
+                passcred: AtomicBool::new(false),
+                listening: AtomicBool::new(false),
+                bound_vpath: Mutex::new(None),
+                stream: Mutex::new(None),
+                listener: Mutex::new(None),
+                dgram: Mutex::new(Some(dgram)),
+                inet_addrs: None,
+                bus,
+            })),
+            passcred: Arc::new(AtomicBool::new(false)),
+            tx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            tx_creds: Arc::new(Mutex::new(VecDeque::new())),
+            rx_creds: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -1682,6 +1769,7 @@ impl UnixSocketEnd {
     }
 
     pub fn set_passcred(&self, enabled: bool) {
+        self.passcred.store(enabled, Ordering::Release);
         if let UnixSocketKind::HostClient(c) = &self.kind {
             c.passcred.store(enabled, Ordering::Release);
         }
@@ -1689,8 +1777,23 @@ impl UnixSocketEnd {
 
     pub fn passcred(&self) -> bool {
         match &self.kind {
-            UnixSocketKind::HostClient(c) => c.passcred.load(Ordering::Acquire),
-            _ => false,
+            UnixSocketKind::HostClient(c) => {
+                c.passcred.load(Ordering::Acquire) || self.passcred.load(Ordering::Acquire)
+            }
+            _ => self.passcred.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn push_cred(&self, cred: (i32, u32, u32)) {
+        self.tx_creds.lock().unwrap().push_back(cred);
+    }
+
+    pub fn pop_cred(&self, peek: bool) -> Option<(i32, u32, u32)> {
+        let mut q = self.rx_creds.lock().unwrap();
+        if peek {
+            q.front().copied()
+        } else {
+            q.pop_front()
         }
     }
 
@@ -1863,8 +1966,11 @@ impl UnixSocketEnd {
                 seq: AtomicU64::new(0),
                 bus,
             })),
+            passcred: Arc::new(AtomicBool::new(false)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            tx_creds: Arc::new(Mutex::new(VecDeque::new())),
+            rx_creds: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -1880,28 +1986,17 @@ impl UnixSocketEnd {
                 seq: AtomicU64::new(0),
                 bus,
             })),
+            passcred: Arc::new(AtomicBool::new(false)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            tx_creds: Arc::new(Mutex::new(VecDeque::new())),
+            rx_creds: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
     /// Reconstruct a connected `HostClient` stream `UnixSocketEnd` in a fork child.
     pub fn from_fork_host_stream(stream: UnixStream, bus: Arc<EventBus>) -> Self {
-        let _ = stream.set_nonblocking(true);
-        Self {
-            kind: UnixSocketKind::HostClient(Arc::new(HostUnixClient {
-                is_dgram: false,
-                passcred: AtomicBool::new(false),
-                listening: AtomicBool::new(false),
-                bound_vpath: Mutex::new(None),
-                stream: Mutex::new(Some(stream)),
-                listener: Mutex::new(None),
-                dgram: Mutex::new(None),
-                bus,
-            })),
-            tx_rights: Arc::new(Mutex::new(VecDeque::new())),
-            rx_rights: Arc::new(Mutex::new(VecDeque::new())),
-        }
+        Self::from_host_stream_typed(stream, false, bus)
     }
 
     /// Reconstruct a listening `HostClient` `UnixSocketEnd` in a fork child.
@@ -1910,35 +2005,63 @@ impl UnixSocketEnd {
         Self {
             kind: UnixSocketKind::HostClient(Arc::new(HostUnixClient {
                 is_dgram: false,
+                is_seqpacket: false,
                 passcred: AtomicBool::new(false),
                 listening: AtomicBool::new(true),
                 bound_vpath: Mutex::new(None),
                 stream: Mutex::new(None),
                 listener: Mutex::new(Some(listener)),
                 dgram: Mutex::new(None),
+                inet_addrs: None,
                 bus,
             })),
+            passcred: Arc::new(AtomicBool::new(false)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            tx_creds: Arc::new(Mutex::new(VecDeque::new())),
+            rx_creds: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
     /// Reconstruct a `HostClient` datagram `UnixSocketEnd` in a fork child.
     pub fn from_fork_host_dgram(dgram: UnixDatagram, bus: Arc<EventBus>) -> Self {
-        let _ = dgram.set_nonblocking(true);
+        Self::from_host_dgram(dgram, bus)
+    }
+
+    /// Wrap a cross-fork bridged TCP loopback `UnixStream` with its IPv4/IPv6 addresses.
+    pub fn from_bridged_tcp(
+        stream: UnixStream,
+        local_addr: std::net::SocketAddr,
+        peer_addr: std::net::SocketAddr,
+        bus: Arc<EventBus>,
+    ) -> Self {
+        let _ = stream.set_nonblocking(true);
         Self {
             kind: UnixSocketKind::HostClient(Arc::new(HostUnixClient {
-                is_dgram: true,
+                is_dgram: false,
+                is_seqpacket: false,
                 passcred: AtomicBool::new(false),
                 listening: AtomicBool::new(false),
                 bound_vpath: Mutex::new(None),
-                stream: Mutex::new(None),
+                stream: Mutex::new(Some(stream)),
                 listener: Mutex::new(None),
-                dgram: Mutex::new(Some(dgram)),
+                dgram: Mutex::new(None),
+                inet_addrs: Some((local_addr, peer_addr)),
                 bus,
             })),
+            passcred: Arc::new(AtomicBool::new(false)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            tx_creds: Arc::new(Mutex::new(VecDeque::new())),
+            rx_creds: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Return `(local_addr, peer_addr)` if this socket is a cross-fork bridged TCP stream.
+    pub fn inet_addrs(&self) -> Option<(std::net::SocketAddr, std::net::SocketAddr)> {
+        match &self.kind {
+            UnixSocketKind::HostClient(c) => c.inet_addrs,
+            _ => None,
         }
     }
 
@@ -1972,6 +2095,7 @@ impl UnixSocketEnd {
 
     pub fn is_seqpacket(&self) -> bool {
         matches!(&self.kind, UnixSocketKind::OsStream(s) if s.is_seqpacket)
+            || matches!(&self.kind, UnixSocketKind::HostClient(c) if c.is_seqpacket)
     }
 
     pub fn try_clone(&self) -> Self {
@@ -1986,8 +2110,78 @@ impl UnixSocketEnd {
         };
         Self {
             kind,
+            passcred: Arc::clone(&self.passcred),
             tx_rights: Arc::clone(&self.tx_rights),
             rx_rights: Arc::clone(&self.rx_rights),
+            tx_creds: Arc::clone(&self.tx_creds),
+            rx_creds: Arc::clone(&self.rx_creds),
+        }
+    }
+
+    /// Receive a datagram from a host `AF_UNIX` `SOCK_DGRAM` socket along with the
+    /// sender's host pathname (if bound), for `recvfrom(2)` (`bind05`).
+    pub fn recv_from_host_dgram<F>(
+        &self,
+        out: &mut [u8],
+        nonblocking: bool,
+        should_interrupt: F,
+    ) -> Option<Result<(usize, Option<PathBuf>), i32>>
+    where
+        F: Fn() -> bool,
+    {
+        let UnixSocketKind::HostClient(c) = &self.kind else {
+            return None;
+        };
+        if !c.is_dgram {
+            return None;
+        }
+        let mut spins = 0u32;
+        loop {
+            let gen = c.bus.snapshot();
+            let read_res = {
+                let g = c.dgram.lock().unwrap();
+                let Some(ref d) = *g else {
+                    return Some(Err(ENOTCONN));
+                };
+                d.recv_from(out)
+            };
+            match read_res {
+                Ok((n, addr)) => {
+                    let peer = addr.as_pathname().map(Path::to_path_buf);
+                    return Some(Ok((n, peer)));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock
+                        || errno::from_io_error(&e) == hypercage_abi::errno::ENOBUFS =>
+                {
+                    if nonblocking {
+                        return Some(Err(EAGAIN));
+                    }
+                    if should_interrupt() {
+                        return Some(Err(EINTR));
+                    }
+                    if spins < 16 {
+                        spins += 1;
+                        std::thread::yield_now();
+                    } else {
+                        c.bus
+                            .wait_until(gen, Some(Instant::now() + Duration::from_millis(1)));
+                    }
+                }
+                Err(e) => return Some(Err(errno::from_io_error(&e))),
+            }
+        }
+    }
+
+    pub fn is_connected_stream(&self) -> bool {
+        match &self.kind {
+            UnixSocketKind::OsStream(_) => true,
+            UnixSocketKind::HostClient(c) => !c.is_dgram && c.stream.lock().unwrap().is_some(),
+            UnixSocketKind::InMem(inner) => {
+                matches!(inner.rx.state.lock().unwrap().queue, UnixQueue::Stream(_))
+            }
+            UnixSocketKind::OsDgram(_) => false,
         }
     }
 
@@ -2047,7 +2241,10 @@ impl UnixSocketEnd {
                     match read_res {
                         Ok(n) => return Ok((n, false)),
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || errno::from_io_error(&e) == hypercage_abi::errno::ENOBUFS =>
+                        {
                             if nonblocking {
                                 return Err(EAGAIN);
                             }
@@ -2177,7 +2374,10 @@ impl UnixSocketEnd {
                             return Ok((n, false));
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || errno::from_io_error(&e) == hypercage_abi::errno::ENOBUFS =>
+                        {
                             if nonblocking {
                                 return Err(EAGAIN);
                             }
@@ -2237,7 +2437,10 @@ impl UnixSocketEnd {
                             return Ok((ret_n, was_trunc));
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || errno::from_io_error(&e) == hypercage_abi::errno::ENOBUFS =>
+                        {
                             if nonblocking {
                                 return Err(EAGAIN);
                             }
@@ -2360,7 +2563,10 @@ impl UnixSocketEnd {
                         {
                             return Err(EPIPE);
                         }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || errno::from_io_error(&e) == hypercage_abi::errno::ENOBUFS =>
+                        {
                             if nonblocking {
                                 return Err(EAGAIN);
                             }
@@ -2451,7 +2657,10 @@ impl UnixSocketEnd {
                         {
                             return Err(EPIPE);
                         }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || errno::from_io_error(&e) == hypercage_abi::errno::ENOBUFS =>
+                        {
                             if nonblocking {
                                 return Err(EAGAIN);
                             }
@@ -2493,7 +2702,10 @@ impl UnixSocketEnd {
                         {
                             return Err(EPIPE);
                         }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || errno::from_io_error(&e) == hypercage_abi::errno::ENOBUFS =>
+                        {
                             if nonblocking {
                                 return Err(EAGAIN);
                             }
@@ -2885,6 +3097,41 @@ impl InotifyInstance {
         }
     }
 
+    /// Export all active watches as `(wd, mask, virtual_path)` for `fork()` preservation.
+    pub fn export_watches(&self) -> Vec<(i32, u32, String)> {
+        let st = self.state.lock().unwrap();
+        st.watches
+            .iter()
+            .map(|(&wd, w)| (wd, w.mask, w.vpath.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    /// Reconstruct an `InotifyInstance` from exported `(wd, mask, virtual_path)` watches.
+    pub fn from_watches(bus: Arc<EventBus>, watches: &[(i32, u32, String)]) -> Arc<Self> {
+        let mut map = BTreeMap::new();
+        let mut max_wd = 0i32;
+        for (wd, mask, path) in watches {
+            map.insert(
+                *wd,
+                InotifyWatch {
+                    vpath: PathBuf::from(path),
+                    mask: *mask,
+                },
+            );
+            if *wd > max_wd {
+                max_wd = *wd;
+            }
+        }
+        Arc::new(Self {
+            state: Mutex::new(InotifyState {
+                next_wd: max_wd.saturating_add(1),
+                watches: map,
+                events: VecDeque::new(),
+            }),
+            bus: Mutex::new(bus),
+        })
+    }
+
     /// Format Linux `/proc/self/fdinfo/<fd>` inotify watch lines.
     pub fn fdinfo_lines(&self) -> String {
         let st = self.state.lock().unwrap();
@@ -2905,6 +3152,15 @@ impl InotifyInstance {
     fn push_events_capped(st: &mut InotifyState, new_events: Vec<InotifyEventRecord>) {
         const MAX_QUEUED_EVENTS: usize = 16_384;
         for ev in new_events {
+            // Linux coalesces consecutive identical inotify events at the queue tail (`inotify02`).
+            if st.events.back().is_some_and(|prev| {
+                prev.wd == ev.wd
+                    && prev.mask == ev.mask
+                    && prev.cookie == ev.cookie
+                    && prev.name == ev.name
+            }) {
+                continue;
+            }
             if st.events.len() < MAX_QUEUED_EVENTS {
                 st.events.push_back(ev);
             } else {
@@ -2925,8 +3181,32 @@ impl InotifyInstance {
         }
     }
 
+    /// Update watched virtual paths when a watched directory (or ancestor) is renamed.
+    pub fn remap_watch_prefix(&self, old_vpath: &Path, new_vpath: &Path) {
+        let mut st = self.state.lock().unwrap();
+        for w in st.watches.values_mut() {
+            if w.vpath == old_vpath {
+                w.vpath = new_vpath.to_path_buf();
+            } else if let Ok(rel) = w.vpath.strip_prefix(old_vpath) {
+                w.vpath = new_vpath.join(rel);
+            }
+        }
+    }
+
     /// Emit a filesystem mutation event to any matching watches on this instance.
     pub fn emit(&self, target_vpath: &Path, event_mask: u32, cookie: u32) {
+        self.emit_with_exists(target_vpath, event_mask, cookie, true);
+    }
+
+    /// Emit a filesystem mutation event, honoring `IN_EXCL_UNLINK` when `target_exists == false`.
+    pub fn emit_with_exists(
+        &self,
+        target_vpath: &Path,
+        event_mask: u32,
+        cookie: u32,
+        target_exists: bool,
+    ) {
+        const IN_EXCL_UNLINK: u32 = 0x0400_0000;
         let mut st = self.state.lock().unwrap();
         let mut new_events = Vec::new();
         let mut oneshot_remove = Vec::new();
@@ -2935,6 +3215,9 @@ impl InotifyInstance {
             (event_bits & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)) != 0;
         for (&wd, w) in &st.watches {
             if (w.mask & event_bits) == 0 {
+                continue;
+            }
+            if !target_exists && (w.mask & IN_EXCL_UNLINK) != 0 && !dir_child_only {
                 continue;
             }
             if w.vpath == target_vpath && !dir_child_only {
@@ -3013,7 +3296,7 @@ impl InotifyInstance {
             }
         }
         if !new_events.is_empty() {
-            st.events.extend(new_events);
+            Self::push_events_capped(&mut st, new_events);
             drop(st);
             self.notify_bus();
         }
@@ -3145,6 +3428,34 @@ impl EpollInstance {
 
     pub fn remove_closed_fd(&self, fd: i32) {
         self.inner.lock().unwrap().interests.remove(&fd);
+    }
+
+    /// Export all registered interests as `(fd, full_events_with_flags, data)` for `fork()`.
+    pub fn export_interests(&self) -> Vec<(i32, u32, u64)> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .interests
+            .iter()
+            .map(|(&fd, slot)| {
+                let mut ev = slot.events;
+                if slot.edge_triggered {
+                    ev |= EPOLLET;
+                }
+                if slot.oneshot {
+                    ev |= EPOLLONESHOT;
+                }
+                (fd, ev, slot.data)
+            })
+            .collect()
+    }
+
+    /// Reconstruct an `EpollInstance` from exported `(fd, events, data)` entries.
+    pub fn from_interests(entries: &[(i32, u32, u64)]) -> Arc<Self> {
+        let ep = Self::new();
+        for &(fd, ev, data) in entries {
+            let _ = ep.add(fd, ev, data);
+        }
+        ep
     }
 
     /// Snapshot currently registered target FDs (used for cycle/depth checks and nested polling).
@@ -3351,6 +3662,10 @@ pub const fn poll_to_epoll(poll_mask: u32) -> u32 {
     if (poll_mask & POLLIN) != 0 {
         out |= EPOLLIN;
     }
+    if (poll_mask & 0x0002) != 0 {
+        // POLLPRI -> EPOLLPRI (e.g. `/proc/mounts` mount-table change notification).
+        out |= 0x0002;
+    }
     if (poll_mask & POLLOUT) != 0 {
         out |= EPOLLOUT;
     }
@@ -3379,16 +3694,40 @@ pub fn validate_epoll_fd(is_epoll: bool) -> Result<(), i32> {
 pub struct PidFd {
     pub pid: i32,
     exited: Arc<AtomicBool>,
+    unmapped_in_ns: bool,
     bus: Arc<EventBus>,
 }
 
 impl PidFd {
     pub fn new(pid: i32, exited: Arc<AtomicBool>, bus: Arc<EventBus>) -> Self {
-        Self { pid, exited, bus }
+        Self {
+            pid,
+            exited,
+            unmapped_in_ns: false,
+            bus,
+        }
+    }
+
+    pub fn new_with_ns(
+        pid: i32,
+        exited: Arc<AtomicBool>,
+        unmapped_in_ns: bool,
+        bus: Arc<EventBus>,
+    ) -> Self {
+        Self {
+            pid,
+            exited,
+            unmapped_in_ns,
+            bus,
+        }
     }
 
     pub fn is_exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
+    }
+
+    pub fn is_unmapped_in_ns(&self) -> bool {
+        self.unmapped_in_ns
     }
 
     pub fn mark_exited(&self) {

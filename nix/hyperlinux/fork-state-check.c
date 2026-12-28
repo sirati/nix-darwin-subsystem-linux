@@ -12,16 +12,18 @@
 #define LINUX_PROT_NONE 0
 #define SHIM_BASE 0x100000ULL
 #define SHIM_DATA_BASE 0x200000ULL
+#define SHIM_DATA_BASE_FOR(gs) ((void)(gs), SHIM_DATA_BASE)
+#define HL_REGION_EVER_MAPPED (1u << 0)
 #define ELF_DEFAULT_BASE 0x400000ULL
 #define MMAP_BASE 0x200000000ULL
 #define MMAP_RX_BASE 0x10000000ULL
 #define BLOCK_2MB 0x200000ULL
 #define KBUF_SIZE 0x10000000ULL
 typedef struct { uint64_t offset, size; } used_region_t;
-typedef struct { uint64_t start, end; int prot; } guest_region_t;
+typedef struct { uint64_t start, end; int prot; uint32_t flags; } guest_region_t;
 typedef struct {
-    void *host_base; int shm_fd;
-    uint64_t guest_size, pt_pool_next, brk_current, stack_base, stack_top;
+    void *host_base; int shm_fd; int is_rosetta;
+    uint64_t guest_size, pt_pool_next, brk_base, brk_current, stack_base, stack_top;
     uint64_t mmap_next, mmap_rx_next, rosetta_guest_base, rosetta_size, kbuf_gpa;
     guest_region_t regions[GUEST_MAX_REGIONS]; int nregions;
 } guest_t;
@@ -40,8 +42,8 @@ int main(void) {
       .stack_base=0x8000000, .stack_top=0x8000000+page,
       .mmap_next=MMAP_BASE+page, .mmap_rx_next=MMAP_RX_BASE+page,
       .nregions=2,
-      .regions={{size-0x100000000, size-0x100000000+page, 3},
-                {MMAP_BASE+0x80000000, MMAP_BASE+0x80000000+page, 0}} };
+      .regions={{size-0x100000000, size-0x100000000+page, 3, HL_REGION_EVER_MAPPED},
+                {MMAP_BASE+0x80000000, MMAP_BASE+0x80000000+page, 0, HL_REGION_EVER_MAPPED}} };
     uint64_t offsets[] = {0x1000, SHIM_BASE, SHIM_DATA_BASE, ELF_DEFAULT_BASE,
       g.stack_base, MMAP_BASE, MMAP_RX_BASE, size-0x100000,
       g.regions[0].start, g.regions[1].start};

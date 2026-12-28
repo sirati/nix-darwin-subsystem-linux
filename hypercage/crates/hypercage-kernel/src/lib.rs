@@ -20,6 +20,7 @@ pub mod macho;
 pub mod net;
 pub mod seccomp;
 pub mod sync;
+pub mod sysvipc;
 pub mod uring;
 pub mod vfs;
 pub mod virtfs;
@@ -63,7 +64,9 @@ pub use loader::{
 pub use macho::{detect_macho, is_macho_file, HostExecDecision, HostExecPolicy, MachOKind};
 pub use net::{KernelHostGateway, VirtNetContext};
 pub use seccomp::{GuestSeccompProgram, SeccompData, SharedSeccompState};
-pub use sync::{AlarmTimer, EventBus, FutexTable, PendingSignal, SignalDelivery, SignalState};
+pub use sync::{
+    signal_dumps_core, AlarmTimer, EventBus, FutexTable, PendingSignal, SignalDelivery, SignalState,
+};
 pub use uring::{KernelUringBackend, SharedGuestRingMemory};
 pub use vfs::{
     ForkBindMount, ForkFdKind, ForkFdSpec, ForkTmpfsEntry, ForkTmpfsMount, JailedFs, MountSpec,
@@ -300,6 +303,14 @@ pub struct ForkRequest {
     pub child_tid_ptr: u64,
     pub set_child_tid: bool,
     pub clear_child_tid: bool,
+    pub clone_parent: bool,
+    pub pidfd_ptr: u64,
+    pub clone_newpid: bool,
+    pub clone_newuser: bool,
+    pub clone_newns: bool,
+    pub clone_newnet: bool,
+    pub clone_newipc: bool,
+    pub clone_newuts: bool,
 }
 
 /// Request returned by `GuestKernel` when the guest invokes `execve`.
@@ -393,6 +404,54 @@ pub trait ProcessControlHooks: Send + Sync {
     fn on_shared_futex_wake(&self, _uaddr: u64, _count: u32, _bitset: u32) -> u32 {
         0
     }
+
+    /// Relay a cross-process shared (`!FUTEX_PRIVATE_FLAG`) `FUTEX_REQUEUE` /
+    /// `FUTEX_CMP_REQUEUE` to peer processes, returning `(woken, requeued)`.
+    fn on_shared_futex_requeue(
+        &self,
+        _uaddr: u64,
+        _uaddr2: u64,
+        _nr_wake: u32,
+        _nr_requeue: u32,
+    ) -> (u32, u32) {
+        (0, 0)
+    }
+
+    /// Returns `true` if direct child `pid` has already completed `execve(2)`.
+    fn has_child_execed(&self, _pid: i32) -> bool {
+        false
+    }
+
+    /// Notify parent VMM of our current `/proc/<pid>/stat` state (`'R'` or `'S'`).
+    fn on_proc_state(&self, _state: char) {}
+
+    /// Query a direct child's current `/proc/<pid>/stat` state (`'R'`, `'S'`, `'T'`).
+    fn child_proc_state(&self, _pid: i32) -> Option<char> {
+        None
+    }
+
+    /// Forward a guest filesystem inotify event up to parent/ancestor processes
+    /// across Darwin `posix_spawn("--fork-child")` boundaries (`inotify11`).
+    fn on_inotify_event(&self, _vpath: &str, _mask: u32, _cookie: u32) {}
+
+    /// Forward a guest mount-table change (`mount`/`umount2`) up to parent processes
+    /// so `epoll_wait` on `/proc/mounts` wakes across Darwin fork boundaries (`epoll_wait10`).
+    fn on_mount_change(&self) {}
+
+    /// Returns `true` if any running child currently belongs to process group `pgid`.
+    fn has_child_pgid(&self, _pgid: u32) -> bool {
+        false
+    }
+
+    /// Optional live effective PPID override (e.g. after reparenting to a subreaper).
+    fn effective_ppid(&self) -> Option<u32> {
+        None
+    }
+
+    /// Optional live effective PGID override (e.g. after parent calls `setpgid(child, pgid)`).
+    fn effective_pgid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Result of dispatching a single Ring-3 guest syscall.
@@ -475,6 +534,7 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     /// Non-zero when the process was terminated by a fatal signal (`WIFSIGNALED`).
     pub exit_group_signal: Arc<AtomicI32>,
     pub vdso_rt_sigreturn_addr: u64,
+    pub vvar_addr: u64,
     pub ratchet: R,
     pub stats: AuditStats,
     pub guest_no_new_privs: bool,
@@ -485,6 +545,8 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub cap_permitted: u64,
     pub cap_inheritable: u64,
     pub cap_bounding: u64,
+    pub cap_ambient: u64,
+    pub securebits: u32,
     pub clear_child_tid: u64,
     pub robust_list_head: u64,
     pub umask: Arc<AtomicU32>,
@@ -496,6 +558,8 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub pdeathsig: u32,
     /// Child subreaper flag (`PR_SET_CHILD_SUBREAPER` / `PR_GET_CHILD_SUBREAPER`).
     pub child_subreaper: Arc<AtomicBool>,
+    /// Inherited nearest ancestor subreaper PID (0 if none).
+    pub ancestor_subreaper_pid: u32,
     /// UTS namespace hostname (`sethostname` / `uname` / `/proc/sys/kernel/hostname`).
     pub uts_nodename: Arc<Mutex<String>>,
     /// UTS namespace domainname (`setdomainname` / `uname` / `/proc/sys/kernel/domainname`).
@@ -526,6 +590,12 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     /// Virtual scheduling policy (`SCHED_OTHER = 0`, etc.) and static priority (`0..=99`).
     pub sched_policy: Arc<AtomicU32>,
     pub sched_priority: Arc<AtomicI32>,
+    /// Per-process CPU affinity bitmask (`sched_setaffinity`/`sched_getaffinity`/`getcpu`).
+    pub sched_affinity_mask: Arc<AtomicU64>,
+    /// In-VMM System V IPC subsystem (`msg*`, `sem*`, `shm*`).
+    pub sysvipc: Arc<sysvipc::SysvIpcState>,
+    /// In-VMM POSIX message queue registry (`mq_*`).
+    pub posix_mq: Arc<sysvipc::PosixMqTable>,
     /// Per-process `prctl(PR_SET_TIMERSLACK)` slack in nanoseconds (default 50,000 ns).
     pub timer_slack_ns: Arc<AtomicU64>,
     /// Inherited default timer slack (`prctl(PR_SET_TIMERSLACK, 0)` resets to this value).
@@ -540,6 +610,8 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub next_child_pid: Arc<AtomicI32>,
     /// Tracked forked child guest PIDs -> exited flag (used for `/proc/<pid>/stat` and `pidfd`).
     pub known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
+    /// Exit wait-status (`wstatus`) recorded for exited children (used by `PIDFD_GET_INFO` `PIDFD_INFO_EXIT`).
+    pub known_child_wstatus: Arc<Mutex<BTreeMap<i32, i32>>>,
     /// Tracked forked child guest PIDs -> host PID (for authentic `/proc/<child>/stat` state).
     pub known_child_host_pids: Arc<Mutex<BTreeMap<i32, i32>>>,
     pub start_instant: Instant,
@@ -679,9 +751,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         let next_child_pid = Arc::new(AtomicI32::new((config.pid as i32).saturating_add(1)));
         let next_tid = Arc::new(AtomicU32::new(config.pid.saturating_add(1)));
         let event_bus = fs.event_bus();
-        let signals = Arc::new(SignalState::new(tid, event_bus));
+        let signals = Arc::new(SignalState::new(tid, Arc::clone(&event_bus)));
         let futex = Arc::new(FutexTable::new());
-        let alarm = AlarmTimer::new(Arc::clone(&signals), Arc::clone(&futex));
+        let alarm = AlarmTimer::new(Arc::clone(&signals), Arc::clone(&futex), event_bus);
 
         let initial_comm = Path::new(&config.exe_path)
             .file_name()
@@ -707,6 +779,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             exit_group_code: Arc::new(AtomicI32::new(-1)),
             exit_group_signal: Arc::new(AtomicI32::new(0)),
             vdso_rt_sigreturn_addr: loaded.vdso_rt_sigreturn_addr,
+            vvar_addr: loaded.vvar_addr,
             ratchet,
             stats: AuditStats::default(),
             guest_no_new_privs: false,
@@ -717,6 +790,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             cap_permitted: initial_cap_permitted,
             cap_inheritable: initial_cap_inheritable,
             cap_bounding: initial_cap_bounding,
+            cap_ambient: 0,
+            securebits: 0,
             clear_child_tid: 0,
             robust_list_head: 0,
             umask: Arc::new(AtomicU32::new(0o022)),
@@ -724,6 +799,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             dumpable: 1,
             pdeathsig: 0,
             child_subreaper: Arc::new(AtomicBool::new(false)),
+            ancestor_subreaper_pid: 0,
             uts_nodename: Arc::new(Mutex::new("hypercage".to_string())),
             uts_domainname: Arc::new(Mutex::new("(none)".to_string())),
             in_user_ns: Arc::new(AtomicBool::new(false)),
@@ -738,6 +814,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             nice: Arc::new(AtomicI32::new(0)),
             sched_policy: Arc::new(AtomicU32::new(0)),
             sched_priority: Arc::new(AtomicI32::new(0)),
+            sched_affinity_mask: Arc::new(AtomicU64::new(0x3)),
+            sysvipc: Arc::new(sysvipc::SysvIpcState::new()),
+            posix_mq: Arc::new(sysvipc::PosixMqTable::new()),
             timer_slack_ns: Arc::new(AtomicU64::new(50_000)),
             default_timer_slack_ns: Arc::new(AtomicU64::new(50_000)),
             tsc_mode: Arc::new(AtomicU32::new(1)),
@@ -746,6 +825,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             next_posix_timer_id: Arc::new(AtomicI32::new(0)),
             next_child_pid,
             known_children: Arc::new(Mutex::new(BTreeMap::new())),
+            known_child_wstatus: Arc::new(Mutex::new(BTreeMap::new())),
             known_child_host_pids: Arc::new(Mutex::new(BTreeMap::new())),
             start_instant: Instant::now(),
             mono_base: Duration::ZERO,
@@ -786,6 +866,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             exit_group_code: Arc::clone(&self.exit_group_code),
             exit_group_signal: Arc::clone(&self.exit_group_signal),
             vdso_rt_sigreturn_addr: self.vdso_rt_sigreturn_addr,
+            vvar_addr: self.vvar_addr,
             ratchet,
             stats: AuditStats::default(),
             guest_no_new_privs: self.guest_no_new_privs,
@@ -799,6 +880,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             cap_permitted: self.cap_permitted,
             cap_inheritable: self.cap_inheritable,
             cap_bounding: self.cap_bounding,
+            cap_ambient: self.cap_ambient,
+            securebits: self.securebits,
             clear_child_tid,
             robust_list_head: 0,
             umask: Arc::clone(&self.umask),
@@ -806,6 +889,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             dumpable: self.dumpable,
             pdeathsig: self.pdeathsig,
             child_subreaper: Arc::clone(&self.child_subreaper),
+            ancestor_subreaper_pid: self.ancestor_subreaper_pid,
             uts_nodename: Arc::clone(&self.uts_nodename),
             uts_domainname: Arc::clone(&self.uts_domainname),
             in_user_ns: Arc::clone(&self.in_user_ns),
@@ -820,6 +904,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             nice: Arc::clone(&self.nice),
             sched_policy: Arc::clone(&self.sched_policy),
             sched_priority: Arc::clone(&self.sched_priority),
+            sched_affinity_mask: Arc::clone(&self.sched_affinity_mask),
+            sysvipc: Arc::clone(&self.sysvipc),
+            posix_mq: Arc::clone(&self.posix_mq),
             timer_slack_ns: Arc::clone(&self.timer_slack_ns),
             default_timer_slack_ns: Arc::clone(&self.default_timer_slack_ns),
             tsc_mode: Arc::clone(&self.tsc_mode),
@@ -828,6 +915,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             next_posix_timer_id: Arc::clone(&self.next_posix_timer_id),
             next_child_pid: Arc::clone(&self.next_child_pid),
             known_children: Arc::clone(&self.known_children),
+            known_child_wstatus: Arc::clone(&self.known_child_wstatus),
             known_child_host_pids: Arc::clone(&self.known_child_host_pids),
             start_instant: self.start_instant,
             mono_base: self.mono_base,
@@ -898,6 +986,16 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.fs.event_bus().notify();
     }
 
+    /// Return `0x80` (`WCOREDUMP`) when `sig` is a core-dumping signal and `RLIMIT_CORE > 0`.
+    pub fn core_dump_wstatus_bit(&self, sig: i32) -> i32 {
+        let sig_num = (sig & 0x7F) as u32;
+        if !signal_dumps_core(sig_num) || self.dumpable == 0 {
+            return 0;
+        }
+        let rlim_core = self.rlimits.lock().unwrap()[RLIMIT_CORE as usize].rlim_cur;
+        if rlim_core > 0 { 0x80 } else { 0 }
+    }
+
     /// Signal all threads in this process group that a fatal signal `sig` terminated the process.
     pub fn signal_process_exit_signal(&self, sig: i32) {
         let sig_num = sig & 0x7F;
@@ -932,7 +1030,12 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             _ => None,
         };
         let mut interrupted = *syscall_regs;
-        interrupted.rax = syscall_ret as u64;
+        // Preserve original syscall number in `rax` when delivering `SECCOMP_RET_TRAP` `SIGSYS`
+        // (Linux delivers SIGSYS before any syscall return value overwrites `rax`; the handler
+        // writes the brokered return value into `ucontext->uc_mcontext.gregs[REG_RAX]`).
+        if !self.signals.has_pending_seccomp_sigsys(self.tid) {
+            interrupted.rax = syscall_ret as u64;
+        }
         let saved_sigmask = self.sigmask;
         let delivery_sigmask = self.temp_sigmask_override.take().unwrap_or(saved_sigmask);
         let delivery = self.signals.try_deliver(
@@ -943,6 +1046,34 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             &interrupted,
             self.vdso_rt_sigreturn_addr,
             restartable,
+            self.sigaltstack,
+        )?;
+        if let Some(SignalDelivery::InvokeHandler { new_sigmask, .. }) = delivery {
+            self.sigmask = new_sigmask;
+        }
+        Ok(delivery)
+    }
+
+    /// Check if any unblocked signal is pending for this thread after an async Ring-3
+    /// vCPU interrupt (preserving `interrupted_regs.rip` and `rflags` verbatim).
+    pub fn try_deliver_async_interrupt_signal<M: GuestMemory>(
+        &mut self,
+        mem: &mut M,
+        interrupted_regs: &GuestRegs,
+    ) -> Result<Option<SignalDelivery>, i32> {
+        if !self.signals.has_any_pending_fast() {
+            self.temp_sigmask_override = None;
+            return Ok(None);
+        }
+        let saved_sigmask = self.sigmask;
+        let delivery_sigmask = self.temp_sigmask_override.take().unwrap_or(saved_sigmask);
+        let delivery = self.signals.try_deliver_async_interrupt(
+            mem,
+            self.tid,
+            delivery_sigmask,
+            saved_sigmask,
+            interrupted_regs,
+            self.vdso_rt_sigreturn_addr,
             self.sigaltstack,
         )?;
         if let Some(SignalDelivery::InvokeHandler { new_sigmask, .. }) = delivery {
@@ -976,7 +1107,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             _ => None,
         };
         let mut interrupted = *syscall_regs;
-        interrupted.x[0] = syscall_ret as u64;
+        if !self.signals.has_pending_seccomp_sigsys(self.tid) {
+            interrupted.x[0] = syscall_ret as u64;
+        }
         let saved_sigmask = self.sigmask;
         let delivery_sigmask = self.temp_sigmask_override.take().unwrap_or(saved_sigmask);
         let delivery = self.signals.try_deliver_aarch64(
@@ -1063,6 +1196,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.vma.set_rlimit_as(rlim_as);
         self.vma.set_rlimit_data(rlim_data);
         self.vdso_rt_sigreturn_addr = loaded.vdso_rt_sigreturn_addr;
+        self.vvar_addr = loaded.vvar_addr;
         self.fs.close_cloexec_fds();
         self.comm = Path::new(&exe_path)
             .file_name()
@@ -1076,14 +1210,14 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.signals.reset_for_exec();
     }
 
-    /// Update kernel PID/PPID/TID state inside a newly forked child process.
+    /// Update kernel PID/PPID/TID and clone namespace state inside a newly forked child process.
     pub fn become_fork_child(&mut self, req: &ForkRequest) {
         let parent_tid = self.tid;
         let cur_slack = self.timer_slack_ns.load(Ordering::Acquire);
         self.timer_slack_ns = Arc::new(AtomicU64::new(cur_slack));
         self.default_timer_slack_ns = Arc::new(AtomicU64::new(cur_slack));
         self.parent_ns_pid = req.child_guest_pid;
-        let new_pid_ns = self.pid_ns_for_children.load(Ordering::Acquire);
+        let new_pid_ns = req.clone_newpid || self.pid_ns_for_children.load(Ordering::Acquire);
         if new_pid_ns {
             self.config.ppid = 0;
             self.config.pid = 1;
@@ -1091,7 +1225,11 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             self.config.sid = 1;
             self.pid_ns_for_children = Arc::new(AtomicBool::new(false));
         } else {
-            self.config.ppid = self.config.pid;
+            self.config.ppid = if req.clone_parent {
+                self.config.ppid
+            } else {
+                self.config.pid
+            };
             self.config.pid = req.child_guest_pid as u32;
         }
         self.tid = self.config.pid;
@@ -1102,10 +1240,49 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         let groups_copy = self.supplementary_groups.lock().unwrap().clone();
         self.uts_nodename = Arc::new(Mutex::new(nodename_copy));
         self.uts_domainname = Arc::new(Mutex::new(domainname_copy));
-        let user_ns_copy = self.user_ns.lock().unwrap().clone();
-        self.in_user_ns = Arc::new(AtomicBool::new(self.in_user_ns.load(Ordering::Acquire)));
+        let mut user_ns_copy = self.user_ns.lock().unwrap().clone();
+        let child_in_user_ns = req.clone_newuser || self.in_user_ns.load(Ordering::Acquire);
+        if req.clone_newuser {
+            user_ns_copy.enter_user_ns();
+            // Linux `create_user_ns` grants a full virtual capability set inside the new
+            // user namespace while outer host VMM capabilities remain strictly dropped.
+            let full_caps = (1u64 << (CAP_LAST_CAP + 1)) - 1;
+            self.cap_effective = full_caps;
+            self.cap_permitted = full_caps;
+            self.cap_bounding = full_caps;
+            self.cap_inheritable = 0;
+            self.cap_ambient = 0;
+        }
+        self.in_user_ns = Arc::new(AtomicBool::new(child_in_user_ns));
         self.user_ns = Arc::new(Mutex::new(user_ns_copy));
         self.fs.set_user_ns(Arc::clone(&self.user_ns));
+        if req.clone_newnet && self.fs.virt_net().is_some() {
+            self.fs.set_virt_net(crate::VirtNetContext::default_isolated());
+        }
+        let mut ns_flags = 0u64;
+        if req.clone_newuser {
+            ns_flags |= hypercage_abi::syscall::CLONE_NEWUSER;
+        }
+        if req.clone_newpid {
+            ns_flags |= hypercage_abi::syscall::CLONE_NEWPID;
+        }
+        if req.clone_newns {
+            ns_flags |= hypercage_abi::syscall::CLONE_NEWNS;
+        }
+        if req.clone_newnet {
+            ns_flags |= hypercage_abi::syscall::CLONE_NEWNET;
+        }
+        if req.clone_newipc {
+            ns_flags |= hypercage_abi::syscall::CLONE_NEWIPC;
+        }
+        if req.clone_newuts {
+            ns_flags |= hypercage_abi::syscall::CLONE_NEWUTS;
+        }
+        if ns_flags != 0 {
+            let mut ns_copy = self.namespaces.lock().unwrap().clone();
+            ns_copy.unshare(ns_flags);
+            self.namespaces = Arc::new(Mutex::new(ns_copy));
+        }
         self.supplementary_groups = Arc::new(Mutex::new(groups_copy));
         self.seccomp = self.seccomp.fork_for_child(parent_tid, self.tid);
         self.guest_seccomp_mode = self.seccomp.mode_for(self.tid).max(self.guest_seccomp_mode);
@@ -1121,15 +1298,21 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         let copied_rlimits = *self.rlimits.lock().unwrap();
         self.rlimits = Arc::new(Mutex::new(copied_rlimits));
         self.known_children = Arc::new(Mutex::new(BTreeMap::new()));
+        self.known_child_wstatus = Arc::new(Mutex::new(BTreeMap::new()));
         self.known_child_host_pids = Arc::new(Mutex::new(BTreeMap::new()));
         let new_bus = self.fs.reset_after_fork();
         if let Some(ref lock_backend) = self.config.host_lock_backend {
-            lock_backend.register_pid_mapping(std::process::id() as i32, self.config.pid as i32);
+            let mapped_pid = if self.parent_ns_pid > 0 {
+                self.parent_ns_pid
+            } else {
+                self.config.pid as i32
+            };
+            lock_backend.register_pid_mapping(std::process::id() as i32, mapped_pid);
         }
         self.temp_sigmask_override = None;
-        self.signals = Arc::new(self.signals.fork_child(self.tid, new_bus));
+        self.signals = Arc::new(self.signals.fork_child(self.tid, Arc::clone(&new_bus)));
         self.fs.rebind_signalfds_after_fork(Arc::clone(&self.signals));
-        self.alarm = AlarmTimer::new(Arc::clone(&self.signals), Arc::clone(&self.futex));
+        self.alarm = AlarmTimer::new(Arc::clone(&self.signals), Arc::clone(&self.futex), new_bus);
         if req.clear_child_tid {
             self.clear_child_tid = req.child_tid_ptr;
         }
@@ -1179,12 +1362,12 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
                 || self.fs.cwd_is_proc_or_dev()
         };
         if !needs_proc {
-            return ProcSnapshot::empty_fast();
+            return ProcSnapshot::empty_fast_for(self.config.uid, self.config.gid);
         }
 
         // Ultra-fast path for `/proc/self/stat` (one of the hottest `/proc` reads).
         if raw_path == "/proc/self/stat" || raw_path == "/proc/thread-self/stat" {
-            let mut snap = ProcSnapshot::empty_fast();
+            let mut snap = ProcSnapshot::empty_fast_for(self.config.uid, self.config.gid);
             snap.pid = self.config.pid;
             snap.tid = self.tid;
             snap.ppid = self.config.ppid;
@@ -1197,23 +1380,35 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         }
 
         // Targeted `/proc/*` snapshot: skip the heaviest formatters unless specifically queried.
-        let need_maps = raw_path.ends_with("/maps");
-        let need_smaps = raw_path.ends_with("/smaps");
-        let need_limits = raw_path.ends_with("/limits");
+        let is_rel = !raw_path.starts_with('/');
+        let is_rel_digits =
+            is_rel && !raw_path.is_empty() && raw_path.bytes().all(|b| b.is_ascii_digit());
+        let need_maps = raw_path == "maps" || raw_path.ends_with("/maps");
+        let need_smaps = raw_path == "smaps" || raw_path.ends_with("/smaps");
+        let need_limits = raw_path == "limits" || raw_path.ends_with("/limits");
         let need_fds = raw_path.contains("/fd")
             || raw_path.starts_with("/dev/fd")
-            || raw_path.starts_with("/dev/std");
+            || raw_path.starts_with("/dev/std")
+            || is_rel_digits
+            || (is_rel
+                && (raw_path == "fd"
+                    || raw_path.starts_with("fd/")
+                    || raw_path == "fdinfo"
+                    || raw_path.starts_with("fdinfo/")));
         let need_other_pids = raw_path == "/proc"
             || raw_path == "/proc/"
             || raw_path
                 .strip_prefix("/proc/")
                 .and_then(|s| s.as_bytes().first())
-                .is_some_and(|b| b.is_ascii_digit());
+                .is_some_and(|b| b.is_ascii_digit())
+            || (is_rel && raw_path.as_bytes().first().is_some_and(|b| b.is_ascii_digit()));
 
         let (open_fds, fd_count, fdinfo_extra) = if need_fds {
             let fds = self.fs.list_open_fds();
             let count = fds.len();
-            let extra = if raw_path.contains("/fdinfo") {
+            let extra = if raw_path.contains("/fdinfo")
+                || (is_rel && (raw_path.starts_with("fdinfo") || is_rel_digits))
+            {
                 self.fs.list_fdinfo_extras()
             } else {
                 Vec::new()
@@ -1335,6 +1530,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             cap_permitted: self.cap_permitted,
             cap_inheritable: self.cap_inheritable,
             cap_bounding: self.cap_bounding,
+            cap_ambient: self.cap_ambient,
             no_new_privs: self.guest_no_new_privs || seccomp_mode != 0,
             seccomp_mode,
             seccomp_filters,
@@ -1361,6 +1557,18 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             sid: self.config.sid,
             known_child_pids,
             known_child_host_pids,
+            child_proc_states: {
+                let mut states = Vec::new();
+                if let Some(ref hooks) = self.process_hooks {
+                    let kc = self.known_children.lock().unwrap();
+                    for &gp in kc.keys() {
+                        if let Some(ch) = hooks.child_proc_state(gp) {
+                            states.push((gp, ch));
+                        }
+                    }
+                }
+                states
+            },
             live_tids,
             sleeping_tids,
             host_ppid,
@@ -1418,6 +1626,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             cap_permitted: self.cap_permitted,
             cap_inheritable: self.cap_inheritable,
             cap_bounding: self.cap_bounding,
+            cap_ambient: self.cap_ambient,
             no_new_privs: self.guest_no_new_privs || seccomp_mode != 0,
             seccomp_mode,
             seccomp_filters,
@@ -1434,8 +1643,23 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             utime_ticks: ((self.start_instant.elapsed().as_millis() / 10) as u64).max(1),
             pgid: self.config.pgid,
             sid: self.config.sid,
-            known_child_pids,
+            known_child_pids: {
+                let cpids = known_child_pids;
+                cpids
+            },
             known_child_host_pids,
+            child_proc_states: {
+                let mut states = Vec::new();
+                if let Some(ref hooks) = self.process_hooks {
+                    let kc = self.known_children.lock().unwrap();
+                    for &gp in kc.keys() {
+                        if let Some(ch) = hooks.child_proc_state(gp) {
+                            states.push((gp, ch));
+                        }
+                    }
+                }
+                states
+            },
             live_tids: self.signals.live_tids(),
             sleeping_tids: self.futex.sleeping_tids(),
             host_ppid: read_host_ppid(),
@@ -1460,6 +1684,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.cap_effective = 0;
         self.cap_permitted = 0;
         self.cap_inheritable = 0;
+        self.cap_ambient = 0;
         if can_drop_bnd {
             self.cap_bounding = 0;
         }
@@ -1526,13 +1751,92 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         mem: &mut M,
         regs: &VcpuRegs,
     ) -> SyscallOutcome {
+        let raw_nr = regs.raw_syscall_nr();
         let Some(canonical) = regs.to_kernel_regs() else {
-            self.stats.record_denied(regs.raw_syscall_nr());
+            // Even for unmapped AArch64 syscall numbers, run guest cBPF seccomp filters first
+            // so `SECCOMP_RET_TRAP` / `SECCOMP_RET_ERRNO` rules on raw AArch64 numbers still fire.
+            if let VcpuRegs::Aarch64(aregs) = *regs {
+                let seccomp_mode = self
+                    .seccomp
+                    .mode_for(self.tid)
+                    .max(self.guest_seccomp_mode);
+                if seccomp_mode == hypercage_abi::syscall::SECCOMP_MODE_FILTER as u32 {
+                    let args = [
+                        aregs.x[0], aregs.x[1], aregs.x[2], aregs.x[3], aregs.x[4], aregs.x[5],
+                    ];
+                    let audit_arch = crate::seccomp::SeccompData::audit_arch_for(
+                        hypercage_abi::hypervisor::Arch::Aarch64,
+                    );
+                    let data = crate::seccomp::SeccompData::new_for_arch(
+                        raw_nr,
+                        audit_arch,
+                        aregs.pc,
+                        args,
+                    );
+                    let action = self.seccomp.evaluate(self.tid, &data);
+                    match action & hypercage_abi::syscall::SECCOMP_RET_ACTION_FULL {
+                        hypercage_abi::syscall::SECCOMP_RET_ALLOW
+                        | hypercage_abi::syscall::SECCOMP_RET_LOG => {}
+                        hypercage_abi::syscall::SECCOMP_RET_ERRNO => {
+                            self.stats.record_denied(raw_nr);
+                            let code = (action & hypercage_abi::syscall::SECCOMP_RET_DATA) as i32;
+                            return SyscallOutcome::Continue(if code == 0 {
+                                0
+                            } else {
+                                hypercage_abi::errno::neg(code)
+                            });
+                        }
+                        hypercage_abi::syscall::SECCOMP_RET_TRAP => {
+                            self.stats.record_denied(raw_nr);
+                            let si_errno =
+                                (action & hypercage_abi::syscall::SECCOMP_RET_DATA) as i32;
+                            let _ = self.signals.queue_to_thread(
+                                self.tid,
+                                PendingSignal {
+                                    signum: hypercage_abi::syscall::SIGSYS,
+                                    si_code: 1, // SYS_SECCOMP
+                                    si_pid: self.config.pid as i32,
+                                    si_uid: self.config.uid,
+                                    si_value: None,
+                                    si_sigsys: Some((
+                                        si_errno,
+                                        aregs.pc,
+                                        raw_nr as i32,
+                                        audit_arch,
+                                    )),
+                                },
+                            );
+                            return SyscallOutcome::Continue(aregs.x[0] as i64);
+                        }
+                        hypercage_abi::syscall::SECCOMP_RET_KILL_THREAD => {
+                            self.stats.record_denied(raw_nr);
+                            return SyscallOutcome::ThreadExit(
+                                128 + hypercage_abi::syscall::SIGSYS as i32,
+                            );
+                        }
+                        _ => {
+                            self.stats.record_denied(raw_nr);
+                            self.signal_process_exit_signal(
+                                hypercage_abi::syscall::SIGSYS as i32,
+                            );
+                            return SyscallOutcome::Exit(
+                                128 + hypercage_abi::syscall::SIGSYS as i32,
+                            );
+                        }
+                    }
+                }
+            }
+            self.stats.record_denied(raw_nr);
             return SyscallOutcome::Continue(hypercage_abi::errno::neg(
                 hypercage_abi::errno::ENOSYS,
             ));
         };
-        let mut outcome = dispatch::dispatch_syscall(self, mem, &canonical);
+        let raw_nr_override = match *regs {
+            VcpuRegs::Aarch64(_) => Some(raw_nr),
+            VcpuRegs::X86_64(_) => None,
+        };
+        let mut outcome =
+            dispatch::dispatch_syscall_with_raw_nr(self, mem, &canonical, raw_nr_override);
         // Preserve full 31-register AArch64 EL0 state for `clone` / `fork` children!
         if let VcpuRegs::Aarch64(aregs) = *regs {
             match &mut outcome {

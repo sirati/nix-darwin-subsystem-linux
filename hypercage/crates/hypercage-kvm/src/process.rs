@@ -130,6 +130,11 @@ impl HostFileLockBackend for LinuxHostFileLockBackend {
         hypercage_sys::poll_raw_fd(raw_fd, default_events)
     }
 
+    fn tune_pipe_fds(&self, r_fd: i32, w_fd: i32, size: usize) {
+        hypercage_sys::set_unix_socket_buf_size(r_fd, size);
+        hypercage_sys::set_unix_socket_buf_size(w_fd, size);
+    }
+
     fn unix_sendmsg_fds(
         &self,
         sock_fd: i32,
@@ -161,12 +166,23 @@ impl HostFileLockBackend for LinuxHostFileLockBackend {
         buf: &mut [u8],
         flags: u32,
     ) -> Result<(usize, bool, Vec<std::fs::File>, Option<(i32, u32, u32)>), i32> {
-        hypercage_sys::unix_recvmsg_ancillary(sock_fd, buf, flags)
+        let (n, trunc, files, cred) = hypercage_sys::unix_recvmsg_ancillary(sock_fd, buf, flags)?;
+        let translated_cred =
+            cred.map(|(host_pid, uid, gid)| (self.translate_host_pid(host_pid), uid, gid));
+        Ok((n, trunc, files, translated_cred))
     }
 
     fn unix_get_peercred(&self, sock_fd: i32) -> Option<(i32, u32, u32)> {
         let (host_pid, uid, gid) = hypercage_sys::unix_get_peercred(sock_fd)?;
         let guest_pid = self.translate_host_pid(host_pid);
         Some((guest_pid, uid, gid))
+    }
+
+    fn unix_socketpair_seqpacket(&self) -> Result<(std::fs::File, std::fs::File), i32> {
+        hypercage_sys::unix_socketpair_seqpacket()
+    }
+
+    fn inspect_fd_kind(&self, raw_fd: i32) -> (Option<i32>, i32) {
+        hypercage_sys::inspect_fd_kind(raw_fd)
     }
 }

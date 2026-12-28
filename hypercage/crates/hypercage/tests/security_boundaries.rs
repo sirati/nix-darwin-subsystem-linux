@@ -26,7 +26,7 @@ use std::process::Command;
 
 use hypercage::{run_elf_live, run_elf_with_ratchet, SandboxConfig, SandboxError};
 use hypercage_abi::elf::build_minimal_elf64;
-use hypercage_abi::errno::{EACCES, ENOENT, ENOMEM, ENOSYS, EPERM};
+use hypercage_abi::errno::{EACCES, EBADF, EINVAL, ENOENT, ENOMEM, ENOSYS, EPERM};
 use hypercage_abi::ratchet::NoopPrivilegeRatchet;
 use hypercage_abi::syscall::{
     AT_FDCWD, LANDLOCK_ACCESS_FS_MAKE_REG, LANDLOCK_ACCESS_FS_READ_DIR,
@@ -39,9 +39,10 @@ use hypercage_abi::syscall::{
     SYS_KEXEC_FILE_LOAD, SYS_KEXEC_LOAD, SYS_KEYCTL, SYS_LANDLOCK_ADD_RULE,
     SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_RESTRICT_SELF, SYS_MMAP, SYS_MOUNT_SETATTR,
     SYS_MPROTECT, SYS_NEWFSTATAT, SYS_OPENAT, SYS_OPEN_BY_HANDLE_AT, SYS_PERF_EVENT_OPEN,
-    SYS_PRCTL, SYS_PROCESS_VM_READV, SYS_PROCESS_VM_WRITEV, SYS_PTRACE, SYS_REMAP_FILE_PAGES,
-    SYS_REQUEST_KEY, SYS_SECCOMP, SYS_SETGID, SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID,
-    SYS_SETUID, SYS_SOCKET, SYS_SPLICE, SYS_TEE, SYS_USERFAULTFD, SYS_VMSPLICE, SYS_WRITE,
+    SYS_PIPE2, SYS_PRCTL, SYS_PROCESS_VM_READV, SYS_PROCESS_VM_WRITEV, SYS_PTRACE, SYS_READ,
+    SYS_REMAP_FILE_PAGES, SYS_REQUEST_KEY, SYS_SECCOMP, SYS_SETGID, SYS_SETRESGID, SYS_SETRESUID,
+    SYS_SETREUID, SYS_SETUID, SYS_SOCKET, SYS_SPLICE, SYS_TEE, SYS_USERFAULTFD, SYS_VMSPLICE,
+    SYS_WRITE,
 };
 use hypercage_kernel::{KernelConfig, StdioMode};
 use hypercage_kvm::page_tables::RO_SHARED_GPA;
@@ -272,9 +273,8 @@ fn test_security_boundary_blocked_high_risk_syscalls_enosys() {
     let tmp = TempDir::new("blocked_syscalls");
 
     let blocked_syscalls: &[(u64, &str)] = &[
-        // Pipe/page-cache splicing & cross-process VM
-        (SYS_SPLICE, "splice"),
-        (SYS_TEE, "tee"),
+        // Page-splicing / cross-process VM (SYS_SPLICE and SYS_TEE are implemented 100%
+        // in pure-Rust in-VMM userspace copy over JailedFs/pipes — verified separately!)
         (SYS_VMSPLICE, "vmsplice"),
         (SYS_PROCESS_VM_READV, "process_vm_readv"),
         (SYS_PROCESS_VM_WRITEV, "process_vm_writev"),
@@ -325,7 +325,11 @@ fn test_security_boundary_blocked_high_risk_syscalls_enosys() {
     )
     .expect("KVM guest invoking blocked syscalls should exit cleanly");
 
-    assert_eq!(report.exit_code, 0, "all 21 blocked syscalls must return -ENOSYS");
+    assert_eq!(
+        report.exit_code, 0,
+        "all {} blocked syscalls must return -ENOSYS",
+        blocked_syscalls.len()
+    );
     assert_eq!(
         report.stats.total_denied(),
         blocked_syscalls.len() as u64,
@@ -934,11 +938,15 @@ fn run_co_drop_isolated_child(root: &Path) {
     a.syscall();
     a.assert_rax_eq(-(EACCES as i64), 58);
 
-    // 7) seccomp(SECCOMP_SET_MODE_FILTER, 0, 0) -> co-drops host seccomp-bpf!
+    // 7) seccomp(SECCOMP_SET_MODE_FILTER, 0, &allow_fprog) -> co-drops host seccomp-bpf!
+    a.store_bytes_on_stack(0, &[1, 0, 0, 0, 0, 0, 0, 0]);
+    a.store_bytes_on_stack(16, &[0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x7F]);
+    a.emit(&[0x48, 0x8D, 0x44, 0x24, 16]); // lea rax, [rsp + 16]
+    a.emit(&[0x48, 0x89, 0x44, 0x24, 8]); // mov [rsp + 8], rax
     a.mov_rax_imm64(SYS_SECCOMP);
     a.mov_rdi_imm64(SECCOMP_SET_MODE_FILTER);
     a.mov_rsi_imm64(0);
-    a.mov_rdx_imm64(0);
+    a.lea_rdx_rsp(0);
     a.syscall();
     a.assert_rax_eq(0, 59);
 
@@ -1055,4 +1063,166 @@ fn test_security_boundary_default_minimal_surface_guardrail() {
     assert!(!s_transparent.allow_io_uring);
     assert!(!s_transparent.allow_vulkan_unsafe);
     assert!(s_transparent.no_net);
+}
+
+/// Boundary 6: `SYS_SPLICE` and `SYS_TEE` are implemented 100% in pure-Rust in-VMM
+/// memory (`JailedFs::splice_fds` / `JailedFs::tee_fds`) and NEVER invoke the host
+/// Linux `splice(2)` or `tee(2)` syscalls (zero DirtyPipe / host page-cache exposure).
+/// Verified live with an immutable read-only target file (`-EBADF`, file unchanged),
+/// non-pipe pair rejection (`-EINVAL`), valid in-VMM pipe-to-pipe `splice` + `tee`,
+/// AND confirmed under outer host VMM `seccomp_vmm` (whose allowlist excludes host
+/// `splice` and `tee` completely!).
+#[test]
+fn test_security_boundary_splice_and_tee_confined_in_vmm() {
+    const CHILD_ENV: &str = "HYPERCAGE_SEC_SPLICE_CHILD_ROOT";
+    if let Ok(root_str) = std::env::var(CHILD_ENV) {
+        run_splice_confined_child(Path::new(&root_str));
+        return;
+    }
+
+    let tmp = TempDir::new("splice_confined");
+    let exe = std::env::current_exe().expect("current test binary path");
+    let output = Command::new(exe)
+        .env(CHILD_ENV, tmp.path())
+        .args([
+            "--exact",
+            "test_security_boundary_splice_and_tee_confined_in_vmm",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn isolated in-VMM splice/tee confinement subprocess");
+
+    assert!(
+        output.status.success(),
+        "isolated splice/tee confinement child failed!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_splice_confined_child(root: &Path) {
+    let ro_file = root.join("ro_target.txt");
+    let sentinel = b"IMMUTABLE-RO-TARGET";
+    std::fs::write(&ro_file, sentinel).unwrap();
+    std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let mut a = Asm::new();
+    a.sub_rsp_imm32(256);
+    a.store_bytes_on_stack(0, b"/ro_target.txt\0");
+    a.store_bytes_on_stack(32, b"IN-VMM-OK");
+
+    // 1) openat(AT_FDCWD, "/ro_target.txt", O_RDONLY, 0) -> r12
+    a.mov_rax_imm64(SYS_OPENAT);
+    a.mov_rdi_imm64(AT_FDCWD as i64 as u64);
+    a.lea_rsi_rsp(0);
+    a.mov_rdx_imm64(O_RDONLY as u64);
+    a.mov_r10_imm64(0);
+    a.syscall();
+    a.assert_rax_nonneg(10);
+    a.mov_r12_rax();
+
+    // 2) pipe2([rsp+64], 0) -> p1[0] at rsp+64, p1[1] at rsp+68
+    a.mov_rax_imm64(SYS_PIPE2);
+    a.lea_rdi_rsp(64);
+    a.mov_rsi_imm64(0);
+    a.syscall();
+    a.assert_rax_eq(0, 11);
+
+    // 3) pipe2([rsp+72], 0) -> p2[0] at rsp+72, p2[1] at rsp+76
+    a.mov_rax_imm64(SYS_PIPE2);
+    a.lea_rdi_rsp(72);
+    a.mov_rsi_imm64(0);
+    a.syscall();
+    a.assert_rax_eq(0, 12);
+
+    // 4) write(p1[1], "IN-VMM-OK", 9) -> 9
+    a.load_u32_from_rsp_into_rax(68);
+    a.mov_rbx_rax();
+    a.mov_rax_imm64(SYS_WRITE);
+    a.mov_rdi_rbx();
+    a.lea_rsi_rsp(32);
+    a.mov_rdx_imm64(9);
+    a.syscall();
+    a.assert_rax_eq(9, 13);
+
+    // 5) Attempting splice(p1[0] -> O_RDONLY ro_target.txt) MUST fail with -EBADF!
+    a.load_u32_from_rsp_into_rax(64);
+    a.mov_rbx_rax();
+    a.mov_rax_imm64(SYS_SPLICE);
+    a.mov_rdi_rbx();
+    a.mov_rsi_imm64(0);
+    a.emit(&[0x4C, 0x89, 0xE2]); // mov rdx, r12
+    a.mov_r10_imm64(0);
+    a.mov_r8_imm64(9);
+    a.mov_r9_imm64(0);
+    a.syscall();
+    a.assert_rax_eq(-(EBADF as i64), 14);
+
+    // 6) Non-pipe splice(ro_fd -> ro_fd) MUST fail with -EBADF or -EINVAL!
+    a.mov_rax_imm64(SYS_SPLICE);
+    a.emit(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.mov_rsi_imm64(0);
+    a.emit(&[0x4C, 0x89, 0xE2]); // mov rdx, r12
+    a.mov_r10_imm64(0);
+    a.mov_r8_imm64(4);
+    a.mov_r9_imm64(0);
+    a.syscall();
+    a.assert_rax_eq_either(-(EBADF as i64), -(EINVAL as i64), 15);
+
+    // 7) Valid pure-in-VMM tee(p1[0] -> p2[1], 9, 0) == 9
+    a.load_u32_from_rsp_into_rax(76);
+    a.mov_r13_rax();
+    a.mov_rax_imm64(SYS_TEE);
+    a.mov_rdi_rbx();
+    a.emit(&[0x4C, 0x89, 0xEE]); // mov rsi, r13
+    a.mov_rdx_imm64(9);
+    a.mov_r10_imm64(0);
+    a.syscall();
+    a.assert_rax_eq(9, 16);
+
+    // 8) Valid pure-in-VMM splice(p1[0] -> p2[1], 9, 0) == 9 (drains p1, appends to p2)
+    a.mov_rax_imm64(SYS_SPLICE);
+    a.mov_rdi_rbx();
+    a.mov_rsi_imm64(0);
+    a.emit(&[0x4C, 0x89, 0xEA]); // mov rdx, r13
+    a.mov_r10_imm64(0);
+    a.mov_r8_imm64(9);
+    a.mov_r9_imm64(0);
+    a.syscall();
+    a.assert_rax_eq(9, 17);
+
+    // 9) read(p2[0], [rsp+96], 18) -> 18, write(1, [rsp+96], 18) -> 18
+    a.load_u32_from_rsp_into_rax(72);
+    a.mov_rbx_rax();
+    a.mov_rax_imm64(SYS_READ);
+    a.mov_rdi_rbx();
+    a.lea_rsi_rsp(96);
+    a.mov_rdx_imm64(18);
+    a.syscall();
+    a.assert_rax_eq(18, 18);
+
+    a.mov_rax_imm64(SYS_WRITE);
+    a.mov_rdi_imm64(1);
+    a.lea_rsi_rsp(96);
+    a.mov_rdx_imm64(18);
+    a.syscall();
+    a.assert_rax_eq(18, 19);
+
+    a.exit_group(0);
+
+    let mut cfg = SandboxConfig::new(root.to_path_buf());
+    cfg.stdio = StdioMode::Capture;
+    // Enable outer host VMM seccomp-bpf allowlist (which does NOT allow host `splice`/`tee`!):
+    // if HyperCage ever called host `splice(2)` or `tee(2)`, the host kernel would deny/kill it.
+    cfg.seccomp_vmm = true;
+
+    let report = run_elf_live(&a.into_elf(0x0040_0000), &["splice_confined".into()], &[], &cfg)
+        .expect("in-VMM splice/tee confinement guest must exit cleanly under host seccomp_vmm");
+    assert_eq!(report.exit_code, 0);
+    assert_eq!(report.captured_stdout, b"IN-VMM-OKIN-VMM-OK");
+    assert_eq!(
+        std::fs::read(&ro_file).unwrap(),
+        sentinel,
+        "read-only target file on host disk must remain byte-for-byte unchanged"
+    );
 }

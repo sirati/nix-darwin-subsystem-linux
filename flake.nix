@@ -42,6 +42,7 @@
       darwin-subsystem-linux-cosmic = stack.cosmicContainer.cosmicLauncher;
       darwin-subsystem-linux-cosmic-test = stack.cosmicContainer.testCosmicHeadless;
       darwin-subsystem-linux-firefox = stack.firefox.launcher;
+      darwin-subsystem-linux-chromium = stack.chromium.launcher;
       darwin-subsystem-linux-copyq = stack.copyq.launcher;
       darwin-subsystem-linux-prism = stack.darwin-subsystem-linux-prism;
       darwin-prism = stack.darwin-prism;

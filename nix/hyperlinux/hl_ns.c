@@ -425,8 +425,14 @@ uint32_t hl_ns_gid_to_native(uint32_t gid) {
     pthread_mutex_unlock(&ns_mu);
     return x;
 }
-uint32_t hl_ns_uid(void) { return hl_ns_uid_from_native((uint32_t)geteuid()); }
-uint32_t hl_ns_gid(void) { return hl_ns_gid_from_native((uint32_t)getegid()); }
+static uint32_t base_euid(void) {
+    return hl_container_vcred_active() ? hl_container_geteuid() : (uint32_t)geteuid();
+}
+static uint32_t base_egid(void) {
+    return hl_container_vcred_active() ? hl_container_getegid() : (uint32_t)getegid();
+}
+uint32_t hl_ns_uid(void) { return hl_ns_uid_from_native(base_euid()); }
+uint32_t hl_ns_gid(void) { return hl_ns_gid_from_native(base_egid()); }
 
 static int64_t current_tid_val(void) {
     return current_thread ? current_thread->guest_tid : 0;
@@ -580,7 +586,7 @@ static uint32_t to_native_from_slot_locked(int user_slot, int gid, uint32_t id) 
 static int cap_capable_in_slot_locked(int target_slot, int cap) {
     if (!store || target_slot < 0 || target_slot >= NS_SLOTS) return 0;
     int self_slot = active(NS_USER);
-    uint32_t self_euid = (uint32_t)geteuid();
+    uint32_t self_euid = base_euid();
     int s = target_slot;
     for (int hops = 0; hops <= MAX_DEPTH + 1; hops++) {
         if (s == self_slot)
@@ -639,6 +645,76 @@ int64_t hl_ns_alloc_pid(void) {
     int64_t r = p ? (int64_t)atomic_fetch_add(&p->u.pid.last_pid, 1) + 1 : 0;
     pthread_mutex_unlock(&ns_mu);
     return r;
+}
+
+static int pid_ns_is_ancestor_locked(int ancestor_slot, int child_slot) {
+    if (!store || ancestor_slot < 0 || ancestor_slot >= NS_SLOTS ||
+        child_slot < 0 || child_slot >= NS_SLOTS)
+        return 0;
+    int cur_slot = child_slot;
+    for (int hops = 0; hops <= MAX_DEPTH + 1; hops++) {
+        if (cur_slot == ancestor_slot) return 1;
+        if (cur_slot < NS_NTYPES) break;
+        const ns_obj_t *o = &store->objects[cur_slot];
+        if (o->type != NS_PID) break;
+        cur_slot = o->pid_parent;
+        if (cur_slot < 0 || cur_slot >= NS_SLOTS) break;
+    }
+    return 0;
+}
+
+int32_t hl_ns_translate_host_pid(pid_t sender_host, int32_t fallback_pid) {
+    if (sender_host <= 0) return fallback_pid;
+    if (sender_host == getpid()) return (int32_t)proc_get_pid();
+    if (!store) return fallback_pid;
+
+    int32_t out = fallback_pid;
+    int found = 0;
+    int my_pid_slot = NS_PID;
+    int64_t task_pid = 0;
+    int64_t task_outer = 0;
+    int task_pid_slot = NS_PID;
+    int task_outer_ns = NS_PID;
+
+    pthread_mutex_lock(&ns_mu);
+    my_pid_slot = active(NS_PID);
+    slock(&store->lock);
+    for (int i = 0; i < NS_TASKS; i++) {
+        const ns_task_t *p = &store->tasks[i];
+        if (p->host == sender_host) {
+            found = 1;
+            task_pid = p->pid;
+            task_outer = p->outer;
+            task_pid_slot = p->slot[NS_PID];
+            task_outer_ns = p->outer_ns;
+            break;
+        }
+    }
+    sunlock(&store->lock);
+    if (found) {
+        if (task_pid_slot == my_pid_slot) {
+            out = (int32_t)task_pid;
+        } else if (task_outer > 0 && task_outer_ns == my_pid_slot) {
+            out = (int32_t)task_outer;
+        } else if (pid_ns_is_ancestor_locked(my_pid_slot, task_pid_slot)) {
+            if (my_pid_slot == NS_PID && hl_container_active()) {
+                int32_t vpid = 0;
+                uint32_t vuid = 0, vgid = 0;
+                if (hl_container_get_peer_cred((int32_t)sender_host, &vpid, &vuid, &vgid))
+                    out = vpid;
+                else
+                    out = task_outer > 0 ? (int32_t)task_outer : (int32_t)sender_host;
+            } else {
+                out = task_outer > 0 ? (int32_t)task_outer : (int32_t)sender_host;
+            }
+        } else {
+            /* Sender is outside the receiver's PID namespace (e.g. parent
+             * sending to child in CLONE_NEWPID): Linux returns 0. */
+            out = 0;
+        }
+    }
+    pthread_mutex_unlock(&ns_mu);
+    return out;
 }
 
 static void exit_handler(void) {
@@ -865,9 +941,7 @@ void hl_ns_on_uid_change(uint32_t old_euid, uint32_t new_ruid,
 void hl_ns_exec_commit(int no_new_privs) {
     pthread_mutex_lock(&ns_mu);
     ns_caps_t c = *caps_for_current_locked(0);
-    uint32_t euid = hl_container_vcred_active()
-        ? hl_container_geteuid()
-        : from_native_at(depth, 0, (uint32_t)geteuid());
+    uint32_t euid = from_native_at(depth, 0, base_euid());
     uint64_t old_prm = c.prm;
     if (euid == 0 && !(c.secbits & HL_SECBIT_NOROOT)) {
         c.prm = (c.bnd | c.inh) & CAP_FULL;
@@ -1355,8 +1429,8 @@ static int64_t create_checks_locked(uint64_t flags) {
         int rk = (int)atomic_load(&fs->root_kind);
         pthread_rwlock_unlock(&fs_rwlock);
         if (rk != HL_NS_ROOT_NONE) return -LINUX_EPERM;
-        if (from_native_at(depth, 0, (uint32_t)geteuid()) == UINT32_MAX ||
-            from_native_at(depth, 1, (uint32_t)getegid()) == UINT32_MAX)
+        if (from_native_at(depth, 0, base_euid()) == UINT32_MAX ||
+            from_native_at(depth, 1, base_egid()) == UINT32_MAX)
             return -LINUX_EPERM;
     } else if ((flags & HL_CLONE_NEWNS_ANY) &&
                !((caps_for_current_locked(0)->eff >> HL_CAP_SYS_ADMIN) & 1)) {
@@ -1379,8 +1453,8 @@ static int64_t create_locked(uint64_t flags, ns_new_t *n) {
         ns_obj_t *parent = user_obj();
         u->u.user.level = (uint32_t)depth + 1;
         u->u.user.parent = u->owner;
-        u->u.user.owner_uid = (uint32_t)geteuid();
-        u->u.user.owner_gid = (uint32_t)getegid();
+        u->u.user.owner_uid = base_euid();
+        u->u.user.owner_gid = base_egid();
         /* create_user_ns(): ns->flags = parent_ns->flags. */
         atomic_store(&u->u.user.setgroups_allowed,
                      parent ? atomic_load(&parent->u.user.setgroups_allowed) : 1);
@@ -2048,9 +2122,9 @@ static int64_t map_write(map_file_t *f, const char *kbuf) {
     }
     /* Unprivileged: exactly the writer's own id, count 1, and for gid_map
      * setgroups must already be denied. */
-    if (n != 1 || ext[0].count != 1 || u->u.user.owner_uid != (uint32_t)geteuid()) goto out;
+    if (n != 1 || ext[0].count != 1 || u->u.user.owner_uid != base_euid()) goto out;
     {
-        uint32_t want = gid ? (uint32_t)getegid() : (uint32_t)geteuid();
+        uint32_t want = gid ? base_egid() : base_euid();
         if (to_native_from_slot_locked(u->owner_slot, gid, ext[0].lower) != want) goto out;
         if (gid && atomic_load(&u->u.user.setgroups_allowed)) goto out;
     }

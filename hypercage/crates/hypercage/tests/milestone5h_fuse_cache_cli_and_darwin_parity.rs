@@ -158,6 +158,7 @@ fn test_milestone5h_job_control_sigstop_sigcont_wait_for_continue() {
         si_pid: 999,
         si_uid: 0,
         si_value: None,
+        si_sigsys: None,
     });
     let vm = VmBackend::new(VmBackendKind::InMemory(Arch::X86_64), 16 * 1024 * 1024, None).unwrap();
     let BackendVcpu::InMemory(mut mem) = vm.create_vcpu().unwrap() else {
@@ -182,6 +183,7 @@ fn test_milestone5h_job_control_sigstop_sigcont_wait_for_continue() {
         si_pid: 999,
         si_uid: 0,
         si_value: None,
+        si_sigsys: None,
     });
     let d2 = sigs
         .try_deliver(&mut mem, 1000, 0, 0, &regs, 0x2000, None, (0, 0, 2))
@@ -195,6 +197,7 @@ fn test_milestone5h_job_control_sigstop_sigcont_wait_for_continue() {
         si_pid: 999,
         si_uid: 0,
         si_value: None,
+        si_sigsys: None,
     });
     let d3 = sigs
         .try_deliver(&mut mem, 1000, 0, 0, &regs, 0x2000, None, (0, 0, 2))
@@ -211,6 +214,7 @@ fn test_milestone5h_job_control_sigstop_sigcont_wait_for_continue() {
         si_pid: 999,
         si_uid: 0,
         si_value: None,
+        si_sigsys: None,
     });
     assert_eq!(waiter.join().unwrap(), Ok(()));
 
@@ -224,6 +228,7 @@ fn test_milestone5h_job_control_sigstop_sigcont_wait_for_continue() {
         si_pid: 999,
         si_uid: 0,
         si_value: None,
+        si_sigsys: None,
     });
     assert_eq!(waiter2.join().unwrap(), Err(128 + SIGKILL as i32));
 }
