@@ -50,9 +50,10 @@ use crate::trampoline::{
 
 /// Size of the supervisor-only overflow page-table pool mapped at KVM slot 2 (`PT_EXT_GPA`).
 /// Backed with `MAP_NORESERVE` so untouched pages consume zero host RSS and `VmLck == 0`.
-const PT_EXT_POOL_SIZE: u64 = 16 * 1024 * 1024;
+const PT_EXT_POOL_SIZE: u64 = 64 * 1024 * 1024;
 /// Minimum size of the on-demand physical frame pool mapped at KVM slot 3 (`SPARSE_POOL_GPA`).
-const SPARSE_POOL_MIN_SIZE: u64 = 128 * 1024 * 1024;
+/// Backed with `MAP_NORESERVE` so untouched frames consume zero host RSS and `VmLck == 0`.
+const SPARSE_POOL_MIN_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// Configuration for a HyperCage KVM micro-VM.
 #[derive(Debug, Clone)]
@@ -2961,8 +2962,12 @@ impl KvmVm {
         }
 
         // Slot 3: On-demand sparse 48-bit VA physical frame pool (`MAP_NORESERVE`, 0 RSS until touched).
+        // Scale with guest RAM up to `RO_SHARED_GPA` (16 GiB) so JIT runtimes (Bun/JSC/V8)
+        // that commit multi-GiB `MAP_NORESERVE` sparse arenas never exhaust slot 3 while keeping
+        // small test VMs compact and untouched pages at 0 host RSS (`VmLck == 0`).
         let sparse_pool_size = config
             .ram_size
+            .saturating_mul(8)
             .max(SPARSE_POOL_MIN_SIZE)
             .min(RO_SHARED_GPA);
         let sparse_region = MmapRegion::alloc_anon_noreserve(sparse_pool_size as usize)?;

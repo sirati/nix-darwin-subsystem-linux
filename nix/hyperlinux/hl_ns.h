@@ -69,6 +69,12 @@ struct stat;
 
 /* Called once by the initial process (not by fork children). */
 void hl_ns_init(void);
+/* Republish the calling process's guest PID in the shared ns task table
+ * (e.g. after hl_container_init() assigns a container vpid). */
+void hl_ns_republish_pid(int64_t pid);
+/* Persist the active private mount namespace's VFS mount table so another
+ * process in the same container session can adopt it via setns(CLONE_NEWNS). */
+void hl_ns_save_mnt_vfs(void);
 
 /* ---- identity in the caller's user namespace (from_kuid_munged) ---- */
 uint32_t hl_ns_uid(void);
@@ -132,6 +138,10 @@ int64_t hl_ns_alloc_pid(void);
  * translated PID, 0 if invisible in our PID namespace, or fallback_pid if
  * sender_host is not a known task in our namespace registry. */
 int32_t hl_ns_translate_host_pid(pid_t sender_host, int32_t fallback_pid);
+/* True when pid names a live process visible in the caller's active PID
+ * namespace (self, same PID namespace, or child PID namespace tracked in
+ * the shared ns store). */
+int hl_ns_pid_exists(int64_t pid);
 /* After exec: recompute capabilities (no file capabilities, no setuid). */
 void hl_ns_exec_commit(int no_new_privs);
 /* Before exit: an init process takes its pid namespace down. */

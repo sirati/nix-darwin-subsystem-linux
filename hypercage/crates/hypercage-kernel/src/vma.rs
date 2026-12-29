@@ -10,12 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hypercage_abi::errno::{self, EACCES, EBUSY, EEXIST, EFAULT, EINVAL, ENOMEM};
+use hypercage_abi::errno::{self, EACCES, EBUSY, EEXIST, EFAULT, EINVAL, ENOMEM, EPERM};
 use hypercage_abi::memory::{GuestMemory, PagePerms};
 use hypercage_abi::syscall::{
     F_SEAL_FUTURE_WRITE, F_SEAL_WRITE, MADV_DONTNEED, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE,
     MADV_KEEPONFORK, MADV_WIPEONFORK, MAP_FIXED, MAP_FIXED_NOREPLACE, MREMAP_DONTUNMAP,
-    MREMAP_FIXED, MREMAP_MAYMOVE, PROT_EXEC, PROT_WRITE,
+    MREMAP_FIXED, MREMAP_MAYMOVE, PROT_EXEC, PROT_READ, PROT_WRITE,
 };
 
 use crate::loader::InitialMapping;
@@ -23,7 +23,7 @@ use crate::loader::InitialMapping;
 const PAGE_SIZE: u64 = 4096;
 const STACK_GUARD_GAP: u64 = 64 * 1024;
 const SPARSE_VA_MIN: u64 = 0x0000_0010_0000_0000;
-const SPARSE_VA_TOP: u64 = 0x0000_4000_0000_0000;
+const SPARSE_VA_TOP: u64 = 0x0000_7FFF_F000_0000;
 
 fn page_up(v: u64) -> Option<u64> {
     hypercage_safety::GuestAddr::new(v, 0, u64::MAX)
@@ -162,6 +162,8 @@ struct VmaRegion {
     /// True for opt-in Hardware W^X Page-Flipping JIT VMAs (never mapped W+X simultaneously
     /// in hardware PTEs; flips lazily per 4 KiB page between `USER_RW` and `USER_RX` on `#PF`).
     wx_jit_dual: bool,
+    /// Original Linux `PROT_*` bitmask when `wx_jit_dual` is true (used by `/proc/self/maps`).
+    wx_jit_prot: u32,
     /// True when `MADV_WIPEONFORK` is set on this private VMA (zeroed in child on `fork()`).
     wipe_on_fork: bool,
     /// True when mapped with `MAP_GROWSDOWN` (auto-expands downward on page fault up to guard gap).
@@ -185,6 +187,8 @@ pub struct MemoryManager {
     dontneed_pages: BTreeSet<u64>,
     /// Page-aligned addresses poisoned via `madvise(MADV_HWPOISON)` (raises `SIGBUS` on touch).
     poisoned_pages: BTreeSet<u64>,
+    /// Sealed virtual address ranges `[start, end)` created via `mseal(2)`.
+    sealed_ranges: BTreeMap<u64, u64>,
     /// True when `mlockall(MCL_FUTURE)` is active.
     mlockall_future: bool,
     /// Opt-in Hardware W^X Page-Flipping for JIT runtimes (default `false`: strict `-EACCES`).
@@ -218,6 +222,7 @@ impl MemoryManager {
                         shared_backing: None,
                         needs_zero: false,
                         wx_jit_dual: false,
+                        wx_jit_prot: 0,
                         wipe_on_fork: false,
                         growsdown: false,
                     },
@@ -234,6 +239,7 @@ impl MemoryManager {
             locked_pages: BTreeSet::new(),
             dontneed_pages: BTreeSet::new(),
             poisoned_pages: BTreeSet::new(),
+            sealed_ranges: BTreeMap::new(),
             mlockall_future: false,
             allow_jit_wx: false,
             rlimit_as: u64::MAX,
@@ -309,6 +315,7 @@ impl MemoryManager {
                     shared_backing: None,
                     needs_zero: false,
                     wx_jit_dual: false,
+                    wx_jit_prot: 0,
                     wipe_on_fork: false,
                     growsdown: false,
                 },
@@ -327,6 +334,7 @@ impl MemoryManager {
                         shared_backing: None,
                         needs_zero: false,
                         wx_jit_dual: false,
+                        wx_jit_prot: 0,
                         wipe_on_fork: false,
                         growsdown: false,
                     },
@@ -450,6 +458,22 @@ impl MemoryManager {
         let is_fixed_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
         const MAP_32BIT: u32 = 0x0040;
         let is_32bit = (flags & MAP_32BIT) != 0 && !is_fixed && !is_fixed_noreplace;
+        let sparse_ok = mem.supports_sparse_va();
+        if sparse_ok
+            && !is_fixed
+            && !is_fixed_noreplace
+            && !is_32bit
+            && addr_hint >= SPARSE_VA_MIN
+            && (addr_hint & 0xFFF) == 0
+            && addr_hint
+                .checked_add(aligned_len)
+                .is_some_and(|e| e <= SPARSE_VA_TOP)
+            && !self.overlaps_any(addr_hint, aligned_len)
+        {
+            // Let `mmap_with_backing` honour the sparse 48-bit hint directly
+            // (e.g. Bun `.bun_aot` random-address executable mappings).
+            return None;
+        }
         let target = if is_fixed || is_fixed_noreplace {
             if (addr_hint & 0xFFF) != 0 {
                 return Some(errno::neg(EINVAL));
@@ -468,6 +492,9 @@ impl MemoryManager {
         } else {
             match self.find_free_gap_top_down(aligned_len) {
                 Some(c) => c,
+                // Fall back to `mmap_with_backing` (sparse 48-bit VA) when low RAM
+                // has no contiguous gap instead of failing early with `ENOMEM`.
+                None if sparse_ok && !is_32bit => return None,
                 None => return Some(errno::neg(ENOMEM)),
             }
         };
@@ -476,6 +503,9 @@ impl MemoryManager {
         }
 
         if is_fixed {
+            if self.has_sealed_in_range(target, target.saturating_add(aligned_len)) {
+                return Some(errno::neg(EPERM));
+            }
             let replaced = self.overlap_bytes(target, aligned_len);
             let net_add = aligned_len.saturating_sub(replaced);
             if self.total_mapped_bytes().saturating_add(net_add) > self.rlimit_as {
@@ -544,6 +574,7 @@ impl MemoryManager {
                 shared_backing: None,
                 needs_zero: false,
                 wx_jit_dual,
+                wx_jit_prot: if wx_jit_dual { prot & (PROT_READ | PROT_WRITE | PROT_EXEC) } else { 0 },
                 wipe_on_fork: false,
                 growsdown: (flags & 0x0100) != 0,
             },
@@ -570,7 +601,7 @@ impl MemoryManager {
             return errno::neg(ENOMEM);
         };
         let wants_rwx = (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0;
-        let (perms, wx_jit_dual) = if wants_rwx && self.allow_jit_wx && shared_backing.is_none() {
+        let (perms, wx_jit_dual) = if wants_rwx && self.allow_jit_wx {
             (PagePerms::USER_RW, true)
         } else {
             match PagePerms::from_linux_prot(prot) {
@@ -639,6 +670,9 @@ impl MemoryManager {
         }
 
         if is_fixed {
+            if self.has_sealed_in_range(target, target.saturating_add(aligned_len)) {
+                return errno::neg(EPERM);
+            }
             let replaced = self.overlap_bytes(target, aligned_len);
             let net_add = aligned_len.saturating_sub(replaced);
             if self.total_mapped_bytes().saturating_add(net_add) > self.rlimit_as {
@@ -649,7 +683,7 @@ impl MemoryManager {
             return errno::neg(ENOMEM);
         }
 
-        if is_lazy_prot_none || (wx_jit_dual && initial_data.is_none()) {
+        if is_lazy_prot_none || (wx_jit_dual && initial_data.is_none() && shared_backing.is_none()) {
             // Reserve virtual address space lazily without faulting physical RAM or
             // allocating page tables until pages are committed via `mprotect` or `#PF`.
             if is_32bit && is_lazy_prot_none {
@@ -659,10 +693,11 @@ impl MemoryManager {
             }
         } else {
             let mut direct_len = 0u64;
+            let mut direct_backed_len = aligned_len;
             let mut requires_direct_mmap = false;
             if let Some(ref mut sb) = shared_backing {
-                requires_direct_mmap =
-                    initial_data.is_none() && sb.host_path != Path::new("/dev/zero");
+                let is_dev_zero = sb.host_path == Path::new("/dev/zero");
+                requires_direct_mmap = initial_data.is_none() && !is_dev_zero;
                 if (sb.file_offset & 0xFFF) == 0 {
                     if let Ok(true) = mem.map_shared_file(
                         target,
@@ -673,6 +708,11 @@ impl MemoryManager {
                     ) {
                         sb.host_direct_mmap = true;
                         direct_len = aligned_len;
+                        if !is_dev_zero {
+                            let file_len = sb.file.metadata().map(|m| m.len()).unwrap_or(0);
+                            let avail = file_len.saturating_sub(sb.file_offset);
+                            direct_backed_len = page_up(avail).unwrap_or(0).min(aligned_len);
+                        }
                     }
                 }
             }
@@ -723,8 +763,22 @@ impl MemoryManager {
                     if mem.unmap_pages(target, aligned_len).is_err() {
                         return errno::neg(ENOMEM);
                     }
-                } else if mem.map_pages(target, aligned_len, perms).is_err() {
-                    return errno::neg(ENOMEM);
+                } else {
+                    if direct_backed_len > 0
+                        && mem.map_pages(target, direct_backed_len, perms).is_err()
+                    {
+                        return errno::neg(ENOMEM);
+                    }
+                    if direct_backed_len < aligned_len
+                        && mem
+                            .unmap_pages(
+                                target.saturating_add(direct_backed_len),
+                                aligned_len - direct_backed_len,
+                            )
+                            .is_err()
+                    {
+                        return errno::neg(ENOMEM);
+                    }
                 }
             }
         }
@@ -741,7 +795,7 @@ impl MemoryManager {
                 }
             }
         }
-        if wx_jit_dual && initial_data.is_some() {
+        if wx_jit_dual && (initial_data.is_some() || shared_backing.is_some()) {
             let mut cur = target;
             let end = target.saturating_add(aligned_len);
             while cur < end {
@@ -758,6 +812,11 @@ impl MemoryManager {
                 shared_backing,
                 needs_zero: is_lazy_prot_none,
                 wx_jit_dual,
+                wx_jit_prot: if wx_jit_dual {
+                    prot & (PROT_READ | PROT_WRITE | PROT_EXEC)
+                } else {
+                    0
+                },
                 wipe_on_fork: false,
                 growsdown: (flags & 0x0100) != 0,
             },
@@ -772,6 +831,9 @@ impl MemoryManager {
         let Some(aligned_len) = page_up(len) else {
             return errno::neg(EINVAL);
         };
+        if self.has_sealed_in_range(addr, addr.saturating_add(aligned_len)) {
+            return errno::neg(EPERM);
+        }
         self.flush_shared_range(mem, addr, aligned_len);
         let _ = mem.unmap_shared_file(addr, aligned_len);
         let is_lazy_only = self.vmas.get(&addr).is_some_and(|r| {
@@ -786,6 +848,56 @@ impl MemoryManager {
         let end = addr.saturating_add(aligned_len);
         self.locked_pages.retain(|&p| p < addr || p >= end);
         self.dontneed_pages.retain(|&p| p < addr || p >= end);
+        0
+    }
+
+    fn has_sealed_in_range(&self, addr: u64, end: u64) -> bool {
+        if end <= addr || self.sealed_ranges.is_empty() {
+            return false;
+        }
+        for (&s, &e) in self.sealed_ranges.range(..end) {
+            if e > addr && s < end {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn mseal(&mut self, addr: u64, len: u64, flags: u64) -> i64 {
+        if flags != 0 || (addr & 0xFFF) != 0 {
+            return errno::neg(EINVAL);
+        }
+        if len == 0 {
+            return 0;
+        }
+        let Some(aligned_len) = page_up(len) else {
+            return errno::neg(EINVAL);
+        };
+        let Some(end) = addr.checked_add(aligned_len) else {
+            return errno::neg(EINVAL);
+        };
+        if !self.is_range_fully_mapped(addr, end) {
+            return errno::neg(ENOMEM);
+        }
+        let mut new_start = addr;
+        let mut new_end = end;
+        let to_remove: Vec<u64> = self
+            .sealed_ranges
+            .range(..=end)
+            .filter_map(|(&s, &e)| {
+                if e >= addr {
+                    new_start = new_start.min(s);
+                    new_end = new_end.max(e);
+                    Some(s)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for k in to_remove {
+            self.sealed_ranges.remove(&k);
+        }
+        self.sealed_ranges.insert(new_start, new_end);
         0
     }
 
@@ -1156,6 +1268,14 @@ impl MemoryManager {
         if (flags & MREMAP_DONTUNMAP) != 0 && new_aligned != old_len {
             return errno::neg(EINVAL);
         }
+        if self.has_sealed_in_range(old_addr, old_addr.saturating_add(old_len)) {
+            return errno::neg(EPERM);
+        }
+        if (flags & MREMAP_FIXED) != 0
+            && self.has_sealed_in_range(new_addr_arg, new_addr_arg.saturating_add(new_aligned))
+        {
+            return errno::neg(EPERM);
+        }
         let mut orig = containing.clone();
         orig.len = old_len;
         orig.shared_backing = containing
@@ -1273,7 +1393,14 @@ impl MemoryManager {
             if self.total_mapped_bytes().saturating_add(net_add) > self.rlimit_as {
                 return errno::neg(ENOMEM);
             }
-            let Some(cand) = self.find_free_gap_top_down(new_aligned) else {
+            let cand = if let Some(c) = self.find_free_gap_top_down(new_aligned) {
+                c
+            } else if mem.supports_sparse_va() {
+                match self.find_sparse_gap_top_down(new_aligned) {
+                    Some(c) => c,
+                    None => return errno::neg(ENOMEM),
+                }
+            } else {
                 return errno::neg(ENOMEM);
             };
             cand
@@ -1369,6 +1496,7 @@ impl MemoryManager {
                 shared_backing: new_backing,
                 needs_zero: orig.needs_zero,
                 wx_jit_dual: orig.wx_jit_dual,
+                wx_jit_prot: orig.wx_jit_prot,
                 wipe_on_fork: orig.wipe_on_fork,
                 growsdown: orig.growsdown,
             },
@@ -1386,6 +1514,9 @@ impl MemoryManager {
         let Some(aligned_len) = page_up(len) else {
             return errno::neg(ENOMEM);
         };
+        if self.has_sealed_in_range(addr, addr.saturating_add(aligned_len)) {
+            return errno::neg(EPERM);
+        }
         let wants_rwx = (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0;
         if wants_rwx && self.allow_jit_wx {
             // Opt-in Hardware W^X Page-Flipping JIT VMA: NEVER maps any hardware PTE W+X.
@@ -1414,7 +1545,14 @@ impl MemoryManager {
                     return errno::neg(ENOMEM);
                 }
             }
-            self.update_vma_perms(addr, aligned_len, PagePerms::USER_RW, true, true);
+            self.update_vma_perms(
+                addr,
+                aligned_len,
+                PagePerms::USER_RW,
+                true,
+                true,
+                prot & (PROT_READ | PROT_WRITE | PROT_EXEC),
+            );
             return 0;
         }
         let perms = match PagePerms::from_linux_prot(prot) {
@@ -1440,16 +1578,16 @@ impl MemoryManager {
                 return errno::neg(ENOMEM);
             }
             self.drop_committed_wx_range(addr, end);
-            self.update_vma_perms(addr, aligned_len, perms, false, false);
+            self.update_vma_perms(addr, aligned_len, perms, false, false, 0);
             return 0;
         }
         // Zero any subranges that were lazily reserved as `PROT_NONE` or untouched `wx_jit_dual`
         // before exposing them with concrete non-dual permissions.
-        // Fast path: on sparse-VA backends (KVM 48-bit GigaCage, `va >= 4 GiB`), unmapped
-        // `PROT_NONE` pages are backed on first `map_pages` by guaranteed-zero anonymous frames
-        // (fresh host anonymous pages or `MADV_DONTNEED`-reclaimed free frames), avoiding both
-        // double `map_pages` and redundant host `MADV_DONTNEED` TLB shootdowns.
-        const SPARSE_VA_MIN: u64 = 0x0001_0000_0000;
+        // Fast path: on sparse-VA backends (KVM 48-bit GigaCage, `va >= SPARSE_VA_MIN`),
+        // unmapped `PROT_NONE` pages are backed on first `map_pages` by guaranteed-zero
+        // anonymous frames (fresh host anonymous pages or `MADV_DONTNEED`-reclaimed free
+        // frames), avoiding both double `map_pages` and redundant host `MADV_DONTNEED`
+        // TLB shootdowns.
         let sparse_backend = mem.supports_sparse_va();
         let to_zero: Vec<(u64, u64)> = self
             .overlapping_keys(addr, end)
@@ -1503,7 +1641,7 @@ impl MemoryManager {
             return errno::neg(ENOMEM);
         }
         self.drop_committed_wx_range(addr, end);
-        self.update_vma_perms(addr, aligned_len, perms, true, false);
+        self.update_vma_perms(addr, aligned_len, perms, true, false, 0);
         0
     }
 
@@ -1520,12 +1658,16 @@ impl MemoryManager {
             return false;
         }
         let page_va = cr2 & !(PAGE_SIZE - 1);
-        let in_dual = self
-            .vmas
-            .range(..=page_va)
-            .next_back()
-            .is_some_and(|(&s, r)| r.wx_jit_dual && page_va < s.saturating_add(r.len));
+        let (in_dual, has_shared) = match self.vmas.range(..=page_va).next_back() {
+            Some((&s, r)) if r.wx_jit_dual && page_va < s.saturating_add(r.len) => {
+                (true, r.shared_backing.is_some())
+            }
+            _ => (false, false),
+        };
         if !in_dual {
+            return false;
+        }
+        if has_shared && self.is_shared_file_past_eof(page_va, 1) {
             return false;
         }
         let is_exec_fault = (error_code & 0x10) != 0;
@@ -1535,6 +1677,9 @@ impl MemoryManager {
             PagePerms::USER_RW
         };
         if self.committed_wx_pages.insert(page_va) {
+            if has_shared {
+                return mem.map_pages(page_va, PAGE_SIZE, perms).is_ok();
+            }
             if mem.map_pages(page_va, PAGE_SIZE, PagePerms::USER_RW).is_err()
                 || mem.zero_bytes(page_va, PAGE_SIZE as usize).is_err()
             {
@@ -1546,6 +1691,51 @@ impl MemoryManager {
             }
         }
         mem.map_pages(page_va, PAGE_SIZE, perms).is_ok()
+    }
+
+    /// Handle a demand `#PF` inside a `host_direct_mmap` `MAP_SHARED` file VMA:
+    /// if the backing file has grown to cover `cr2`, map the single page and resume;
+    /// otherwise return `false` so the caller delivers `SIGBUS` (`BUS_ADRERR`).
+    pub fn handle_shared_file_fault<M: GuestMemory>(
+        &mut self,
+        mem: &mut M,
+        cr2: u64,
+        error_code: u64,
+    ) -> bool {
+        // Protection violation on an already-present page (bit 0 = P) must raise SIGSEGV,
+        // never loop remapping the page (`mprotect02` / `mprotect03`).
+        if (error_code & 1) != 0 {
+            return false;
+        }
+        let page_va = cr2 & !(PAGE_SIZE - 1);
+        let Some((&start, region)) = self.vmas.range(..=page_va).next_back() else {
+            return false;
+        };
+        if page_va >= start.saturating_add(region.len) {
+            return false;
+        }
+        let Some(ref sb) = region.shared_backing else {
+            return false;
+        };
+        if !sb.host_direct_mmap || sb.host_path == Path::new("/dev/zero") {
+            return false;
+        }
+        if !region.perms.read && !region.perms.write && !region.perms.exec {
+            return false;
+        }
+        if (error_code & 2) != 0 && !region.perms.write {
+            return false;
+        }
+        if (error_code & 16) != 0 && !region.perms.exec {
+            return false;
+        }
+        let file_size = sb.file.metadata().map(|m| m.len()).unwrap_or(0);
+        let page_aligned_eof = (file_size.saturating_add(4095)) & !4095;
+        let rel = page_va.saturating_sub(start);
+        if sb.file_offset.saturating_add(rel) >= page_aligned_eof {
+            return false;
+        }
+        mem.map_pages(page_va, PAGE_SIZE, region.perms).is_ok()
     }
 
     /// Expand a `MAP_GROWSDOWN` VMA downward to cover `fault_addr` on page fault,
@@ -1658,6 +1848,16 @@ impl MemoryManager {
         const MADV_SOFT_OFFLINE: i32 = 101;
         match advice {
             MADV_DONTNEED => {
+                // Linux rejects MADV_DONTNEED on sealed read-only anonymous mappings with -EPERM (`mseal01`).
+                if self.has_sealed_in_range(addr, end) {
+                    for s in self.overlapping_keys(addr, end) {
+                        if let Some(r) = self.vmas.get(&s) {
+                            if r.shared_backing.is_none() && !r.perms.write {
+                                return errno::neg(EPERM);
+                            }
+                        }
+                    }
+                }
                 // Linux rejects MADV_DONTNEED on mlock()'d pages with -EINVAL (`madvise02`).
                 if self.mlockall_future
                     || self.locked_pages.range(addr..end).next().is_some()
@@ -1891,6 +2091,7 @@ impl MemoryManager {
             && a.perms == b.perms
             && a.needs_zero == b.needs_zero
             && a.wx_jit_dual == b.wx_jit_dual
+            && a.wx_jit_prot == b.wx_jit_prot
             && a.wipe_on_fork == b.wipe_on_fork
             && a.growsdown == b.growsdown
             && a.shared_backing.is_none()
@@ -1957,6 +2158,7 @@ impl MemoryManager {
                         shared_backing: prefix_backing,
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
+                        wx_jit_prot: r.wx_jit_prot,
                         wipe_on_fork: r.wipe_on_fork,
                         growsdown: r.growsdown,
                     },
@@ -1979,6 +2181,7 @@ impl MemoryManager {
                     shared_backing: mid_backing,
                     needs_zero: r.needs_zero,
                     wx_jit_dual: r.wx_jit_dual,
+                    wx_jit_prot: r.wx_jit_prot,
                     wipe_on_fork: flag,
                     growsdown: r.growsdown,
                 },
@@ -1998,6 +2201,7 @@ impl MemoryManager {
                         shared_backing: suffix_backing,
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
+                        wx_jit_prot: r.wx_jit_prot,
                         wipe_on_fork: r.wipe_on_fork,
                         growsdown: r.growsdown,
                     },
@@ -2051,9 +2255,19 @@ impl MemoryManager {
         let mut out = String::new();
         for (&start, r) in &self.vmas {
             let end = start.saturating_add(r.len);
-            let pr = if r.perms.read { 'r' } else { '-' };
-            let pw = if r.perms.write { 'w' } else { '-' };
-            let px = if r.perms.exec { 'x' } else { '-' };
+            let (pr, pw, px) = if r.wx_jit_dual {
+                (
+                    if (r.wx_jit_prot & PROT_READ) != 0 { 'r' } else { '-' },
+                    if (r.wx_jit_prot & PROT_WRITE) != 0 { 'w' } else { '-' },
+                    if (r.wx_jit_prot & PROT_EXEC) != 0 { 'x' } else { '-' },
+                )
+            } else {
+                (
+                    if r.perms.read { 'r' } else { '-' },
+                    if r.perms.write { 'w' } else { '-' },
+                    if r.perms.exec { 'x' } else { '-' },
+                )
+            };
             let ps = if r.shared_backing.is_some() { 's' } else { 'p' };
             if r.label.is_empty() {
                 let _ = writeln!(out, "{start:08x}-{end:08x} {pr}{pw}{px}{ps} 00000000 00:00 0");
@@ -2073,9 +2287,19 @@ impl MemoryManager {
         let mut out = String::new();
         for (&start, r) in &self.vmas {
             let end = start.saturating_add(r.len);
-            let pr = if r.perms.read { 'r' } else { '-' };
-            let pw = if r.perms.write { 'w' } else { '-' };
-            let px = if r.perms.exec { 'x' } else { '-' };
+            let (pr, pw, px) = if r.wx_jit_dual {
+                (
+                    if (r.wx_jit_prot & PROT_READ) != 0 { 'r' } else { '-' },
+                    if (r.wx_jit_prot & PROT_WRITE) != 0 { 'w' } else { '-' },
+                    if (r.wx_jit_prot & PROT_EXEC) != 0 { 'x' } else { '-' },
+                )
+            } else {
+                (
+                    if r.perms.read { 'r' } else { '-' },
+                    if r.perms.write { 'w' } else { '-' },
+                    if r.perms.exec { 'x' } else { '-' },
+                )
+            };
             let ps = if r.shared_backing.is_some() { 's' } else { 'p' };
             if r.label.is_empty() {
                 let _ = writeln!(out, "{start:08x}-{end:08x} {pr}{pw}{px}{ps} 00000000 00:00 0");
@@ -2176,6 +2400,7 @@ impl MemoryManager {
                         shared_backing: prefix_backing,
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
+                        wx_jit_prot: r.wx_jit_prot,
                         wipe_on_fork: r.wipe_on_fork,
                         growsdown: r.growsdown,
                     },
@@ -2196,6 +2421,7 @@ impl MemoryManager {
                         shared_backing: suffix_backing,
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
+                        wx_jit_prot: r.wx_jit_prot,
                         wipe_on_fork: r.wipe_on_fork,
                         growsdown: r.growsdown,
                     },
@@ -2211,6 +2437,7 @@ impl MemoryManager {
         perms: PagePerms,
         clear_needs_zero: bool,
         wx_jit_dual: bool,
+        wx_jit_prot: u32,
     ) {
         let end = start.saturating_add(len);
         let keys = self.overlapping_keys(start, end);
@@ -2237,6 +2464,7 @@ impl MemoryManager {
                         shared_backing: prefix_backing,
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
+                        wx_jit_prot: r.wx_jit_prot,
                         wipe_on_fork: r.wipe_on_fork,
                         growsdown: r.growsdown,
                     },
@@ -2259,6 +2487,7 @@ impl MemoryManager {
                     shared_backing: mid_backing,
                     needs_zero: if clear_needs_zero { false } else { r.needs_zero },
                     wx_jit_dual,
+                    wx_jit_prot,
                     wipe_on_fork: r.wipe_on_fork,
                     growsdown: r.growsdown,
                 },
@@ -2278,6 +2507,7 @@ impl MemoryManager {
                         shared_backing: suffix_backing,
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
+                        wx_jit_prot: r.wx_jit_prot,
                         wipe_on_fork: r.wipe_on_fork,
                         growsdown: r.growsdown,
                     },
@@ -2294,6 +2524,7 @@ impl MemoryManager {
                     shared_backing: None,
                     needs_zero: false,
                     wx_jit_dual,
+                    wx_jit_prot,
                     wipe_on_fork: false,
                     growsdown: false,
                 },
@@ -2524,6 +2755,10 @@ impl SharedMemoryManager {
         self.inner.lock().unwrap().madvise(mem, addr, len, advice)
     }
 
+    pub fn mseal(&self, addr: u64, len: u64, flags: u64) -> i64 {
+        self.inner.lock().unwrap().mseal(addr, len, flags)
+    }
+
     pub fn procmap_query(
         &self,
         query_addr: u64,
@@ -2573,6 +2808,18 @@ impl SharedMemoryManager {
             .lock()
             .unwrap()
             .handle_wx_page_fault(mem, cr2, error_code)
+    }
+
+    pub fn handle_shared_file_fault<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        cr2: u64,
+        error_code: u64,
+    ) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .handle_shared_file_fault(mem, cr2, error_code)
     }
 
     pub fn handle_growsdown_fault<M: GuestMemory>(
@@ -2680,6 +2927,7 @@ impl SharedMemoryManager {
                     shared_backing: Some(backing),
                     needs_zero: false,
                     wx_jit_dual: false,
+                    wx_jit_prot: 0,
                     wipe_on_fork: false,
                     growsdown: false,
                 },
@@ -2775,6 +3023,7 @@ impl SharedMemoryManager {
                     shared_backing: left_sb,
                     needs_zero: false,
                     wx_jit_dual: false,
+                    wx_jit_prot: 0,
                     wipe_on_fork: orig.wipe_on_fork,
                     growsdown: orig.growsdown,
                 },
@@ -2796,6 +3045,7 @@ impl SharedMemoryManager {
                     shared_backing: right_sb,
                     needs_zero: false,
                     wx_jit_dual: false,
+                    wx_jit_prot: 0,
                     wipe_on_fork: orig.wipe_on_fork,
                     growsdown: orig.growsdown,
                 },
@@ -2843,6 +3093,7 @@ impl SharedMemoryManager {
                 }),
                 needs_zero: false,
                 wx_jit_dual: false,
+                wx_jit_prot: 0,
                 wipe_on_fork: false,
                 growsdown: false,
             },

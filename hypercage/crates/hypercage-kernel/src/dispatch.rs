@@ -64,7 +64,8 @@ use hypercage_abi::syscall::{
     SI_USER, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
     SOL_SOCKET,
     SO_PASSCRED, SO_PEERCRED, SS_DISABLE, SS_ONSTACK, STATX_ATTR_MOUNT_ROOT, SYS_ACCEPT, SYS_ACCEPT4, SYS_ACCESS,
-    SYS_ADD_KEY, SYS_ADJTIMEX, SYS_ALARM, SYS_ARCH_PRCTL, SYS_BIND, SYS_BPF, SYS_BRK, SYS_CAPGET,
+    SYS_ADD_KEY, SYS_ADJTIMEX, SYS_ALARM, SYS_ARCH_PRCTL, SYS_BIND, SYS_BPF, SYS_BRK, SYS_CACHESTAT,
+    SYS_CAPGET,
     SYS_CAPSET, SYS_CHDIR, SYS_CHMOD, SYS_CHOWN, SYS_CHROOT, SYS_CLOCK_ADJTIME, SYS_CLOCK_GETRES,
     SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CLOCK_SETTIME, SYS_CLONE,
     SYS_CLONE3, SYS_CLOSE, SYS_CLOSE_RANGE, SYS_CONNECT, SYS_COPY_FILE_RANGE, SYS_CREAT, SYS_DUP,
@@ -79,20 +80,25 @@ use hypercage_abi::syscall::{
     SYS_GETPRIORITY, SYS_GETRANDOM, SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETRUSAGE,
     SYS_GETSID, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID,
     SYS_GETXATTR, SYS_INOTIFY_ADD_WATCH, SYS_INOTIFY_INIT, SYS_INOTIFY_INIT1,
-    SYS_INOTIFY_RM_WATCH, SYS_IOCTL, SYS_IO_URING_ENTER, SYS_IO_URING_REGISTER, SYS_IO_URING_SETUP,
-    SYS_KEYCTL, SYS_KILL, SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_CREATE_RULESET,
-    SYS_LANDLOCK_RESTRICT_SELF,
-    SYS_LCHOWN, SYS_LGETXATTR, SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR,
-    SYS_LREMOVEXATTR, SYS_LSEEK, SYS_LSETXATTR, SYS_LSTAT, SYS_MADVISE, SYS_MEMFD_CREATE,
+    SYS_INOTIFY_RM_WATCH, SYS_IOCTL, SYS_IOPRIO_GET, SYS_IOPRIO_SET, SYS_IO_CANCEL,
+    SYS_IO_DESTROY, SYS_IO_GETEVENTS, SYS_IO_SETUP, SYS_IO_SUBMIT, SYS_IO_URING_ENTER,
+    SYS_IO_URING_REGISTER, SYS_IO_URING_SETUP, SYS_KCMP, SYS_KEYCTL, SYS_KILL,
+    SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_RESTRICT_SELF,
+    SYS_LCHOWN, SYS_LGETXATTR, SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTMOUNT, SYS_LISTXATTR,
+    SYS_LLISTXATTR,
+    SYS_LREMOVEXATTR, SYS_LSEEK, SYS_LSETXATTR, SYS_LSM_GET_SELF_ATTR, SYS_LSM_LIST_MODULES,
+    SYS_LSM_SET_SELF_ATTR, SYS_LSTAT, SYS_MADVISE, SYS_MEMBARRIER, SYS_MEMFD_CREATE,
     SYS_MINCORE, SYS_MKDIR, SYS_MKDIRAT, SYS_MKNOD, SYS_MKNODAT, SYS_MLOCK, SYS_MLOCKALL,
     SYS_MMAP, SYS_MOUNT, SYS_MPROTECT, SYS_MQ_GETSETATTR, SYS_MQ_NOTIFY, SYS_MQ_OPEN,
-    SYS_MQ_TIMEDRECEIVE, SYS_MQ_TIMEDSEND, SYS_MQ_UNLINK, SYS_MREMAP, SYS_MSGCTL, SYS_MSGGET,
+    SYS_MQ_TIMEDRECEIVE, SYS_MQ_TIMEDSEND, SYS_MQ_UNLINK, SYS_MREMAP, SYS_MSEAL, SYS_MSGCTL,
+    SYS_MSGGET,
     SYS_MSGRCV, SYS_MSGSND, SYS_MSYNC, SYS_MUNLOCK, SYS_MUNLOCKALL,
     SYS_MUNMAP, SYS_NAME_TO_HANDLE_AT, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT,
     SYS_OPENAT2, SYS_OPEN_BY_HANDLE_AT, SYS_PAUSE,
     SYS_PERSONALITY, SYS_PIDFD_OPEN, SYS_PIDFD_SEND_SIGNAL, SYS_PIPE, SYS_PIPE2, SYS_PIVOT_ROOT, SYS_PKEY_ALLOC,
     SYS_PKEY_FREE, SYS_PKEY_MPROTECT, SYS_POLL, SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PREADV,
-    SYS_PREADV2, SYS_PRLIMIT64, SYS_PSELECT6, SYS_PTRACE, SYS_PWRITE64, SYS_PWRITEV, SYS_PWRITEV2, SYS_READ,
+    SYS_PREADV2, SYS_PRLIMIT64, SYS_PSELECT6, SYS_PTRACE, SYS_PWRITE64, SYS_PWRITEV, SYS_PWRITEV2,
+    SYS_READ, SYS_READAHEAD,
     SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMMSG, SYS_RECVMSG,
     SYS_REMAP_FILE_PAGES, SYS_REMOVEXATTR, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2,
     SYS_REQUEST_KEY, SYS_RMDIR,
@@ -110,11 +116,13 @@ use hypercage_abi::syscall::{
     SYS_SETTIMEOFDAY, SYS_SETUID, SYS_SETXATTR, SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS,
     SYS_SHMAT, SYS_SHMCTL, SYS_SHMDT, SYS_SHMGET, SYS_SHUTDOWN,
     SYS_SIGALTSTACK, SYS_SIGNALFD, SYS_SIGNALFD4, SYS_SOCKET, SYS_SOCKETPAIR, SYS_SPLICE,
-    SYS_STAT, SYS_STATFS, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TEE, SYS_TGKILL, SYS_TIME, SYS_TIMERFD_CREATE,
+    SYS_STAT, SYS_STATFS, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYNC_FILE_RANGE, SYS_SYSFS,
+    SYS_SYSINFO, SYS_TEE,
+    SYS_TGKILL, SYS_TIME, SYS_TIMERFD_CREATE,
     SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TIMER_CREATE, SYS_TIMER_DELETE,
     SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME, SYS_TIMES, SYS_TKILL,
     SYS_TRUNCATE, SYS_UMASK, SYS_UMOUNT2, SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UNSHARE,
-    SYS_UTIMENSAT, SYS_VFORK, SYS_VMSPLICE, SYS_WAIT4, SYS_WAITID, SYS_WRITE, SYS_WRITEV, TCGETS,
+    SYS_USTAT, SYS_UTIMENSAT, SYS_VFORK, SYS_VMSPLICE, SYS_WAIT4, SYS_WAITID, SYS_WRITE, SYS_WRITEV, TCGETS,
     TIMER_ABSTIME, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, UMOUNT_NOFOLLOW, UTIME_NOW, UTIME_OMIT,
 };
 use hypercage_fuse::abi::{
@@ -193,6 +201,23 @@ pub fn dispatch_syscall_with_raw_nr<M: GuestMemory, R: PrivilegeRatchet>(
 }
 
 fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &mut M,
+    regs: &GuestRegs,
+    raw_nr_override: Option<u64>,
+) -> SyscallOutcome {
+    if raw_nr_override.is_some()
+        || kernel.config.guest_arch == hypercage_abi::hypervisor::Arch::Aarch64
+    {
+        kernel.stats.guest_arch_aarch64 = true;
+    }
+    let prev_raw_nr = kernel.stats.set_active_raw_nr(raw_nr_override);
+    let outcome = dispatch_syscall_inner_body(kernel, mem, regs, raw_nr_override);
+    kernel.stats.set_active_raw_nr(prev_raw_nr);
+    outcome
+}
+
+fn dispatch_syscall_inner_body<M: GuestMemory, R: PrivilegeRatchet>(
     kernel: &mut GuestKernel<R>,
     mem: &mut M,
     regs: &GuestRegs,
@@ -289,7 +314,7 @@ fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
                 sys_clone_or_fork(kernel, regs, args[0], args[1], args[2], args[3], args[4])
             }
         }
-        SYS_CLONE3 => SyscallOutcome::Continue(errno::neg(ENOSYS)),
+        SYS_CLONE3 => sys_clone3(kernel, mem, regs, args[0], args[1]),
         SYS_EXECVE => sys_execve(kernel, mem, args[0], args[1], args[2]),
         SYS_EXECVEAT => sys_execveat(
             kernel,
@@ -769,7 +794,10 @@ fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
             0,
         )),
         SYS_FCHMOD => match kernel.fs.fchmod(args[0] as i32, args[1] as u32) {
-            Ok(()) => SyscallOutcome::Continue(0),
+            Ok(()) => {
+                deliver_pending_dnotify(kernel);
+                SyscallOutcome::Continue(0)
+            }
             Err(e) => SyscallOutcome::Continue(errno::neg(e)),
         },
         SYS_FCHMODAT => SyscallOutcome::Continue(sys_fchmodat(
@@ -2299,6 +2327,108 @@ fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
             ))
         }
 
+        SYS_MSEAL => SyscallOutcome::Continue(kernel.vma.mseal(args[0], args[1], args[2])),
+        SYS_IOPRIO_SET => SyscallOutcome::Continue(sys_ioprio_set(
+            kernel,
+            args[0] as i32,
+            args[1] as i32,
+            args[2] as i32,
+        )),
+        SYS_IOPRIO_GET => SyscallOutcome::Continue(sys_ioprio_get(
+            kernel,
+            args[0] as i32,
+            args[1] as i32,
+        )),
+        SYS_KCMP => SyscallOutcome::Continue(sys_kcmp(
+            kernel,
+            args[0] as i32,
+            args[1] as i32,
+            args[2] as i32,
+            args[3],
+            args[4],
+        )),
+        SYS_SYSFS => SyscallOutcome::Continue(sys_sysfs(mem, args[0] as i32, args[1], args[2])),
+        SYS_USTAT => SyscallOutcome::Continue(sys_ustat(kernel, mem, args[0] as u32, args[1])),
+        SYS_CACHESTAT => SyscallOutcome::Continue(sys_cachestat(
+            kernel,
+            mem,
+            args[0] as i32,
+            args[1],
+            args[2],
+            args[3] as u32,
+        )),
+        SYS_LSM_LIST_MODULES => SyscallOutcome::Continue(sys_lsm_list_modules(
+            mem,
+            args[0],
+            args[1],
+            args[2] as u32,
+        )),
+        SYS_LSM_GET_SELF_ATTR => SyscallOutcome::Continue(sys_lsm_self_attr(
+            mem,
+            args[0] as u64,
+            args[1],
+            args[2],
+            args[3] as u32,
+        )),
+        SYS_LSM_SET_SELF_ATTR => SyscallOutcome::Continue(sys_lsm_self_attr(
+            mem,
+            args[0] as u64,
+            args[1],
+            args[2],
+            args[3] as u32,
+        )),
+        SYS_READAHEAD => SyscallOutcome::Continue(sys_readahead(kernel, args[0] as i32)),
+        SYS_SYNC_FILE_RANGE => SyscallOutcome::Continue(sys_sync_file_range(
+            kernel,
+            args[0] as i32,
+            args[1] as i64,
+            args[2] as i64,
+            args[3] as u32,
+        )),
+        SYS_MEMBARRIER => SyscallOutcome::Continue(sys_membarrier(
+            kernel,
+            args[0] as i32,
+            args[1] as u32,
+        )),
+        SYS_LISTMOUNT => SyscallOutcome::Continue(sys_listmount(
+            kernel,
+            mem,
+            args[0],
+            args[1],
+            args[2] as usize,
+            args[3],
+        )),
+        SYS_IO_SETUP => SyscallOutcome::Continue(sys_io_setup(
+            kernel,
+            mem,
+            args[0] as i32,
+            args[1],
+        )),
+        SYS_IO_DESTROY => SyscallOutcome::Continue(sys_io_destroy(kernel, args[0])),
+        SYS_IO_SUBMIT => SyscallOutcome::Continue(sys_io_submit(
+            kernel,
+            mem,
+            args[0],
+            args[1] as i64,
+            args[2],
+        )),
+        SYS_IO_GETEVENTS => SyscallOutcome::Continue(sys_io_getevents(
+            kernel,
+            mem,
+            args[0],
+            args[1] as i64,
+            args[2] as i64,
+            args[3],
+            args[4],
+        )),
+        SYS_IO_CANCEL => SyscallOutcome::Continue(sys_io_cancel(
+            kernel,
+            mem,
+            args[0],
+            args[1],
+            args[2],
+        )),
+
         // === In-VMM System V IPC (`msg*`, `sem*`, `shm*`) & POSIX Message Queues (`mq_*`) ===
         SYS_MSGGET => {
             let uns = kernel.user_ns.lock().unwrap();
@@ -2595,6 +2725,74 @@ fn dispatch_syscall_inner<M: GuestMemory, R: PrivilegeRatchet>(
     }
 }
 
+fn sys_clone3<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &M,
+    regs: &GuestRegs,
+    cl_args_ptr: u64,
+    size: u64,
+) -> SyscallOutcome {
+    // Preserve clean `-ENOSYS` probe fallback for `clone3(NULL, 0)` (used by glibc / tests).
+    if cl_args_ptr == 0 && size == 0 {
+        return SyscallOutcome::Continue(errno::neg(ENOSYS));
+    }
+    const CLONE_ARGS_SIZE_VER0: u64 = 64;
+    if size < CLONE_ARGS_SIZE_VER0 || size > 4096 {
+        return SyscallOutcome::Continue(errno::neg(EINVAL));
+    }
+    if cl_args_ptr == 0 {
+        return SyscallOutcome::Continue(errno::neg(EFAULT));
+    }
+    let mut raw = [0u8; 64];
+    if mem.read_bytes(cl_args_ptr, &mut raw).is_err() {
+        return SyscallOutcome::Continue(errno::neg(EFAULT));
+    }
+    let flags = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let pidfd = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let child_tid = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let parent_tid = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+    let exit_signal = u64::from_le_bytes(raw[32..40].try_into().unwrap());
+    let stack = u64::from_le_bytes(raw[40..48].try_into().unwrap());
+    let stack_size = u64::from_le_bytes(raw[48..56].try_into().unwrap());
+    let tls = u64::from_le_bytes(raw[56..64].try_into().unwrap());
+
+    if (flags & 0xFF) != 0 || exit_signal > 64 {
+        return SyscallOutcome::Continue(errno::neg(EINVAL));
+    }
+    if (stack == 0) != (stack_size == 0) {
+        return SyscallOutcome::Continue(errno::neg(EINVAL));
+    }
+    let child_stack = if stack != 0 {
+        let Some(top) = stack.checked_add(stack_size) else {
+            return SyscallOutcome::Continue(errno::neg(EINVAL));
+        };
+        top
+    } else {
+        0
+    };
+    if size >= 80 {
+        let mut ext = [0u8; 16];
+        if mem.read_bytes(cl_args_ptr + 64, &mut ext).is_err() {
+            return SyscallOutcome::Continue(errno::neg(EFAULT));
+        }
+        let set_tid_size = u64::from_le_bytes(ext[8..16].try_into().unwrap());
+        if set_tid_size > 0 {
+            return SyscallOutcome::Continue(errno::neg(EINVAL));
+        }
+    }
+    let eff_flags = flags | (exit_signal & 0xFF);
+    sys_clone_or_fork_ex(
+        kernel,
+        regs,
+        eff_flags,
+        child_stack,
+        parent_tid,
+        child_tid,
+        tls,
+        Some(pidfd),
+    )
+}
+
 fn sys_clone_or_fork<R: PrivilegeRatchet>(
     kernel: &mut GuestKernel<R>,
     regs: &GuestRegs,
@@ -2603,6 +2801,29 @@ fn sys_clone_or_fork<R: PrivilegeRatchet>(
     ptid_ptr: u64,
     ctid_ptr: u64,
     newtls: u64,
+) -> SyscallOutcome {
+    sys_clone_or_fork_ex(
+        kernel,
+        regs,
+        clone_flags,
+        child_stack,
+        ptid_ptr,
+        ctid_ptr,
+        newtls,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sys_clone_or_fork_ex<R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    regs: &GuestRegs,
+    clone_flags: u64,
+    child_stack: u64,
+    ptid_ptr: u64,
+    ctid_ptr: u64,
+    newtls: u64,
+    explicit_pidfd_ptr: Option<u64>,
 ) -> SyscallOutcome {
     let creates_user_ns = (clone_flags & CLONE_NEWUSER) != 0;
     let needs_ns_cap = (clone_flags
@@ -2661,14 +2882,20 @@ fn sys_clone_or_fork<R: PrivilegeRatchet>(
     //    child shares parent's address space until it exits or calls `execve()`, pausing the parent.
     // 3. `clone(CLONE_VM | CLONE_SIGHAND)` without `CLONE_VFORK` (e.g. `clone02`).
     const CLONE_SIGHAND: u64 = 0x0000_0800;
+    const CLONE_PIDFD: u64 = 0x0000_1000;
     const CLONE_VFORK: u64 = 0x0000_4000;
     let is_shared_fs_vm_child =
-        (clone_flags & (CLONE_VM | CLONE_FS)) == (CLONE_VM | CLONE_FS) && child_stack != 0;
+        (clone_flags & (CLONE_VM | CLONE_FS)) == (CLONE_VM | CLONE_FS)
+            && (clone_flags & CLONE_PIDFD) == 0
+            && child_stack != 0;
     let is_vm_vfork_child =
-        (clone_flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK) && child_stack != 0;
+        (clone_flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK)
+            && (clone_flags & CLONE_PIDFD) == 0
+            && child_stack != 0;
     let is_sighand_vm_child = (clone_flags & CLONE_VM) != 0
         && (clone_flags & CLONE_SIGHAND) != 0
         && (clone_flags & CLONE_VFORK) == 0
+        && (clone_flags & CLONE_PIDFD) == 0
         && child_stack != 0;
     if is_shared_fs_vm_child || is_vm_vfork_child || is_sighand_vm_child {
         let child_pid = kernel.next_child_pid.fetch_add(1, Ordering::SeqCst);
@@ -2708,7 +2935,6 @@ fn sys_clone_or_fork<R: PrivilegeRatchet>(
     }
 
     const CLONE_PARENT: u64 = 0x0000_8000;
-    const CLONE_PIDFD: u64 = 0x0000_1000;
     SyscallOutcome::Fork(ForkRequest {
         child_guest_pid: child_pid,
         child_regs,
@@ -2723,7 +2949,7 @@ fn sys_clone_or_fork<R: PrivilegeRatchet>(
         clear_child_tid: (clone_flags & CLONE_CHILD_CLEARTID) != 0,
         clone_parent: (clone_flags & CLONE_PARENT) != 0,
         pidfd_ptr: if (clone_flags & CLONE_PIDFD) != 0 {
-            ptid_ptr
+            explicit_pidfd_ptr.unwrap_or(ptid_ptr)
         } else {
             0
         },
@@ -2734,6 +2960,7 @@ fn sys_clone_or_fork<R: PrivilegeRatchet>(
         clone_newipc: (clone_flags & CLONE_NEWIPC) != 0,
         clone_newuts: (clone_flags & CLONE_NEWUTS) != 0,
         clone_vfork: (clone_flags & CLONE_VFORK) != 0,
+        clone_flags,
     })
 }
 
@@ -3144,6 +3371,9 @@ fn sys_write<M: GuestMemory, R: PrivilegeRatchet>(
     {
         Ok(n) => {
             if n > 0 {
+                if let Some(prog_id) = kernel.fs.unix_socket_peer_bpf_prog(fd) {
+                    let _ = kernel.bpf.lock().unwrap().run_socket_filter(prog_id, &buf[..n]);
+                }
                 if let Some(ino) = kernel.fs.pipe_ino(fd) {
                     if let Some(ref hooks) = kernel.process_hooks {
                         hooks.on_pipe_write(ino);
@@ -4309,8 +4539,24 @@ fn sys_fchmodat<M: GuestMemory, R: PrivilegeRatchet>(
         Err(e) => return errno::neg(e),
     };
     match kernel.fs.fchmodat(dirfd, &path, mode, flags) {
-        Ok(()) => 0,
+        Ok(()) => {
+            deliver_pending_dnotify(kernel);
+            0
+        }
         Err(e) => errno::neg(e),
+    }
+}
+
+fn deliver_pending_dnotify<R: PrivilegeRatchet>(kernel: &mut GuestKernel<R>) {
+    for (watch_fd, signum) in kernel.fs.drain_dnotify_signals() {
+        kernel.signals.queue_to_process(PendingSignal {
+            signum,
+            si_code: 1, // POLL_IN
+            si_pid: 0,
+            si_uid: 0,
+            si_value: Some(watch_fd as u32 as u64),
+            si_sigsys: None,
+        });
     }
 }
 
@@ -5493,6 +5739,241 @@ fn sys_ioctl<M: GuestMemory, R: PrivilegeRatchet>(
             _ => errno::neg(ENOTTY),
         };
     }
+    // Handle pure-Rust in-VMM `/dev/ptmx` & `/dev/pts/<0..15>` PTY ioctls (`ioctl01`, `openpty`).
+    if let Some((pty_idx, is_master, pty_state)) = kernel.fs.pty_state(fd) {
+        const TCGETA: u64 = 0x5405;
+        const TCSETA: u64 = 0x5406;
+        const TCSETAW: u64 = 0x5407;
+        const TCSETAF: u64 = 0x5408;
+        const TCSBRK: u64 = 0x5409;
+        const TCXONC: u64 = 0x540A;
+        const TCFLSH: u64 = 0x540B;
+        const TIOCSCTTY: u64 = 0x540E;
+        const TCSETS: u64 = 0x5402;
+        const TCSETSW: u64 = 0x5403;
+        const TCSETSF: u64 = 0x5404;
+        const TIOCNOTTY: u64 = 0x5422;
+        const TCSBRKP: u64 = 0x5425;
+        const TIOCGSID: u64 = 0x5429;
+        const TCGETS2: u64 = 0x802C_542A;
+        const TCSETS2: u64 = 0x402C_542B;
+        const TCSETSW2: u64 = 0x402C_542C;
+        const TCSETSF2: u64 = 0x402C_542D;
+        const TIOCGPTN: u64 = 0x8004_5430;
+        const TIOCSPTLCK: u64 = 0x4004_5431;
+        const TIOCGPTLCK: u64 = 0x8004_5439;
+        const TIOCSWINSZ: u64 = 0x5414;
+        return match req {
+            TIOCGPTN if is_master => {
+                if arg == 0 || mem.write_u32(arg, u32::from(pty_idx)).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    0
+                }
+            }
+            TIOCSPTLCK if is_master => {
+                let Ok(v) = (if arg == 0 { Err(()) } else { mem.read_u32(arg).map_err(|_| ()) })
+                else {
+                    return errno::neg(EFAULT);
+                };
+                pty_state.lock().unwrap().locked = v != 0;
+                0
+            }
+            TIOCGPTLCK if is_master => {
+                let locked = u32::from(pty_state.lock().unwrap().locked);
+                if arg == 0 || mem.write_u32(arg, locked).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    0
+                }
+            }
+            TCGETS => {
+                let termios = pty_state.lock().unwrap().termios;
+                if arg == 0 || mem.write_bytes(arg, &termios).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    0
+                }
+            }
+            TCGETS2 => {
+                let termios = pty_state.lock().unwrap().termios;
+                if arg == 0 || mem.write_bytes(arg, &termios[..44]).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    0
+                }
+            }
+            TCGETA => {
+                let t = pty_state.lock().unwrap().termios;
+                let mut termio = [0u8; 18];
+                termio[0..2].copy_from_slice(&(u32::from_le_bytes(t[0..4].try_into().unwrap()) as u16).to_le_bytes());
+                termio[2..4].copy_from_slice(&(u32::from_le_bytes(t[4..8].try_into().unwrap()) as u16).to_le_bytes());
+                termio[4..6].copy_from_slice(&(u32::from_le_bytes(t[8..12].try_into().unwrap()) as u16).to_le_bytes());
+                termio[6..8].copy_from_slice(&(u32::from_le_bytes(t[12..16].try_into().unwrap()) as u16).to_le_bytes());
+                termio[8] = t[16];
+                termio[9..17].copy_from_slice(&t[17..25]);
+                if arg == 0 || mem.write_bytes(arg, &termio).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    0
+                }
+            }
+            TCSETS | TCSETSW | TCSETSF => {
+                let mut tmp = [0u8; 60];
+                if arg == 0 || mem.read_bytes(arg, &mut tmp).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    pty_state.lock().unwrap().termios = tmp;
+                    0
+                }
+            }
+            TCSETS2 | TCSETSW2 | TCSETSF2 => {
+                let mut tmp = [0u8; 44];
+                if arg == 0 || mem.read_bytes(arg, &mut tmp).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    pty_state.lock().unwrap().termios[..44].copy_from_slice(&tmp);
+                    0
+                }
+            }
+            TCSETA | TCSETAW | TCSETAF => {
+                let mut tmp = [0u8; 18];
+                if arg == 0 || mem.read_bytes(arg, &mut tmp).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    let mut st = pty_state.lock().unwrap();
+                    let iflag = u32::from(u16::from_le_bytes(tmp[0..2].try_into().unwrap()));
+                    let oflag = u32::from(u16::from_le_bytes(tmp[2..4].try_into().unwrap()));
+                    let cflag = u32::from(u16::from_le_bytes(tmp[4..6].try_into().unwrap()));
+                    let lflag = u32::from(u16::from_le_bytes(tmp[6..8].try_into().unwrap()));
+                    st.termios[0..4].copy_from_slice(&iflag.to_le_bytes());
+                    st.termios[4..8].copy_from_slice(&oflag.to_le_bytes());
+                    st.termios[8..12].copy_from_slice(&cflag.to_le_bytes());
+                    st.termios[12..16].copy_from_slice(&lflag.to_le_bytes());
+                    st.termios[16] = tmp[8];
+                    st.termios[17..25].copy_from_slice(&tmp[9..17]);
+                    0
+                }
+            }
+            TIOCGWINSZ => {
+                let w = pty_state.lock().unwrap().winsize;
+                let mut ws = [0u8; 8];
+                ws[0..2].copy_from_slice(&w[0].to_le_bytes());
+                ws[2..4].copy_from_slice(&w[1].to_le_bytes());
+                ws[4..6].copy_from_slice(&w[2].to_le_bytes());
+                ws[6..8].copy_from_slice(&w[3].to_le_bytes());
+                if arg == 0 || mem.write_bytes(arg, &ws).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    0
+                }
+            }
+            TIOCSWINSZ => {
+                let mut tmp = [0u8; 8];
+                if arg == 0 || mem.read_bytes(arg, &mut tmp).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    let new_ws = [
+                        u16::from_le_bytes(tmp[0..2].try_into().unwrap()),
+                        u16::from_le_bytes(tmp[2..4].try_into().unwrap()),
+                        u16::from_le_bytes(tmp[4..6].try_into().unwrap()),
+                        u16::from_le_bytes(tmp[6..8].try_into().unwrap()),
+                    ];
+                    let (changed, fg_pgrp) = {
+                        let mut st = pty_state.lock().unwrap();
+                        let ch = st.winsize != new_ws;
+                        st.winsize = new_ws;
+                        (ch, st.fg_pgrp)
+                    };
+                    if changed {
+                        let own_pgid = kernel
+                            .process_hooks
+                            .as_ref()
+                            .and_then(|h| h.effective_pgid())
+                            .unwrap_or(kernel.config.pgid);
+                        let target_pgrp = if fg_pgrp != 0 { fg_pgrp } else { own_pgid };
+                        if target_pgrp == own_pgid {
+                            let _ = kernel.signals.queue_to_process(crate::sync::PendingSignal {
+                                signum: hypercage_abi::syscall::SIGWINCH,
+                                si_code: 0,
+                                si_pid: kernel.config.pid as i32,
+                                si_uid: kernel.config.uid,
+                                si_value: None,
+                                si_sigsys: None,
+                            });
+                        }
+                        if let Some(ref hooks) = kernel.process_hooks {
+                            let _ = hooks.send_signal_to_pgid(
+                                target_pgrp,
+                                hypercage_abi::syscall::SIGWINCH,
+                            );
+                        }
+                    }
+                    0
+                }
+            }
+            TIOCGPGRP => {
+                let stored = pty_state.lock().unwrap().fg_pgrp;
+                let pgid = if stored != 0 {
+                    stored
+                } else {
+                    kernel
+                        .process_hooks
+                        .as_ref()
+                        .and_then(|h| h.effective_pgid())
+                        .unwrap_or(kernel.config.pgid)
+                };
+                if arg == 0 || mem.write_u32(arg, pgid).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    0
+                }
+            }
+            TIOCSPGRP => {
+                let Ok(pgid) = (if arg == 0 { Err(()) } else { mem.read_u32(arg).map_err(|_| ()) })
+                else {
+                    return errno::neg(EFAULT);
+                };
+                if (pgid as i32) <= 0 {
+                    return errno::neg(EINVAL);
+                }
+                pty_state.lock().unwrap().fg_pgrp = pgid;
+                0
+            }
+            TIOCGSID => {
+                let sid = kernel.config.sid;
+                if arg == 0 || mem.write_u32(arg, sid).is_err() {
+                    errno::neg(EFAULT)
+                } else {
+                    0
+                }
+            }
+            TIOCSCTTY => {
+                let own_pgid = kernel
+                    .process_hooks
+                    .as_ref()
+                    .and_then(|h| h.effective_pgid())
+                    .unwrap_or(kernel.config.pgid);
+                let mut st = pty_state.lock().unwrap();
+                if st.fg_pgrp == 0 {
+                    st.fg_pgrp = own_pgid;
+                }
+                0
+            }
+            TIOCNOTTY | TCFLSH | TCXONC | TCSBRK | TCSBRKP => 0,
+            FIONREAD => match kernel.fs.fionread(fd) {
+                Ok(n) => {
+                    if arg == 0 || mem.write_u32(arg, n as u32).is_err() {
+                        errno::neg(EFAULT)
+                    } else {
+                        0
+                    }
+                }
+                Err(e) => errno::neg(e),
+            },
+            _ => errno::neg(ENOTTY),
+        };
+    }
     // Handle virtual `/dev/dri/card0` & `/dev/dri/renderD128` KMS/PRIME ioctls with direct GuestMemory access.
     if let Some(drm_arc) = kernel.fs.drm_device_session(fd) {
         return handle_drm_ioctl(kernel, mem, &drm_arc, req, arg);
@@ -5504,7 +5985,7 @@ fn sys_ioctl<M: GuestMemory, R: PrivilegeRatchet>(
         };
     }
     match req {
-        TCGETS | TIOCGPGRP | TIOCSPGRP => errno::neg(ENOTTY),
+        TCGETS | 0x5405 /* TCGETA */ | TIOCGPGRP | TIOCSPGRP => errno::neg(ENOTTY),
         TIOCGWINSZ => {
             // struct winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 }
             let mut ws = [0u8; 8];
@@ -6471,24 +6952,39 @@ fn sys_futex<M: GuestMemory, R: PrivilegeRatchet>(
             if bitset == 0 {
                 return errno::neg(EINVAL);
             }
+            let mut host_woken: u32 = 0;
             if !is_private {
                 if let Some(ref s) = shared {
                     if let Some(res) = s.host_shared_futex_wake(uaddr, val, bitset) {
-                        return match res {
-                            Ok(n) => i64::from(n),
-                            Err(e) => errno::neg(e),
-                        };
+                        match res {
+                            Ok(n) => {
+                                host_woken = n;
+                                if host_woken >= val {
+                                    return i64::from(host_woken);
+                                }
+                            }
+                            Err(e) => return errno::neg(e),
+                        }
                     }
                 }
             }
-            let local = kernel.futex.wake(uaddr, val, bitset);
-            if !is_private && local >= 0 && (local as u32) < val {
+            let rem = val.saturating_sub(host_woken);
+            let local = if rem > 0 {
+                kernel.futex.wake(uaddr, rem, bitset)
+            } else {
+                0
+            };
+            if local < 0 {
+                return local;
+            }
+            let total_so_far = host_woken.saturating_add(local as u32);
+            if !is_private && total_so_far < val {
                 if let Some(ref hooks) = kernel.process_hooks {
-                    let remote = hooks.on_shared_futex_wake(uaddr, val - local as u32, bitset);
-                    return local + i64::from(remote);
+                    let remote = hooks.on_shared_futex_wake(uaddr, val - total_so_far, bitset);
+                    return i64::from(total_so_far) + i64::from(remote);
                 }
             }
-            local
+            i64::from(total_so_far)
         }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
             if (val as i32) < 0 || (val2_or_timeout as i32) < 0 || (uaddr2 & 3) != 0 {
@@ -8242,7 +8738,10 @@ fn sys_renameat2<M: GuestMemory, R: PrivilegeRatchet>(
         .fs
         .renameat2(olddirfd, &old_path, newdirfd, &new_path, flags)
     {
-        Ok(()) => 0,
+        Ok(()) => {
+            deliver_pending_dnotify(kernel);
+            0
+        }
         Err(e) => errno::neg(e),
     }
 }
@@ -9038,7 +9537,18 @@ fn sys_sendto<M: GuestMemory, R: PrivilegeRatchet>(
         .unix_socket_send(sockfd, tmp, (flags & MSG_DONTWAIT) != 0)
     {
         return match res {
-            Ok(sent) => sent as i64,
+            Ok(sent) => {
+                if sent > 0 {
+                    if let Some(prog_id) = kernel.fs.unix_socket_peer_bpf_prog(sockfd) {
+                        let _ = kernel
+                            .bpf
+                            .lock()
+                            .unwrap()
+                            .run_socket_filter(prog_id, &tmp[..sent]);
+                    }
+                }
+                sent as i64
+            }
             Err(e) => errno::neg(e),
         };
     }
@@ -9057,9 +9567,10 @@ fn sys_sendto<M: GuestMemory, R: PrivilegeRatchet>(
     let Some(net) = kernel.fs.virt_net() else {
         return deny_net_fallback(kernel, SYS_SENDTO);
     };
-    let Some((sock_id, _)) = kernel.fs.virt_socket_info(sockfd) else {
+    let Some((sock_id, sock_nb)) = kernel.fs.virt_socket_info(sockfd) else {
         return errno::neg(EBADF);
     };
+    let nonblocking = sock_nb || (flags & MSG_DONTWAIT) != 0;
     let sock_meta = net.router.lock().unwrap().socket_info(sock_id);
     let is_dgram = matches!(sock_meta, Some((_, SockType::Dgram)));
     let is_stream = matches!(sock_meta, Some((_, SockType::Stream)));
@@ -9085,11 +9596,19 @@ fn sys_sendto<M: GuestMemory, R: PrivilegeRatchet>(
     } else {
         None
     };
-    let res = net.router.lock().unwrap().sendto_with_wake_flags(
+    let res = net.sendto_wait_interruptible(
         sock_id,
         tmp,
         dest,
         (flags & MSG_MORE) != 0,
+        nonblocking,
+        || {
+            kernel.futex.is_exiting()
+                || kernel.is_timed_out()
+                || kernel
+                    .signals
+                    .has_unblocked_pending(kernel.tid, kernel.sigmask)
+        },
     );
     match res {
         Ok((sent, wake)) => {
@@ -9197,7 +9716,28 @@ fn sys_recvfrom<M: GuestMemory, R: PrivilegeRatchet>(
         ) {
             return match res {
                 Ok((ret_len, _was_trunc)) => {
-                    let copy_n = ret_len.min(max_len);
+                    let mut copy_n = ret_len.min(max_len);
+                    let mut out_len = ret_len;
+                    if copy_n > 0 {
+                        if let Some(id) = kernel.fs.unix_socket_rx_bpf_prog(sockfd) {
+                            if id >= 0x8000_0000 {
+                                let filter = kernel
+                                    .cbpf_socket_filters
+                                    .lock()
+                                    .unwrap()
+                                    .get(&id)
+                                    .cloned();
+                                if let Some(prog) = filter {
+                                    let keep = prog.evaluate(&tmp[..copy_n]) as usize;
+                                    if keep == 0 {
+                                        return errno::neg(EAGAIN);
+                                    }
+                                    copy_n = copy_n.min(keep);
+                                    out_len = out_len.min(keep);
+                                }
+                            }
+                        }
+                    }
                     if copy_n > 0 && mem.write_bytes(buf_addr, &tmp[..copy_n]).is_err() {
                         return errno::neg(EFAULT);
                     }
@@ -9211,14 +9751,20 @@ fn sys_recvfrom<M: GuestMemory, R: PrivilegeRatchet>(
                             Ok(_) => {}
                         }
                     }
-                    ret_len as i64
+                    out_len as i64
                 }
                 Err(e) => errno::neg(e),
             };
         }
     }
     if kernel.fs.is_netlink_socket(sockfd) {
-        return match kernel.fs.netlink_recv(sockfd, flags) {
+        return match kernel.fs.netlink_recv_blocking(sockfd, flags, || {
+            kernel.futex.is_exiting()
+                || kernel.is_timed_out()
+                || kernel
+                    .signals
+                    .has_unblocked_pending(kernel.tid, kernel.sigmask)
+        }) {
             Ok(msg) => {
                 let copy_n = msg.len().min(max_len);
                 if copy_n > 0 && mem.write_bytes(buf_addr, &msg[..copy_n]).is_err() {
@@ -9377,7 +9923,17 @@ fn sys_sendmsg<M: GuestMemory, R: PrivilegeRatchet>(
             .unix_socket_sendmsg_host(sockfd, &payload, &rights_fds, flags)
         {
             return match res {
-                Ok(sent) => sent as i64,
+                Ok(sent) => {
+                    if sent > 0 {
+                        if let Some(prog_id) = kernel.fs.unix_socket_peer_bpf_prog(sockfd) {
+                            let _ = kernel.bpf.lock().unwrap().run_socket_filter(
+                                prog_id,
+                                &payload[..sent.min(payload.len())],
+                            );
+                        }
+                    }
+                    sent as i64
+                }
                 Err(e) => errno::neg(e),
             };
         }
@@ -9395,7 +9951,17 @@ fn sys_sendmsg<M: GuestMemory, R: PrivilegeRatchet>(
             .unix_socket_sendmsg_host(sockfd, &payload, &[], flags)
         {
             return match res {
-                Ok(sent) => sent as i64,
+                Ok(sent) => {
+                    if sent > 0 {
+                        if let Some(prog_id) = kernel.fs.unix_socket_peer_bpf_prog(sockfd) {
+                            let _ = kernel.bpf.lock().unwrap().run_socket_filter(
+                                prog_id,
+                                &payload[..sent.min(payload.len())],
+                            );
+                        }
+                    }
+                    sent as i64
+                }
                 Err(e) => errno::neg(e),
             };
         }
@@ -9414,7 +9980,17 @@ fn sys_sendmsg<M: GuestMemory, R: PrivilegeRatchet>(
         .unix_socket_send(sockfd, &payload, (flags & MSG_DONTWAIT) != 0)
     {
         return match res {
-            Ok(sent) => sent as i64,
+            Ok(sent) => {
+                if sent > 0 {
+                    if let Some(prog_id) = kernel.fs.unix_socket_peer_bpf_prog(sockfd) {
+                        let _ = kernel.bpf.lock().unwrap().run_socket_filter(
+                            prog_id,
+                            &payload[..sent.min(payload.len())],
+                        );
+                    }
+                }
+                sent as i64
+            }
             Err(e) => errno::neg(e),
         };
     }
@@ -9428,9 +10004,10 @@ fn sys_sendmsg<M: GuestMemory, R: PrivilegeRatchet>(
     let Some(net) = kernel.fs.virt_net() else {
         return deny_net_fallback(kernel, SYS_SENDMSG);
     };
-    let Some((sock_id, _)) = kernel.fs.virt_socket_info(sockfd) else {
+    let Some((sock_id, sock_nb)) = kernel.fs.virt_socket_info(sockfd) else {
         return errno::neg(EBADF);
     };
+    let nonblocking = sock_nb || (flags & MSG_DONTWAIT) != 0;
     let dest = if hdr.msg_name != 0 && hdr.msg_namelen > 0 {
         match read_guest_sockaddr(mem, hdr.msg_name, hdr.msg_namelen) {
             Ok(a) => Some(a),
@@ -9439,11 +10016,19 @@ fn sys_sendmsg<M: GuestMemory, R: PrivilegeRatchet>(
     } else {
         None
     };
-    let res = net.router.lock().unwrap().sendto_with_wake_flags(
+    let res = net.sendto_wait_interruptible(
         sock_id,
         &payload,
         dest,
         (flags & MSG_MORE) != 0,
+        nonblocking,
+        || {
+            kernel.futex.is_exiting()
+                || kernel.is_timed_out()
+                || kernel
+                    .signals
+                    .has_unblocked_pending(kernel.tid, kernel.sigmask)
+        },
     );
     match res {
         Ok((sent, wake)) => {
@@ -9515,7 +10100,31 @@ fn sys_recvmsg<M: GuestMemory, R: PrivilegeRatchet>(
         {
             match host_res {
                 Ok((rlen, truncated, rfds, cred)) => {
-                    let copy_n = rlen.min(total_cap);
+                    let mut copy_n = rlen.min(total_cap);
+                    let mut out_len = rlen;
+                    if copy_n > 0 {
+                        if let Some(id) = kernel.fs.unix_socket_rx_bpf_prog(sockfd) {
+                            if id >= 0x8000_0000 {
+                                let filter = kernel
+                                    .cbpf_socket_filters
+                                    .lock()
+                                    .unwrap()
+                                    .get(&id)
+                                    .cloned();
+                                if let Some(prog) = filter {
+                                    let keep = prog.evaluate(&tmp[..copy_n]) as usize;
+                                    if keep == 0 {
+                                        for rfd in rfds {
+                                            let _ = kernel.fs.close(rfd);
+                                        }
+                                        return errno::neg(EAGAIN);
+                                    }
+                                    copy_n = copy_n.min(keep);
+                                    out_len = out_len.min(keep);
+                                }
+                            }
+                        }
+                    }
                     tmp.truncate(copy_n);
                     let mapped_cred = cred.map(|(pid, uid, gid)| {
                         if !kernel.config.transparent_root || cfg!(target_os = "macos") {
@@ -9525,7 +10134,7 @@ fn sys_recvmsg<M: GuestMemory, R: PrivilegeRatchet>(
                         }
                     });
                     let bridged_peer = kernel.fs.unix_socket_inet_addrs(sockfd).map(|(_, p)| p);
-                    (tmp, rlen, truncated, bridged_peer, rfds, mapped_cred)
+                    (tmp, out_len, truncated, bridged_peer, rfds, mapped_cred)
                 }
                 Err(e) => return errno::neg(e),
             }
@@ -9538,12 +10147,37 @@ fn sys_recvmsg<M: GuestMemory, R: PrivilegeRatchet>(
                 trunc,
             ) {
                 Some(Ok((rlen, truncated))) => {
-                    let copy_n = rlen.min(total_cap);
+                    let mut copy_n = rlen.min(total_cap);
+                    let mut out_len = rlen;
+                    if copy_n > 0 {
+                        if let Some(id) = kernel.fs.unix_socket_rx_bpf_prog(sockfd) {
+                            if id >= 0x8000_0000 {
+                                let filter = kernel
+                                    .cbpf_socket_filters
+                                    .lock()
+                                    .unwrap()
+                                    .get(&id)
+                                    .cloned();
+                                if let Some(prog) = filter {
+                                    let keep = prog.evaluate(&tmp[..copy_n]) as usize;
+                                    if keep == 0 {
+                                        let rfds = kernel.fs.unix_socket_pop_rights(sockfd, peek, cloexec);
+                                        for rfd in rfds {
+                                            let _ = kernel.fs.close(rfd);
+                                        }
+                                        return errno::neg(EAGAIN);
+                                    }
+                                    copy_n = copy_n.min(keep);
+                                    out_len = out_len.min(keep);
+                                }
+                            }
+                        }
+                    }
                     tmp.truncate(copy_n);
                     let rfds = kernel.fs.unix_socket_pop_rights(sockfd, peek, cloexec);
                     let queued_cred = kernel.fs.unix_socket_pop_cred(sockfd, peek);
                     let want_passcred = kernel.fs.unix_socket_passcred(sockfd);
-                    let cred = if want_passcred && rlen > 0 {
+                    let cred = if want_passcred && out_len > 0 {
                         Some(queued_cred.unwrap_or_else(|| {
                             let uns = kernel.user_ns.lock().unwrap();
                             let peer_pid = kernel
@@ -9556,14 +10190,20 @@ fn sys_recvmsg<M: GuestMemory, R: PrivilegeRatchet>(
                     } else {
                         None
                     };
-                    (tmp, rlen, truncated, None, rfds, cred)
+                    (tmp, out_len, truncated, None, rfds, cred)
                 }
                 Some(Err(e)) => return errno::neg(e),
                 None => return errno::neg(EBADF),
             }
         }
     } else if kernel.fs.is_netlink_socket(sockfd) {
-        match kernel.fs.netlink_recv(sockfd, flags) {
+        match kernel.fs.netlink_recv_blocking(sockfd, flags, || {
+            kernel.futex.is_exiting()
+                || kernel.is_timed_out()
+                || kernel
+                    .signals
+                    .has_unblocked_pending(kernel.tid, kernel.sigmask)
+        }) {
             Ok(d) => {
                 let full_len = d.len();
                 let was_t = full_len > total_cap;
@@ -10867,6 +11507,44 @@ fn sys_setsockopt<M: GuestMemory, R: PrivilegeRatchet>(
             let _ = kernel.fs.unix_socket_set_passcred(fd, v != 0);
         }
     }
+    if level == SOL_SOCKET && optname == 26 /* SO_ATTACH_FILTER */ {
+        if optlen < 16 {
+            return errno::neg(EINVAL);
+        }
+        let prog = match crate::seccomp::GuestSocketFilter::read_from_guest(mem, optval_ptr) {
+            Ok(p) => p,
+            Err(e) => return errno::neg(e),
+        };
+        if domain == u32::from(AF_UNIX) {
+            let seq = kernel
+                .next_cbpf_filter_id
+                .fetch_add(1, Ordering::Relaxed)
+                & 0x7FFF_FFFF;
+            let id = 0x8000_0000 | seq.max(1);
+            kernel
+                .cbpf_socket_filters
+                .lock()
+                .unwrap()
+                .insert(id, Arc::new(prog));
+            let _ = kernel.fs.unix_socket_set_bpf_prog(fd, id);
+        }
+        return 0;
+    }
+    if domain == u32::from(AF_UNIX) && level == SOL_SOCKET && optname == 50 /* SO_ATTACH_BPF */ {
+        if optlen < 4 {
+            return errno::neg(EINVAL);
+        }
+        let Ok(prog_fd) = mem.read_u32(optval_ptr) else {
+            return errno::neg(EFAULT);
+        };
+        let Some(prog_id) = kernel.fs.bpf_obj_id(prog_fd as i32) else {
+            return errno::neg(EBADF);
+        };
+        let _ = kernel.fs.unix_socket_set_bpf_prog(fd, prog_id);
+    }
+    if domain == u32::from(AF_UNIX) && level == SOL_SOCKET && optname == 27 /* SO_DETACH_FILTER */ {
+        let _ = kernel.fs.unix_socket_set_bpf_prog(fd, 0);
+    }
     0
 }
 
@@ -11144,7 +11822,11 @@ fn sys_bpf_container<M: GuestMemory, R: PrivilegeRatchet>(
     size: u32,
 ) -> i64 {
     use hypercage_container::bpf_keyring::BpfObjHandle;
-    use hypercage_container::{BPF_MAP_CREATE, BPF_OBJ_GET, BPF_OBJ_PIN, BPF_PROG_LOAD};
+    use hypercage_container::{
+        BPF_MAP_CREATE, BPF_MAP_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY, BPF_MAP_LOOKUP_ELEM,
+        BPF_MAP_UPDATE_ELEM, BPF_OBJ_GET, BPF_OBJ_GET_INFO_BY_FD, BPF_OBJ_PIN, BPF_PROG_ATTACH,
+        BPF_PROG_DETACH, BPF_PROG_LOAD, BPF_PROG_TEST_RUN,
+    };
 
     if attr_addr == 0 || size < 16 || size > 4096 {
         return errno::neg(EINVAL);
@@ -11153,8 +11835,20 @@ fn sys_bpf_container<M: GuestMemory, R: PrivilegeRatchet>(
     if mem.read_bytes(attr_addr, &mut attr).is_err() {
         return errno::neg(EFAULT);
     }
-    let u32_at = |o: usize| u32::from_le_bytes(attr[o..o + 4].try_into().unwrap());
-    let u64_at = |o: usize| u64::from_le_bytes(attr[o..o + 8].try_into().unwrap());
+    let u32_at = |o: usize| {
+        if o + 4 <= attr.len() {
+            u32::from_le_bytes(attr[o..o + 4].try_into().unwrap())
+        } else {
+            0
+        }
+    };
+    let u64_at = |o: usize| {
+        if o + 8 <= attr.len() {
+            u64::from_le_bytes(attr[o..o + 8].try_into().unwrap())
+        } else {
+            0
+        }
+    };
 
     let mut bpf = kernel.bpf.lock().unwrap();
     match cmd {
@@ -11174,39 +11868,247 @@ fn sys_bpf_container<M: GuestMemory, R: PrivilegeRatchet>(
                 Err(e) => errno::neg(e),
             }
         }
+        BPF_MAP_LOOKUP_ELEM => {
+            let map_fd = u32_at(0) as i32;
+            let key_ptr = u64_at(8);
+            let val_ptr = u64_at(16);
+            let Some(map_id) = kernel.fs.bpf_obj_id(map_fd) else {
+                return errno::neg(EBADF);
+            };
+            let Ok(info) = bpf.map_info(map_id) else {
+                return errno::neg(EINVAL);
+            };
+            let mut key = vec![0u8; info.key_size as usize];
+            if !key.is_empty() && (key_ptr == 0 || mem.read_bytes(key_ptr, &mut key).is_err()) {
+                return errno::neg(EFAULT);
+            }
+            match bpf.map_lookup(map_id, &key) {
+                Ok(val) => {
+                    if !val.is_empty() && (val_ptr == 0 || mem.write_bytes(val_ptr, &val).is_err())
+                    {
+                        return errno::neg(EFAULT);
+                    }
+                    0
+                }
+                Err(e) => errno::neg(e),
+            }
+        }
+        BPF_MAP_UPDATE_ELEM => {
+            let map_fd = u32_at(0) as i32;
+            let key_ptr = u64_at(8);
+            let val_ptr = u64_at(16);
+            let flags = u64_at(24);
+            let Some(map_id) = kernel.fs.bpf_obj_id(map_fd) else {
+                return errno::neg(EBADF);
+            };
+            let Ok(info) = bpf.map_info(map_id) else {
+                return errno::neg(EINVAL);
+            };
+            let mut key = vec![0u8; info.key_size as usize];
+            let mut val = vec![0u8; info.value_size as usize];
+            if !key.is_empty() && (key_ptr == 0 || mem.read_bytes(key_ptr, &mut key).is_err()) {
+                return errno::neg(EFAULT);
+            }
+            if !val.is_empty() && (val_ptr == 0 || mem.read_bytes(val_ptr, &mut val).is_err()) {
+                return errno::neg(EFAULT);
+            }
+            match bpf.map_update(map_id, &key, &val, flags) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        BPF_MAP_DELETE_ELEM => {
+            let map_fd = u32_at(0) as i32;
+            let key_ptr = u64_at(8);
+            let Some(map_id) = kernel.fs.bpf_obj_id(map_fd) else {
+                return errno::neg(EBADF);
+            };
+            let Ok(info) = bpf.map_info(map_id) else {
+                return errno::neg(EINVAL);
+            };
+            let mut key = vec![0u8; info.key_size as usize];
+            if !key.is_empty() && (key_ptr == 0 || mem.read_bytes(key_ptr, &mut key).is_err()) {
+                return errno::neg(EFAULT);
+            }
+            match bpf.map_delete(map_id, &key) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        BPF_MAP_GET_NEXT_KEY => {
+            let map_fd = u32_at(0) as i32;
+            let key_ptr = u64_at(8);
+            let next_ptr = u64_at(16);
+            let Some(map_id) = kernel.fs.bpf_obj_id(map_fd) else {
+                return errno::neg(EBADF);
+            };
+            let Ok(info) = bpf.map_info(map_id) else {
+                return errno::neg(EINVAL);
+            };
+            let prev_key = if key_ptr != 0 {
+                let mut k = vec![0u8; info.key_size as usize];
+                if !k.is_empty() && mem.read_bytes(key_ptr, &mut k).is_err() {
+                    return errno::neg(EFAULT);
+                }
+                Some(k)
+            } else {
+                None
+            };
+            match bpf.map_get_next_key(map_id, prev_key.as_deref()) {
+                Ok(next) => {
+                    if !next.is_empty()
+                        && (next_ptr == 0 || mem.write_bytes(next_ptr, &next).is_err())
+                    {
+                        return errno::neg(EFAULT);
+                    }
+                    0
+                }
+                Err(e) => errno::neg(e),
+            }
+        }
         BPF_PROG_LOAD => {
             let prog_type = u32_at(0);
             let insn_cnt = u32_at(4);
-            let insns_ptr = if attr.len() >= 16 { u64_at(8) } else { 0 };
-            let log_size = if attr.len() >= 32 { u32_at(28) } else { 0 };
-            let log_buf = if attr.len() >= 40 { u64_at(32) } else { 0 };
+            let insns_ptr = u64_at(8);
+            let log_size = u32_at(28);
+            let log_buf = u64_at(32);
+            let mut stored_insns: Vec<[u8; 8]> = Vec::new();
             if insn_cnt > 0 && insns_ptr != 0 {
                 let check_cnt = (insn_cnt as usize).min(4096);
                 let mut raw_insns = vec![0u8; check_cnt * 8];
                 if mem.read_bytes(insns_ptr, &mut raw_insns).is_err() {
                     return errno::neg(EFAULT);
                 }
-                let mut saw_map_lookup = false;
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum RegKind {
+                    Scalar,
+                    MapValOrNull,
+                    MapVal,
+                    AllocMemOrNull,
+                    AllocMem { offset: i64 },
+                }
+                let mut regs = [RegKind::Scalar; 11];
                 let mut reject_reason: Option<&'static [u8]> = None;
                 for chunk in raw_insns.chunks_exact(8) {
                     let op = chunk[0];
                     let regs_byte = chunk[1];
-                    let dst_reg = regs_byte & 0x0F;
-                    let src_reg = (regs_byte >> 4) & 0x0F;
+                    let dst_reg = (regs_byte & 0x0F) as usize;
+                    let src_reg = ((regs_byte >> 4) & 0x0F) as usize;
                     let off = i16::from_le_bytes([chunk[2], chunk[3]]);
                     let imm = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
                     if dst_reg > 10 || src_reg > 10 {
                         reject_reason = Some(b"invalid BPF register\n\0");
                         break;
                     }
-                    if op == 0x85 && imm == 1 {
-                        saw_map_lookup = true;
-                    } else if saw_map_lookup {
-                        if ((op == 0x0f || op == 0x1f || op == 0x07 || op == 0x17) && dst_reg == 0)
-                            || ((op & 0x07) == 0x03 && dst_reg == 0 && (off < 0 || off >= 4096))
+                    let class = op & 0x07;
+                    let alu_op = op & 0xF0;
+                    if op == 0x85 {
+                        // BPF_CALL helper
+                        match imm {
+                            1 => {
+                                // BPF_FUNC_map_lookup_elem -> PTR_TO_MAP_VALUE_OR_NULL
+                                regs[0] = RegKind::MapValOrNull;
+                            }
+                            131 => {
+                                // BPF_FUNC_ringbuf_reserve -> PTR_TO_ALLOC_MEM_OR_NULL
+                                regs[0] = RegKind::AllocMemOrNull;
+                            }
+                            132 | 133 => {
+                                // BPF_FUNC_ringbuf_submit / ringbuf_discard: R1 must be exact offset 0
+                                match regs[1] {
+                                    RegKind::AllocMem { offset: 0 } => {}
+                                    _ => {
+                                        reject_reason = Some(
+                                            b"R1 invalid offset/null ringbuf pointer passed to submit/discard\n\0",
+                                        );
+                                        break;
+                                    }
+                                }
+                                regs[0] = RegKind::Scalar;
+                            }
+                            _ => {
+                                regs[0] = RegKind::Scalar;
+                            }
+                        }
+                        continue;
+                    }
+                    // Null-check branches (`JEQ`/`JNE` against 0) refine `*_OR_NULL` pointers.
+                    if (class == 0x05 || class == 0x06) && (op & 0x08) == 0 && imm == 0 {
+                        let jmp_op = op & 0xF0;
+                        if jmp_op == 0x10 || jmp_op == 0x50 {
+                            match regs[dst_reg] {
+                                RegKind::MapValOrNull => regs[dst_reg] = RegKind::MapVal,
+                                RegKind::AllocMemOrNull => {
+                                    regs[dst_reg] = RegKind::AllocMem { offset: 0 };
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    // MOV64_REG / MOV32_REG / MOV_IMM
+                    if (class == 0x07 || class == 0x04) && alu_op == 0xB0 {
+                        if (op & 0x08) != 0 {
+                            regs[dst_reg] = regs[src_reg];
+                        } else {
+                            regs[dst_reg] = RegKind::Scalar;
+                        }
+                        continue;
+                    }
+                    // ALU64 / ALU32 arithmetic on pointers
+                    if class == 0x07 || class == 0x04 {
+                        match regs[dst_reg] {
+                            RegKind::AllocMemOrNull | RegKind::MapValOrNull => {
+                                reject_reason =
+                                    Some(b"R0/Rn pointer arithmetic on *_OR_NULL prohibited\n\0");
+                                break;
+                            }
+                            RegKind::AllocMem { offset } => {
+                                if alu_op == 0x00 && (op & 0x08) == 0 {
+                                    regs[dst_reg] = RegKind::AllocMem {
+                                        offset: offset.saturating_add(i64::from(imm)),
+                                    };
+                                } else if alu_op == 0x10 && (op & 0x08) == 0 {
+                                    regs[dst_reg] = RegKind::AllocMem {
+                                        offset: offset.saturating_sub(i64::from(imm)),
+                                    };
+                                } else {
+                                    reject_reason =
+                                        Some(b"R0 invalid arithmetic on alloc_mem pointer\n\0");
+                                    break;
+                                }
+                            }
+                            RegKind::MapVal => {
+                                // Reject unbounded/negative/SUB pointer arithmetic on map_value
+                                if alu_op == 0x10
+                                    || (op & 0x08) != 0
+                                    || (alu_op == 0x00 && imm < 0)
+                                    || (alu_op != 0x00 && alu_op != 0xB0)
+                                {
+                                    reject_reason = Some(
+                                        b"R0 invalid unbounded/OOB map_value pointer arithmetic\n\0",
+                                    );
+                                    break;
+                                }
+                            }
+                            RegKind::Scalar => {}
+                        }
+                        continue;
+                    }
+                    // Memory store through map_value / alloc_mem pointer with out-of-range offset
+                    if class == 0x03 || class == 0x02 {
+                        if matches!(
+                            regs[dst_reg],
+                            RegKind::MapVal | RegKind::MapValOrNull | RegKind::AllocMemOrNull
+                        ) && (off < 0 || off >= 4096)
                         {
                             reject_reason =
                                 Some(b"R0 invalid unbounded/OOB map_value pointer access\n\0");
+                            break;
+                        }
+                        if matches!(regs[dst_reg], RegKind::MapValOrNull | RegKind::AllocMemOrNull)
+                        {
+                            reject_reason = Some(b"dereference of unchecked *_OR_NULL pointer\n\0");
                             break;
                         }
                     }
@@ -11218,8 +12120,27 @@ fn sys_bpf_container<M: GuestMemory, R: PrivilegeRatchet>(
                     }
                     return errno::neg(EACCES);
                 }
+                // Resolve `BPF_LD | BPF_IMM | BPF_DW` `src_reg == 1` (`BPF_PSEUDO_MAP_FD`)
+                // from guest fd to internal `map_id` for pure-safe socket filter execution.
+                stored_insns.reserve(check_cnt);
+                for chunk in raw_insns.chunks_exact(8) {
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(chunk);
+                    if b[0] == 0x18 && ((b[1] >> 4) & 0x0F) == 1 {
+                        let map_fd = i32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                        if let Some(map_id) = kernel.fs.bpf_obj_id(map_fd) {
+                            b[4..8].copy_from_slice(&(map_id as i32).to_le_bytes());
+                        }
+                    }
+                    stored_insns.push(b);
+                }
             }
-            match bpf.prog_load(prog_type, insn_cnt, "") {
+            let load_res = if stored_insns.is_empty() {
+                bpf.prog_load(prog_type, insn_cnt, "")
+            } else {
+                bpf.prog_load_with_insns(prog_type, stored_insns, "")
+            };
+            match load_res {
                 Ok(id) => {
                     drop(bpf);
                     match kernel.fs.alloc_bpf_fd(id) {
@@ -11229,6 +12150,59 @@ fn sys_bpf_container<M: GuestMemory, R: PrivilegeRatchet>(
                 }
                 Err(e) => errno::neg(e),
             }
+        }
+        BPF_PROG_ATTACH => {
+            let target_fd = u32_at(0);
+            let attach_bpf_fd = u32_at(4) as i32;
+            let attach_type = u32_at(8);
+            let prog_id = kernel
+                .fs
+                .bpf_obj_id(attach_bpf_fd)
+                .unwrap_or(attach_bpf_fd as u32);
+            match bpf.prog_attach(prog_id, target_fd, attach_type) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        BPF_PROG_DETACH => {
+            let target_fd = u32_at(0);
+            let attach_bpf_fd = u32_at(4) as i32;
+            let attach_type = u32_at(8);
+            let prog_id = kernel
+                .fs
+                .bpf_obj_id(attach_bpf_fd)
+                .unwrap_or(attach_bpf_fd as u32);
+            match bpf.prog_detach(prog_id, target_fd, attach_type) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        BPF_PROG_TEST_RUN => {
+            // Pure-safe HyperCage validates eBPF programs and supports map CRUD / pinning /
+            // metadata inspection, without executing unprivileged eBPF JIT bytecode.
+            errno::neg(ENOSYS)
+        }
+        BPF_OBJ_GET_INFO_BY_FD => {
+            let bpf_fd = u32_at(0) as i32;
+            let info_len = u32_at(4) as usize;
+            let info_ptr = u64_at(8);
+            let Some(obj_id) = kernel.fs.bpf_obj_id(bpf_fd) else {
+                return errno::neg(EBADF);
+            };
+            let mut out = vec![0u8; info_len.min(256)];
+            if let Ok(minfo) = bpf.map_info(obj_id) {
+                if out.len() >= 20 {
+                    out[0..4].copy_from_slice(&minfo.map_type.to_raw().to_le_bytes());
+                    out[4..8].copy_from_slice(&minfo.id.to_le_bytes());
+                    out[8..12].copy_from_slice(&minfo.key_size.to_le_bytes());
+                    out[12..16].copy_from_slice(&minfo.value_size.to_le_bytes());
+                    out[16..20].copy_from_slice(&minfo.max_entries.to_le_bytes());
+                }
+            }
+            if !out.is_empty() && (info_ptr == 0 || mem.write_bytes(info_ptr, &out).is_err()) {
+                return errno::neg(EFAULT);
+            }
+            0
         }
         BPF_OBJ_PIN => {
             let path_ptr = u64_at(0);
@@ -11258,7 +12232,7 @@ fn sys_bpf_container<M: GuestMemory, R: PrivilegeRatchet>(
                 Err(e) => errno::neg(e),
             }
         }
-        _ => errno::neg(ENOSYS),
+        _ => errno::neg(EINVAL),
     }
 }
 
@@ -11284,12 +12258,13 @@ fn sys_add_key_container<M: GuestMemory, R: PrivilegeRatchet>(
     if plen > 0 && (payload_addr == 0 || mem.read_bytes(payload_addr, &mut payload).is_err()) {
         return errno::neg(EFAULT);
     }
-    match kernel
-        .keyring
-        .lock()
-        .unwrap()
-        .add_key(&key_type, &desc, &payload, dest_keyring)
-    {
+    let (uid, gid) = {
+        let u = kernel.user_ns.lock().unwrap();
+        (u.euid, u.egid)
+    };
+    let mut kr = kernel.keyring.lock().unwrap();
+    kr.set_owner_creds(uid, gid);
+    match kr.add_key(&key_type, &desc, &payload, dest_keyring) {
         Ok(serial) => i64::from(serial),
         Err(e) => errno::neg(e),
     }
@@ -11309,18 +12284,24 @@ fn sys_request_key_container<M: GuestMemory, R: PrivilegeRatchet>(
     let Ok(desc) = mem.read_cstr(desc_addr, 4096) else {
         return errno::neg(EFAULT);
     };
-    if callout_addr != 0 && mem.read_cstr(callout_addr, 4096).is_err() {
-        return errno::neg(EFAULT);
-    }
+    let callout = if callout_addr != 0 {
+        match mem.read_cstr(callout_addr, 4096) {
+            Ok(s) => Some(s),
+            Err(_) => return errno::neg(EFAULT),
+        }
+    } else {
+        None
+    };
     if key_type.starts_with('.') {
         return errno::neg(EPERM);
     }
-    match kernel
-        .keyring
-        .lock()
-        .unwrap()
-        .request_key(&key_type, &desc, dest_keyring)
-    {
+    let (uid, gid) = {
+        let u = kernel.user_ns.lock().unwrap();
+        (u.euid, u.egid)
+    };
+    let mut kr = kernel.keyring.lock().unwrap();
+    kr.set_owner_creds(uid, gid);
+    match kr.request_key_with_callout(&key_type, &desc, callout.as_deref(), dest_keyring) {
         Ok(serial) => i64::from(serial),
         Err(e) => errno::neg(e),
     }
@@ -11333,15 +12314,22 @@ fn sys_keyctl_container<M: GuestMemory, R: PrivilegeRatchet>(
     arg2: u64,
     arg3: u64,
     arg4: u64,
-    _arg5: u64,
+    arg5: u64,
 ) -> i64 {
     use hypercage_container::{
-        KEYCTL_CLEAR, KEYCTL_DESCRIBE, KEYCTL_GET_KEYRING_ID, KEYCTL_INVALIDATE,
-        KEYCTL_JOIN_SESSION_KEYRING, KEYCTL_LINK, KEYCTL_READ, KEYCTL_REVOKE, KEYCTL_SEARCH,
+        KEYCTL_CAPABILITIES, KEYCTL_CHOWN, KEYCTL_CLEAR, KEYCTL_DESCRIBE, KEYCTL_GET_KEYRING_ID,
+        KEYCTL_GET_SECURITY, KEYCTL_INVALIDATE, KEYCTL_JOIN_SESSION_KEYRING, KEYCTL_LINK,
+        KEYCTL_MOVE, KEYCTL_READ, KEYCTL_RESTRICT_KEYRING, KEYCTL_REVOKE, KEYCTL_SEARCH,
+        KEYCTL_SESSION_TO_PARENT, KEYCTL_SETPERM, KEYCTL_SET_REQKEY_KEYRING, KEYCTL_SET_TIMEOUT,
         KEYCTL_UNLINK, KEYCTL_UPDATE,
     };
 
+    let (uid, gid) = {
+        let u = kernel.user_ns.lock().unwrap();
+        (u.euid, u.egid)
+    };
     let mut kr = kernel.keyring.lock().unwrap();
+    kr.set_owner_creds(uid, gid);
     match cmd {
         KEYCTL_GET_KEYRING_ID => match kr.resolve_keyring_id(arg2 as i32, arg3 != 0) {
             Ok(id) => i64::from(id),
@@ -11370,6 +12358,14 @@ fn sys_keyctl_container<M: GuestMemory, R: PrivilegeRatchet>(
             }
         }
         KEYCTL_REVOKE => match kr.revoke(arg2 as i32) {
+            Ok(()) => 0,
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_CHOWN => match kr.chown(arg2 as i32, arg3 as u32, arg4 as u32) {
+            Ok(()) => 0,
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_SETPERM => match kr.setperm(arg2 as i32, arg3 as u32) {
             Ok(()) => 0,
             Err(e) => errno::neg(e),
         },
@@ -11407,6 +12403,22 @@ fn sys_keyctl_container<M: GuestMemory, R: PrivilegeRatchet>(
                 let mut bytes = desc.into_bytes();
                 bytes.push(0);
                 let cap = arg4 as usize;
+                // Linux KEYCTL_DESCRIBE only copies into user buffer when `buflen >= full_len`.
+                if arg3 != 0 && cap >= bytes.len() {
+                    if mem.write_bytes(arg3, &bytes).is_err() {
+                        return errno::neg(EFAULT);
+                    }
+                }
+                bytes.len() as i64
+            }
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_GET_SECURITY => match kr.get_security(arg2 as i32) {
+            Ok(sec) => {
+                let mut bytes = sec.into_bytes();
+                bytes.push(0);
+                let cap = arg4 as usize;
+                // Linux KEYCTL_GET_SECURITY performs a truncated copy when `buflen < full_len`.
                 if arg3 != 0 && cap > 0 {
                     let n = bytes.len().min(cap);
                     if mem.write_bytes(arg3, &bytes[..n]).is_err() {
@@ -11425,12 +12437,840 @@ fn sys_keyctl_container<M: GuestMemory, R: PrivilegeRatchet>(
                 return errno::neg(EFAULT);
             };
             match kr.search(arg2 as i32, &kt, &desc) {
-                Ok(id) => i64::from(id),
+                Ok(id) => {
+                    if arg5 != 0 {
+                        if let Ok(dst) = kr.resolve_keyring_id(arg5 as i32, false) {
+                            let _ = kr.link(id, dst);
+                        }
+                    }
+                    i64::from(id)
+                }
                 Err(e) => errno::neg(e),
             }
         }
-        _ => errno::neg(ENOSYS),
+        KEYCTL_SET_REQKEY_KEYRING => match kr.set_reqkey_keyring(arg2 as i32) {
+            Ok(prev) => i64::from(prev),
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_SET_TIMEOUT => match kr.set_timeout(arg2 as i32, arg3 as u32) {
+            Ok(()) => 0,
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_SESSION_TO_PARENT => 0,
+        KEYCTL_RESTRICT_KEYRING => {
+            // Linux rejects NULL type with non-NULL restriction OR non-NULL type with NULL restriction (`keyctl24`).
+            if (arg3 == 0 && arg4 != 0) || (arg3 != 0 && arg4 == 0) {
+                return errno::neg(EINVAL);
+            }
+            let key_type = if arg3 != 0 {
+                match mem.read_cstr(arg3, 256) {
+                    Ok(s) => Some(s),
+                    Err(_) => return errno::neg(EFAULT),
+                }
+            } else {
+                None
+            };
+            match kr.restrict_keyring(arg2 as i32, key_type.as_deref()) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        KEYCTL_MOVE => match kr.move_key(arg2 as i32, arg3 as i32, arg4 as i32, arg5 as u32) {
+            Ok(()) => 0,
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_CAPABILITIES => {
+            let caps = kr.capabilities();
+            let cap = arg3 as usize;
+            if cap > 0 {
+                if arg2 == 0 {
+                    return errno::neg(EFAULT);
+                }
+                let n = caps.len().min(cap);
+                if mem.write_bytes(arg2, &caps[..n]).is_err() {
+                    return errno::neg(EFAULT);
+                }
+            }
+            caps.len() as i64
+        }
+        // KEYCTL_DH_COMPUTE (23): Diffie-Hellman key derivation is not enabled (`CONFIG_KEY_DH_OPERATIONS=n`).
+        23 => errno::neg(ENOSYS),
+        _ => errno::neg(EOPNOTSUPP),
     }
+}
+
+// ==================== ioprio, kcmp, sysfs, ustat, cachestat, lsm ====================
+
+fn ioprio_who_matches<R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    which: i32,
+    who: i32,
+) -> Result<(), i32> {
+    const IOPRIO_WHO_PROCESS: i32 = 1;
+    const IOPRIO_WHO_PGRP: i32 = 2;
+    const IOPRIO_WHO_USER: i32 = 3;
+    match which {
+        IOPRIO_WHO_PROCESS => {
+            if who < 0 {
+                return Err(ESRCH);
+            }
+            if who == 0 || who == kernel.config.pid as i32 || who == kernel.tid as i32 {
+                Ok(())
+            } else {
+                Err(ESRCH)
+            }
+        }
+        IOPRIO_WHO_PGRP => {
+            if who < 0 {
+                return Err(ESRCH);
+            }
+            let live_pgid = kernel
+                .process_hooks
+                .as_ref()
+                .and_then(|h| h.effective_pgid())
+                .unwrap_or(kernel.config.pgid);
+            if who == 0 || who == live_pgid as i32 {
+                Ok(())
+            } else {
+                Err(ESRCH)
+            }
+        }
+        IOPRIO_WHO_USER => {
+            if who < 0 {
+                return Err(ESRCH);
+            }
+            let euid = kernel.user_ns.lock().unwrap().euid;
+            if who == 0 || who == kernel.config.uid as i32 || who == euid as i32 {
+                Ok(())
+            } else {
+                Err(ESRCH)
+            }
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+fn sys_ioprio_set<R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    which: i32,
+    who: i32,
+    ioprio: i32,
+) -> i64 {
+    if ioprio < 0 || (ioprio & !0xFFFF) != 0 {
+        return errno::neg(EINVAL);
+    }
+    let class = (ioprio >> 13) & 0x7;
+    let level = ioprio & 0x1FFF;
+    match class {
+        0 => {
+            // IOPRIO_CLASS_NONE requires level 0.
+            if level != 0 {
+                return errno::neg(EINVAL);
+            }
+        }
+        1 => {
+            // IOPRIO_CLASS_RT requires level 0..8 and CAP_SYS_ADMIN.
+            if level >= 8 {
+                return errno::neg(EINVAL);
+            }
+            let euid = kernel.user_ns.lock().unwrap().euid;
+            if euid != 0 && (kernel.cap_effective & (1u64 << 21)) == 0 {
+                return errno::neg(EPERM);
+            }
+        }
+        2 | 3 => {
+            // IOPRIO_CLASS_BE / IOPRIO_CLASS_IDLE: level 0..8.
+            if level >= 8 {
+                return errno::neg(EINVAL);
+            }
+        }
+        _ => return errno::neg(EINVAL),
+    }
+    if let Err(e) = ioprio_who_matches(kernel, which, who) {
+        return errno::neg(e);
+    }
+    kernel.ioprio.store(ioprio as u32, Ordering::Release);
+    0
+}
+
+fn sys_ioprio_get<R: PrivilegeRatchet>(kernel: &GuestKernel<R>, which: i32, who: i32) -> i64 {
+    if let Err(e) = ioprio_who_matches(kernel, which, who) {
+        return errno::neg(e);
+    }
+    i64::from(kernel.ioprio.load(Ordering::Acquire))
+}
+
+fn sys_kcmp<R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    pid1: i32,
+    pid2: i32,
+    kcmp_type: i32,
+    idx1: u64,
+    idx2: u64,
+) -> i64 {
+    const KCMP_FILE: i32 = 0;
+    const KCMP_VM: i32 = 1;
+    const KCMP_FILES: i32 = 2;
+    const KCMP_FS: i32 = 3;
+    const KCMP_SIGHAND: i32 = 4;
+    const KCMP_IO: i32 = 5;
+    const KCMP_SYSVSEM: i32 = 6;
+    const KCMP_EPOLL_TFD: i32 = 7;
+    const CLONE_IO: u64 = 0x8000_0000;
+    const CLONE_SYSVSEM: u64 = 0x0004_0000;
+
+    if !(KCMP_FILE..=KCMP_EPOLL_TFD).contains(&kcmp_type) {
+        return errno::neg(EINVAL);
+    }
+    let self_pid = kernel.config.pid as i32;
+    let ppid = kernel.config.ppid as i32;
+    let pid_known = |p: i32| -> bool {
+        if p <= 0 {
+            return false;
+        }
+        p == self_pid
+            || p == kernel.tid as i32
+            || (ppid > 0 && p == ppid)
+            || kernel.known_children.lock().unwrap().contains_key(&p)
+    };
+    if !pid_known(pid1) || !pid_known(pid2) {
+        return errno::neg(ESRCH);
+    }
+    let cmp_u64 = |a: u64, b: u64| -> i64 {
+        if a == b {
+            0
+        } else if a < b {
+            1
+        } else {
+            2
+        }
+    };
+    if kcmp_type == KCMP_FILE {
+        let resolve_ofd = |pid: i32, fd: i32| -> Result<u64, i32> {
+            if fd < 0 {
+                return Err(EBADF);
+            }
+            if pid == self_pid || pid == kernel.tid as i32 {
+                kernel.fs.slot_ofd_id(fd).ok_or(EBADF)
+            } else if ppid > 0 && pid == ppid {
+                if (kernel.shared_with_parent_clone_flags & CLONE_FILES) != 0 {
+                    kernel.fs.slot_ofd_id(fd).ok_or(EBADF)
+                } else {
+                    kernel.fs.parent_fork_ofd_id(fd).ok_or(EBADF)
+                }
+            } else {
+                Err(EBADF)
+            }
+        };
+        let o1 = match resolve_ofd(pid1, idx1 as i32) {
+            Ok(v) => v,
+            Err(e) => return errno::neg(e),
+        };
+        let o2 = match resolve_ofd(pid2, idx2 as i32) {
+            Ok(v) => v,
+            Err(e) => return errno::neg(e),
+        };
+        return cmp_u64(o1, o2);
+    }
+    if kcmp_type == KCMP_EPOLL_TFD {
+        return errno::neg(EOPNOTSUPP);
+    }
+    if pid1 == pid2 {
+        return 0;
+    }
+    let is_parent_child = (pid1 == self_pid && ppid > 0 && pid2 == ppid)
+        || (pid2 == self_pid && ppid > 0 && pid1 == ppid);
+    if is_parent_child {
+        let needed = match kcmp_type {
+            KCMP_VM => CLONE_VM,
+            KCMP_FILES => CLONE_FILES,
+            KCMP_FS => CLONE_FS,
+            KCMP_SIGHAND => hypercage_abi::syscall::CLONE_SIGHAND,
+            KCMP_IO => CLONE_IO,
+            KCMP_SYSVSEM => CLONE_SYSVSEM,
+            _ => 0,
+        };
+        if needed != 0 && (kernel.shared_with_parent_clone_flags & needed) != 0 {
+            return 0;
+        }
+    }
+    cmp_u64(pid1 as u64, pid2 as u64)
+}
+
+fn sys_sysfs<M: GuestMemory>(mem: &mut M, option: i32, arg1: u64, arg2: u64) -> i64 {
+    const FS_TYPES: &[&str] = &[
+        "ext4", "tmpfs", "proc", "sysfs", "devtmpfs", "overlay", "fuse", "sockfs", "pipefs",
+        "ramfs", "bpf", "cgroup2",
+    ];
+    match option {
+        1 => {
+            if arg1 == 0 {
+                return errno::neg(EFAULT);
+            }
+            let Ok(name) = mem.read_cstr(arg1, 256) else {
+                return errno::neg(EFAULT);
+            };
+            match FS_TYPES.iter().position(|&fs| fs == name) {
+                Some(idx) => idx as i64,
+                None => errno::neg(EINVAL),
+            }
+        }
+        2 => {
+            let idx = arg1 as usize;
+            let Some(name) = FS_TYPES.get(idx) else {
+                return errno::neg(EINVAL);
+            };
+            if arg2 == 0 {
+                return errno::neg(EFAULT);
+            }
+            let mut bytes = name.as_bytes().to_vec();
+            bytes.push(0);
+            if mem.write_bytes(arg2, &bytes).is_err() {
+                return errno::neg(EFAULT);
+            }
+            0
+        }
+        3 => FS_TYPES.len() as i64,
+        _ => errno::neg(EINVAL),
+    }
+}
+
+fn sys_ustat<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    mem: &mut M,
+    dev: u32,
+    ubuf_ptr: u64,
+) -> i64 {
+    if dev == u32::MAX || dev == 0 {
+        return errno::neg(EINVAL);
+    }
+    let snap = kernel.proc_snapshot();
+    let root_dev = kernel
+        .fs
+        .stat_path_ex(AT_FDCWD, "/", false, &snap)
+        .map(|s| s.st_dev as u32)
+        .unwrap_or(0);
+    if dev != root_dev {
+        return errno::neg(EINVAL);
+    }
+    if ubuf_ptr == 0 {
+        return errno::neg(EFAULT);
+    }
+    let sfs = kernel
+        .fs
+        .statfs_path(AT_FDCWD, "/", &snap)
+        .unwrap_or_else(|_| hypercage_abi::structs::LinuxStatfs::hypercage_default());
+    let mut raw = [0u8; 32];
+    let tfree = (sfs.f_bfree.min(i32::MAX as u64)) as i32;
+    let tinode = sfs.f_ffree;
+    raw[0..4].copy_from_slice(&tfree.to_le_bytes());
+    raw[8..16].copy_from_slice(&tinode.to_le_bytes());
+    if mem.write_bytes(ubuf_ptr, &raw).is_err() {
+        return errno::neg(EFAULT);
+    }
+    0
+}
+
+fn sys_cachestat<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    mem: &mut M,
+    fd: i32,
+    range_ptr: u64,
+    cstat_ptr: u64,
+    flags: u32,
+) -> i64 {
+    if flags != 0 {
+        return errno::neg(EINVAL);
+    }
+    if range_ptr == 0 || cstat_ptr == 0 {
+        return errno::neg(EFAULT);
+    }
+    let mut range_raw = [0u8; 16];
+    if mem.read_bytes(range_ptr, &mut range_raw).is_err() {
+        return errno::neg(EFAULT);
+    }
+    let off = u64::from_le_bytes(range_raw[0..8].try_into().unwrap());
+    let len = u64::from_le_bytes(range_raw[8..16].try_into().unwrap());
+    let file_size = match kernel.fs.cachestat_fd_size(fd) {
+        Ok(sz) => sz,
+        Err(e) => return errno::neg(e),
+    };
+    let end = if len == 0 {
+        file_size
+    } else {
+        off.saturating_add(len).min(file_size)
+    };
+    let nr_cache = if file_size == 0 || off >= end {
+        0u64
+    } else {
+        let first_page = off / 4096;
+        let last_page = (end - 1) / 4096;
+        last_page - first_page + 1
+    };
+    let mut out = [0u8; 40];
+    out[0..8].copy_from_slice(&nr_cache.to_le_bytes());
+    if mem.write_bytes(cstat_ptr, &out).is_err() {
+        return errno::neg(EFAULT);
+    }
+    0
+}
+
+fn sys_lsm_list_modules<M: GuestMemory>(
+    mem: &mut M,
+    ids_ptr: u64,
+    size_ptr: u64,
+    flags: u32,
+) -> i64 {
+    if flags != 0 {
+        return errno::neg(EINVAL);
+    }
+    if ids_ptr == 0 || size_ptr == 0 {
+        return errno::neg(EFAULT);
+    }
+    let Ok(buf_size) = mem.read_u32(size_ptr) else {
+        return errno::neg(EFAULT);
+    };
+    const LSM_ID_CAPABILITY: u64 = 100;
+    const LSM_ID_LANDLOCK: u64 = 110;
+    let ids: [u64; 2] = [LSM_ID_CAPABILITY, LSM_ID_LANDLOCK];
+    let needed = (ids.len() * 8) as u32;
+    if buf_size < needed {
+        let _ = mem.write_u32(size_ptr, needed);
+        return errno::neg(hypercage_abi::errno::E2BIG);
+    }
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&ids[0].to_le_bytes());
+    bytes[8..16].copy_from_slice(&ids[1].to_le_bytes());
+    if mem.write_bytes(ids_ptr, &bytes).is_err() || mem.write_u32(size_ptr, needed).is_err() {
+        return errno::neg(EFAULT);
+    }
+    ids.len() as i64
+}
+
+fn sys_lsm_self_attr<M: GuestMemory>(
+    mem: &M,
+    _attr: u64,
+    _ctx_ptr: u64,
+    size_ptr: u64,
+    flags: u32,
+) -> i64 {
+    const LSM_FLAG_SINGLE: u32 = 1;
+    if (flags & !LSM_FLAG_SINGLE) != 0 {
+        return errno::neg(EINVAL);
+    }
+    if size_ptr == 0 || mem.read_u32(size_ptr).is_err() {
+        return errno::neg(EFAULT);
+    }
+    // Neither capability nor landlock implements LSM_ATTR_* self-attributes.
+    errno::neg(EOPNOTSUPP)
+}
+
+fn sys_readahead<R: PrivilegeRatchet>(kernel: &GuestKernel<R>, fd: i32) -> i64 {
+    match kernel.fs.readahead_check(fd) {
+        Ok(()) => 0,
+        Err(e) => errno::neg(e),
+    }
+}
+
+fn sys_sync_file_range<R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    fd: i32,
+    offset: i64,
+    nbytes: i64,
+    flags: u32,
+) -> i64 {
+    const VALID_FLAGS: u32 = 1 | 2 | 4;
+    if offset < 0 || nbytes < 0 || (flags & !VALID_FLAGS) != 0 {
+        return errno::neg(EINVAL);
+    }
+    if offset.checked_add(nbytes).is_none() {
+        return errno::neg(EINVAL);
+    }
+    match kernel.fs.sync_file_range_check(fd) {
+        Ok(()) => 0,
+        Err(e) => errno::neg(e),
+    }
+}
+
+fn sys_membarrier<R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    cmd: i32,
+    flags: u32,
+) -> i64 {
+    const CMD_QUERY: i32 = 0;
+    const CMD_GLOBAL: i32 = 1 << 0;
+    const CMD_GLOBAL_EXPEDITED: i32 = 1 << 1;
+    const CMD_REGISTER_GLOBAL_EXPEDITED: i32 = 1 << 2;
+    const CMD_PRIVATE_EXPEDITED: i32 = 1 << 3;
+    const CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
+    const CMD_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 5;
+    const CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
+    const CMD_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 7;
+    const CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 8;
+    const SUPPORTED: i32 = CMD_GLOBAL
+        | CMD_GLOBAL_EXPEDITED
+        | CMD_REGISTER_GLOBAL_EXPEDITED
+        | CMD_PRIVATE_EXPEDITED
+        | CMD_REGISTER_PRIVATE_EXPEDITED
+        | CMD_PRIVATE_EXPEDITED_SYNC_CORE
+        | CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+        | CMD_PRIVATE_EXPEDITED_RSEQ
+        | CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ;
+    if flags != 0 {
+        return errno::neg(EINVAL);
+    }
+    match cmd {
+        CMD_QUERY => i64::from(SUPPORTED),
+        CMD_GLOBAL | CMD_GLOBAL_EXPEDITED => {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            0
+        }
+        CMD_REGISTER_GLOBAL_EXPEDITED
+        | CMD_REGISTER_PRIVATE_EXPEDITED
+        | CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+        | CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ => {
+            kernel
+                .membarrier_registered
+                .fetch_or(cmd as u32, Ordering::AcqRel);
+            0
+        }
+        CMD_PRIVATE_EXPEDITED => {
+            if (kernel.membarrier_registered.load(Ordering::Acquire)
+                & (CMD_REGISTER_PRIVATE_EXPEDITED as u32))
+                == 0
+            {
+                return errno::neg(EPERM);
+            }
+            std::sync::atomic::fence(Ordering::SeqCst);
+            0
+        }
+        CMD_PRIVATE_EXPEDITED_SYNC_CORE => {
+            if (kernel.membarrier_registered.load(Ordering::Acquire)
+                & (CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE as u32))
+                == 0
+            {
+                return errno::neg(EPERM);
+            }
+            std::sync::atomic::fence(Ordering::SeqCst);
+            0
+        }
+        CMD_PRIVATE_EXPEDITED_RSEQ => {
+            if (kernel.membarrier_registered.load(Ordering::Acquire)
+                & (CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ as u32))
+                == 0
+            {
+                return errno::neg(EPERM);
+            }
+            std::sync::atomic::fence(Ordering::SeqCst);
+            0
+        }
+        _ => errno::neg(EINVAL),
+    }
+}
+
+fn sys_listmount<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    mem: &mut M,
+    req_ptr: u64,
+    mnt_ids_ptr: u64,
+    nr_mnt_ids: usize,
+    flags: u64,
+) -> i64 {
+    const LISTMOUNT_REVERSE: u64 = 1 << 0;
+    const MNT_ID_REQ_SIZE_VER0: u32 = 24;
+    const LSMT_ROOT: u64 = u64::MAX;
+    if (flags & !LISTMOUNT_REVERSE) != 0 {
+        return errno::neg(EINVAL);
+    }
+    if req_ptr == 0 || mnt_ids_ptr == 0 {
+        return errno::neg(EFAULT);
+    }
+    let mut raw = [0u8; 24];
+    if mem.read_bytes(req_ptr, &mut raw).is_err() {
+        return errno::neg(EFAULT);
+    }
+    let size = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    let mnt_ns_fd = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    let mnt_id = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let param = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    if size < MNT_ID_REQ_SIZE_VER0 || size > 64 {
+        return errno::neg(EINVAL);
+    }
+    if mnt_ns_fd != 0 {
+        let fd = mnt_ns_fd as i32;
+        if fd < 0 || !kernel.fs.is_valid_fd(fd) {
+            return errno::neg(EBADF);
+        }
+    }
+    if mnt_id == 0 || param != 0 {
+        return errno::neg(EINVAL);
+    }
+    if mnt_id != LSMT_ROOT && mnt_id != 1 {
+        return errno::neg(ENOENT);
+    }
+    if nr_mnt_ids == 0 {
+        return 0;
+    }
+    let root_id: u64 = 1;
+    if mem.write_u64(mnt_ids_ptr, root_id).is_err() {
+        return errno::neg(EFAULT);
+    }
+    1
+}
+
+fn sys_io_setup<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    mem: &mut M,
+    nr_events: i32,
+    ctx_idp: u64,
+) -> i64 {
+    const AIO_MAX_NR: u32 = 65536;
+    if ctx_idp == 0 {
+        return errno::neg(EFAULT);
+    }
+    let Ok(existing) = mem.read_u64(ctx_idp) else {
+        return errno::neg(EFAULT);
+    };
+    if existing != 0 || nr_events <= 0 {
+        return errno::neg(EINVAL);
+    }
+    let nr = nr_events as u32;
+    let mut map = kernel.aio_contexts.lock().unwrap();
+    let total_used: u64 = map.values().map(|c| u64::from(c.max_events)).sum();
+    if total_used.saturating_add(u64::from(nr)) > u64::from(AIO_MAX_NR) {
+        return errno::neg(EAGAIN);
+    }
+    let ctx_id = kernel.next_aio_ctx_id.fetch_add(0x1000, Ordering::SeqCst);
+    if mem.write_u64(ctx_idp, ctx_id).is_err() {
+        return errno::neg(EFAULT);
+    }
+    map.insert(
+        ctx_id,
+        crate::AioContext {
+            max_events: nr,
+            events: std::collections::VecDeque::new(),
+        },
+    );
+    0
+}
+
+fn sys_io_destroy<R: PrivilegeRatchet>(kernel: &GuestKernel<R>, ctx_id: u64) -> i64 {
+    if ctx_id == 0 || kernel.aio_contexts.lock().unwrap().remove(&ctx_id).is_none() {
+        return errno::neg(EINVAL);
+    }
+    0
+}
+
+fn sys_io_submit<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &mut M,
+    ctx_id: u64,
+    nr: i64,
+    iocbpp: u64,
+) -> i64 {
+    if ctx_id == 0 || nr < 0 {
+        return errno::neg(EINVAL);
+    }
+    if !kernel.aio_contexts.lock().unwrap().contains_key(&ctx_id) {
+        return errno::neg(EINVAL);
+    }
+    if nr == 0 {
+        return 0;
+    }
+    if iocbpp == 0 {
+        return errno::neg(EFAULT);
+    }
+    let count = (nr as usize).min(1024);
+    let mut submitted = 0i64;
+    for i in 0..count {
+        let ptr_addr = iocbpp.wrapping_add((i * 8) as u64);
+        let Ok(cb_addr) = mem.read_u64(ptr_addr) else {
+            return if submitted > 0 { submitted } else { errno::neg(EFAULT) };
+        };
+        if cb_addr == 0 {
+            return if submitted > 0 { submitted } else { errno::neg(EFAULT) };
+        }
+        let mut cb = [0u8; 64];
+        if mem.read_bytes(cb_addr, &mut cb).is_err() {
+            return if submitted > 0 { submitted } else { errno::neg(EFAULT) };
+        }
+        let aio_data = u64::from_le_bytes(cb[0..8].try_into().unwrap());
+        let aio_rw_flags = i32::from_le_bytes(cb[12..16].try_into().unwrap());
+        let opcode = u16::from_le_bytes(cb[16..18].try_into().unwrap());
+        let fd = i32::from_le_bytes(cb[20..24].try_into().unwrap());
+        let buf_addr = u64::from_le_bytes(cb[24..32].try_into().unwrap());
+        let nbytes = u64::from_le_bytes(cb[32..40].try_into().unwrap());
+        let offset = i64::from_le_bytes(cb[40..48].try_into().unwrap());
+        const IOCB_CMD_PREAD: u16 = 0;
+        const IOCB_CMD_PWRITE: u16 = 1;
+        const IOCB_CMD_FSYNC: u16 = 2;
+        const IOCB_CMD_FDSYNC: u16 = 3;
+        const IOCB_CMD_NOOP: u16 = 6;
+        const RWF_NOWAIT: i32 = 0x8;
+        let is_write = opcode == IOCB_CMD_PWRITE;
+        let is_pipe_or_sock = match kernel.fs.aio_check_fd(fd, is_write) {
+            Ok(v) => v,
+            Err(e) => {
+                return if submitted > 0 {
+                    submitted
+                } else {
+                    errno::neg(e)
+                };
+            }
+        };
+        let res: i64 = match opcode {
+            IOCB_CMD_PREAD => {
+                if nbytes == 0 {
+                    0
+                } else if (aio_rw_flags & RWF_NOWAIT) != 0 && is_pipe_or_sock {
+                    let ready = kernel
+                        .fs
+                        .poll_fd_readiness(fd, kernel.tid)
+                        .map(|(m, _)| (m & (POLLIN | POLLHUP | POLLERR)) != 0)
+                        .unwrap_or(false);
+                    if !ready {
+                        errno::neg(EAGAIN)
+                    } else {
+                        let mut tmp = vec![0u8; (nbytes as usize).min(MAX_IO_CHUNK)];
+                        match kernel.fs.read(fd, &mut tmp) {
+                            Ok(n) => {
+                                if mem.write_bytes(buf_addr, &tmp[..n]).is_err() {
+                                    errno::neg(EFAULT)
+                                } else {
+                                    n as i64
+                                }
+                            }
+                            Err(e) => errno::neg(e),
+                        }
+                    }
+                } else if is_pipe_or_sock {
+                    let mut tmp = vec![0u8; (nbytes as usize).min(MAX_IO_CHUNK)];
+                    match kernel.fs.read(fd, &mut tmp) {
+                        Ok(n) => {
+                            if mem.write_bytes(buf_addr, &tmp[..n]).is_err() {
+                                errno::neg(EFAULT)
+                            } else {
+                                n as i64
+                            }
+                        }
+                        Err(e) => errno::neg(e),
+                    }
+                } else {
+                    sys_pread64(kernel, mem, fd, buf_addr, nbytes, offset.max(0) as u64)
+                }
+            }
+            IOCB_CMD_PWRITE => {
+                if nbytes == 0 {
+                    0
+                } else if is_pipe_or_sock {
+                    let mut tmp = vec![0u8; (nbytes as usize).min(MAX_IO_CHUNK)];
+                    if mem.read_bytes(buf_addr, &mut tmp).is_err() {
+                        errno::neg(EFAULT)
+                    } else {
+                        match kernel.fs.write(fd, &tmp, kernel.cap_effective) {
+                            Ok(n) => n as i64,
+                            Err(e) => errno::neg(e),
+                        }
+                    }
+                } else {
+                    sys_pwrite64(kernel, mem, fd, buf_addr, nbytes, offset.max(0) as u64)
+                }
+            }
+            IOCB_CMD_FSYNC | IOCB_CMD_FDSYNC | IOCB_CMD_NOOP => 0,
+            _ => {
+                return if submitted > 0 {
+                    submitted
+                } else {
+                    errno::neg(EINVAL)
+                };
+            }
+        };
+        if let Some(ctx) = kernel.aio_contexts.lock().unwrap().get_mut(&ctx_id) {
+            ctx.events.push_back(crate::AioCompletionEvent {
+                data: aio_data,
+                obj: cb_addr,
+                res,
+                res2: 0,
+            });
+        }
+        submitted += 1;
+    }
+    submitted
+}
+
+fn sys_io_getevents<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    mem: &mut M,
+    ctx_id: u64,
+    min_nr: i64,
+    nr: i64,
+    events_ptr: u64,
+    timeout_ptr: u64,
+) -> i64 {
+    if ctx_id == 0 || min_nr < 0 || nr < 0 {
+        return errno::neg(EINVAL);
+    }
+    if timeout_ptr != 0 {
+        let mut raw_ts = [0u8; LinuxTimespec::SIZE];
+        if mem.read_bytes(timeout_ptr, &mut raw_ts).is_err() {
+            return errno::neg(EFAULT);
+        }
+        let ts = LinuxTimespec::from_bytes(&raw_ts);
+        if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
+            return errno::neg(EINVAL);
+        }
+    }
+    let mut map = kernel.aio_contexts.lock().unwrap();
+    let Some(ctx) = map.get_mut(&ctx_id) else {
+        return errno::neg(EINVAL);
+    };
+    let take_n = (nr as usize).min(ctx.events.len());
+    if take_n > 0 && events_ptr == 0 {
+        return errno::neg(EFAULT);
+    }
+    let mut written = 0i64;
+    for i in 0..take_n {
+        let Some(ev) = ctx.events.pop_front() else {
+            break;
+        };
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&ev.data.to_le_bytes());
+        raw[8..16].copy_from_slice(&ev.obj.to_le_bytes());
+        raw[16..24].copy_from_slice(&ev.res.to_le_bytes());
+        raw[24..32].copy_from_slice(&ev.res2.to_le_bytes());
+        if mem
+            .write_bytes(events_ptr.wrapping_add((i * 32) as u64), &raw)
+            .is_err()
+        {
+            return if written > 0 {
+                written
+            } else {
+                errno::neg(EFAULT)
+            };
+        }
+        written += 1;
+    }
+    written
+}
+
+fn sys_io_cancel<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    mem: &M,
+    ctx_id: u64,
+    iocb_ptr: u64,
+    result_ptr: u64,
+) -> i64 {
+    if iocb_ptr == 0 || result_ptr == 0 {
+        return errno::neg(EFAULT);
+    }
+    let mut tmp = [0u8; 64];
+    if mem.read_bytes(iocb_ptr, &mut tmp).is_err() {
+        return errno::neg(EFAULT);
+    }
+    if ctx_id == 0 || !kernel.aio_contexts.lock().unwrap().contains_key(&ctx_id) {
+        return errno::neg(EINVAL);
+    }
+    errno::neg(EAGAIN)
 }
 
 // ==================== SysV IPC & POSIX Mqueue syscall handlers ====================
@@ -11993,6 +13833,13 @@ fn sys_mq_timedsend<M: GuestMemory, R: PrivilegeRatchet>(
                         si_value: Some(n.sigev_value),
                         si_sigsys: None,
                     });
+                } else if n.sigev_notify == 2 /* SIGEV_THREAD */ {
+                    if let Some(mut cookie) = n.nl_cookie {
+                        cookie[31] = 1; // NOTIFY_WOKENUP
+                        kernel
+                            .fs
+                            .netlink_push_msg(n.sigev_signo as i32, cookie.to_vec());
+                    }
                 }
             }
             kernel.fs.event_bus().notify();
@@ -12073,11 +13920,24 @@ fn sys_mq_notify<M: GuestMemory, R: PrivilegeRatchet>(
         if sigev_notify == 0 && !(1..=64).contains(&sigev_signo) {
             return errno::neg(EINVAL);
         }
+        let nl_cookie = if sigev_notify == 2 /* SIGEV_THREAD */ {
+            let mut cookie = [0u8; 32];
+            if sigev_value == 0 || mem.read_bytes(sigev_value, &mut cookie).is_err() {
+                return errno::neg(EFAULT);
+            }
+            if let Err(e) = kernel.fs.netlink_enable_blocking(sigev_signo) {
+                return errno::neg(e);
+            }
+            Some(cookie)
+        } else {
+            None
+        };
         Some(crate::sysvipc::MqNotifySpec {
             owner_pid: kernel.config.pid as i32,
             sigev_notify,
             sigev_signo: sigev_signo.max(0) as u32,
             sigev_value,
+            nl_cookie,
         })
     } else {
         None
@@ -12087,7 +13947,19 @@ fn sys_mq_notify<M: GuestMemory, R: PrivilegeRatchet>(
         Err(e) => return errno::neg(e),
     };
     match q.set_notify(spec, kernel.config.pid as i32) {
-        Ok(()) => 0,
+        Ok(removed) => {
+            if let Some(old) = removed {
+                if old.sigev_notify == 2 {
+                    if let Some(mut cookie) = old.nl_cookie {
+                        cookie[31] = 2; // NOTIFY_REMOVED
+                        kernel
+                            .fs
+                            .netlink_push_msg(old.sigev_signo as i32, cookie.to_vec());
+                    }
+                }
+            }
+            0
+        }
         Err(e) => errno::neg(e),
     }
 }

@@ -30,8 +30,8 @@ pub const PER_VCPU_TSS_BASE: u64 = 0x0000_6000;
 pub const PER_VCPU_RSP0_BASE: u64 = 0x0000_8000;
 pub const PER_VCPU_TSS_SLOTS: u64 = 64;
 pub const PT_POOL_START: u64 = 0x0001_0000;
-pub const PT_POOL_END: u64 = 0x0020_0000;
-pub const USER_MIN_ADDR: u64 = 0x0020_0000;
+pub const PT_POOL_END: u64 = 0x0010_0000;
+pub const USER_MIN_ADDR: u64 = 0x0010_0000;
 /// Read-only shared memory slot GPA (16 GiB, leaving up to 16 GiB sparse VA for JIT runtimes).
 pub const RO_SHARED_GPA: u64 = 0x0000_0004_0000_0000;
 /// Supervisor-only overflow page-table pool GPA (24 GiB, mapped in KVM slot 2 for 48-bit sparse VAs).
@@ -40,8 +40,8 @@ pub const PT_EXT_GPA: u64 = 0x0000_0006_0000_0000;
 pub const SPARSE_POOL_GPA: u64 = 0x0000_0008_0000_0000;
 /// Minimum virtual address for sparse 48-bit reservations (64 GiB).
 pub const SPARSE_VA_MIN: u64 = 0x0000_0010_0000_0000;
-/// Exclusive upper bound for sparse 48-bit reservations (64 TiB).
-pub const SPARSE_VA_TOP: u64 = 0x0000_4000_0000_0000;
+/// Exclusive upper bound for sparse 48-bit reservations (full canonical 47-bit user VA minus 256 MiB guard).
+pub const SPARSE_VA_TOP: u64 = 0x0000_7FFF_F000_0000;
 
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITABLE: u64 = 1 << 1;
@@ -102,7 +102,7 @@ pub struct PageTableManager {
 }
 
 impl PageTableManager {
-    /// Initialize an empty PML4 and map all supervisor-only pages (`0x1000..0x200000`).
+    /// Initialize an empty PML4 and map all supervisor-only pages (`0x1000..0x100000`).
     /// Page `0x0000` is deliberately left unmapped as a null-pointer guard.
     pub fn init(ram: &mut [u8]) -> Result<Self, PageTableError> {
         Self::init_with_ext_pool(ram, 0, 0)
@@ -213,15 +213,22 @@ impl PageTableManager {
         let pd_idx = ((va >> 21) & 0x1FF) as usize;
         let pt_idx = ((va >> 12) & 0x1FF) as usize;
 
-        // Intermediate entries carry USER whenever any user page could live under them;
-        // PDE[0] (0x0000_0000..0x001F_FFFF) stays strictly supervisor-only!
+        // Intermediate entries carry USER whenever any user page could live under them.
+        // Leaf PTEs for supervisor memory (`0x0000_1000..0x000F_FFFF`) omit `PTE_USER`,
+        // so Ring 3 stays strictly isolated even while PDE[0] also serves user pages in
+        // `[0x0010_0000..0x001F_FFFF]` (e.g. `ET_EXEC` segments at `0x1ff000`).
         let pml4_user = PTE_USER;
         let pdpt_user = PTE_USER;
-        let pd_user = if perms.is_user() { PTE_USER } else { 0 };
+        let pd_user = if perms.is_user() || (pml4_idx == 0 && pdpt_idx == 0 && pd_idx == 0) {
+            PTE_USER
+        } else {
+            0
+        };
 
-        let pdpt_gpa = self.ensure_next_table_ext(ram, ext, self.pml4_gpa, pml4_idx, pml4_user)?;
-        let pd_gpa = self.ensure_next_table_ext(ram, ext, pdpt_gpa, pdpt_idx, pdpt_user)?;
-        let pt_gpa = self.ensure_next_table_ext(ram, ext, pd_gpa, pd_idx, pd_user)?;
+        let (pdpt_gpa, _) =
+            self.ensure_next_table_ext(ram, ext, self.pml4_gpa, pml4_idx, pml4_user)?;
+        let (pd_gpa, _) = self.ensure_next_table_ext(ram, ext, pdpt_gpa, pdpt_idx, pdpt_user)?;
+        let (pt_gpa, _) = self.ensure_next_table_ext(ram, ext, pd_gpa, pd_idx, pd_user)?;
 
         let pte = encode_leaf_pte(pa, perms);
         write_entry_ext(ram, self.ext_pool_base, ext, pt_gpa, pt_idx, pte)?;
@@ -269,16 +276,17 @@ impl PageTableManager {
         let pdpt_user = if perms.is_user() { PTE_USER } else { 0 };
         let pd_user = if perms.is_user() { PTE_USER } else { 0 };
 
-        let pdpt_gpa = self.ensure_next_table_ext(ram, ext, self.pml4_gpa, pml4_idx, pml4_user)?;
-        let pd_gpa = self.ensure_next_table_ext(ram, ext, pdpt_gpa, pdpt_idx, pdpt_user)?;
-        let pt_gpa = self.ensure_next_table_ext(ram, ext, pd_gpa, pd_idx, pd_user)?;
+        let (pdpt_gpa, u1) =
+            self.ensure_next_table_ext(ram, ext, self.pml4_gpa, pml4_idx, pml4_user)?;
+        let (pd_gpa, u2) = self.ensure_next_table_ext(ram, ext, pdpt_gpa, pdpt_idx, pdpt_user)?;
+        let (pt_gpa, u3) = self.ensure_next_table_ext(ram, ext, pd_gpa, pd_idx, pd_user)?;
 
         let pte = encode_leaf_pte(pa, perms);
         let prev = read_entry_ext(ram, self.ext_pool_base, ext, pt_gpa, pt_idx)?;
         if prev != pte {
             write_entry_ext(ram, self.ext_pool_base, ext, pt_gpa, pt_idx, pte)?;
         }
-        Ok((prev & PTE_PRESENT) != 0 && prev != pte)
+        Ok(u1 || u2 || u3 || ((prev & PTE_PRESENT) != 0 && prev != pte))
     }
 
     /// Unmap a single 4 KiB virtual page.
@@ -387,9 +395,10 @@ impl PageTableManager {
         table_gpa: u64,
         idx: usize,
         extra_flags: u64,
-    ) -> Result<u64, PageTableError> {
+    ) -> Result<(u64, bool), PageTableError> {
         let existing = read_entry_ext(ram, self.ext_pool_base, ext, table_gpa, idx)?;
         if (existing & PTE_PRESENT) != 0 {
+            let mut upgraded = false;
             if (existing & extra_flags) != extra_flags {
                 write_entry_ext(
                     ram,
@@ -399,8 +408,9 @@ impl PageTableManager {
                     idx,
                     existing | extra_flags,
                 )?;
+                upgraded = true;
             }
-            return Ok(existing & PTE_ADDR_MASK);
+            return Ok((existing & PTE_ADDR_MASK, upgraded));
         }
         let child = self.alloc_table_ext(ram, ext)?;
         write_entry_ext(
@@ -411,7 +421,7 @@ impl PageTableManager {
             idx,
             (child & PTE_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE | extra_flags,
         )?;
-        Ok(child)
+        Ok((child, false))
     }
 }
 
@@ -624,5 +634,80 @@ mod tests {
         let (bytes, layout) = trampoline_image();
         assert_eq!(bytes.len(), layout.size);
         write_descriptor_tables(&mut ram, &layout).unwrap();
+    }
+
+    #[test]
+    fn low_user_address_0x1ff000_and_supervisor_isolation() {
+        assert_eq!(PT_POOL_END, 0x0010_0000);
+        assert_eq!(USER_MIN_ADDR, 0x0010_0000);
+
+        let mut ram = vec![0u8; 4 * 1024 * 1024];
+        let mut mgr = PageTableManager::init(&mut ram).unwrap();
+
+        // Map an ET_EXEC low user page at 0x1ff000 (inside PDE[0], right below 2 MiB)
+        // and the adjacent page at 0x200000 (inside PDE[1]).
+        assert!(!mgr
+            .map_page_check_tlb(&mut ram, 0x001f_f000, 0x001f_f000, PagePerms::USER_RW)
+            .unwrap());
+        assert!(!mgr
+            .map_page_check_tlb(&mut ram, 0x0020_0000, 0x0020_0000, PagePerms::USER_RO)
+            .unwrap());
+
+        assert_eq!(mgr.lookup_page(&ram, 0x001f_f000), Some(PagePerms::USER_RW));
+        assert_eq!(mgr.lookup_page(&ram, 0x0020_0000), Some(PagePerms::USER_RO));
+
+        // Supervisor pages below 0x100000 must stay strictly supervisor-only (leaf PTE_USER == 0).
+        assert_eq!(mgr.lookup_page(&ram, 0), None);
+        assert_eq!(
+            mgr.lookup_page(&ram, GDT_GPA),
+            Some(PagePerms::SUPERVISOR_RW)
+        );
+        assert_eq!(
+            mgr.lookup_page(&ram, TRAMPOLINE_GPA),
+            Some(PagePerms::SUPERVISOR_RX)
+        );
+        assert_eq!(
+            mgr.lookup_page(&ram, PT_POOL_END - PAGE_SIZE),
+            Some(PagePerms::SUPERVISOR_RW)
+        );
+        // Unmapped user page at USER_MIN_ADDR remains unmapped until explicitly mapped.
+        assert_eq!(mgr.lookup_page(&ram, USER_MIN_ADDR), None);
+    }
+
+    #[test]
+    fn low_pt_pool_spills_cleanly_to_ext_pool() {
+        let mut ram = vec![0u8; 2 * 1024 * 1024];
+        let ext_size = 4 * 1024 * 1024u64;
+        let mut ext = vec![0u8; ext_size as usize];
+        let mut mgr = PageTableManager::init_with_ext_pool(&mut ram, PT_EXT_GPA, ext_size).unwrap();
+
+        // Low PT pool holds 240 pages (0x10000..0x100000). Map 300 distinct 2 MiB-aligned
+        // user regions (each requiring a fresh PT page) so allocation spills cleanly into PT_EXT_GPA.
+        assert_eq!(mgr.ext_pool_used_bytes(), 0);
+        for i in 1u64..=300 {
+            let va = i * 0x0020_0000;
+            mgr.map_page_ext(&mut ram, &mut ext, va, va, PagePerms::USER_RW)
+                .unwrap();
+        }
+        // Also map 0x1ff000 after spill to verify PDE[0] remains valid alongside ext-pool PTs.
+        mgr.map_page_ext(&mut ram, &mut ext, 0x001f_f000, 0x001f_f000, PagePerms::USER_RW)
+            .unwrap();
+
+        assert!(
+            mgr.ext_pool_used_bytes() > 0,
+            "expected PT allocation to spill into PT_EXT_GPA after 240 low PT pages"
+        );
+        assert_eq!(
+            mgr.lookup_page_ext(&ram, &ext, 0x001f_f000),
+            Some(PagePerms::USER_RW)
+        );
+        assert_eq!(
+            mgr.lookup_page_ext(&ram, &ext, 300 * 0x0020_0000),
+            Some(PagePerms::USER_RW)
+        );
+        assert!(mgr
+            .unmap_page_check_tlb_ext(&mut ram, &mut ext, 300 * 0x0020_0000)
+            .unwrap());
+        assert_eq!(mgr.lookup_page_ext(&ram, &ext, 300 * 0x0020_0000), None);
     }
 }

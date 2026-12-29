@@ -65,6 +65,13 @@ pub trait HostFileLockBackend: Send + Sync {
         default_events
     }
 
+    /// Query unread queued bytes on the write end of a host `AF_UNIX` `SOCK_STREAM` socket
+    /// backing a guest pipe (`TIOCOUTQ`), so cross-process pipe capacity enforcement works
+    /// without consuming host `pipe-user-pages-soft` quota.
+    fn unix_outq_bytes(&self, _raw_fd: i32) -> Option<usize> {
+        None
+    }
+
     /// Tune host OS socket buffer sizes for an OS-backed pipe pair (`r_fd`, `w_fd`).
     fn tune_pipe_fds(&self, _r_fd: i32, _w_fd: i32, _size: usize) {}
 

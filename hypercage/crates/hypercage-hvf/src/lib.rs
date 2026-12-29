@@ -378,9 +378,19 @@ impl SharedGuestMemory for SharedHvfRam {
         val: u32,
         order: Ordering,
     ) -> Result<u32, MemoryError> {
+        let load_ord = match order {
+            Ordering::AcqRel => Ordering::Acquire,
+            Ordering::Release => Ordering::Relaxed,
+            o => o,
+        };
+        let store_ord = match order {
+            Ordering::AcqRel => Ordering::Release,
+            Ordering::Acquire => Ordering::Relaxed,
+            o => o,
+        };
         let _guard = self.rmw_lock.lock().unwrap();
-        let old = self.atomic_load_u32(addr, order)?;
-        self.atomic_store_u32(addr, old | val, order)?;
+        let old = self.atomic_load_u32(addr, load_ord)?;
+        self.atomic_store_u32(addr, old | val, store_ord)?;
         Ok(old)
     }
 
@@ -390,9 +400,19 @@ impl SharedGuestMemory for SharedHvfRam {
         val: u32,
         order: Ordering,
     ) -> Result<u32, MemoryError> {
+        let load_ord = match order {
+            Ordering::AcqRel => Ordering::Acquire,
+            Ordering::Release => Ordering::Relaxed,
+            o => o,
+        };
+        let store_ord = match order {
+            Ordering::AcqRel => Ordering::Release,
+            Ordering::Acquire => Ordering::Relaxed,
+            o => o,
+        };
         let _guard = self.rmw_lock.lock().unwrap();
-        let old = self.atomic_load_u32(addr, order)?;
-        self.atomic_store_u32(addr, old & val, order)?;
+        let old = self.atomic_load_u32(addr, load_ord)?;
+        self.atomic_store_u32(addr, old & val, store_ord)?;
         Ok(old)
     }
 
@@ -735,6 +755,245 @@ impl Drop for HvfVmShared {
                 }
             }
         }
+    }
+}
+
+impl HvfVmShared {
+    #[inline]
+    fn resolve_atomic_u32_and_run<T>(
+        &self,
+        addr: u64,
+        op_ram: impl FnOnce(&Self, u64) -> Result<T, MemoryError>,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        op_ext: impl FnOnce(&AtomicU32) -> T,
+    ) -> Result<T, MemoryError> {
+        if (addr & 3) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let end = addr
+            .checked_add(4)
+            .ok_or(MemoryError::OutOfBounds { addr, len: 4 })?;
+        if addr >= USER_MIN_ADDR
+            && end <= self.low_ram_limit
+            && self.ext_shared_count.load(Ordering::Acquire) == 0
+        {
+            return op_ram(self, addr);
+        }
+        if end > self.low_ram_limit && addr < SPARSE_VA_MIN {
+            return Err(MemoryError::OutOfBounds { addr, len: 4 });
+        }
+        let ps = self.granule.page_size();
+        let page_va = addr & !(ps - 1);
+        let page_off = (addr - page_va) as usize;
+        let st = self.pt_state.lock().unwrap();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(ext) = st.ext_va_pages.get(&page_va) {
+            if let Some(slot) = st.ext_slots.get(&ext.slot_id) {
+                let slot_off = (ext.slot_offset as usize) + page_off;
+                if slot_off + 4 <= slot.host_len as usize {
+                    // SAFETY: `addr` is 4-byte aligned, `slot.host_ptr` is page-aligned,
+                    // and `pt_state` lock prevents concurrent unmap of `slot.host_ptr`.
+                    let atom = unsafe { &*(slot.host_ptr.add(slot_off) as *const AtomicU32) };
+                    return Ok(op_ext(atom));
+                }
+            }
+        }
+        if addr >= USER_MIN_ADDR && end <= self.low_ram_limit {
+            op_ram(self, addr)
+        } else if addr >= SPARSE_VA_MIN {
+            let Some(&pa) = st.sparse_va_to_pa.get(&page_va) else {
+                return Err(MemoryError::OutOfBounds { addr, len: 4 });
+            };
+            op_ram(self, pa + page_off as u64)
+        } else {
+            Err(MemoryError::OutOfBounds { addr, len: 4 })
+        }
+    }
+}
+
+impl SharedGuestMemory for HvfVmShared {
+    fn ram_size(&self) -> u64 {
+        self.low_ram_limit
+    }
+
+    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = addr.checked_add(buf.len() as u64).ok_or(MemoryError::OutOfBounds {
+            addr,
+            len: buf.len(),
+        })?;
+        if end <= self.low_ram_limit && self.ext_shared_count.load(Ordering::Acquire) == 0 {
+            return self.ram.read_bytes(addr, buf);
+        }
+        if end > self.low_ram_limit && addr < SPARSE_VA_MIN {
+            return Err(MemoryError::OutOfBounds {
+                addr,
+                len: buf.len(),
+            });
+        }
+        let ps = self.granule.page_size();
+        let st = self.pt_state.lock().unwrap();
+        let mut off = 0usize;
+        while off < buf.len() {
+            let cur_va = addr + off as u64;
+            let page_va = cur_va & !(ps - 1);
+            let page_off = (cur_va - page_va) as usize;
+            let chunk = ((ps as usize) - page_off).min(buf.len() - off);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(ext) = st.ext_va_pages.get(&page_va) {
+                if let Some(slot) = st.ext_slots.get(&ext.slot_id) {
+                    let src_off = (ext.slot_offset as usize) + page_off;
+                    if src_off + chunk <= slot.host_len as usize {
+                        // SAFETY: `pt_state` lock keeps `slot.host_ptr` mapped and valid for `[0, slot.host_len)`.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                slot.host_ptr.add(src_off),
+                                buf.as_mut_ptr().add(off),
+                                chunk,
+                            );
+                        }
+                        off += chunk;
+                        continue;
+                    }
+                }
+            }
+            if cur_va < self.low_ram_limit {
+                self.ram.read_bytes(cur_va, &mut buf[off..off + chunk])?;
+            } else {
+                let Some(&pa) = st.sparse_va_to_pa.get(&page_va) else {
+                    return Err(MemoryError::OutOfBounds {
+                        addr: cur_va,
+                        len: chunk,
+                    });
+                };
+                self.ram
+                    .read_bytes(pa + page_off as u64, &mut buf[off..off + chunk])?;
+            }
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = addr.checked_add(data.len() as u64).ok_or(MemoryError::OutOfBounds {
+            addr,
+            len: data.len(),
+        })?;
+        if end <= self.low_ram_limit && self.ext_shared_count.load(Ordering::Acquire) == 0 {
+            return self.ram.write_bytes(addr, data);
+        }
+        if end > self.low_ram_limit && addr < SPARSE_VA_MIN {
+            return Err(MemoryError::OutOfBounds {
+                addr,
+                len: data.len(),
+            });
+        }
+        let ps = self.granule.page_size();
+        let st = self.pt_state.lock().unwrap();
+        let mut off = 0usize;
+        while off < data.len() {
+            let cur_va = addr + off as u64;
+            let page_va = cur_va & !(ps - 1);
+            let page_off = (cur_va - page_va) as usize;
+            let chunk = ((ps as usize) - page_off).min(data.len() - off);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(ext) = st.ext_va_pages.get(&page_va) {
+                if let Some(slot) = st.ext_slots.get(&ext.slot_id) {
+                    let dst_off = (ext.slot_offset as usize) + page_off;
+                    if dst_off + chunk <= slot.host_len as usize {
+                        // SAFETY: `pt_state` lock keeps `slot.host_ptr` mapped and valid for `[0, slot.host_len)`.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                data.as_ptr().add(off),
+                                slot.host_ptr.add(dst_off),
+                                chunk,
+                            );
+                        }
+                        off += chunk;
+                        continue;
+                    }
+                }
+            }
+            if cur_va < self.low_ram_limit {
+                self.ram.write_bytes(cur_va, &data[off..off + chunk])?;
+            } else {
+                let Some(&pa) = st.sparse_va_to_pa.get(&page_va) else {
+                    return Err(MemoryError::OutOfBounds {
+                        addr: cur_va,
+                        len: chunk,
+                    });
+                };
+                self.ram
+                    .write_bytes(pa + page_off as u64, &data[off..off + chunk])?;
+            }
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    fn atomic_load_u32(&self, addr: u64, order: Ordering) -> Result<u32, MemoryError> {
+        self.resolve_atomic_u32_and_run(
+            addr,
+            |this, phys| this.ram.atomic_load_u32(phys, order),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            |atom| atom.load(order),
+        )
+    }
+
+    fn atomic_store_u32(&self, addr: u64, val: u32, order: Ordering) -> Result<(), MemoryError> {
+        self.resolve_atomic_u32_and_run(
+            addr,
+            |this, phys| this.ram.atomic_store_u32(phys, val, order),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            |atom| atom.store(val, order),
+        )
+    }
+
+    fn atomic_fetch_or_u32(
+        &self,
+        addr: u64,
+        val: u32,
+        order: Ordering,
+    ) -> Result<u32, MemoryError> {
+        self.resolve_atomic_u32_and_run(
+            addr,
+            |this, phys| this.ram.atomic_fetch_or_u32(phys, val, order),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            |atom| atom.fetch_or(val, order),
+        )
+    }
+
+    fn atomic_fetch_and_u32(
+        &self,
+        addr: u64,
+        val: u32,
+        order: Ordering,
+    ) -> Result<u32, MemoryError> {
+        self.resolve_atomic_u32_and_run(
+            addr,
+            |this, phys| this.ram.atomic_fetch_and_u32(phys, val, order),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            |atom| atom.fetch_and(val, order),
+        )
+    }
+
+    fn atomic_compare_exchange_u32(
+        &self,
+        addr: u64,
+        current: u32,
+        new: u32,
+    ) -> Result<Result<u32, u32>, MemoryError> {
+        self.resolve_atomic_u32_and_run(
+            addr,
+            |this, phys| this.ram.atomic_compare_exchange_u32(phys, current, new),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            |atom| atom.compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst),
+        )
     }
 }
 
@@ -1472,133 +1731,15 @@ impl GuestMemory for HvfVcpu {
     }
 
     fn shared_memory(&self) -> Option<Arc<dyn SharedGuestMemory>> {
-        Some(Arc::clone(&self.shared.ram) as Arc<dyn SharedGuestMemory>)
+        Some(Arc::clone(&self.shared) as Arc<dyn SharedGuestMemory>)
     }
 
     fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        let end = addr.checked_add(buf.len() as u64).ok_or(MemoryError::OutOfBounds {
-            addr,
-            len: buf.len(),
-        })?;
-        if end <= self.shared.low_ram_limit
-            && self.shared.ext_shared_count.load(Ordering::Acquire) == 0
-        {
-            return self.shared.ram.read_bytes(addr, buf);
-        }
-        if end > self.shared.low_ram_limit && addr < SPARSE_VA_MIN {
-            return Err(MemoryError::OutOfBounds {
-                addr,
-                len: buf.len(),
-            });
-        }
-        let ps = self.shared.granule.page_size();
-        let st = self.shared.pt_state.lock().unwrap();
-        let mut off = 0usize;
-        while off < buf.len() {
-            let cur_va = addr + off as u64;
-            let page_va = cur_va & !(ps - 1);
-            let page_off = (cur_va - page_va) as usize;
-            let chunk = ((ps as usize) - page_off).min(buf.len() - off);
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if let Some(ext) = st.ext_va_pages.get(&page_va) {
-                if let Some(slot) = st.ext_slots.get(&ext.slot_id) {
-                    let src_off = (ext.slot_offset as usize) + page_off;
-                    if src_off + chunk <= slot.host_len as usize {
-                        // SAFETY: `pt_state` lock keeps `slot.host_ptr` mapped and valid for `[0, slot.host_len)`.
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                slot.host_ptr.add(src_off),
-                                buf.as_mut_ptr().add(off),
-                                chunk,
-                            );
-                        }
-                        off += chunk;
-                        continue;
-                    }
-                }
-            }
-            if cur_va < self.shared.low_ram_limit {
-                self.shared.ram.read_bytes(cur_va, &mut buf[off..off + chunk])?;
-            } else {
-                let Some(&pa) = st.sparse_va_to_pa.get(&page_va) else {
-                    return Err(MemoryError::OutOfBounds {
-                        addr: cur_va,
-                        len: chunk,
-                    });
-                };
-                self.shared
-                    .ram
-                    .read_bytes(pa + page_off as u64, &mut buf[off..off + chunk])?;
-            }
-            off += chunk;
-        }
-        Ok(())
+        self.shared.read_bytes(addr, buf)
     }
 
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let end = addr.checked_add(data.len() as u64).ok_or(MemoryError::OutOfBounds {
-            addr,
-            len: data.len(),
-        })?;
-        if end <= self.shared.low_ram_limit
-            && self.shared.ext_shared_count.load(Ordering::Acquire) == 0
-        {
-            return self.shared.ram.write_bytes(addr, data);
-        }
-        if end > self.shared.low_ram_limit && addr < SPARSE_VA_MIN {
-            return Err(MemoryError::OutOfBounds {
-                addr,
-                len: data.len(),
-            });
-        }
-        let ps = self.shared.granule.page_size();
-        let st = self.shared.pt_state.lock().unwrap();
-        let mut off = 0usize;
-        while off < data.len() {
-            let cur_va = addr + off as u64;
-            let page_va = cur_va & !(ps - 1);
-            let page_off = (cur_va - page_va) as usize;
-            let chunk = ((ps as usize) - page_off).min(data.len() - off);
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if let Some(ext) = st.ext_va_pages.get(&page_va) {
-                if let Some(slot) = st.ext_slots.get(&ext.slot_id) {
-                    let dst_off = (ext.slot_offset as usize) + page_off;
-                    if dst_off + chunk <= slot.host_len as usize {
-                        // SAFETY: `pt_state` lock keeps `slot.host_ptr` mapped and valid for `[0, slot.host_len)`.
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                data.as_ptr().add(off),
-                                slot.host_ptr.add(dst_off),
-                                chunk,
-                            );
-                        }
-                        off += chunk;
-                        continue;
-                    }
-                }
-            }
-            if cur_va < self.shared.low_ram_limit {
-                self.shared.ram.write_bytes(cur_va, &data[off..off + chunk])?;
-            } else {
-                let Some(&pa) = st.sparse_va_to_pa.get(&page_va) else {
-                    return Err(MemoryError::OutOfBounds {
-                        addr: cur_va,
-                        len: chunk,
-                    });
-                };
-                self.shared
-                    .ram
-                    .write_bytes(pa + page_off as u64, &data[off..off + chunk])?;
-            }
-            off += chunk;
-        }
-        Ok(())
+        self.shared.write_bytes(addr, data)
     }
 
     fn map_pages(&mut self, addr: u64, len: u64, perms: PagePerms) -> Result<(), MemoryError> {
@@ -3277,5 +3418,79 @@ mod tests {
             .is_err());
         // Partial unmap_shared_file over sparse VA succeeds cleanly.
         vcpu.unmap_shared_file(sparse_va, 4096).unwrap();
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[test]
+    fn test_hvf_shared_memory_atomics_on_high_sparse_va() {
+        let vm = HvfVm::new_in_memory(HvfConfig {
+            ram_size: 64 * 1024 * 1024,
+            ..HvfConfig::default()
+        })
+        .unwrap();
+        let mut vcpu = vm.spawn_in_memory_vcpu();
+        let shared = vcpu.shared_memory().expect("shared memory");
+
+        // Allocate a high/sparse ARM64 mmap region (like glibc pthread stack + tid futex word).
+        let sparse_va = SPARSE_VA_MIN + 0x20_0000;
+        // Unmapped sparse VA must fail with OutOfBounds.
+        assert!(matches!(
+            shared.atomic_load_u32(sparse_va, Ordering::Acquire),
+            Err(MemoryError::OutOfBounds { .. })
+        ));
+
+        vcpu.map_pages(sparse_va, 4096, PagePerms::USER_RW).unwrap();
+        let futex_va = sparse_va + 0x104;
+
+        // Unaligned sparse VA must fail with Unaligned.
+        assert!(matches!(
+            shared.atomic_load_u32(futex_va + 1, Ordering::Acquire),
+            Err(MemoryError::Unaligned { .. })
+        ));
+
+        // Full atomic futex lifecycle via SharedGuestMemory on sparse VA.
+        shared
+            .atomic_store_u32(futex_va, 42, Ordering::Release)
+            .unwrap();
+        assert_eq!(shared.atomic_load_u32(futex_va, Ordering::Acquire).unwrap(), 42);
+        assert_eq!(vcpu.read_u32(futex_va).unwrap(), 42);
+
+        let prev = shared
+            .atomic_fetch_or_u32(futex_va, 0x8000_0000, Ordering::AcqRel)
+            .unwrap();
+        assert_eq!(prev, 42);
+        assert_eq!(
+            shared.atomic_load_u32(futex_va, Ordering::Acquire).unwrap(),
+            0x8000_002a
+        );
+
+        let prev = shared
+            .atomic_fetch_and_u32(futex_va, 0x7FFF_FFFF, Ordering::AcqRel)
+            .unwrap();
+        assert_eq!(prev, 0x8000_002a);
+        assert_eq!(shared.atomic_load_u32(futex_va, Ordering::Acquire).unwrap(), 42);
+
+        assert_eq!(
+            shared.atomic_compare_exchange_u32(futex_va, 99, 100).unwrap(),
+            Err(42)
+        );
+        assert_eq!(
+            shared.atomic_compare_exchange_u32(futex_va, 42, 0).unwrap(),
+            Ok(42)
+        );
+        assert_eq!(vcpu.read_u32(futex_va).unwrap(), 0);
+
+        // SharedGuestMemory read_bytes / write_bytes also traverse sparse VA cleanly.
+        shared.write_bytes(sparse_va + 0x200, b"futex-ok").unwrap();
+        let mut buf = [0u8; 8];
+        shared.read_bytes(sparse_va + 0x200, &mut buf).unwrap();
+        assert_eq!(&buf, b"futex-ok");
+
+        // Unmap invalidates subsequent sparse atomic accesses.
+        vcpu.unmap_pages(sparse_va, 4096).unwrap();
+        assert!(matches!(
+            shared.atomic_load_u32(futex_va, Ordering::Acquire),
+            Err(MemoryError::OutOfBounds { .. })
+        ));
     }
 }

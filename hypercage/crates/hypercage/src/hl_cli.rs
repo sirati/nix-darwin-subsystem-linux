@@ -473,8 +473,14 @@ impl HlRunOptions {
             cfg.timeout = Some(Duration::from_secs(secs));
         }
         cfg.ram_size = self.ram_mb * 1024 * 1024;
-        cfg.guest_uid = self.uid;
-        cfg.guest_gid = self.gid;
+        if self.isolated {
+            cfg.guest_uid = self.uid;
+            cfg.guest_gid = self.gid;
+        } else {
+            let (host_uid, host_gid) = hypercage_sys::host_euid_egid();
+            cfg.guest_uid = Some(self.uid.unwrap_or(host_uid));
+            cfg.guest_gid = Some(self.gid.unwrap_or(host_gid));
+        }
         cfg.container_socket = self.container_socket.clone();
         cfg.host_exec_policy =
             if self.no_host_exec || self.isolated || self.fs_mode == HlFsMode::Rooted {
@@ -483,6 +489,64 @@ impl HlRunOptions {
                 HostExecPolicy::Sandboxed
             };
         cfg
+    }
+
+    /// Build the guest `envp` vector for `hl` execution.
+    ///
+    /// In normal `hl` / `--sysroot` mode, inherits the caller's environment (matching C `hl`
+    /// parity so `PATH`, `TMPDIR`, etc. are preserved), fills in default `PATH`/`HOME` only
+    /// when unset, and applies `--guest-home` / `--env` overrides.
+    /// In `--isolated` strict-sandbox mode, starts from a minimal clean environment.
+    pub fn build_envp<I>(&self, host_env: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        let mut envp: Vec<String> = if self.isolated {
+            let home = self
+                .guest_home
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "/".to_string());
+            vec!["PATH=/bin:/usr/bin".to_string(), format!("HOME={home}")]
+        } else {
+            let mut vars: Vec<String> = host_env
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            let set_or_insert = |list: &mut Vec<String>, key: &str, val: String, overwrite: bool| {
+                if let Some(pos) = list
+                    .iter()
+                    .position(|existing| existing.split_once('=').is_some_and(|(k, _)| k == key))
+                {
+                    if overwrite {
+                        list[pos] = format!("{key}={val}");
+                    }
+                } else {
+                    list.push(format!("{key}={val}"));
+                }
+            };
+            if let Some(ref gh) = self.guest_home {
+                set_or_insert(&mut vars, "HOME", gh.to_string_lossy().into_owned(), true);
+            } else {
+                set_or_insert(&mut vars, "HOME", "/".to_string(), false);
+            }
+            set_or_insert(&mut vars, "PATH", "/bin:/usr/bin".to_string(), false);
+            vars
+        };
+
+        for entry in &self.extra_env {
+            if let Some((key, _)) = entry.split_once('=') {
+                if let Some(pos) = envp
+                    .iter()
+                    .position(|existing| existing.split_once('=').is_some_and(|(k, _)| k == key))
+                {
+                    envp[pos] = entry.clone();
+                    continue;
+                }
+            }
+            envp.push(entry.clone());
+        }
+        envp
     }
 }
 
@@ -642,5 +706,100 @@ mod tests {
         let bcfg = bare_opts.to_sandbox_config();
         assert!(bcfg.transparent_root);
         assert_eq!(bcfg.host_exec_policy, HostExecPolicy::Sandboxed);
+    }
+
+    #[test]
+    fn hl_sysroot_preserves_caller_path_and_tmpdir_while_isolated_stays_minimal() {
+        let args: Vec<String> = ["--sysroot", "/nix/rootfs", "/bin/sh", "-c", "env"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let HlInvocation::Run(opts) = parse_hl_args(&args, |_| None).unwrap() else {
+            panic!("expected Run");
+        };
+        let envp = opts.build_envp([
+            ("PATH".to_string(), "/nix/store/abc/bin:/usr/bin".to_string()),
+            ("TMPDIR".to_string(), "/tmp/custom-work".to_string()),
+            ("HOME".to_string(), "/Users/tester".to_string()),
+        ]);
+        assert!(envp.contains(&"PATH=/nix/store/abc/bin:/usr/bin".to_string()));
+        assert!(envp.contains(&"TMPDIR=/tmp/custom-work".to_string()));
+        assert!(envp.contains(&"HOME=/Users/tester".to_string()));
+
+        // Missing PATH/HOME fall back cleanly to defaults.
+        let fallback_envp = opts.build_envp([("TMPDIR".to_string(), "/var/tmp/hl".to_string())]);
+        assert!(fallback_envp.contains(&"TMPDIR=/var/tmp/hl".to_string()));
+        assert!(fallback_envp.contains(&"PATH=/bin:/usr/bin".to_string()));
+        assert!(fallback_envp.contains(&"HOME=/".to_string()));
+
+        // `--isolated` drops caller env and keeps minimal sandbox env.
+        let iso_args: Vec<String> = [
+            "--isolated",
+            "--sysroot",
+            "/nix/rootfs",
+            "/bin/sh",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let HlInvocation::Run(iso_opts) = parse_hl_args(&iso_args, |_| None).unwrap() else {
+            panic!("expected Run");
+        };
+        let iso_envp = iso_opts.build_envp([
+            ("PATH".to_string(), "/host/secret/bin".to_string()),
+            ("TMPDIR".to_string(), "/tmp/host-secret".to_string()),
+        ]);
+        assert_eq!(
+            iso_envp,
+            vec!["PATH=/bin:/usr/bin".to_string(), "HOME=/".to_string()]
+        );
+    }
+
+    #[test]
+    fn hl_defaults_guest_uid_gid_to_host_euid_egid_unless_explicit_or_isolated() {
+        let (host_uid, host_gid) = hypercage_sys::host_euid_egid();
+
+        let args: Vec<String> = ["--sysroot", "/nix/rootfs", "/bin/id"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let HlInvocation::Run(opts) = parse_hl_args(&args, |_| None).unwrap() else {
+            panic!("expected Run");
+        };
+        let cfg = opts.to_sandbox_config();
+        assert_eq!(cfg.guest_uid, Some(host_uid));
+        assert_eq!(cfg.guest_gid, Some(host_gid));
+
+        // Explicit --uid/--gid overrides host euid/egid.
+        let explicit_args: Vec<String> = [
+            "--sysroot",
+            "/nix/rootfs",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "/bin/id",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let HlInvocation::Run(exp_opts) = parse_hl_args(&explicit_args, |_| None).unwrap() else {
+            panic!("expected Run");
+        };
+        let exp_cfg = exp_opts.to_sandbox_config();
+        assert_eq!(exp_cfg.guest_uid, Some(0));
+        assert_eq!(exp_cfg.guest_gid, Some(0));
+
+        // `--isolated` preserves strict sandbox default (`None` -> 1000) unless explicitly set.
+        let iso_args: Vec<String> = ["--isolated", "--sysroot", "/nix/rootfs", "/bin/id"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let HlInvocation::Run(iso_opts) = parse_hl_args(&iso_args, |_| None).unwrap() else {
+            panic!("expected Run");
+        };
+        let iso_cfg = iso_opts.to_sandbox_config();
+        assert_eq!(iso_cfg.guest_uid, None);
+        assert_eq!(iso_cfg.guest_gid, None);
     }
 }

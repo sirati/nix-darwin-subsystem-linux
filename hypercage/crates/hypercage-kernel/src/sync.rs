@@ -18,6 +18,24 @@ use hypercage_abi::syscall::{
     SI_TIMER, SS_DISABLE,
 };
 
+/// Map an ARM64 ESR_EL1 Exception Class (`vector`) to the Linux signal number.
+#[inline]
+pub fn aarch64_fault_vector_to_signal(vector: u8) -> Option<u32> {
+    match vector {
+        // EC_IABT_LOW (0x20=32), EC_IABT_CUR (0x21=33), EC_DABT_LOW (0x24=36), EC_DABT_CUR (0x25=37)
+        32 | 33 | 36 | 37 => Some(SIGSEGV),
+        // EC_PC_ALIGN (0x22=34), EC_SP_ALIGN (0x26=38)
+        34 | 38 => Some(SIGBUS),
+        // EC_UNKNOWN (0x00=0), EC_ILLEGAL_EXEC (0x0E=14)
+        0 | 14 => Some(SIGILL),
+        // EC_FP_TRAP (0x2C=44)
+        44 => Some(SIGFPE),
+        // EC_BRK64 (0x3C=60)
+        60 => Some(SIGTRAP),
+        _ => None,
+    }
+}
+
 /// Returns `true` for POSIX/Linux signals whose default action produces a core dump.
 #[inline]
 pub fn signal_dumps_core(signum: u32) -> bool {
@@ -1309,27 +1327,41 @@ impl SignalState {
     }
 
     /// Consume one pending signal matching `watch_mask` (for `signalfd` read).
+    fn find_lowest_matching(list: &[PendingSignal], accept: impl Fn(u32) -> bool) -> Option<usize> {
+        let mut best: Option<(usize, u32)> = None;
+        for (idx, sig) in list.iter().enumerate() {
+            if !accept(sig.signum) {
+                continue;
+            }
+            if best.is_none_or(|(_, best_sig)| sig.signum < best_sig) {
+                best = Some((idx, sig.signum));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
     pub fn pop_matching_for_signalfd(&self, tid: u32, watch_mask: u64) -> Option<PendingSignal> {
         if !self.has_any_pending_fast() {
             return None;
         }
         let found = {
             let mut map = self.pending_by_tid.lock().unwrap();
-            if let Some(list) = map.get_mut(&tid) {
-                list.iter()
-                    .position(|s| (watch_mask & Self::sig_bit(s.signum)) != 0)
-                    .map(|pos| list.remove(pos))
-            } else {
-                None
-            }
-        }
-        .or_else(|| {
             let mut proc_q = self.pending_process.lock().unwrap();
-            proc_q
-                .iter()
-                .position(|s| (watch_mask & Self::sig_bit(s.signum)) != 0)
-                .map(|pos| proc_q.remove(pos))
-        });
+            let accept = |signum: u32| (watch_mask & Self::sig_bit(signum)) != 0;
+            let tid_cand = map
+                .get(&tid)
+                .and_then(|list| Self::find_lowest_matching(list, accept).map(|pos| (pos, list[pos].signum)));
+            let proc_cand =
+                Self::find_lowest_matching(&proc_q, accept).map(|pos| (pos, proc_q[pos].signum));
+            match (tid_cand, proc_cand) {
+                (Some((tpos, tsig)), Some((_, psig))) if tsig <= psig => {
+                    map.get_mut(&tid).map(|l| l.remove(tpos))
+                }
+                (Some((tpos, _)), None) => map.get_mut(&tid).map(|l| l.remove(tpos)),
+                (_, Some((ppos, _))) => Some(proc_q.remove(ppos)),
+                (None, None) => None,
+            }
+        };
         if found.is_some() {
             self.refresh_pending_flag();
         }
@@ -1343,21 +1375,22 @@ impl SignalState {
         let effective_mask = Self::sanitize_mask(sigmask);
         let found = {
             let mut map = self.pending_by_tid.lock().unwrap();
-            if let Some(list) = map.get_mut(&tid) {
-                list.iter()
-                    .position(|s| (effective_mask & Self::sig_bit(s.signum)) == 0)
-                    .map(|pos| list.remove(pos))
-            } else {
-                None
-            }
-        }
-        .or_else(|| {
             let mut proc_q = self.pending_process.lock().unwrap();
-            proc_q
-                .iter()
-                .position(|s| (effective_mask & Self::sig_bit(s.signum)) == 0)
-                .map(|pos| proc_q.remove(pos))
-        });
+            let accept = |signum: u32| (effective_mask & Self::sig_bit(signum)) == 0;
+            let tid_cand = map
+                .get(&tid)
+                .and_then(|list| Self::find_lowest_matching(list, accept).map(|pos| (pos, list[pos].signum)));
+            let proc_cand =
+                Self::find_lowest_matching(&proc_q, accept).map(|pos| (pos, proc_q[pos].signum));
+            match (tid_cand, proc_cand) {
+                (Some((tpos, tsig)), Some((_, psig))) if tsig <= psig => {
+                    map.get_mut(&tid).map(|l| l.remove(tpos))
+                }
+                (Some((tpos, _)), None) => map.get_mut(&tid).map(|l| l.remove(tpos)),
+                (_, Some((ppos, _))) => Some(proc_q.remove(ppos)),
+                (None, None) => None,
+            }
+        };
         if found.is_some() {
             self.refresh_pending_flag();
         }
@@ -1610,6 +1643,7 @@ impl SignalState {
             )),
             13 => Some((SIGSEGV, 128)), // SI_KERNEL
             17 => Some((SIGBUS, 1)),    // BUS_ADRALN (#AC)
+            18 => Some((SIGBUS, 2)),    // BUS_ADRERR (MAP_SHARED past EOF / HWPOISON)
             6 => Some((SIGILL, 1)),     // ILL_ILLOPC
             0 => Some((SIGFPE, 1)),     // FPE_INTDIV
             3 => Some((SIGTRAP, 1)),    // TRAP_BRKPT
@@ -1903,8 +1937,10 @@ impl SignalState {
             }
             // EC_PC_ALIGN (0x22=34), EC_SP_ALIGN (0x26=38)
             34 | 38 => Some((SIGBUS, 1)),
-            // EC_UNKNOWN (0x00=0)
-            0 => Some((SIGILL, 1)),
+            // EC_UNKNOWN (0x00=0), EC_ILLEGAL_EXEC (0x0E=14)
+            0 | 14 => Some((SIGILL, 1)),
+            // EC_FP_TRAP (0x2C=44)
+            44 => Some((SIGFPE, 1)),
             // EC_BRK64 (0x3C=60)
             60 => Some((SIGTRAP, 1)),
             _ => None,
@@ -2461,5 +2497,83 @@ impl AlarmTimer {
 impl Drop for AlarmTimer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod aarch64_fault_signal_tests {
+    use super::*;
+    use hypercage_abi::memory::{MemoryError, PagePerms};
+
+    struct TestMem(Vec<u8>);
+
+    impl GuestMemory for TestMem {
+        fn ram_size(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+            let s = addr as usize;
+            let e = s.checked_add(buf.len()).ok_or(MemoryError::OutOfBounds { addr, len: buf.len() })?;
+            if e > self.0.len() {
+                return Err(MemoryError::OutOfBounds { addr, len: buf.len() });
+            }
+            buf.copy_from_slice(&self.0[s..e]);
+            Ok(())
+        }
+        fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+            let s = addr as usize;
+            let e = s.checked_add(data.len()).ok_or(MemoryError::OutOfBounds { addr, len: data.len() })?;
+            if e > self.0.len() {
+                return Err(MemoryError::OutOfBounds { addr, len: data.len() });
+            }
+            self.0[s..e].copy_from_slice(data);
+            Ok(())
+        }
+        fn map_pages(&mut self, _addr: u64, _len: u64, _perms: PagePerms) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn unmap_pages(&mut self, _addr: u64, _len: u64) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn set_fs_base(&mut self, _base: u64) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn fs_base(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn fatal_aarch64_fault_vectors_map_to_terminating_signals() {
+        assert_eq!(aarch64_fault_vector_to_signal(0x24), Some(SIGSEGV));
+        assert_eq!(aarch64_fault_vector_to_signal(0x25), Some(SIGSEGV));
+        assert_eq!(aarch64_fault_vector_to_signal(0x20), Some(SIGSEGV));
+        assert_eq!(aarch64_fault_vector_to_signal(0x22), Some(SIGBUS));
+        assert_eq!(aarch64_fault_vector_to_signal(0x26), Some(SIGBUS));
+        assert_eq!(aarch64_fault_vector_to_signal(0x00), Some(SIGILL));
+        assert_eq!(aarch64_fault_vector_to_signal(0x0E), Some(SIGILL));
+        assert_eq!(aarch64_fault_vector_to_signal(0x2C), Some(SIGFPE));
+        assert_eq!(aarch64_fault_vector_to_signal(0x3C), Some(SIGTRAP));
+
+        let signals = SignalState::new(1000, EventBus::new());
+        let mut mem = TestMem(vec![0u8; 64 * 1024]);
+        let regs = Aarch64Regs::default();
+
+        // Fatal DataAbort (write to PROT_READ page, DFSC=0x0F permission fault) -> Terminate(128 + SIGSEGV)
+        let delivery = signals
+            .try_deliver_fault_aarch64(&mut mem, 0x24, 0x4000, 0x0F, 0, &regs, 0, (0, 0, SS_DISABLE))
+            .unwrap();
+        assert_eq!(delivery, Some(SignalDelivery::Terminate(128 + SIGSEGV as i32)));
+
+        // Computing wstatus from term_sig = code - 128 yields WIFSIGNALED && WTERMSIG == SIGSEGV,
+        // never WIFEXITED(139)!
+        let term_sig = match delivery {
+            Some(SignalDelivery::Terminate(code)) if code > 128 => code - 128,
+            other => panic!("unexpected delivery: {other:?}"),
+        };
+        let wstatus = term_sig & 0x7F;
+        assert_ne!(wstatus & 0x7F, 0);
+        assert_ne!(wstatus & 0x7F, 0x7F);
+        assert_eq!(wstatus & 0x7F, SIGSEGV as i32);
     }
 }

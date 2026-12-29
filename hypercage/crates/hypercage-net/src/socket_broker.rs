@@ -163,6 +163,29 @@ pub trait HostNetGateway {
 
     fn recv_stream(&mut self, handle: HostSocketHandle, max_len: usize) -> Result<Vec<u8>, i32>;
 
+    /// Optional `recv_stream` variant supporting `MSG_PEEK` (`peek = true`).
+    /// Gateways that buffer peeked bytes override this; default falls back to `recv_stream`.
+    fn recv_stream_ex(
+        &mut self,
+        handle: HostSocketHandle,
+        max_len: usize,
+        peek: bool,
+    ) -> Result<Vec<u8>, i32> {
+        let _ = peek;
+        self.recv_stream(handle, max_len)
+    }
+
+    /// Optional raw Unix file descriptor backing `handle` so `poll`/`epoll`/`select`
+    /// can query live OS socket readiness without busy-spinning.
+    fn host_raw_fd(&self, _handle: HostSocketHandle) -> Option<i32> {
+        None
+    }
+
+    /// True if `handle` currently holds buffered unread bytes (e.g. from `MSG_PEEK`).
+    fn has_buffered_rx(&self, _handle: HostSocketHandle) -> bool {
+        false
+    }
+
     fn open_dgram(
         &mut self,
         ctx: &HostForwardContext,
@@ -1462,7 +1485,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                 Ok((out, Some(peer_addr)))
             }
             SocketState::ConnectedHost { handle, peer_addr } => {
-                let data = self.gateway.recv_stream(handle, max_len)?;
+                let data = self.gateway.recv_stream_ex(handle, max_len, peek)?;
                 Ok((data, Some(peer_addr)))
             }
             SocketState::Dgram { host_handle, .. } => {
@@ -1514,6 +1537,30 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         self.sockets
             .get(&sock_id)
             .is_some_and(|s| matches!(s.state, SocketState::Listening { .. }))
+    }
+
+    /// True if `sock_id` is currently connected through a host gateway (`ConnectedHost`).
+    pub fn is_host_connected(&self, sock_id: VirtSockId) -> bool {
+        self.sockets
+            .get(&sock_id)
+            .is_some_and(|s| matches!(s.state, SocketState::ConnectedHost { .. }))
+    }
+
+    /// If `sock_id` is backed by a host gateway socket exposing a raw Unix FD, returns
+    /// `(raw_fd, has_buffered_rx, read_shutdown, write_shutdown)` so `poll`/`epoll` can
+    /// probe real kernel socket readiness (`POLLIN`/`POLLOUT`/`POLLRDHUP`/`POLLHUP`/`POLLERR`).
+    pub fn host_socket_poll_info(&self, sock_id: VirtSockId) -> Option<(i32, bool, bool, bool)> {
+        let sock = self.sockets.get(&sock_id)?;
+        let SocketState::ConnectedHost { handle, .. } = &sock.state else {
+            return None;
+        };
+        let raw_fd = self.gateway.host_raw_fd(*handle)?;
+        Some((
+            raw_fd,
+            self.gateway.has_buffered_rx(*handle),
+            sock.read_shutdown,
+            sock.write_shutdown,
+        ))
     }
 
     /// Check non-blocking Linux `poll(2)` readiness bitmask (`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLRDHUP`)

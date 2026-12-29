@@ -1555,6 +1555,7 @@ pub struct MqNotifySpec {
     pub sigev_notify: i32,
     pub sigev_signo: u32,
     pub sigev_value: u64,
+    pub nl_cookie: Option<[u8; 32]>,
 }
 
 #[derive(Debug)]
@@ -1710,21 +1711,25 @@ impl PosixMqQueue {
         }
     }
 
-    pub fn set_notify(&self, spec: Option<MqNotifySpec>, caller_pid: i32) -> Result<(), i32> {
+    pub fn set_notify(
+        &self,
+        spec: Option<MqNotifySpec>,
+        caller_pid: i32,
+    ) -> Result<Option<MqNotifySpec>, i32> {
         let mut g = self.inner.lock().unwrap();
         match spec {
             None => {
                 if g.notify.as_ref().is_some_and(|n| n.owner_pid == caller_pid) {
-                    g.notify = None;
+                    return Ok(g.notify.take());
                 }
-                Ok(())
+                Ok(None)
             }
             Some(s) => {
                 if g.notify.is_some() {
                     return Err(EBUSY);
                 }
                 g.notify = Some(s);
-                Ok(())
+                Ok(None)
             }
         }
     }

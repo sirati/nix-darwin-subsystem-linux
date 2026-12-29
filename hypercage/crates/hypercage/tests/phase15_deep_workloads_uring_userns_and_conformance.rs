@@ -1466,7 +1466,11 @@ fn find_store_path_containing(substr: &str, rel_check: &str) -> Option<PathBuf> 
         .flatten()
         .filter_map(|e| {
             let s = e.file_name().to_string_lossy().into_owned();
-            if s.contains(substr) && !s.ends_with(".drv") {
+            if s.contains(substr)
+                && !s.ends_with(".drv")
+                && !s.contains("-apple-darwin")
+                && !s.contains("-aarch64-unknown-linux")
+            {
                 let p = e.path();
                 if p.join(rel_check).exists() {
                     return Some(p);

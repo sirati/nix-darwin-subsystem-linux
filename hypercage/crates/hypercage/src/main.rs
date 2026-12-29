@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
 
 //! HyperCage CLI:
-//! `hypercage run [--daemon] [--socket <path>] [--root <dir> | --sandbox <dir>] [--ro-root] [--ro-bind <host:guest>] [--no-net] [--drop-caps] [--allow-vulkan-unsafe] [--allow-audio] [--allow-wayland] [--allow-dbus] [--seccomp-vmm] [--ram-mb <N>] [--stats] -- <elf-binary> [args...]`
+//! `hypercage run [--daemon] [--socket <path>] [--root <dir> | --sandbox <dir>] [--ro-root] [--ro-bind <host:guest>] [--rw-bind <host:guest>] [--cwd <guest-path>] [--no-net] [--virt-net] [--tcp-unix-proxy <guest-ip:guest-port=host-unix-path>] [--drop-caps] [--allow-vulkan-unsafe] [--allow-audio] [--allow-wayland] [--allow-dbus] [--allow-jit] [--seccomp-vmm] [--ram-mb <N>] [--stats] -- <elf-binary> [args...]`
 //! `hypercage daemon [--socket <path>] [--pool-size <N>] [--ram-mb <N>]`
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use hypercage::{
-    default_daemon_socket_path, hl_usage, parse_hl_args, run_elf_live, run_macho_host_passthrough,
-    should_auto_activate_hl_mode, DaemonClient, DaemonConfig, DaemonRunRequest, HlInvocation,
-    HlRunOptions, HyperCageDaemon, SandboxConfig,
+    default_daemon_socket_path, hl_usage, parse_hl_args, parse_tcp_unix_proxy_spec, run_elf_live,
+    run_macho_host_passthrough, should_auto_activate_hl_mode, DaemonClient, DaemonConfig,
+    DaemonRunRequest, HlInvocation, HlRunOptions, HyperCageDaemon, SandboxConfig, TcpUnixProxySpec,
 };
 use hypercage_abi::syscall::syscall_name;
 use hypercage_kernel::{detect_macho, HostExecDecision, MountSpec, VirtNetContext};
@@ -31,10 +31,14 @@ Run options:
   --sandbox <dir>         Strict sandbox rooted at <dir> (default-deny host portals, --drop-caps, and initial host Landlock)
   --ro-root               Mount sandbox / read-only
   --ro-bind <host:guest>  Add a read-only bind mount (repeatable)
+  --rw-bind <host:guest>  Add a writable bind mount (repeatable)
+  --cwd <guest-path>      Set the initial guest working directory (must be an absolute path)
   --tmpfs <guest-path>    Mount an in-memory writable tmpfs at <guest-path> (repeatable)
   --env <KEY=VAL>         Pass an environment variable into the guest (repeatable)
   --no-net                Deny networking syscalls (enabled by default)
   --virt-net              Enable isolated pure-Rust virtual loopback network namespace
+  --tcp-unix-proxy <guest-ip:guest-port=host-unix-path>
+                          Proxy an allowlisted guest TCP endpoint to a host AF_UNIX stream socket (repeatable, composable with --virt-net)
   --drop-caps             Drop PR_SET_NO_NEW_PRIVS + all capabilities on guest and outer host VMM before entry
   --allow-io-uring        Enable pure-Rust guest io_uring engine (io_uring_setup/enter/register)
   --allow-vulkan-unsafe   Opt-in non-security-boundary Vulkan forwarding (/dev/dri/renderD* + Vulkan sockets; NOT a security boundary)
@@ -224,28 +228,7 @@ fn execute_hl_options(opts: HlRunOptions) -> ExitCode {
         }
     };
 
-    let mut envp: Vec<String> = if cfg.transparent_root {
-        std::env::vars().map(|(k, v)| format!("{k}={v}")).collect()
-    } else {
-        let home = opts
-            .guest_home
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".to_string());
-        vec!["PATH=/bin:/usr/bin".to_string(), format!("HOME={home}")]
-    };
-    for entry in &opts.extra_env {
-        if let Some((key, _)) = entry.split_once('=') {
-            if let Some(pos) = envp
-                .iter()
-                .position(|existing| existing.split_once('=').is_some_and(|(k, _)| k == key))
-            {
-                envp[pos] = entry.clone();
-                continue;
-            }
-        }
-        envp.push(entry.clone());
-    }
+    let envp = opts.build_envp(std::env::vars());
 
     // Direct Mach-O host execution passthrough (wrapped in Seatbelt SBPL unless denied).
     if detect_macho(&bin_bytes).is_some() {
@@ -291,12 +274,20 @@ fn execute_hl_options(opts: HlRunOptions) -> ExitCode {
                     report.stats.total_denied(),
                 );
                 if !report.stats.denied_syscalls.is_empty() {
+                    let is_arm64 = report.stats.guest_arch_aarch64;
                     let list: Vec<String> = report
                         .stats
                         .denied_syscalls
                         .iter()
                         .map(|(nr, cnt)| {
-                            format!("{}({nr})={cnt}", hypercage_abi::syscall::syscall_name(*nr))
+                            let name = if is_arm64 {
+                                hypercage_abi::syscall::aarch64_to_x86_64(*nr)
+                                    .map(hypercage_abi::syscall::syscall_name)
+                                    .unwrap_or_else(|| hypercage_abi::syscall::syscall_name(*nr))
+                            } else {
+                                hypercage_abi::syscall::syscall_name(*nr)
+                            };
+                            format!("{name}({nr})={cnt}")
                         })
                         .collect();
                     eprintln!("[hl-rust] denied_syscalls: {}", list.join(", "));
@@ -373,16 +364,78 @@ fn run_daemon_subcommand(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_exec_subcommand(args: &[String]) -> ExitCode {
+#[derive(Debug, Clone)]
+struct RunCliArgs {
+    use_daemon: bool,
+    socket_path: Option<PathBuf>,
+    root_dir: Option<PathBuf>,
+    root_writable: bool,
+    ro_binds: Vec<MountSpec>,
+    rw_binds: Vec<MountSpec>,
+    cwd: Option<PathBuf>,
+    tmpfs_mounts: Vec<PathBuf>,
+    extra_env: Vec<String>,
+    no_net: bool,
+    virt_net: bool,
+    tcp_unix_proxies: Vec<TcpUnixProxySpec>,
+    drop_caps: bool,
+    allow_io_uring: bool,
+    allow_vulkan_unsafe: bool,
+    allow_audio: bool,
+    allow_wayland: bool,
+    allow_dbus: bool,
+    allow_jit: bool,
+    seccomp_vmm: bool,
+    landlock_root: bool,
+    strict_sandbox: bool,
+    ram_mb: u64,
+    fast_exit: bool,
+    show_stats: bool,
+    guest_cmd: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum RunCliAction {
+    Help,
+    Run(RunCliArgs),
+}
+
+fn parse_mount_bind_flag(flag: &str, raw: &str) -> Result<MountSpec, String> {
+    let Some((host, guest)) = raw.split_once(':') else {
+        return Err(format!("hypercage: {flag} must be formatted as <host:guest>"));
+    };
+    if host.is_empty() || guest.is_empty() {
+        return Err(format!(
+            "hypercage: {flag} requires non-empty <host:guest> paths"
+        ));
+    }
+    if host.contains('\0') || guest.contains('\0') {
+        return Err(format!("hypercage: {flag} paths must not contain NUL bytes"));
+    }
+    if !guest.starts_with('/') {
+        return Err(format!(
+            "hypercage: {flag} guest path '{guest}' must be absolute"
+        ));
+    }
+    Ok(MountSpec {
+        host_path: PathBuf::from(host),
+        guest_path: PathBuf::from(guest),
+    })
+}
+
+fn parse_run_args(args: &[String]) -> Result<RunCliAction, String> {
     let mut use_daemon = false;
     let mut socket_path: Option<PathBuf> = None;
     let mut root_dir: Option<PathBuf> = None;
     let mut root_writable = true;
     let mut ro_binds: Vec<MountSpec> = Vec::new();
+    let mut rw_binds: Vec<MountSpec> = Vec::new();
+    let mut cwd: Option<PathBuf> = None;
     let mut tmpfs_mounts: Vec<PathBuf> = Vec::new();
     let mut extra_env: Vec<String> = Vec::new();
     let mut no_net = true;
     let mut virt_net = false;
+    let mut tcp_unix_proxies: Vec<TcpUnixProxySpec> = Vec::new();
     let mut drop_caps = false;
     let mut allow_io_uring = false;
     let mut allow_vulkan_unsafe = false;
@@ -410,16 +463,14 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
             "--socket" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("hypercage: --socket requires a path");
-                    return ExitCode::from(2);
+                    return Err("hypercage: --socket requires a path".to_string());
                 }
                 socket_path = Some(PathBuf::from(&args[i]));
             }
             "--root" | "--rootfs" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("hypercage: --root/--rootfs requires a path");
-                    return ExitCode::from(2);
+                    return Err("hypercage: --root/--rootfs requires a path".to_string());
                 }
                 root_dir = Some(PathBuf::from(&args[i]));
             }
@@ -432,8 +483,10 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
                     i += 1;
                     root_dir = Some(PathBuf::from(&args[i]));
                 } else if root_dir.is_none() {
-                    eprintln!("hypercage: --sandbox requires a path (or combine with --rootfs <dir>)");
-                    return ExitCode::from(2);
+                    return Err(
+                        "hypercage: --sandbox requires a path (or combine with --rootfs <dir>)"
+                            .to_string(),
+                    );
                 }
                 landlock_root = true;
                 drop_caps = true;
@@ -443,41 +496,74 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
             "--tmpfs" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("hypercage: --tmpfs requires a guest path");
-                    return ExitCode::from(2);
+                    return Err("hypercage: --tmpfs requires a guest path".to_string());
                 }
                 tmpfs_mounts.push(PathBuf::from(&args[i]));
             }
             "--ro-bind" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("hypercage: --ro-bind requires <host:guest>");
-                    return ExitCode::from(2);
+                    return Err("hypercage: --ro-bind requires <host:guest>".to_string());
                 }
-                let Some((host, guest)) = args[i].split_once(':') else {
-                    eprintln!("hypercage: --ro-bind must be formatted as <host:guest>");
-                    return ExitCode::from(2);
-                };
-                ro_binds.push(MountSpec {
-                    host_path: PathBuf::from(host),
-                    guest_path: PathBuf::from(guest),
-                });
+                ro_binds.push(parse_mount_bind_flag("--ro-bind", &args[i])?);
+            }
+            "--rw-bind" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("hypercage: --rw-bind requires <host:guest>".to_string());
+                }
+                rw_binds.push(parse_mount_bind_flag("--rw-bind", &args[i])?);
+            }
+            "--cwd" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("hypercage: --cwd requires <guest-path>".to_string());
+                }
+                let raw = &args[i];
+                if raw.is_empty() || !raw.starts_with('/') || raw.contains('\0') {
+                    return Err(format!(
+                        "hypercage: --cwd '{raw}' must be a non-empty absolute guest path"
+                    ));
+                }
+                cwd = Some(PathBuf::from(raw));
             }
             "--env" => {
                 i += 1;
                 if i >= args.len() || !args[i].contains('=') {
-                    eprintln!("hypercage: --env requires <KEY=VAL>");
-                    return ExitCode::from(2);
+                    return Err("hypercage: --env requires <KEY=VAL>".to_string());
                 }
                 extra_env.push(args[i].clone());
             }
             "--no-net" => {
                 no_net = true;
                 virt_net = false;
+                tcp_unix_proxies.clear();
             }
             "--virt-net" => {
                 no_net = false;
                 virt_net = true;
+            }
+            "--tcp-unix-proxy" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(
+                        "hypercage: --tcp-unix-proxy requires <guest-ip:guest-port=host-unix-path>"
+                            .to_string(),
+                    );
+                }
+                let spec = parse_tcp_unix_proxy_spec(&args[i])
+                    .map_err(|e| format!("hypercage: {e}"))?;
+                if tcp_unix_proxies
+                    .iter()
+                    .any(|existing| existing.guest_addr == spec.guest_addr)
+                {
+                    return Err(format!(
+                        "hypercage: duplicate --tcp-unix-proxy mapping for {}",
+                        spec.guest_addr
+                    ));
+                }
+                tcp_unix_proxies.push(spec);
+                no_net = false;
             }
             "--drop-caps" => drop_caps = true,
             "--allow-io-uring" => allow_io_uring = true,
@@ -491,26 +577,24 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
             "--ram-mb" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("hypercage: --ram-mb requires an integer");
-                    return ExitCode::from(2);
+                    return Err("hypercage: --ram-mb requires an integer".to_string());
                 }
                 match args[i].parse::<u64>() {
                     Ok(n) if (8..=16384).contains(&n) => ram_mb = n,
                     _ => {
-                        eprintln!("hypercage: --ram-mb must be between 8 and 16384");
-                        return ExitCode::from(2);
+                        return Err(
+                            "hypercage: --ram-mb must be between 8 and 16384".to_string(),
+                        );
                     }
                 }
             }
             "--fast-exit" => fast_exit = true,
             "--stats" => show_stats = true,
             "-h" | "--help" => {
-                eprintln!("{}", usage());
-                return ExitCode::SUCCESS;
+                return Ok(RunCliAction::Help);
             }
             other if other.starts_with('-') => {
-                eprintln!("hypercage: unknown flag '{other}'");
-                return ExitCode::from(2);
+                return Err(format!("hypercage: unknown flag '{other}'"));
             }
             _ => {
                 guest_cmd.extend_from_slice(&args[i..]);
@@ -521,15 +605,110 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     }
 
     if guest_cmd.is_empty() {
-        eprintln!("hypercage: missing <elf-binary>\n\n{}", usage());
-        return ExitCode::from(2);
+        return Err(format!("hypercage: missing <elf-binary>\n\n{}", usage()));
     }
+
+    Ok(RunCliAction::Run(RunCliArgs {
+        use_daemon,
+        socket_path,
+        root_dir,
+        root_writable,
+        ro_binds,
+        rw_binds,
+        cwd,
+        tmpfs_mounts,
+        extra_env,
+        no_net,
+        virt_net,
+        tcp_unix_proxies,
+        drop_caps,
+        allow_io_uring,
+        allow_vulkan_unsafe,
+        allow_audio,
+        allow_wayland,
+        allow_dbus,
+        allow_jit,
+        seccomp_vmm,
+        landlock_root,
+        strict_sandbox,
+        ram_mb,
+        fast_exit,
+        show_stats,
+        guest_cmd,
+    }))
+}
+
+fn resolve_guest_path_in_mounts(
+    ro_binds: &[MountSpec],
+    rw_binds: &[MountSpec],
+    guest_path: &Path,
+) -> Option<PathBuf> {
+    let mut best: Option<(usize, PathBuf)> = None;
+    for bind in ro_binds.iter().chain(rw_binds.iter()) {
+        if let Ok(rel) = guest_path.strip_prefix(&bind.guest_path) {
+            let prefix_len = bind.guest_path.as_os_str().len();
+            let candidate = if rel.as_os_str().is_empty() {
+                bind.host_path.clone()
+            } else {
+                resolve_guest_path_in_root(&bind.host_path, rel)
+                    .unwrap_or_else(|| bind.host_path.join(rel))
+            };
+            if candidate.is_file() && best.as_ref().is_none_or(|(len, _)| prefix_len > *len) {
+                best = Some((prefix_len, candidate));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+fn run_exec_subcommand(args: &[String]) -> ExitCode {
+    let cli = match parse_run_args(args) {
+        Ok(RunCliAction::Help) => {
+            eprintln!("{}", usage());
+            return ExitCode::SUCCESS;
+        }
+        Ok(RunCliAction::Run(parsed)) => parsed,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+    let RunCliArgs {
+        use_daemon,
+        socket_path,
+        root_dir,
+        root_writable,
+        ro_binds,
+        rw_binds,
+        cwd,
+        tmpfs_mounts,
+        extra_env,
+        no_net,
+        virt_net,
+        tcp_unix_proxies,
+        drop_caps,
+        allow_io_uring,
+        allow_vulkan_unsafe,
+        allow_audio,
+        allow_wayland,
+        allow_dbus,
+        allow_jit,
+        seccomp_vmm,
+        landlock_root,
+        strict_sandbox,
+        ram_mb,
+        fast_exit,
+        show_stats,
+        guest_cmd,
+    } = cli;
 
     let elf_path = PathBuf::from(&guest_cmd[0]);
     let canonical_elf = std::fs::canonicalize(&elf_path).unwrap_or_else(|_| elf_path.clone());
     let transparent_root = root_dir.is_none();
     let resolved_root = root_dir.unwrap_or_else(|| PathBuf::from("/"));
-    let initial_cwd = if transparent_root {
+    let initial_cwd = if let Some(explicit_cwd) = cwd {
+        explicit_cwd
+    } else if transparent_root {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
     } else {
         PathBuf::from("/")
@@ -611,6 +790,12 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     }
 
     if use_daemon {
+        if !rw_binds.is_empty() || !tcp_unix_proxies.is_empty() {
+            eprintln!(
+                "hypercage: --daemon does not yet support --rw-bind or --tcp-unix-proxy; run directly without --daemon"
+            );
+            return ExitCode::from(2);
+        }
         let sock = socket_path.unwrap_or_else(default_daemon_socket_path);
         let req = DaemonRunRequest {
             root_dir: resolved_root,
@@ -662,7 +847,9 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     }
 
     let resolved_elf_path = if !transparent_root && elf_path.is_absolute() {
-        resolve_guest_path_in_root(&resolved_root, &elf_path).unwrap_or_else(|| elf_path.clone())
+        resolve_guest_path_in_mounts(&ro_binds, &rw_binds, &elf_path)
+            .or_else(|| resolve_guest_path_in_root(&resolved_root, &elf_path))
+            .unwrap_or_else(|| elf_path.clone())
     } else {
         elf_path.clone()
     };
@@ -682,9 +869,16 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     cfg.initial_cwd = initial_cwd;
     cfg.root_writable = root_writable;
     cfg.ro_binds = ro_binds;
+    cfg.rw_binds = rw_binds;
     cfg.tmpfs_mounts = tmpfs_mounts;
     cfg.no_net = no_net;
-    if virt_net {
+    if !tcp_unix_proxies.is_empty() {
+        cfg.virt_net = Some(VirtNetContext::isolated_with_tcp_unix_proxies(
+            &tcp_unix_proxies,
+        ));
+        cfg.tcp_unix_proxies = tcp_unix_proxies;
+        cfg.no_net = false;
+    } else if virt_net {
         cfg.virt_net = Some(VirtNetContext::default_isolated());
     }
     cfg.drop_caps = drop_caps;
@@ -732,11 +926,21 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
                     report.ratchet.cap_drops_applied,
                 );
                 if !report.stats.denied_syscalls.is_empty() {
+                    let is_arm64 = report.stats.guest_arch_aarch64;
                     let list: Vec<String> = report
                         .stats
                         .denied_syscalls
                         .iter()
-                        .map(|(&nr, &cnt)| format!("{}({nr})={cnt}", syscall_name(nr)))
+                        .map(|(&nr, &cnt)| {
+                            let name = if is_arm64 {
+                                hypercage_abi::syscall::aarch64_to_x86_64(nr)
+                                    .map(syscall_name)
+                                    .unwrap_or_else(|| syscall_name(nr))
+                            } else {
+                                syscall_name(nr)
+                            };
+                            format!("{name}({nr})={cnt}")
+                        })
                         .collect();
                     eprintln!("[hypercage] denied_syscalls: {}", list.join(", "));
                 }
@@ -747,5 +951,169 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
             eprintln!("hypercage: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    fn strs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_run_args_rw_bind_and_cwd() {
+        let parsed = parse_run_args(&strs(&[
+            "--sandbox",
+            "/tmp/root",
+            "--ro-root",
+            "--ro-bind",
+            "/nix/store:/nix/store",
+            "--rw-bind",
+            "/tmp/work:/work",
+            "--rw-bind",
+            "/tmp/cache:/cache",
+            "--cwd",
+            "/work",
+            "--",
+            "/bin/app",
+            "--flag",
+        ]))
+        .unwrap();
+        let RunCliAction::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.root_dir, Some(PathBuf::from("/tmp/root")));
+        assert!(!cli.root_writable);
+        assert_eq!(cli.ro_binds.len(), 1);
+        assert_eq!(cli.rw_binds.len(), 2);
+        assert_eq!(cli.rw_binds[0].host_path, PathBuf::from("/tmp/work"));
+        assert_eq!(cli.rw_binds[0].guest_path, PathBuf::from("/work"));
+        assert_eq!(cli.rw_binds[1].host_path, PathBuf::from("/tmp/cache"));
+        assert_eq!(cli.rw_binds[1].guest_path, PathBuf::from("/cache"));
+        assert_eq!(cli.cwd, Some(PathBuf::from("/work")));
+        assert_eq!(cli.guest_cmd, strs(&["/bin/app", "--flag"]));
+    }
+
+    #[test]
+    fn parse_run_args_rw_bind_and_cwd_validation_errors() {
+        // Missing value or malformed --rw-bind
+        assert!(parse_run_args(&strs(&["--rw-bind"])).is_err());
+        assert!(parse_run_args(&strs(&["--rw-bind", "/tmp/work", "--", "/bin/a"])).is_err());
+        assert!(parse_run_args(&strs(&["--rw-bind", ":/work", "--", "/bin/a"])).is_err());
+        assert!(parse_run_args(&strs(&["--rw-bind", "/tmp/work:", "--", "/bin/a"])).is_err());
+        assert!(parse_run_args(&strs(&["--rw-bind", "/tmp/work:rel/work", "--", "/bin/a"])).is_err());
+
+        // Missing value or relative --cwd
+        assert!(parse_run_args(&strs(&["--cwd"])).is_err());
+        assert!(parse_run_args(&strs(&["--cwd", "", "--", "/bin/a"])).is_err());
+        assert!(parse_run_args(&strs(&["--cwd", "work", "--", "/bin/a"])).is_err());
+    }
+
+    #[test]
+    fn parse_run_args_tcp_unix_proxy_repeatable_and_composable_with_virt_net() {
+        let parsed = parse_run_args(&strs(&[
+            "--sandbox",
+            "/tmp/root",
+            "--virt-net",
+            "--tcp-unix-proxy",
+            "169.254.1.1:8080=/run/t3/api.sock",
+            "--tcp-unix-proxy",
+            "169.254.1.2:9090=/run/t3/mcp.sock",
+            "--seccomp-vmm",
+            "--",
+            "/bin/claude",
+        ]))
+        .unwrap();
+        let RunCliAction::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert!(!cli.no_net);
+        assert!(cli.virt_net);
+        assert!(cli.seccomp_vmm);
+        assert_eq!(cli.tcp_unix_proxies.len(), 2);
+        assert_eq!(
+            cli.tcp_unix_proxies[0].guest_addr,
+            "169.254.1.1:8080".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            cli.tcp_unix_proxies[0].host_unix_path,
+            PathBuf::from("/run/t3/api.sock")
+        );
+        assert_eq!(
+            cli.tcp_unix_proxies[1].guest_addr,
+            "169.254.1.2:9090".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            cli.tcp_unix_proxies[1].host_unix_path,
+            PathBuf::from("/run/t3/mcp.sock")
+        );
+
+        // Flag order independence: --tcp-unix-proxy before --virt-net.
+        let parsed2 = parse_run_args(&strs(&[
+            "--tcp-unix-proxy",
+            "169.254.1.1:8080=/run/t3/api.sock",
+            "--virt-net",
+            "--",
+            "/bin/claude",
+        ]))
+        .unwrap();
+        let RunCliAction::Run(cli2) = parsed2 else {
+            panic!("expected Run");
+        };
+        assert!(!cli2.no_net);
+        assert!(cli2.virt_net);
+        assert_eq!(cli2.tcp_unix_proxies.len(), 1);
+
+        // Duplicate guest endpoint rejected.
+        assert!(parse_run_args(&strs(&[
+            "--tcp-unix-proxy",
+            "169.254.1.1:8080=/run/t3/a.sock",
+            "--tcp-unix-proxy",
+            "169.254.1.1:8080=/run/t3/b.sock",
+            "--",
+            "/bin/claude",
+        ]))
+        .is_err());
+
+        // Loopback, port 0, relative host socket path rejected.
+        assert!(parse_run_args(&strs(&[
+            "--tcp-unix-proxy",
+            "127.0.0.1:8080=/run/t3/a.sock",
+            "--",
+            "/bin/claude",
+        ]))
+        .is_err());
+        assert!(parse_run_args(&strs(&[
+            "--tcp-unix-proxy",
+            "169.254.1.1:0=/run/t3/a.sock",
+            "--",
+            "/bin/claude",
+        ]))
+        .is_err());
+        assert!(parse_run_args(&strs(&[
+            "--tcp-unix-proxy",
+            "169.254.1.1:8080=relative.sock",
+            "--",
+            "/bin/claude",
+        ]))
+        .is_err());
+
+        // Explicit --no-net after --tcp-unix-proxy clears proxies and restores no_net.
+        let parsed3 = parse_run_args(&strs(&[
+            "--tcp-unix-proxy",
+            "169.254.1.1:8080=/run/t3/api.sock",
+            "--no-net",
+            "--",
+            "/bin/claude",
+        ]))
+        .unwrap();
+        let RunCliAction::Run(cli3) = parsed3 else {
+            panic!("expected Run");
+        };
+        assert!(cli3.no_net);
+        assert!(cli3.tcp_unix_proxies.is_empty());
     }
 }

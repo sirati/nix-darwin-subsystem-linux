@@ -896,6 +896,141 @@ let
       cat "$out"
     '';
   };
+  dwslFixesCheck = pkgs.stdenv.mkDerivation {
+    pname = "hl-dwsl-fixes-check"; version = "0.1.0";
+    src = import ./source.nix;
+    patches = runtimeInputs.patches;
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    postPatch = lib.concatMapStringsSep "\n"
+      (source: "cp ${source} src/${builtins.baseNameOf source}") runtimeInputs.sources;
+    buildPhase = ''
+      python3 - <<'PYCODE'
+      from pathlib import Path
+
+      io = Path('src/syscall_io.c').read_text()
+      c1_0 = io.index('/* ---------- Linux dma_buf & sync_file ioctls ---------- */')
+      c1_1 = io.index('/* ---------- End dma_buf & sync_file ioctls ---------- */', c1_0)
+      Path('dwsl-c1-dmabuf-sync.inc').write_text(io[c1_0:c1_1])
+      assert 'case LINUX_DMA_BUF_IOCTL_IMPORT_SYNC_FILE:' in io
+      assert 'case LINUX_DMA_BUF_IOCTL_EXPORT_SYNC_FILE:' in io
+      assert 'case LINUX_SYNC_IOC_FILE_INFO:' in io
+      assert 'case LINUX_SYNC_IOC_MERGE:' in io
+      assert 'return -LINUX_EIO;' in io
+
+      pe = Path('src/proc_emulation.c').read_text()
+      c4_0 = pe.index('/* ---------- /proc/<pid>/oom_score_adj emulation (standalone mode) ---------- */')
+      c4_1 = pe.index('int proc_sys_dir(const char *path) {', c4_0)
+      Path('dwsl-c4-oom.inc').write_text(pe[c4_0:c4_1])
+      assert 'hl_ns_pid_exists(pid)' in pe
+      assert 'hl_container_resolve_pid((int32_t)pid) > 0' in pe
+      assert 'kill((pid_t)pid, 0)' not in pe[c4_0:c4_1]
+
+      fs = Path('src/syscall_fs.c').read_text()
+      assert 'if (!proc_rel && proc_is_oom_score_adj(eff))' in fs
+      assert 'hl_stdio_release_host_fd(snap.host_fd);' in fs
+
+      ns = Path('src/hl_ns.c').read_text()
+      assert 'int hl_ns_pid_exists(int64_t pid)' in ns
+      assert 'pid_ns_is_ancestor_locked(self, p->slot[NS_PID])' in ns
+      assert 'void hl_ns_republish_pid(int64_t pid)' in ns
+      assert 'void hl_ns_save_mnt_vfs(void)' in ns
+      assert 'hl_ns_load_mnt_vfs(loaded_mnt_id)' in ns
+      assert 'net_ref_mut_for_tid_locked(' in ns
+      assert 'net_slot_for_tid_locked(tid)' in ns
+      ns0 = ns.index('static int task_slots(int64_t pid, int *slots) {')
+      ns1 = ns.index('static const char *ns_path(', ns0)
+      Path('dwsl-c4-ns.inc').write_text(ns[ns0:ns1])
+      np0 = ns.index('static const char *ns_path(')
+      np1 = ns.index('static ns_bind_t *binding(', np0)
+      Path('dwsl-d2-ns-path.inc').write_text(ns[np0:np1])
+
+      thr = Path('src/thread.c').read_text()
+      assert 'hl_ns_thread_inherit(current_thread->guest_tid, tid);' in thr
+      assert 'hl_ns_thread_exit(deact_tid);' in thr
+
+      fdo = Path('src/fd_object.c').read_text()
+      d2_0 = fdo.index('void hl_stdio_release_host_fd(int host_fd) {')
+      d2_1 = fdo.index('void hl_descriptor_release(', d2_0)
+      Path('dwsl-d2-stdio.inc').write_text(fdo[d2_0:d2_1])
+
+      fk = Path('src/fork_ipc.c').read_text()
+      assert 'posix_spawn_file_actions_addopen(&file_actions, s, "/dev/null"' in fk
+      assert 'if (!inherited_stdio[s])' in fk
+
+      vfs = Path('src/vfs.c').read_text()
+      v0 = vfs.index('static void strip_trailing_slash(')
+      v1 = vfs.index('/* Accept "HOST:GUEST"', v0)
+      v2 = vfs.index('static int vfs_virtual_mount_staged(', v1)
+      v3 = vfs.index('/* The initial root has implicit devices', v2)
+      v4 = vfs.index('static const hl_mount_t vfs_synthetic_dir_mount', v3)
+      v5 = vfs.index('/* True when the canonicalized host_dir lies inside mount_root.', v4)
+      v6 = vfs.index('/* True when guest_abs is "/" or a proper ancestor', v5)
+      v7 = vfs.index('/* Map a guest directory fd to its guest absolute path.', v6)
+      v8 = vfs.index('/* True when guest_abs traverses through a known emulated', v7)
+      v9 = vfs.index('static int vfs_resolve_sysroot_walk(', v8)
+      Path('dwsl-d3-vfs.inc').write_text(
+          vfs[v0:v1] + '\n' + vfs[v2:v3] + '\n' + vfs[v4:v5] + '\n' + vfs[v6:v7] + '\n' + vfs[v8:v9]
+      )
+      assert 'int hl_vfs_bind_submounts(' in vfs
+      assert 'static int vfs_virtual_mount_staged(' in vfs
+      assert 'hl_ns_save_mnt_vfs();' in vfs
+
+      ct = Path('src/hl_container.c').read_text()
+      assert 'int proc_target = rooted ? parse_proc_self_fd_path(dst) : -1;' in ct
+      assert 'int proc_src = (rooted && src[0] != \'\\0\') ? parse_proc_self_fd_path(src) : -1;' in ct
+      assert 'hl_vfs_bind_submounts(rsrc.guest_abs, dst_key, ro_flag)' in ct
+      assert 'hl_ns_republish_pid((int64_t)vpid);' in ct
+      assert 'hl_pts_slave_ops()' in ct
+      assert 'hl_pts_slave_acquire((unsigned)pnum);' in ct
+
+      sfd = Path('src/syscall_fd.c').read_text()
+      d6_0 = sfd.index('/* ================================================================\n * signalfd emulation')
+      Path('dwsl-d6-signalfd.inc').write_text(sfd[d6_0:])
+
+      dev = Path('src/device.c').read_text()
+      assert 'proc_child_exit_seq()' in dev
+      assert 'int hl_ptmx_has_readable_data(int host_fd)' in dev
+      assert 'int hl_ptmx_has_local_slave(int master_host_fd)' in dev
+      assert 'int hl_ptmx_should_mask_hup(int master_host_fd)' in dev
+      assert 'int hl_pts_of_should_mask_hup(const hl_open_file_t *of, int host_fd)' in dev
+      dv0 = dev.index('static _Atomic uint32_t g_pts_local_open[HL_PTMX_TRACK_MAX];')
+      dv1 = dev.index('static int ptmx_host_pty_num(int host_fd) {', dv0)
+      Path('dwsl-d6-pty-slave.inc').write_text(dev[dv0:dv1])
+      dr0 = dev.index('int hl_ptmx_has_readable_data(int host_fd) {')
+      dr1 = dev.index('int hl_ptmx_has_local_slave(int master_host_fd) {', dr0)
+      Path('dwsl-d6-pty-readable.inc').write_text(dev[dr0:dr1])
+      pr = Path('src/syscall_proc.c').read_text()
+      assert 'uint64_t proc_child_exit_seq(void)' in pr
+      pl = Path('src/syscall_poll.c').read_text()
+      assert 'hl_fd_is_ptmx(guest_fds[i].fd)' in pl
+      assert 'hl_ptmx_should_mask_hup(' in pl
+      assert 'hl_pts_of_should_mask_hup(' in pl
+      assert 'hl_pts_of_has_local_master(' in pl
+      assert 'ptmx_mask_post_revoke_revents(' in pl
+      # Ensure ptmx POLLHUP writeback does NOT force POLLIN (which broke script)
+      assert '/* Linux reports POLLIN | POLLHUP on a ptmx master' not in pl
+      pp0 = pl.index('static int ptmx_mask_post_revoke_revents(')
+      pp1 = pl.index('static int poll_filter_ptmx_pre_slave(', pp0)
+      Path('dwsl-d6-pty-poll.inc').write_text(pl[pp0:pp1])
+      sio = Path('src/syscall_io.c').read_text()
+      assert 'hl_ptmx_should_mask_hup(host_fd)' in sio
+      assert 'hl_ptmx_has_local_slave(host_fd)' in sio
+      assert 'ptmx_read_post_revoke_result(' in sio
+      assert 'pty_fionread_query(' in sio
+      pio0 = sio.index('/* ---------- PTY post-revoke read & FIONREAD helpers ---------- */')
+      pio1 = sio.index('/* ---------- End PTY post-revoke read & FIONREAD helpers ---------- */', pio0)
+      Path('dwsl-d6-pty-io.inc').write_text(sio[pio0:pio1])
+      PYCODE
+      cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I. -I${./.} \
+        ${./dwsl-fixes-check.c} -o dwsl-fixes-check
+      ./dwsl-fixes-check > "$TMPDIR/dwsl-fixes-result"
+    '';
+    installPhase = ''
+      cp "$TMPDIR/dwsl-fixes-result" "$out"
+      cat "$out"
+    '';
+  };
   hvmapGuardCheck = t.stdenv.mkDerivation {
     pname = "hl-hvmap-guard-check"; version = "0.1.0";
     dontUnpack = true; dontStrip = true;
@@ -1330,7 +1465,7 @@ PLIST
     '';
   };
 in {
-  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck chromium36bitIpaCheck mremapDontunmapCheck fuseOpenat2Check fuseGuestPathsCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu appleGpuKsystemstats androidIme;
+  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck chromium36bitIpaCheck mremapDontunmapCheck fuseOpenat2Check fuseGuestPathsCheck dwslFixesCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu appleGpuKsystemstats androidIme;
   inherit hl backend hostTools kosmickrisp session macosPipewire compositor firefox chromium copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
   darwinRcodesign = native.rcodesign;
   darwin-subsystem-linux-podman = podmanContainer.podmanLauncher;

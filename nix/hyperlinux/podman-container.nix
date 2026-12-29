@@ -578,6 +578,8 @@ let
 
       if [[ "''${HL_SYSTEM_VIEW:-}" == 1 && -z "''${WC_NET_BROKER_SOCK:-}" ]]; then
         export WC_NET_BROKER_SOCK="''${HL_CONTAINER_SOCKET:?missing manager socket}.net"
+      elif [[ -z "''${WC_NET_BROKER_SOCK:-}" && -n "''${HL_CONTAINER_SOCKET:-}" && -S "''${HL_CONTAINER_SOCKET}.net" ]]; then
+        export WC_NET_BROKER_SOCK="''${HL_CONTAINER_SOCKET}.net"
       fi
       # Keep the control socket on the host side of hl. Podman persists
       # network definitions on create and invokes Netavark later, on run.
@@ -683,52 +685,47 @@ let
       else
         export HL_VIRTUAL_ROOT=1
       fi
-      mgr_pid=""
       mgr_sock=""
       if [[ -z "''${HL_CONTAINER_SOCKET:-}" || ! -S "''${HL_CONTAINER_SOCKET:-}" ]]; then
-        mgr_sock="$session/wc-hl-podman.$$.mgr.sock"
-        rm -f "$mgr_sock" "$mgr_sock.net"
+        # Share a persistent per-session wc-hl-manager socket so detached
+        # containers (`podman run -d` -> daemonized `conmon`) stay live and
+        # visible to subsequent `podman exec` / `podman ps` / `podman stop`
+        # invocations without holding the caller's stdio pipes open.
+        mgr_sock="$session/wc-hl-podman.mgr.sock"
+        mgr_pid_file="$session/wc-hl-podman.mgr.pid"
         if [[ -z "''${WC_NET_BROKER_SOCK:-}" ]]; then
           export WC_NET_BROKER_SOCK="$mgr_sock.net"
         fi
-        ${hlContainerTools}/bin/wc-hl-manager --socket "$mgr_sock" --name podman \
-          >"$session/hl-podman-manager.$$.log" 2>&1 &
-        mgr_pid=$!
-        cleanup() {
-          local status=$?
-          set +e
-          trap - EXIT INT TERM
-          if [[ -n "$mgr_pid" ]]; then
-            kill -TERM "$mgr_pid" 2>/dev/null || true
-            for _ in $(seq 1 15); do
-              kill -0 "$mgr_pid" 2>/dev/null || break
-              sleep 0.1
-            done
-            kill -KILL "$mgr_pid" 2>/dev/null || true
-            wait "$mgr_pid" 2>/dev/null || true
+        need_mgr=1
+        if [[ -f "$mgr_pid_file" ]]; then
+          old_pid=$(cat "$mgr_pid_file" 2>/dev/null || true)
+          if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null && \
+             [[ -S "$mgr_sock" && -S "$WC_NET_BROKER_SOCK" ]]; then
+            need_mgr=0
           fi
-          [[ -n "$mgr_sock" ]] && rm -f "$mgr_sock" "$mgr_sock.net" "$session/hl-podman-manager.$$.log"
-          exit "$status"
-        }
-        trap cleanup EXIT
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
-
-        for _ in $(seq 1 50); do
-          [[ -S "$mgr_sock" && -S "$WC_NET_BROKER_SOCK" ]] && break
-          kill -0 "$mgr_pid" 2>/dev/null || break
-          sleep 0.05
-        done
-        [[ -S "$mgr_sock" ]] || {
-          echo "darwin-subsystem-linux-podman: wc-hl-manager failed to open $mgr_sock" >&2
-          cat "$session/hl-podman-manager.$$.log" >&2 || true
-          exit 1
-        }
-        [[ -S "$WC_NET_BROKER_SOCK" ]] || {
-          echo "darwin-subsystem-linux-podman: wc-net-broker failed to open $WC_NET_BROKER_SOCK" >&2
-          cat "$session/hl-podman-manager.$$.log" >&2 || true
-          exit 1
-        }
+        fi
+        if [[ "$need_mgr" == 1 ]]; then
+          rm -f "$mgr_sock" "$WC_NET_BROKER_SOCK" "$mgr_pid_file"
+          ${hlContainerTools}/bin/wc-hl-manager --socket "$mgr_sock" --name podman \
+            </dev/null >"$session/hl-podman-manager.log" 2>&1 &
+          mgr_pid=$!
+          printf '%s\n' "$mgr_pid" > "$mgr_pid_file"
+          for _ in $(seq 1 50); do
+            [[ -S "$mgr_sock" && -S "$WC_NET_BROKER_SOCK" ]] && break
+            kill -0 "$mgr_pid" 2>/dev/null || break
+            sleep 0.05
+          done
+          [[ -S "$mgr_sock" ]] || {
+            echo "darwin-subsystem-linux-podman: wc-hl-manager failed to open $mgr_sock" >&2
+            cat "$session/hl-podman-manager.log" >&2 || true
+            exit 1
+          }
+          [[ -S "$WC_NET_BROKER_SOCK" ]] || {
+            echo "darwin-subsystem-linux-podman: wc-net-broker failed to open $WC_NET_BROKER_SOCK" >&2
+            cat "$session/hl-podman-manager.log" >&2 || true
+            exit 1
+          }
+        fi
         export HL_CONTAINER_SOCKET="$mgr_sock"
       fi
 

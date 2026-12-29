@@ -64,6 +64,8 @@ pub const ETIMEDOUT: i32 = 110;
 pub const ECONNREFUSED: i32 = 111;
 pub const ESTALE: i32 = 116;
 pub const ECANCELED: i32 = 125;
+pub const ENOKEY: i32 = 126;
+pub const EKEYEXPIRED: i32 = 127;
 pub const EKEYREVOKED: i32 = 128;
 
 /// Convert a positive Linux errno into a negative 64-bit syscall return value.

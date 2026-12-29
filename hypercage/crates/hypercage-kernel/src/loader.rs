@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use hypercage_abi::elf::{ElfError, ParsedElf, PF_R, PF_W, PF_X, PT_PHDR};
+use hypercage_abi::elf::{ElfError, ParsedElf, PF_R, PF_W, PF_X, PT_GNU_STACK, PT_PHDR};
 use hypercage_abi::hypervisor::Arch;
 use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms};
 use hypercage_abi::syscall::{
@@ -282,13 +282,21 @@ where
     let stack_top = ram_top
         .checked_sub(4 * PAGE_SIZE)
         .ok_or(LoadError::StackCollision)?;
-    let user_stack_size: u64 = if ram_size >= 64 * 1024 * 1024 {
+    let base_stack_size: u64 = if ram_size >= 64 * 1024 * 1024 {
         1024 * 1024
     } else if ram_size >= 32 * 1024 * 1024 {
         512 * 1024
     } else {
         256 * 1024
     };
+    let gnu_stack_size = elf
+        .program_headers
+        .iter()
+        .find(|ph| ph.p_type == PT_GNU_STACK && ph.p_memsz > 0)
+        .map(|ph| page_up(ph.p_memsz))
+        .unwrap_or(0);
+    let max_stack_size = (ram_size / 8).max(base_stack_size);
+    let user_stack_size = base_stack_size.max(gnu_stack_size.min(max_stack_size));
     let stack_bottom = stack_top
         .checked_sub(user_stack_size)
         .ok_or(LoadError::StackCollision)?;
@@ -561,4 +569,156 @@ pub fn load_elf64<M: GuestMemory>(
             detail: e.to_string(),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hypercage_abi::elf::{ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_EXEC, PT_LOAD};
+
+    struct MockLowMem {
+        ram: Vec<u8>,
+        perms: BTreeMap<u64, PagePerms>,
+        min_user_addr: u64,
+    }
+
+    impl MockLowMem {
+        fn new(ram_size: usize) -> Self {
+            Self {
+                ram: vec![0u8; ram_size],
+                perms: BTreeMap::new(),
+                min_user_addr: 0x0010_0000,
+            }
+        }
+    }
+
+    impl GuestMemory for MockLowMem {
+        fn ram_size(&self) -> u64 {
+            self.ram.len() as u64
+        }
+
+        fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+            let end = addr.checked_add(buf.len() as u64).ok_or(MemoryError::OutOfBounds {
+                addr,
+                len: buf.len(),
+            })?;
+            if addr < self.min_user_addr || end > self.ram.len() as u64 {
+                return Err(MemoryError::OutOfBounds {
+                    addr,
+                    len: buf.len(),
+                });
+            }
+            buf.copy_from_slice(&self.ram[addr as usize..end as usize]);
+            Ok(())
+        }
+
+        fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+            let end = addr.checked_add(data.len() as u64).ok_or(MemoryError::OutOfBounds {
+                addr,
+                len: data.len(),
+            })?;
+            if addr < self.min_user_addr || end > self.ram.len() as u64 {
+                return Err(MemoryError::OutOfBounds {
+                    addr,
+                    len: data.len(),
+                });
+            }
+            self.ram[addr as usize..end as usize].copy_from_slice(data);
+            Ok(())
+        }
+
+        fn map_pages(&mut self, addr: u64, len: u64, perms: PagePerms) -> Result<(), MemoryError> {
+            if (addr & 0xFFF) != 0 || (len & 0xFFF) != 0 {
+                return Err(MemoryError::Unaligned { addr });
+            }
+            let end = addr.checked_add(len).ok_or(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            })?;
+            if addr < self.min_user_addr || end > self.ram.len() as u64 {
+                return Err(MemoryError::OutOfBounds {
+                    addr,
+                    len: len as usize,
+                });
+            }
+            let mut cur = addr;
+            while cur < end {
+                self.perms.insert(cur, perms);
+                cur += PAGE_SIZE;
+            }
+            Ok(())
+        }
+
+        fn unmap_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+            let mut cur = addr;
+            while cur < addr + len {
+                self.perms.remove(&cur);
+                cur += PAGE_SIZE;
+            }
+            Ok(())
+        }
+
+        fn set_fs_base(&mut self, _addr: u64) -> Result<(), MemoryError> {
+            Ok(())
+        }
+
+        fn fs_base(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn load_et_exec_with_low_0x1ff000_segment_and_gnu_stack() {
+        // Construct an ET_EXEC ELF matching Bun/Claude's low first PT_LOAD at 0x1ff000 (RW),
+        // second PT_LOAD at 0x200000 (RX), and a 4 MiB PT_GNU_STACK.
+        let mut elf = vec![0u8; 0x3000];
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELFCLASS64;
+        elf[5] = ELFDATA2LSB;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x0020_0000u64.to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum
+
+        let write_ph = |buf: &mut [u8], idx: usize, p_type: u32, flags: u32, off: u64, vaddr: u64, filesz: u64, memsz: u64| {
+            let p = 64 + idx * 56;
+            buf[p..p + 4].copy_from_slice(&p_type.to_le_bytes());
+            buf[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
+            buf[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
+            buf[p + 16..p + 24].copy_from_slice(&vaddr.to_le_bytes());
+            buf[p + 24..p + 32].copy_from_slice(&vaddr.to_le_bytes());
+            buf[p + 32..p + 40].copy_from_slice(&filesz.to_le_bytes());
+            buf[p + 40..p + 48].copy_from_slice(&memsz.to_le_bytes());
+            buf[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        };
+
+        // PH0: PT_LOAD RW at 0x1ff000
+        write_ph(&mut elf, 0, PT_LOAD, PF_R | PF_W, 0x1000, 0x001f_f000, 0x1000, 0x1000);
+        // PH1: PT_LOAD RX at 0x200000
+        write_ph(&mut elf, 1, PT_LOAD, PF_R | PF_X, 0x2000, 0x0020_0000, 0x1000, 0x1000);
+        // PH2: PT_GNU_STACK 4 MiB
+        write_ph(&mut elf, 2, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 4 * 1024 * 1024);
+
+        elf[0x1000..0x1004].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        elf[0x2000] = 0xC3; // ret
+
+        let mut mem = MockLowMem::new(64 * 1024 * 1024);
+        let loaded = load_elf64(&mut mem, &elf, &["claude".into()], &[], 1000, 1000).unwrap();
+        assert_eq!(loaded.entry_rip, 0x0020_0000);
+        assert_eq!(mem.perms.get(&0x001f_f000), Some(&PagePerms::USER_RW));
+        assert_eq!(mem.perms.get(&0x0020_0000), Some(&PagePerms::USER_RX));
+        assert_eq!(
+            loaded.stack_top - loaded.stack_bottom,
+            4 * 1024 * 1024,
+            "expected PT_GNU_STACK size to be honored"
+        );
+        let mut word = [0u8; 4];
+        mem.read_bytes(0x001f_f000, &mut word).unwrap();
+        assert_eq!(u32::from_le_bytes(word), 0xDEAD_BEEF);
+    }
 }

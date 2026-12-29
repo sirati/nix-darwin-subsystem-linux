@@ -628,9 +628,6 @@ where
         |interp| read_interp_for_config(config, interp),
     )?;
     let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
-    for b in &config.rw_binds {
-        let _ = kernel.fs.mount_rw_bind(&b.host_path, &b.guest_path);
-    }
     kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
     let mono_anchor = Instant::now();
     if let Ok(vvar) = populate_vcpu_vvar(vcpu, loaded.vvar_addr, kernel.config.pid, kernel.config.pid) {
@@ -1218,6 +1215,7 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 clone_newipc: false,
                                 clone_newuts: false,
                                 clone_vfork: false,
+                                clone_flags: 0,
                             };
                             children.remove_inproc_child(gpid);
                             match spawn_hvf_fork_child(vcpu, kernel, &fork_req, *vvar_addr, children)
@@ -1371,10 +1369,32 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                             continue;
                         }
                         Ok(Some(SignalDelivery::Terminate(code))) => {
+                            if code > 128 {
+                                kernel.signal_process_exit_signal(code - 128);
+                            } else if !is_waitable_child {
+                                kernel.signal_process_exit(code);
+                            }
+                            kernel.handle_thread_exit(vcpu);
                             return Ok(code);
+                        }
+                        Err(_) => {
+                            let sig = hypercage_kernel::sync::aarch64_fault_vector_to_signal(vector)
+                                .unwrap_or(hypercage_abi::syscall::SIGSEGV)
+                                as i32;
+                            kernel.signal_process_exit_signal(sig);
+                            kernel.handle_thread_exit(vcpu);
+                            return Ok(128 + sig);
                         }
                         _ => {}
                     }
+                }
+                if parent_ctrl.is_some() {
+                    let sig = hypercage_kernel::sync::aarch64_fault_vector_to_signal(vector)
+                        .unwrap_or(hypercage_abi::syscall::SIGSEGV)
+                        as i32;
+                    kernel.signal_process_exit_signal(sig);
+                    kernel.handle_thread_exit(vcpu);
+                    return Ok(128 + sig);
                 }
                 let mut ibuf = [0u8; 15];
                 let insn_hex = if vcpu.read_bytes(pc, &mut ibuf).is_ok() {
@@ -2150,6 +2170,7 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                                 clone_newipc: false,
                                 clone_newuts: false,
                                 clone_vfork: false,
+                                clone_flags: 0,
                             };
                             children.remove_inproc_child(gpid);
                             match spawn_hvf_fork_child(vcpu, kernel, &fork_req, *vvar_addr, children)
@@ -2740,7 +2761,8 @@ pub fn build_seatbelt_policy_for_sandbox(
     let allow_unix_portals = config.allow_vulkan_unsafe
         || config.allow_audio
         || config.allow_wayland
-        || config.allow_dbus;
+        || config.allow_dbus
+        || !config.tcp_unix_proxies.is_empty();
     let mut pol = SeatbeltPolicy::vmm_baseline(allow_unix_portals);
     // Mach-O passthrough needs to exec the target host binary itself.
     pol.allow_exec = true;
@@ -2766,6 +2788,22 @@ pub fn build_seatbelt_policy_for_sandbox(
                 host_path: bind.host_path.clone(),
                 allowed_access: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE,
             });
+        }
+        for bind in &config.rw_binds {
+            rules.push(FsPathRule {
+                host_path: bind.host_path.clone(),
+                allowed_access: LANDLOCK_ACCESS_FS_READ_FILE
+                    | LANDLOCK_ACCESS_FS_WRITE_FILE
+                    | LANDLOCK_ACCESS_FS_EXECUTE,
+            });
+        }
+        for proxy in &config.tcp_unix_proxies {
+            if let Some(parent) = proxy.host_parent_dir() {
+                rules.push(FsPathRule {
+                    host_path: parent.to_path_buf(),
+                    allowed_access: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+                });
+            }
         }
         if let Some(parent) = target_macho.parent() {
             rules.push(FsPathRule {

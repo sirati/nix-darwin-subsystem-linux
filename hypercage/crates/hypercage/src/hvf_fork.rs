@@ -4238,6 +4238,7 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
             snap.child_pid as i32
         };
         if let Some(ref p) = parent_ctrl {
+            p.set_shared_mem(None);
             for shmid in kernel.sysvipc.shm_attached_ids() {
                 p.send_shm_nattch(shmid, -1, report_pid);
             }
@@ -4478,7 +4479,7 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
     // Notify parent immediately BEFORE tearing down the HVF VM!
     let term_sig = kernel.exit_group_signal.load(Ordering::Acquire);
     let wstatus = if term_sig > 0 {
-        term_sig & 0x7F
+        (term_sig & 0x7F) | kernel.core_dump_wstatus_bit(term_sig)
     } else {
         (exit_code & 0xFF) << 8
     };
@@ -4488,6 +4489,7 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
         snap.child_pid as i32
     };
     if let Some(ref p) = parent_ctrl {
+        p.set_shared_mem(None);
         for shmid in kernel.sysvipc.shm_attached_ids() {
             p.send_shm_nattch(shmid, -1, report_pid);
         }
@@ -4760,5 +4762,91 @@ mod tests {
         assert_eq!(cfg.rw_binds[0].host_path, PathBuf::from("/private/tmp/work"));
         assert_eq!(cfg.rw_binds[0].guest_path, PathBuf::from("/tmp"));
         assert_eq!(cfg.tmpfs_mounts, vec![PathBuf::from("/run")]);
+    }
+
+    #[test]
+    fn hvf_fork_scm_rights_and_virtual_pty_fd_transfer_roundtrip() {
+        use std::os::unix::net::UnixStream;
+        use hypercage_kernel::JailedFs;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hc_hvf_fork_r4_r6_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let backend: Arc<dyn HostFileLockBackend> = Arc::new(LinuxHostFileLockBackend::new());
+
+        let mut parent_fs = JailedFs::new(&tmp, true, &[], StdioMode::Capture).unwrap();
+        parent_fs.set_host_lock_backend(Arc::clone(&backend));
+        let mut child_fs = JailedFs::new(&tmp, true, &[], StdioMode::Capture).unwrap();
+        child_fs.set_host_lock_backend(Arc::clone(&backend));
+
+        // 1. Create AF_UNIX socketpair + Virtual PTY (/dev/ptmx + /dev/pts/<n>) in parent.
+        let snap = hypercage_kernel::ProcSnapshot::default();
+        let (sv0, sv1) = parent_fs.unix_socketpair(false, false, false).unwrap();
+        let mfd = parent_fs
+            .openat(hypercage_abi::syscall::AT_FDCWD, "/dev/ptmx", 2, &snap)
+            .unwrap();
+        let (pty_idx, is_master) = parent_fs.pty_index(mfd).unwrap();
+        assert!(is_master);
+        let sfd = parent_fs
+            .openat(
+                hypercage_abi::syscall::AT_FDCWD,
+                &format!("/dev/pts/{pty_idx}"),
+                2,
+                &snap,
+            )
+            .unwrap();
+        if let Some((_, _, st)) = parent_fs.pty_state(mfd) {
+            st.lock().unwrap().winsize = [45, 132, 0, 0];
+        }
+
+        // 2. Simulate hvf_fork FD transfer: export specs + send raw FDs over real OS SCM_RIGHTS!
+        let (specs, raw_fds) = parent_fs.export_fork_fd_specs();
+        let (tx_boot, rx_boot) = UnixStream::pair().unwrap();
+        hypercage_sys::unix_sendmsg_fds(tx_boot.as_raw_fd(), b"F", &raw_fds, 0).unwrap();
+        let mut fbuf = [0u8; 4];
+        let (_n, _trunc, recv_files, _cred) =
+            hypercage_sys::unix_recvmsg_ancillary(rx_boot.as_raw_fd(), &mut fbuf, 0).unwrap();
+        assert_eq!(recv_files.len(), raw_fds.len());
+        child_fs.import_fork_fd_specs(&specs, recv_files);
+
+        // 3. Bug R6: Child has valid mfd & sfd, winsize preserved, closing mfd in child succeeds,
+        //    and parent mfd -> child sfd live I/O works!
+        let (_, _, child_pty_st) = child_fs.pty_state(sfd).expect("child has inherited sfd");
+        assert_eq!(child_pty_st.lock().unwrap().winsize, [45, 132, 0, 0]);
+        assert_eq!(child_fs.close(mfd), Ok(()));
+        assert_eq!(parent_fs.write(mfd, b"hello-pty", 0).unwrap(), 9);
+        let mut pty_in = [0u8; 9];
+        assert_eq!(child_fs.read(sfd, &mut pty_in).unwrap(), 9);
+        assert_eq!(&pty_in, b"hello-pty");
+
+        // 4. Bug R4: Parent creates a live pipe, writes data, and sends pipe read-end over
+        //    the forked AF_UNIX socketpair via SCM_RIGHTS; child receives it and reads data cleanly!
+        let (pr, pw) = parent_fs.pipe2(0, 1000, 0).unwrap();
+        assert_eq!(parent_fs.write(pw, b"scm-pipe-ok", 0).unwrap(), 11);
+        let sent = parent_fs
+            .unix_socket_sendmsg_host(sv0, b"X", &[pr], 0)
+            .expect("socketpair uses host transport")
+            .expect("sendmsg SCM_RIGHTS succeeds");
+        assert_eq!(sent, 1);
+
+        let mut msg_buf = [0u8; 8];
+        let (rn, _rtrunc, rfds, _rcred) = child_fs
+            .unix_socket_recvmsg_host(sv1, &mut msg_buf, 0, false)
+            .expect("forked socketpair uses host transport")
+            .expect("recvmsg SCM_RIGHTS succeeds");
+        assert_eq!(rn, 1);
+        assert_eq!(&msg_buf[..1], b"X");
+        assert_eq!(rfds.len(), 1);
+        let mut pipe_out = [0u8; 11];
+        assert_eq!(child_fs.read(rfds[0], &mut pipe_out).unwrap(), 11);
+        assert_eq!(&pipe_out, b"scm-pipe-ok");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

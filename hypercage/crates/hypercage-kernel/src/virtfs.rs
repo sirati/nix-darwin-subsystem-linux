@@ -1175,6 +1175,9 @@ pub enum VirtualTarget {
     /// Pure-Rust in-VMM `/dev/loop-control` and `/dev/loop0..7` virtual block devices.
     DevLoopControl,
     DevLoop(u8),
+    /// Pure-Rust in-VMM `/dev/ptmx` and `/dev/pts/<0..15>` virtual pseudoterminals.
+    DevPtmx,
+    DevPts(u8),
     /// Pluggable character device (e.g. `/dev/fuse`).
     CustomCharDevice(Arc<dyn VirtualDeviceFactory>),
     /// Explicitly denied virtual path (e.g. `/proc/self/mem`, `/proc/<pid>/mem`,
@@ -1554,6 +1557,9 @@ pub fn lookup_virtual_path(
         "/proc/sys/fs/lease-break-time" => {
             Some(VirtualTarget::WritableProc(ProcWritableKind::LeaseBreakTime))
         }
+        "/proc/sys/fs/aio-max-nr" => {
+            Some(VirtualTarget::ReadOnlyFile(b"65536\n".to_vec()))
+        }
         "/proc/sys/vm" => Some(VirtualTarget::Directory(vec![
             (146, 4, ".".to_string()),
             (103, 4, "..".to_string()),
@@ -1669,11 +1675,25 @@ pub fn lookup_virtual_path(
                 (200, 4, ".".to_string()),
                 (1, 4, "..".to_string()),
                 (201, 4, "devices".to_string()),
+                (206, 4, "kernel".to_string()),
             ];
             if vstate.virt_net.is_some() {
                 entries.push((210, 4, "class".to_string()));
             }
             Some(VirtualTarget::Directory(entries))
+        }
+        "/sys/kernel" => Some(VirtualTarget::Directory(vec![
+            (206, 4, ".".to_string()),
+            (200, 4, "..".to_string()),
+            (207, 4, "security".to_string()),
+        ])),
+        "/sys/kernel/security" => Some(VirtualTarget::Directory(vec![
+            (207, 4, ".".to_string()),
+            (206, 4, "..".to_string()),
+            (208, 8, "lsm".to_string()),
+        ])),
+        "/sys/kernel/security/lsm" => {
+            Some(VirtualTarget::ReadOnlyFile(b"capability,landlock".to_vec()))
         }
         "/sys/class" => {
             vstate.virt_net.as_ref()?;
@@ -1706,8 +1726,11 @@ pub fn lookup_virtual_path(
             (202, 4, "..".to_string()),
             (204, 8, "online".to_string()),
             (205, 8, "present".to_string()),
+            (209, 8, "possible".to_string()),
         ])),
-        "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/present" => {
+        "/sys/devices/system/cpu/online"
+        | "/sys/devices/system/cpu/present"
+        | "/sys/devices/system/cpu/possible" => {
             Some(VirtualTarget::ReadOnlyFile(b"0-1\n".to_vec()))
         }
         "/dev" => {
@@ -1723,6 +1746,8 @@ pub fn lookup_virtual_path(
                 (306, 10, "stdin".to_string()),
                 (307, 10, "stdout".to_string()),
                 (308, 10, "stderr".to_string()),
+                (358, 2, "ptmx".to_string()),
+                (359, 4, "pts".to_string()),
                 (360, 2, "loop-control".to_string()),
                 (361, 6, "loop0".to_string()),
                 (362, 6, "loop1".to_string()),
@@ -1771,6 +1796,17 @@ pub fn lookup_virtual_path(
         "/dev/zero" => Some(VirtualTarget::DevZero),
         "/dev/urandom" | "/dev/random" => Some(VirtualTarget::DevUrandom),
         "/dev/full" => Some(VirtualTarget::DevFull),
+        "/dev/ptmx" => Some(VirtualTarget::DevPtmx),
+        "/dev/pts" => {
+            let mut entries = vec![
+                (359, 4, ".".to_string()),
+                (300, 4, "..".to_string()),
+            ];
+            for i in 0u8..16 {
+                entries.push((370 + u64::from(i), 2, i.to_string()));
+            }
+            Some(VirtualTarget::Directory(entries))
+        }
         "/dev/loop-control" => Some(VirtualTarget::DevLoopControl),
         "/dev/loop0" => Some(VirtualTarget::DevLoop(0)),
         "/dev/loop1" => Some(VirtualTarget::DevLoop(1)),
@@ -1793,6 +1829,13 @@ pub fn lookup_virtual_path(
             target: "/proc/self/fd/2".to_string(),
         }),
         _ => {
+            if let Some(pts_rest) = key.strip_prefix("/dev/pts/") {
+                if let Ok(idx) = pts_rest.parse::<u8>() {
+                    if idx < 16 {
+                        return Some(VirtualTarget::DevPts(idx));
+                    }
+                }
+            }
             if let Some(task_rest) = key.strip_prefix("/proc/self/task/") {
                 let (tid_part, sub_opt) = match task_rest.split_once('/') {
                     Some((t, s)) => (t, Some(s)),
@@ -2175,6 +2218,8 @@ pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) 
         VirtualTarget::DevFull => char_dev_stat(304, 1, 7),
         VirtualTarget::DevUrandom => char_dev_stat(303, 1, 9),
         VirtualTarget::DevLoopControl => char_dev_stat(360, 10, 237),
+        VirtualTarget::DevPtmx => char_dev_stat(358, 5, 2),
+        VirtualTarget::DevPts(idx) => char_dev_stat(370 + u64::from(*idx), 136, u64::from(*idx)),
         VirtualTarget::DevLoop(idx) => LinuxStat {
             st_dev: 5,
             st_ino: 361 + u64::from(*idx),
@@ -2304,7 +2349,12 @@ fn render_meminfo(p: &ProcSnapshot) -> String {
          Buffers:               0 kB\n\
          Cached:                0 kB\n\
          SwapTotal:             0 kB\n\
-         SwapFree:              0 kB\n"
+         SwapFree:              0 kB\n\
+         HugePages_Total:       0\n\
+         HugePages_Free:        0\n\
+         HugePages_Rsvd:        0\n\
+         HugePages_Surp:        0\n\
+         Hugepagesize:       2048 kB\n"
     )
 }
 

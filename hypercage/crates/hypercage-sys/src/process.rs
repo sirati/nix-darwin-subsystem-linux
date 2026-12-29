@@ -181,6 +181,8 @@ pub struct RawPosixFlock {
 }
 
 extern "C" {
+    fn geteuid() -> u32;
+    fn getegid() -> u32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn flock(fd: i32, operation: i32) -> i32;
     fn clock_gettime(clk_id: i32, tp: *mut RawTimespec) -> i32;
@@ -207,6 +209,8 @@ extern "C" {
         optlen: *mut u32,
     ) -> i32;
     fn _exit(status: i32) -> !;
+    #[cfg(target_os = "linux")]
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
     #[cfg(target_os = "linux")]
     fn pipe2(fds: *mut i32, flags: i32) -> i32;
     #[cfg(target_os = "linux")]
@@ -798,6 +802,12 @@ pub fn host_clock_monotonic() -> (i64, i64) {
     (ts.tv_sec, ts.tv_nsec)
 }
 
+/// Return the current host process's effective `(uid, gid)` via `geteuid()`/`getegid()`.
+pub fn host_euid_egid() -> (u32, u32) {
+    // SAFETY: `geteuid` and `getegid` are always-safe POSIX getters with no preconditions.
+    unsafe { (geteuid(), getegid()) }
+}
+
 /// Read host `CLOCK_REALTIME` as `(tv_sec, tv_nsec)`.
 pub fn host_clock_realtime() -> (i64, i64) {
     let mut ts = RawTimespec::default();
@@ -1167,8 +1177,22 @@ pub fn inspect_fd_kind(raw_fd: i32) -> (Option<i32>, i32) {
     };
     let sock_ty = if sock_rc == 0 { Some(so_type) } else { None };
     // SAFETY: `fcntl(F_GETFL)` takes no pointer argument and is safe on any FD.
-    let fl = unsafe { fcntl(raw_fd, F_GETFL) };
-    (sock_ty, if fl >= 0 { fl } else { 0 })
+    let raw_fl = unsafe { fcntl(raw_fd, F_GETFL) };
+    let fl = if raw_fl < 0 {
+        0
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            let acc = raw_fl & 3;
+            let nb = if (raw_fl & O_NONBLOCK) != 0 { 0o4000 } else { 0 };
+            acc | nb
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            raw_fl
+        }
+    };
+    (sock_ty, fl)
 }
 
 /// Enable or disable `SO_PASSCRED` on a Linux `AF_UNIX` socket (no-op on macOS).
@@ -1313,6 +1337,11 @@ pub fn unix_recvmsg_ancillary(
             for chunk in cbuf[pos + 12..pos + cmsg_len].chunks_exact(4) {
                 let fd = i32::from_le_bytes(chunk.try_into().unwrap());
                 if fd >= 0 {
+                    // SAFETY: `fd` was newly allocated in this process by kernel `SCM_RIGHTS`;
+                    // set `FD_CLOEXEC` so received FDs never leak across `posix_spawn`.
+                    unsafe {
+                        let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+                    }
                     // SAFETY: `fd` was newly allocated in this process by kernel `SCM_RIGHTS`.
                     files.push(unsafe { std::fs::File::from_raw_fd(fd) });
                 }
@@ -1417,6 +1446,28 @@ pub fn raise_nofile_limit(target: u64) {
         unsafe {
             let _ = setrlimit(RLIMIT_NOFILE_HOST, &rl);
         }
+    }
+}
+
+/// Query unread queued bytes on the write end of a Linux `AF_UNIX` `SOCK_STREAM`
+/// socket (`ioctl(TIOCOUTQ)`), used to enforce cross-process guest pipe capacity
+/// (`PIPE_BUF`/`F_SETPIPE_SZ`) without consuming host `pipe-user-pages-soft` quota.
+/// Returns `None` on non-Linux targets.
+pub fn unix_socket_outq_bytes(raw_fd: i32) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        const TIOCOUTQ_HOST: u64 = 0x5411;
+        let mut val: i32 = 0;
+        // SAFETY: `TIOCOUTQ` writes a single `c_int` into `&mut val` for a valid socket fd.
+        if unsafe { ioctl(raw_fd, TIOCOUTQ_HOST, &mut val as *mut i32) } == 0 && val >= 0 {
+            return Some(val as usize);
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = raw_fd;
+        None
     }
 }
 

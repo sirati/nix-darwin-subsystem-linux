@@ -29,11 +29,15 @@ const BPF_MISC: u16 = 0x07;
 // Size & mode masks
 const BPF_SIZE_MASK: u16 = 0x18;
 const BPF_W: u16 = 0x00;
+const BPF_H: u16 = 0x08;
+const BPF_B: u16 = 0x10;
 const BPF_MODE_MASK: u16 = 0xE0;
 const BPF_IMM: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
+const BPF_IND: u16 = 0x40;
 const BPF_MEM: u16 = 0x60;
 const BPF_LEN: u16 = 0x80;
+const BPF_MSH: u16 = 0xA0;
 
 // ALU/JMP op & source masks
 const BPF_OP_MASK: u16 = 0xF0;
@@ -562,4 +566,295 @@ pub const fn is_action_available(action: u32) -> bool {
             | SECCOMP_RET_LOG
             | SECCOMP_RET_ALLOW
     )
+}
+
+/// Validated classic-BPF (`SO_ATTACH_FILTER`) socket filter program (`struct sock_fprog`).
+#[derive(Debug, Clone)]
+pub struct GuestSocketFilter {
+    insns: Vec<SockFilterInsn>,
+}
+
+impl GuestSocketFilter {
+    /// Read a guest `struct sock_fprog` (`u16 len`, pad, `*const sock_filter`) and validate it.
+    pub fn read_from_guest<M: GuestMemory>(mem: &M, fprog_ptr: u64) -> Result<Self, i32> {
+        if fprog_ptr == 0 {
+            return Err(EFAULT);
+        }
+        let mut raw_fprog = [0u8; 16];
+        mem.read_bytes(fprog_ptr, &mut raw_fprog)
+            .map_err(|_| EFAULT)?;
+        let len = u16::from_le_bytes([raw_fprog[0], raw_fprog[1]]) as usize;
+        let filter_ptr = u64::from_le_bytes(raw_fprog[8..16].try_into().unwrap());
+        if len == 0 || len > BPF_MAXINSNS {
+            return Err(EINVAL);
+        }
+        if filter_ptr == 0 {
+            return Err(EFAULT);
+        }
+        let mut raw = vec![0u8; len * SockFilterInsn::SIZE];
+        mem.read_bytes(filter_ptr, &mut raw).map_err(|_| EFAULT)?;
+        let mut insns = Vec::with_capacity(len);
+        for chunk in raw.chunks_exact(SockFilterInsn::SIZE) {
+            insns.push(SockFilterInsn::from_bytes(chunk.try_into().unwrap()));
+        }
+        Self::validate(insns)
+    }
+
+    pub fn validate(insns: Vec<SockFilterInsn>) -> Result<Self, i32> {
+        let n = insns.len();
+        if n == 0 || n > BPF_MAXINSNS {
+            return Err(EINVAL);
+        }
+        for (pc, insn) in insns.iter().enumerate() {
+            let class = insn.code & 0x07;
+            match class {
+                BPF_LD => {
+                    let size = insn.code & BPF_SIZE_MASK;
+                    let mode = insn.code & BPF_MODE_MASK;
+                    match (mode, size) {
+                        (BPF_ABS | BPF_IND, BPF_W | BPF_H | BPF_B)
+                        | (BPF_IMM | BPF_LEN, BPF_W) => {}
+                        (BPF_MEM, BPF_W) if insn.k < 16 => {}
+                        _ => return Err(EINVAL),
+                    }
+                }
+                BPF_LDX => {
+                    let size = insn.code & BPF_SIZE_MASK;
+                    let mode = insn.code & BPF_MODE_MASK;
+                    match (mode, size) {
+                        (BPF_IMM | BPF_LEN, BPF_W) | (BPF_MSH, BPF_B) => {}
+                        (BPF_MEM, BPF_W) if insn.k < 16 => {}
+                        _ => return Err(EINVAL),
+                    }
+                }
+                BPF_ST | BPF_STX => {
+                    if insn.code != class || insn.k >= 16 {
+                        return Err(EINVAL);
+                    }
+                }
+                BPF_ALU => {
+                    let op = insn.code & BPF_OP_MASK;
+                    let src = insn.code & BPF_SRC_MASK;
+                    match op {
+                        BPF_ADD | BPF_SUB | BPF_MUL | BPF_OR | BPF_AND | BPF_LSH | BPF_RSH
+                        | BPF_XOR => {}
+                        BPF_DIV | BPF_MOD => {
+                            if src == BPF_K && insn.k == 0 {
+                                return Err(EINVAL);
+                            }
+                        }
+                        BPF_NEG if src == BPF_K => {}
+                        _ => return Err(EINVAL),
+                    }
+                }
+                BPF_JMP => {
+                    let op = insn.code & BPF_OP_MASK;
+                    match op {
+                        BPF_JA => {
+                            if pc
+                                .checked_add(1)
+                                .and_then(|p| p.checked_add(insn.k as usize))
+                                .is_none_or(|dst| dst >= n)
+                            {
+                                return Err(EINVAL);
+                            }
+                        }
+                        BPF_JEQ | BPF_JGT | BPF_JGE | BPF_JSET => {
+                            let t = pc + 1 + usize::from(insn.jt);
+                            let f = pc + 1 + usize::from(insn.jf);
+                            if t >= n || f >= n {
+                                return Err(EINVAL);
+                            }
+                        }
+                        _ => return Err(EINVAL),
+                    }
+                }
+                BPF_RET => {
+                    let rval = insn.code & BPF_RVAL_MASK;
+                    if rval != BPF_K && rval != BPF_A {
+                        return Err(EINVAL);
+                    }
+                }
+                BPF_MISC => {
+                    let op = insn.code & BPF_MISCOP_MASK;
+                    if op != BPF_TAX && op != BPF_TXA {
+                        return Err(EINVAL);
+                    }
+                }
+                _ => return Err(EINVAL),
+            }
+        }
+        if (insns[n - 1].code & 0x07) != BPF_RET {
+            return Err(EINVAL);
+        }
+        Ok(Self { insns })
+    }
+
+    /// Evaluate the classic-BPF socket filter against packet `pkt`, returning the number
+    /// of bytes to keep (`0` = drop packet).
+    pub fn evaluate(&self, pkt: &[u8]) -> u32 {
+        let mut a: u32 = 0;
+        let mut x: u32 = 0;
+        let mut mem = [0u32; 16];
+        let mut pc = 0usize;
+        while pc < self.insns.len() {
+            let insn = self.insns[pc];
+            let class = insn.code & 0x07;
+            pc += 1;
+            match class {
+                BPF_LD => {
+                    let size = insn.code & BPF_SIZE_MASK;
+                    let mode = insn.code & BPF_MODE_MASK;
+                    match mode {
+                        BPF_IMM => a = insn.k,
+                        BPF_LEN => a = pkt.len() as u32,
+                        BPF_MEM => a = mem[insn.k as usize],
+                        BPF_ABS | BPF_IND => {
+                            let off = if mode == BPF_IND {
+                                match x.checked_add(insn.k) {
+                                    Some(o) => o as usize,
+                                    None => return 0,
+                                }
+                            } else {
+                                insn.k as usize
+                            };
+                            match size {
+                                BPF_W => {
+                                    if off + 4 > pkt.len() {
+                                        return 0;
+                                    }
+                                    a = u32::from_be_bytes([
+                                        pkt[off],
+                                        pkt[off + 1],
+                                        pkt[off + 2],
+                                        pkt[off + 3],
+                                    ]);
+                                }
+                                BPF_H => {
+                                    if off + 2 > pkt.len() {
+                                        return 0;
+                                    }
+                                    a = u32::from(u16::from_be_bytes([pkt[off], pkt[off + 1]]));
+                                }
+                                BPF_B => {
+                                    if off >= pkt.len() {
+                                        return 0;
+                                    }
+                                    a = u32::from(pkt[off]);
+                                }
+                                _ => return 0,
+                            }
+                        }
+                        _ => return 0,
+                    }
+                }
+                BPF_LDX => {
+                    let mode = insn.code & BPF_MODE_MASK;
+                    match mode {
+                        BPF_IMM => x = insn.k,
+                        BPF_LEN => x = pkt.len() as u32,
+                        BPF_MEM => x = mem[insn.k as usize],
+                        BPF_MSH => {
+                            let off = insn.k as usize;
+                            if off >= pkt.len() {
+                                return 0;
+                            }
+                            x = u32::from(pkt[off] & 0x0F) << 2;
+                        }
+                        _ => return 0,
+                    }
+                }
+                BPF_ST => mem[insn.k as usize] = a,
+                BPF_STX => mem[insn.k as usize] = x,
+                BPF_ALU => {
+                    let op = insn.code & BPF_OP_MASK;
+                    let val = if (insn.code & BPF_SRC_MASK) == BPF_X {
+                        x
+                    } else {
+                        insn.k
+                    };
+                    match op {
+                        BPF_ADD => a = a.wrapping_add(val),
+                        BPF_SUB => a = a.wrapping_sub(val),
+                        BPF_MUL => a = a.wrapping_mul(val),
+                        BPF_DIV => {
+                            if val == 0 {
+                                return 0;
+                            }
+                            a /= val;
+                        }
+                        BPF_MOD => {
+                            if val == 0 {
+                                return 0;
+                            }
+                            a %= val;
+                        }
+                        BPF_OR => a |= val,
+                        BPF_AND => a &= val,
+                        BPF_LSH => a = a.wrapping_shl(val & 31),
+                        BPF_RSH => a = a.wrapping_shr(val & 31),
+                        BPF_NEG => a = (a as i32).wrapping_neg() as u32,
+                        BPF_XOR => a ^= val,
+                        _ => return 0,
+                    }
+                }
+                BPF_JMP => {
+                    let op = insn.code & BPF_OP_MASK;
+                    if op == BPF_JA {
+                        pc += insn.k as usize;
+                    } else {
+                        let val = if (insn.code & BPF_SRC_MASK) == BPF_X {
+                            x
+                        } else {
+                            insn.k
+                        };
+                        let cond = match op {
+                            BPF_JEQ => a == val,
+                            BPF_JGT => a > val,
+                            BPF_JGE => a >= val,
+                            BPF_JSET => (a & val) != 0,
+                            _ => false,
+                        };
+                        pc += usize::from(if cond { insn.jt } else { insn.jf });
+                    }
+                }
+                BPF_RET => {
+                    return if (insn.code & BPF_RVAL_MASK) == BPF_A {
+                        a
+                    } else {
+                        insn.k
+                    };
+                }
+                BPF_MISC => {
+                    if (insn.code & BPF_MISCOP_MASK) == BPF_TAX {
+                        x = a;
+                    } else {
+                        a = x;
+                    }
+                }
+                _ => return 0,
+            }
+        }
+        0
+    }
+}
+
+#[cfg(test)]
+mod socket_filter_tests {
+    use super::*;
+
+    #[test]
+    fn cbpf_socket_filter_accepts_drops_and_truncates() {
+        // Accept packets whose first byte is b'A' (0x41), truncating to 4 bytes; drop others.
+        let insns = vec![
+            SockFilterInsn { code: BPF_LD | BPF_B | BPF_ABS, jt: 0, jf: 0, k: 0 },
+            SockFilterInsn { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 1, k: u32::from(b'A') },
+            SockFilterInsn { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: 4 },
+            SockFilterInsn { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: 0 },
+        ];
+        let prog = GuestSocketFilter::validate(insns).unwrap();
+        assert_eq!(prog.evaluate(b"ABCDEF"), 4);
+        assert_eq!(prog.evaluate(b"BCDEF"), 0);
+        assert_eq!(prog.evaluate(b""), 0);
+    }
 }

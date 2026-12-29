@@ -130,9 +130,15 @@ impl HostFileLockBackend for LinuxHostFileLockBackend {
         hypercage_sys::poll_raw_fd(raw_fd, default_events)
     }
 
+    fn unix_outq_bytes(&self, raw_fd: i32) -> Option<usize> {
+        hypercage_sys::unix_socket_outq_bytes(raw_fd)
+    }
+
     fn tune_pipe_fds(&self, r_fd: i32, w_fd: i32, size: usize) {
         hypercage_sys::set_unix_socket_buf_size(r_fd, size);
-        hypercage_sys::set_unix_socket_buf_size(w_fd, size);
+        if w_fd != r_fd {
+            hypercage_sys::set_unix_socket_buf_size(w_fd, size);
+        }
     }
 
     fn unix_sendmsg_fds(

@@ -1,0 +1,1452 @@
+diff --git a/src/device.c b/src/device.c
+--- a/src/device.c
++++ b/src/device.c
+@@ -31,6 +31,9 @@
+ #include <sys/ioctl.h>
+ #include <sys/stat.h>
+ #include <sys/time.h>
++#ifdef __APPLE__
++#include <sys/event.h>
++#endif
+ #include <pthread.h>
+ #include <stdatomic.h>
+ 
+@@ -42,6 +45,44 @@
+ static pthread_mutex_t dev_lock = PTHREAD_MUTEX_INITIALIZER;
+ static int g_inited = 0;
+ static _Atomic uint64_t g_ptmx_seen_open[HL_PTMX_TRACK_MAX / 64u];
++static _Atomic uint64_t g_ptmx_open_exit_seq[HL_PTMX_TRACK_MAX];
++static _Atomic uint32_t g_pts_local_open[HL_PTMX_TRACK_MAX];
++static hl_fd_ops_t g_pts_slave_ops;
++static pthread_once_t g_pts_slave_ops_once = PTHREAD_ONCE_INIT;
++
++static void pts_slave_destroy(hl_open_file_t *of) {
++    if (of && of->state) {
++        uintptr_t tag = (uintptr_t)of->state;
++        if (tag >= 1 && tag <= HL_PTMX_TRACK_MAX) {
++            unsigned pnum = (unsigned)(tag - 1);
++            uint32_t prev = atomic_load_explicit(&g_pts_local_open[pnum],
++                                                 memory_order_relaxed);
++            while (prev > 0 &&
++                   !atomic_compare_exchange_weak_explicit(
++                       &g_pts_local_open[pnum], &prev, prev - 1,
++                       memory_order_acq_rel, memory_order_relaxed)) {
++            }
++        }
++        of->state = NULL;
++    }
++    if (hl_fd_ops_host_file.destroy)
++        hl_fd_ops_host_file.destroy(of);
++}
++
++static void pts_slave_ops_init(void) {
++    g_pts_slave_ops = hl_fd_ops_host_file;
++    g_pts_slave_ops.destroy = pts_slave_destroy;
++}
++
++const hl_fd_ops_t *hl_pts_slave_ops(void) {
++    pthread_once(&g_pts_slave_ops_once, pts_slave_ops_init);
++    return &g_pts_slave_ops;
++}
++
++void hl_pts_slave_acquire(unsigned pty_num) {
++    if (pty_num >= HL_PTMX_TRACK_MAX) return;
++    atomic_fetch_add_explicit(&g_pts_local_open[pty_num], 1, memory_order_acq_rel);
++}
+ 
+ static int ptmx_host_pty_num(int host_fd) {
+     if (host_fd < 0) return -1;
+@@ -71,6 +112,9 @@
+ 
+ void hl_ptmx_mark_opened_fresh(unsigned pty_num) {
+     if (pty_num >= HL_PTMX_TRACK_MAX) return;
++    atomic_store_explicit(&g_ptmx_open_exit_seq[pty_num],
++                          proc_child_exit_seq(),
++                          memory_order_release);
+     atomic_fetch_and_explicit(&g_ptmx_seen_open[pty_num >> 6],
+                               ~(1ULL << (pty_num & 63u)),
+                               memory_order_release);
+@@ -96,6 +140,15 @@
+                                          memory_order_acquire);
+     if (word & (1ULL << ((unsigned)pnum & 63u)))
+         return 0;
++    /* If a child process exited since this PTY master was opened, the child
++     * may have opened and closed /dev/pts/N in its own address space; stop
++     * masking Darwin's POLLHUP so poll()/read() deliver slave hangup promptly. */
++    if (proc_child_exit_seq() !=
++        atomic_load_explicit(&g_ptmx_open_exit_seq[(unsigned)pnum],
++                             memory_order_acquire)) {
++        hl_ptmx_mark_slave_seen((unsigned)pnum);
++        return 0;
++    }
+     /* Probe Darwin ptmx readiness without blocking:
+      * - pr == 0 (no POLLHUP): TS_ISOPEN is now set (slave has been opened).
+      * - POLLIN | POLLPRI set: slave opened and wrote data/packet.
+@@ -112,6 +165,95 @@
+     }
+     return 0;
+ }
++
++int hl_ptmx_has_readable_data(int host_fd) {
++    if (host_fd < 0) return 0;
++    int avail = 0;
++    if (ioctl(host_fd, FIONREAD, &avail) == 0 && avail > 0)
++        return 1;
++#ifdef __APPLE__
++    int kq = kqueue();
++    if (kq >= 0) {
++        struct kevent ev;
++        struct timespec ts = { 0, 0 };
++        EV_SET(&ev, host_fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
++        int n = kevent(kq, &ev, 1, &ev, 1, &ts);
++        close(kq);
++        if (n > 0 && !(ev.flags & EV_ERROR) && ev.data > 0)
++            return 1;
++    }
++#endif
++    return 0;
++}
++
++int hl_ptmx_has_local_slave(int master_host_fd) {
++    int pnum = ptmx_host_pty_num(master_host_fd);
++    if (pnum < 0) return 0;
++    return atomic_load_explicit(&g_pts_local_open[(unsigned)pnum],
++                                memory_order_acquire) > 0 ? 1 : 0;
++}
++
++int hl_ptmx_should_mask_hup(int master_host_fd) {
++    if (hl_ptmx_is_pre_slave(master_host_fd))
++        return 1;
++    if (!hl_ptmx_has_local_slave(master_host_fd))
++        return 0;
++    struct pollfd pfd = { .fd = master_host_fd, .events = POLLIN | POLLPRI, .revents = 0 };
++    int pr = poll(&pfd, 1, 0);
++    if (pr > 0 && (pfd.revents & POLLHUP) &&
++        !(pfd.revents & (POLLPRI | POLLERR | POLLNVAL))) {
++        if (!(pfd.revents & (POLLIN | POLLRDNORM)) ||
++            !hl_ptmx_has_readable_data(master_host_fd))
++            return 1;
++    }
++    return 0;
++}
++
++int hl_of_pts_slave_num(const hl_open_file_t *of) {
++    if (!of || of->ops != hl_pts_slave_ops() || !of->state)
++        return -1;
++    uintptr_t tag = (uintptr_t)of->state;
++    if (tag < 1 || tag > HL_PTMX_TRACK_MAX) return -1;
++    return (int)(tag - 1);
++}
++
++int hl_pts_of_has_local_master(const hl_open_file_t *of) {
++    int pnum = hl_of_pts_slave_num(of);
++    if (pnum < 0) return 0;
++    int candidates[16];
++    int nc = 0;
++    pthread_mutex_lock(&fd_lock);
++    for (int i = 0; i < FD_TABLE_SIZE && nc < 16; i++) {
++        if (fd_table[i].type == FD_DEVICE &&
++            fd_table[i].host_fd >= 0 &&
++            hl_device_is_ptmx_node(fd_table[i].dir)) {
++            int dup_fd = fcntl(fd_table[i].host_fd, F_DUPFD_CLOEXEC, 3);
++            if (dup_fd >= 0) candidates[nc++] = dup_fd;
++        }
++    }
++    pthread_mutex_unlock(&fd_lock);
++    int found = 0;
++    for (int i = 0; i < nc; i++) {
++        if (!found && ptmx_host_pty_num(candidates[i]) == pnum)
++            found = 1;
++        close(candidates[i]);
++    }
++    return found;
++}
++
++int hl_pts_of_should_mask_hup(const hl_open_file_t *of, int host_fd) {
++    if (host_fd < 0 || !hl_pts_of_has_local_master(of))
++        return 0;
++    struct pollfd pfd = { .fd = host_fd, .events = POLLIN | POLLPRI, .revents = 0 };
++    int pr = poll(&pfd, 1, 0);
++    if (pr > 0 && (pfd.revents & POLLHUP) &&
++        !(pfd.revents & (POLLPRI | POLLERR | POLLNVAL))) {
++        if (!(pfd.revents & (POLLIN | POLLRDNORM)) ||
++            !hl_ptmx_has_readable_data(host_fd))
++            return 1;
++    }
++    return 0;
++}
+ 
+ /* Find a registered node by its bare name ("null", not "/dev/null"). */
+ static const hl_device_node_t *node_by_name(const char *name) {
+diff --git a/src/device.h b/src/device.h
+--- a/src/device.h
++++ b/src/device.h
+@@ -92,5 +92,16 @@
+ void hl_ptmx_mark_slave_seen(unsigned pty_num);
+ void hl_ptmx_mark_fd_slave_seen(int host_fd);
+ int hl_ptmx_is_pre_slave(int host_fd);
++/* Local /dev/pts/N slave open tracking: Darwin's session-leader vnode_revoke()
++ * produces POLLHUP/EIO on a PTY master/slave even while this process still
++ * holds an open slave fd (Linux keeps the PTY alive until every slave closes). */
++const hl_fd_ops_t *hl_pts_slave_ops(void);
++void hl_pts_slave_acquire(unsigned pty_num);
++int hl_ptmx_has_readable_data(int host_fd);
++int hl_ptmx_has_local_slave(int master_host_fd);
++int hl_ptmx_should_mask_hup(int master_host_fd);
++int hl_of_pts_slave_num(const hl_open_file_t *of);
++int hl_pts_of_has_local_master(const hl_open_file_t *of);
++int hl_pts_of_should_mask_hup(const hl_open_file_t *of, int host_fd);
+ 
+ #endif /* HL_DEVICE_H */
+diff --git a/src/fd_object.c b/src/fd_object.c
+--- a/src/fd_object.c
++++ b/src/fd_object.c
+@@ -156,6 +156,20 @@
+     atomic_fetch_add(&d->refcount, 1);
+ }
+ 
++void hl_stdio_release_host_fd(int host_fd) {
++    if (host_fd < 0 || host_fd > 2) return;
++    int flags = (host_fd == STDIN_FILENO) ? O_RDONLY : O_WRONLY;
++    int devnull = open("/dev/null", flags);
++    if (devnull >= 0) {
++        if (devnull != host_fd) {
++            (void)dup2(devnull, host_fd);
++            close(devnull);
++        }
++    } else {
++        close(host_fd);
++    }
++}
++
+ void hl_descriptor_release(hl_descriptor_t *d) {
+     if (!d) return;
+     unsigned prev = atomic_fetch_sub(&d->refcount, 1);
+@@ -165,17 +179,23 @@
+             free(d);
+             return;
+         }
+-        /* Final descriptor ref: close host alias (except stdio), and if it was
+-         * a memfd backing, immediately try to unlink it once our O_SHLOCK drops. */
+-        if (d->host_fd >= 0 && d->type != FD_STDIO) {
+-            char memfd_path[MAXPATHLEN];
+-            memfd_path[0] = '\0';
+-            if (d->of && hl_wc_is_memfd(d->of))
+-                (void)hl_wc_memfd_backing_path(d->host_fd, memfd_path, sizeof(memfd_path));
+-            close(d->host_fd);
+-            d->host_fd = -1;
+-            if (memfd_path[0])
+-                hl_wc_memfd_reap_path(memfd_path);
++        /* Final descriptor ref: close host alias (or redirect host stdio to
++         * /dev/null so detached daemons release caller stdout/stderr pipes),
++         * and if it was a memfd backing, unlink once O_SHLOCK drops. */
++        if (d->host_fd >= 0) {
++            if (d->type == FD_STDIO) {
++                hl_stdio_release_host_fd(d->host_fd);
++                d->host_fd = -1;
++            } else {
++                char memfd_path[MAXPATHLEN];
++                memfd_path[0] = '\0';
++                if (d->of && hl_wc_is_memfd(d->of))
++                    (void)hl_wc_memfd_backing_path(d->host_fd, memfd_path, sizeof(memfd_path));
++                close(d->host_fd);
++                d->host_fd = -1;
++                if (memfd_path[0])
++                    hl_wc_memfd_reap_path(memfd_path);
++            }
+         }
+         if (d->dir) {
+             if (d->type == FD_DIR)
+@@ -490,8 +510,11 @@
+         hl_open_file_release(d->of);
+         d->of = NULL;
+     }
+-    if (d->host_fd >= 0 && d->type != FD_STDIO) {
+-        close(d->host_fd);
++    if (d->host_fd >= 0) {
++        if (d->type == FD_STDIO)
++            hl_stdio_release_host_fd(d->host_fd);
++        else
++            close(d->host_fd);
+         d->host_fd = -1;
+     }
+ }
+diff --git a/src/fd_object.h b/src/fd_object.h
+--- a/src/fd_object.h
++++ b/src/fd_object.h
+@@ -228,6 +228,10 @@
+ /* Release an fd's `.dir` by kind (closedir/free/nothing). The one whitelist
+  * every fd-retire path must use — see fd_object.c. */
+ void hl_fd_free_dir(int type, void *dir);
++/* Redirect a retired host stdio descriptor (0/1/2) to /dev/null so closing
++ * or dup2'ing over guest stdio releases any caller pipe/socket EOF while
++ * keeping host fds 0/1/2 occupied. */
++void hl_stdio_release_host_fd(int host_fd);
+ /* Synthetic-dir (FD_VIRTUAL_DIR) refcount, shared across dup. */
+ void hl_vdir_release(void *p);
+ void hl_vdir_retain(void *p);
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -2057,6 +2057,11 @@
+         return 1;
+     }
+ 
++    /* Track which guest stdio slots (0..2) are present in the parent table so
++     * any stdio descriptor closed prior to fork() is also closed in the child
++     * instead of remaining open as FD_STDIO from syscall_init(). */
++    uint8_t inherited_stdio[3] = {0, 0, 0};
++
+     if (num_fds > 0) {
+         ipc_fd_entry_t *fd_entries = calloc(num_fds, sizeof(ipc_fd_entry_t));
+         if (!fd_entries) {
+@@ -2109,6 +2114,8 @@
+         for (uint32_t i = 0; i < num_fds; i++) {
+             int gfd = fd_entries[i].guest_fd;
+             if (gfd < 0 || gfd >= FD_TABLE_SIZE) continue;
++            if (gfd >= 0 && gfd < 3)
++                inherited_stdio[gfd] = 1;
+ 
+             if (fd_entries[i].type == FD_STDIO) {
+                 /* stdio fds are already set up by syscall_init.
+@@ -2206,6 +2213,35 @@
+                         fprintf(stderr, "hl: fork-child: failed to adopt shared memfd\n");
+                         guest_destroy(&g); return 1;
+                     }
++                    if (fd_entries[i].type == FD_REGULAR && !fd_table[gfd].of &&
++                        host_fds[i] >= 0) {
++                        char tty_path[HL_VFS_PATH_MAX];
++                        if (fcntl(host_fds[i], F_GETPATH, tty_path) == 0 &&
++                            strncmp(tty_path, "/dev/ttys", 9) == 0 &&
++                            tty_path[9] >= '0' && tty_path[9] <= '9') {
++                            char *tend = NULL;
++                            unsigned long pnum = strtoul(tty_path + 9, &tend, 10);
++                            if (tend && *tend == '\0' && pnum < 1024UL) {
++                                hl_open_file_t *sof = hl_open_file_create(
++                                    FD_REGULAR, hl_pts_slave_ops(),
++                                    (uint32_t)(fd_entries[i].linux_flags & ~LINUX_O_CLOEXEC),
++                                    (void *)(uintptr_t)(pnum + 1UL));
++                                if (sof) {
++                                    hl_pts_slave_acquire((unsigned)pnum);
++                                    hl_descriptor_t *sd = hl_descriptor_create(
++                                        sof, host_fds[i],
++                                        (uint32_t)(fd_entries[i].linux_flags & LINUX_O_CLOEXEC),
++                                        FD_REGULAR, NULL);
++                                    if (sd) {
++                                        fd_table[gfd].of = sof;
++                                        fd_table[gfd].desc = sd;
++                                    } else {
++                                        hl_open_file_release(sof);
++                                    }
++                                }
++                            }
++                        }
++                    }
+ 
+                     /* Re-derive FD_DEVICE's registry pointer from the index
+                      * carried in pad, so fstat keeps the Linux numbers (V6). */
+@@ -2257,6 +2293,10 @@
+         free(host_fds);
+         free(fd_entries);
+     }
++    for (int s = 0; s < 3; s++) {
++        if (!inherited_stdio[s])
++            (void)sys_close(s);
++    }
+ 
+     /* IPC v5: open-file object records (OSS recreate-empty). Always present. */
+     {
+@@ -4057,12 +4097,27 @@
+     posix_spawnattr_setflags(&spawn_attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+ 
+     /* Set up file actions — explicitly inherit only needed FDs.
+-     * With CLOEXEC_DEFAULT, everything is closed unless we opt in. */
++     * With CLOEXEC_DEFAULT, everything is closed unless we opt in.
++     * Only inherit host stdin/stdout/stderr when the corresponding guest slot
++     * is still FD_STDIO; if the guest closed or dup2'd over stdio (e.g. a
++     * daemonizing conmon), bind the child's host stdio to /dev/null so the
++     * caller's stdout/stderr pipe reaches EOF instead of hanging. */
++    int inherit_host_stdio[3] = {0, 0, 0};
++    pthread_mutex_lock(&fd_lock);
++    for (int s = 0; s < 3; s++)
++        inherit_host_stdio[s] = (fd_table[s].type == FD_STDIO && fd_table[s].host_fd == s);
++    pthread_mutex_unlock(&fd_lock);
++
+     posix_spawn_file_actions_t file_actions;
+     posix_spawn_file_actions_init(&file_actions);
+-    posix_spawn_file_actions_addinherit_np(&file_actions, STDIN_FILENO);
+-    posix_spawn_file_actions_addinherit_np(&file_actions, STDOUT_FILENO);
+-    posix_spawn_file_actions_addinherit_np(&file_actions, STDERR_FILENO);
++    for (int s = 0; s < 3; s++) {
++        if (inherit_host_stdio[s]) {
++            posix_spawn_file_actions_addinherit_np(&file_actions, s);
++        } else {
++            posix_spawn_file_actions_addopen(&file_actions, s, "/dev/null",
++                                             (s == STDIN_FILENO) ? O_RDONLY : O_WRONLY, 0);
++        }
++    }
+     posix_spawn_file_actions_addinherit_np(&file_actions, sock_fds[1]);
+ 
+     extern char **environ;
+diff --git a/src/proc_emulation.c b/src/proc_emulation.c
+--- a/src/proc_emulation.c
++++ b/src/proc_emulation.c
+@@ -872,7 +872,7 @@
+ 
+ /* ---------- /proc/<pid>/oom_score_adj emulation (standalone mode) ---------- */
+ #define OOM_CAP_SYS_RESOURCE 24
+-enum { OOM_OTHER_SLOTS = 32 };
++enum { OOM_OTHER_SLOTS = 64 };
+ static struct {
+     int64_t pid;
+     int     adj;
+@@ -916,9 +916,11 @@
+ 
+ static int oom_pid_exists(int64_t pid) {
+     if (pid == 0) return 1;
++    if (pid == proc_get_pid()) return 1;
+     if (proc_signal_child(pid, 0) == 0) return 1;
++    if (hl_ns_pid_exists(pid)) return 1;
+     if (pid > 0 && pid <= INT32_MAX &&
+-        (kill((pid_t)pid, 0) == 0 || errno == EPERM))
++        hl_container_resolve_pid((int32_t)pid) > 0)
+         return 1;
+     return 0;
+ }
+diff --git a/src/syscall.c b/src/syscall.c
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -423,7 +423,9 @@
+         /* Don't close host stdin/stdout/stderr — hl uses them for
+          * diagnostics. The guest may dup2() over fd 0/1/2 but the
+          * host process still needs the original stdio fds. */
+-        if (old_type != FD_STDIO)
++        if (old_type == FD_STDIO)
++            hl_stdio_release_host_fd(old_host_fd);
++        else if (old_host_fd >= 0)
+             close(old_host_fd);
+     }
+ 
+diff --git a/src/syscall_fd.c b/src/syscall_fd.c
+--- a/src/syscall_fd.c
++++ b/src/syscall_fd.c
+@@ -1034,6 +1034,16 @@
+     pthread_mutex_unlock(&sfd_lock);
+ }
+ 
++static void signalfd_prime_pipe_locked(int slot, uint64_t pending_mask) {
++    if (slot < 0 || signalfd_state[slot].guest_fd < 0) return;
++    if (!(pending_mask & signalfd_state[slot].mask)) return;
++    struct pollfd pfd = { .fd = signalfd_state[slot].pipe_rd, .events = POLLIN, .revents = 0 };
++    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) return;
++    uint8_t byte = 1;
++    ssize_t wr = write(signalfd_state[slot].pipe_wr, &byte, 1);
++    (void)wr;
++}
++
+ int64_t sys_signalfd4(guest_t *g, int fd, uint64_t mask_gva,
+                        uint64_t sigsetsize, int flags) {
+     if (flags & ~(LINUX_SFD_NONBLOCK | LINUX_SFD_CLOEXEC))
+@@ -1054,8 +1064,18 @@
+         pthread_mutex_lock(&sfd_lock);
+         int slot = signalfd_find(fd);
+         if (slot < 0) { pthread_mutex_unlock(&sfd_lock); return -LINUX_EINVAL; }
++        uint64_t gen = signalfd_state[slot].generation;
+         signalfd_state[slot].mask = mask;
+         pthread_mutex_unlock(&sfd_lock);
++        /* Query pending mask outside sfd_lock (lock order: sig_lock before sfd_lock). */
++        uint64_t pend = signal_pending_mask();
++        if (pend & mask) {
++            pthread_mutex_lock(&sfd_lock);
++            if (signalfd_state[slot].guest_fd == fd &&
++                signalfd_state[slot].generation == gen)
++                signalfd_prime_pipe_locked(slot, pend);
++            pthread_mutex_unlock(&sfd_lock);
++        }
+         return fd;
+     }
+ 
+@@ -1087,7 +1107,8 @@
+         return -LINUX_ENOMEM;
+     }
+ 
+-    signalfd_state[slot].generation = ++sfd_generation;
++    uint64_t gen = ++sfd_generation;
++    signalfd_state[slot].generation = gen;
+     signalfd_state[slot].guest_fd = gfd;
+     signalfd_state[slot].pipe_rd = pipefd[0];
+     signalfd_state[slot].pipe_wr = pipefd[1];
+@@ -1099,6 +1120,17 @@
+         ((flags & LINUX_SFD_CLOEXEC) ? LINUX_O_CLOEXEC : 0) |
+         ((flags & LINUX_SFD_NONBLOCK) ? LINUX_O_NONBLOCK : 0);
+ 
++    /* Prime the poll/epoll wakeup pipe if any masked signal is already pending
++     * (e.g. a fast child exited and queued SIGCHLD before signalfd4()). */
++    uint64_t pend = signal_pending_mask();
++    if (pend & mask) {
++        pthread_mutex_lock(&sfd_lock);
++        if (signalfd_state[slot].guest_fd == gfd &&
++            signalfd_state[slot].generation == gen)
++            signalfd_prime_pipe_locked(slot, pend);
++        pthread_mutex_unlock(&sfd_lock);
++    }
++
+     return gfd;
+ }
+ 
+@@ -1172,7 +1204,8 @@
+         }
+         if (npfds == 2 && (pfds[1].revents & POLLIN)) {
+             uint8_t drain_w;
+-            (void)read(wakeup_pipe_rd, &drain_w, 1);
++            ssize_t dr = read(wakeup_pipe_rd, &drain_w, 1);
++            (void)dr;
+             if (atomic_load(&exit_group_requested) || thread_seccomp_terminated())
+                 return -LINUX_EINTR;
+         }
+@@ -1229,6 +1262,17 @@
+         if (read(pipe_rd, &drain, 1) <= 0) break;
+     }
+ 
++    /* If more masked signals remain pending (e.g. caller read 1 slot while
++     * multiple signals were queued), keep the wakeup pipe readable. */
++    uint64_t rem_pend = signal_pending_mask();
++    if (rem_pend & mask) {
++        pthread_mutex_lock(&sfd_lock);
++        if (signalfd_state[slot].guest_fd == guest_fd &&
++            signalfd_state[slot].generation == generation)
++            signalfd_prime_pipe_locked(slot, rem_pend);
++        pthread_mutex_unlock(&sfd_lock);
++    }
++
+     return (int64_t)(total * sizeof(linux_signalfd_siginfo_t));
+ }
+ 
+@@ -1241,7 +1285,8 @@
+         uint64_t bit = 1ULL << (signum - 1);
+         if (signalfd_state[i].mask & bit) {
+             uint8_t byte = 1;
+-            write(signalfd_state[i].pipe_wr, &byte, 1);
++            ssize_t wr = write(signalfd_state[i].pipe_wr, &byte, 1);
++            (void)wr;
+         }
+     }
+     pthread_mutex_unlock(&sfd_lock);
+diff --git a/src/syscall_fs.c b/src/syscall_fs.c
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -1819,7 +1819,7 @@
+         int64_t ns_fd = hl_ns_proc_open(eff, linux_flags);
+         if (ns_fd != INT64_MIN) return ns_fd;
+     }
+-    if (!confined && proc_is_oom_score_adj(eff)) {
++    if (!proc_rel && proc_is_oom_score_adj(eff)) {
+         int oom_fd = proc_oom_open(eff, linux_flags);
+         if (oom_fd >= 0) hl_container_record_fd_mnt(oom_fd, dirfd, eff);
+         return oom_fd;
+@@ -2496,8 +2496,11 @@
+     if (snap.type == FD_SOCKET) hl_abstract_bind_release(snap.host_fd);
+ 
+     /* Don't actually close stdin/stdout/stderr on the host */
+-    if (snap.type != FD_STDIO && snap.host_fd >= 0) {
+-        close(snap.host_fd);
++    if (snap.host_fd >= 0) {
++        if (snap.type == FD_STDIO)
++            hl_stdio_release_host_fd(snap.host_fd);
++        else
++            close(snap.host_fd);
+     }
+     hl_wc_socket_reap_inflight();
+     return 0;
+@@ -2668,7 +2671,7 @@
+                     proc_net_sysctl(eff) ? -2 : hl_container_stat(eff, &mac_st);
+             if (intercepted == -2 && !confined)
+                 intercepted = hl_ns_proc_stat(eff, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
+-            if (intercepted == -2 && !confined)
++            if (intercepted == -2 && (!confined || proc_is_oom_score_adj(eff)))
+                 intercepted = proc_intercept_stat(eff, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
+             if (intercepted == -1) return linux_errno();
+             if (intercepted == 0 && S_ISCHR(mac_st.st_mode))
+@@ -3145,6 +3148,10 @@
+                     mac_st.st_rdev = host_chrdev_number(mac_st.st_rdev);
+                 goto statx_have_stat;
+             }
++        } else if (proc_is_oom_score_adj(eff)) {
++            int pi = proc_intercept_stat(eff, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
++            if (pi == -1) return linux_errno();
++            if (pi == 0) goto statx_have_stat;
+         }
+         char hostbuf[LINUX_PATH_MAX];
+         char resolved_guest_abs[LINUX_PATH_MAX];
+diff --git a/src/syscall_io.c b/src/syscall_io.c
+--- a/src/syscall_io.c
++++ b/src/syscall_io.c
+@@ -17,6 +17,7 @@
+  * Special FD types (eventfd, signalfd, timerfd) are in syscall_fd.c.
+  */
+ #include "syscall_io.h"
++#include "syscall_fs.h"
+ #include "device.h"
+ #include "thread.h"
+ #include "syscall_fd.h"
+@@ -54,6 +55,7 @@
+ #include <pthread.h>
+ #include <poll.h>
+ #include <termios.h>
++#include <time.h>
+ #include <sys/file.h>
+ 
+ /* ---------- Linux terminal struct types ---------- */
+@@ -551,6 +553,13 @@
+     }
+     if (ret < 0) {
+         int saved_errno = errno;
++        if ((saved_errno == EIO || saved_errno == ENXIO) &&
++            hl_fd_is_ptmx(fd) && hl_ptmx_has_local_slave(host_fd)) {
++            /* Darwin revokes a PTY session when the child session leader exits
++             * even while the parent still holds an open slave fd; Linux keeps
++             * the PTY master writable until every slave fd closes. */
++            return (int64_t)count;
++        }
+         if (saved_errno == EPIPE) signal_queue(LINUX_SIGPIPE);
+         if (saved_errno == ENOBUFS) {
+             int fl = fcntl(host_fd, F_GETFL);
+@@ -571,6 +580,41 @@
+     return ret;
+ }
+ 
++/* ---------- PTY post-revoke read & FIONREAD helpers ---------- */
++static int64_t ptmx_read_post_revoke_result(int host_fd, ssize_t ret,
++                                            int saved_errno, int linux_flags) {
++    if (ret == 0 || (ret < 0 && (saved_errno == EIO || saved_errno == ENXIO))) {
++        if (hl_ptmx_should_mask_hup(host_fd) || hl_ptmx_has_local_slave(host_fd)) {
++            int fl = fcntl(host_fd, F_GETFL);
++            if ((fl >= 0 && (fl & O_NONBLOCK)) || (linux_flags & LINUX_O_NONBLOCK))
++                return -LINUX_EAGAIN;
++            return 0;
++        }
++        /* Linux pty(7): reading a PTY master after all slave fds close
++         * returns -1 with EIO (Darwin returns 0). */
++        return -LINUX_EIO;
++    }
++    return ret;
++}
++
++static int64_t pty_fionread_query(int host_fd, int is_pts_slave, int is_ptmx_held,
++                                  int *avail_out) {
++    int avail = 0;
++    if (ioctl(host_fd, FIONREAD, &avail) < 0) {
++        if (is_pts_slave || is_ptmx_held) {
++            /* Revoked Darwin PTY slave/master vnode returns ENXIO/EIO/ENOTTY/EBADF
++             * on FIONREAD after the child session leader exits; report 0 bytes
++             * so util-linux script's wait_for_empty_slave() returns immediately. */
++            *avail_out = 0;
++            return 0;
++        }
++        return linux_errno();
++    }
++    *avail_out = avail;
++    return 0;
++}
++/* ---------- End PTY post-revoke read & FIONREAD helpers ---------- */
++
+ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+     HL_WC_ACCESS_SCOPE;
+     hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
+@@ -767,10 +811,10 @@
+     } else {
+         ret = read(host_fd, buf, count);
+     }
+-    if (ret == 0 && hl_fd_is_ptmx(fd) && hl_ptmx_is_pre_slave(host_fd)) {
+-        int fl = fcntl(host_fd, F_GETFL);
+-        if (fl >= 0 && (fl & O_NONBLOCK))
+-            return -LINUX_EAGAIN;
++    if ((ret == 0 || (ret < 0 && (errno == EIO || errno == ENXIO))) && hl_fd_is_ptmx(fd)) {
++        int saved_errno = errno;
++        int lflags = io_ref.of ? (int)atomic_load(&io_ref.of->status_flags) : 0;
++        return ptmx_read_post_revoke_result(host_fd, ret, saved_errno, lflags);
+     }
+     if (ret > 0 && hl_fd_is_ptmx(fd))
+         hl_ptmx_mark_fd_slave_seen(host_fd);
+@@ -1953,6 +1997,306 @@
+     return rosettad_client_fd >= 0 && host_fd == rosettad_client_fd;
+ }
+ 
++/* ---------- Linux dma_buf & sync_file ioctls ---------- */
++
++#define LINUX_DMA_BUF_SYNC_READ            (1ULL << 0)
++#define LINUX_DMA_BUF_SYNC_WRITE           (1ULL << 1)
++#define LINUX_DMA_BUF_SYNC_RW              (LINUX_DMA_BUF_SYNC_READ | LINUX_DMA_BUF_SYNC_WRITE)
++#define LINUX_DMA_BUF_SYNC_END             (1ULL << 2)
++#define LINUX_DMA_BUF_SYNC_VALID_MASK      (LINUX_DMA_BUF_SYNC_RW | LINUX_DMA_BUF_SYNC_END)
++
++#define LINUX_DMA_BUF_IOCTL_SYNC              0x40086200ULL
++#define LINUX_DMA_BUF_IOCTL_EXPORT_SYNC_FILE  0xc0086202ULL
++#define LINUX_DMA_BUF_IOCTL_IMPORT_SYNC_FILE  0x40086203ULL
++#define LINUX_SYNC_IOC_MERGE                  0xc0303e03ULL
++#define LINUX_SYNC_IOC_FILE_INFO              0xc0383e04ULL
++
++typedef struct {
++    uint64_t flags;
++} linux_dma_buf_sync_t;
++_Static_assert(sizeof(linux_dma_buf_sync_t) == 8, "dma_buf_sync ABI size");
++
++typedef struct {
++    uint32_t flags;
++    int32_t  fd;
++} linux_dma_buf_export_sync_file_t;
++_Static_assert(sizeof(linux_dma_buf_export_sync_file_t) == 8, "dma_buf_export_sync_file ABI size");
++
++typedef struct {
++    uint32_t flags;
++    int32_t  fd;
++} linux_dma_buf_import_sync_file_t;
++_Static_assert(sizeof(linux_dma_buf_import_sync_file_t) == 8, "dma_buf_import_sync_file ABI size");
++
++typedef struct {
++    char     name[32];
++    int32_t  fd2;
++    int32_t  fence;
++    uint32_t flags;
++    uint32_t pad;
++} linux_sync_merge_data_t;
++_Static_assert(sizeof(linux_sync_merge_data_t) == 48, "sync_merge_data ABI size");
++
++typedef struct {
++    char     name[32];
++    int32_t  status;
++    uint32_t flags;
++    uint32_t num_fences;
++    uint32_t pad;
++    uint64_t sync_fence_info;
++} linux_sync_file_info_t;
++_Static_assert(sizeof(linux_sync_file_info_t) == 56, "sync_file_info ABI size");
++
++typedef struct {
++    char     obj_name[32];
++    char     driver_name[32];
++    int32_t  status;
++    uint32_t flags;
++    uint64_t timestamp_ns;
++} linux_sync_fence_info_t;
++_Static_assert(sizeof(linux_sync_fence_info_t) == 80, "sync_fence_info ABI size");
++
++typedef struct {
++    int      pipe_wr;
++    char     name[32];
++    uint64_t timestamp_ns;
++} hl_sync_file_state_t;
++
++static const hl_fd_ops_t hl_sync_file_ops;
++
++static uint64_t sync_file_now_ns(void) {
++    struct timespec ts;
++    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec >= 0)
++        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++    return 1ULL;
++}
++
++static int sync_file_ref_info(const hl_fd_ref_t *ref, const char **name_out,
++                              uint64_t *ts_out) {
++    if (!ref) return 0;
++    if (ref->of && ref->of->ops == &hl_sync_file_ops && ref->of->state) {
++        const hl_sync_file_state_t *st = ref->of->state;
++        if (name_out) *name_out = st->name[0] ? st->name : "hl-sync";
++        if (ts_out) *ts_out = st->timestamp_ns ? st->timestamp_ns : sync_file_now_ns();
++        return 1;
++    }
++    if (ref->host_fd < 0) return 0;
++    int candidate = (ref->kind == FD_EVENTFD || ref->kind == FD_PIPE);
++    if (!candidate && ref->kind == FD_REGULAR) {
++        struct stat st;
++        if (fstat(ref->host_fd, &st) == 0 && S_ISFIFO(st.st_mode))
++            candidate = 1;
++    }
++    if (!candidate) return 0;
++    struct pollfd pfd = { .fd = ref->host_fd, .events = POLLIN, .revents = 0 };
++    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
++        if (name_out) *name_out = "hl-sync";
++        if (ts_out) *ts_out = sync_file_now_ns();
++        return 1;
++    }
++    return 0;
++}
++
++static int dmabuf_ref_valid(const hl_fd_ref_t *ref) {
++    if (!ref || ref->kind != FD_REGULAR || ref->host_fd < 0) return 0;
++    if (ref->of && ref->of->ops == &hl_sync_file_ops) return 0;
++    struct stat st;
++    if (fstat(ref->host_fd, &st) < 0) return 0;
++    return S_ISREG(st.st_mode) ? 1 : 0;
++}
++
++static int sync_file_create_signaled(const char *name) {
++    int pfd[2];
++    if (pipe(pfd) < 0) return (int)linux_errno();
++    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
++    (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
++    (void)fcntl(pfd[0], F_SETFL, O_NONBLOCK);
++    (void)fcntl(pfd[1], F_SETFL, O_NONBLOCK);
++    uint8_t one = 1;
++    ssize_t wr;
++    do {
++        wr = write(pfd[1], &one, 1);
++    } while (wr < 0 && errno == EINTR);
++    if (wr != 1) {
++        int err = (int)linux_errno();
++        close(pfd[0]);
++        close(pfd[1]);
++        return err;
++    }
++    hl_sync_file_state_t *st = calloc(1, sizeof(*st));
++    if (!st) {
++        close(pfd[0]);
++        close(pfd[1]);
++        return -LINUX_ENOMEM;
++    }
++    st->pipe_wr = pfd[1];
++    st->timestamp_ns = sync_file_now_ns();
++    snprintf(st->name, sizeof(st->name), "%s",
++             (name && name[0]) ? name : "hl-sync");
++
++    hl_open_file_t *of = hl_open_file_create(
++        FD_REGULAR, &hl_sync_file_ops,
++        LINUX_O_RDONLY | LINUX_O_NONBLOCK, st);
++    if (!of) {
++        close(pfd[0]);
++        close(pfd[1]);
++        free(st);
++        return -LINUX_ENOMEM;
++    }
++    int gfd = hl_fd_install(of, pfd[0], LINUX_O_CLOEXEC);
++    if (gfd < 0) return -LINUX_EMFILE;
++    return gfd;
++}
++
++static int64_t sync_file_handle_ioctl(guest_t *g, const hl_fd_ref_t *ref,
++                                      uint64_t request, uint64_t arg) {
++    const char *name = NULL;
++    uint64_t ts_ns = 0;
++    if (!sync_file_ref_info(ref, &name, &ts_ns))
++        return -LINUX_ENOTTY;
++
++    if (request == LINUX_SYNC_IOC_FILE_INFO) {
++        linux_sync_file_info_t info;
++        if (guest_read(g, arg, &info, sizeof(info)) < 0)
++            return -LINUX_EFAULT;
++        if (info.flags != 0 || info.pad != 0)
++            return -LINUX_EINVAL;
++        if (info.num_fences > 0) {
++            if (info.sync_fence_info == 0)
++                return -LINUX_EFAULT;
++            linux_sync_fence_info_t finfo;
++            memset(&finfo, 0, sizeof(finfo));
++            snprintf(finfo.obj_name, sizeof(finfo.obj_name), "%s", name);
++            snprintf(finfo.driver_name, sizeof(finfo.driver_name), "hl-sync");
++            finfo.status = 1;
++            finfo.flags = 0;
++            finfo.timestamp_ns = ts_ns;
++            if (guest_write(g, info.sync_fence_info, &finfo, sizeof(finfo)) < 0)
++                return -LINUX_EFAULT;
++        }
++        memset(info.name, 0, sizeof(info.name));
++        snprintf(info.name, sizeof(info.name), "%s", name);
++        info.status = 1;
++        info.flags = 0;
++        info.num_fences = 1;
++        info.pad = 0;
++        if (guest_write(g, arg, &info, sizeof(info)) < 0)
++            return -LINUX_EFAULT;
++        return 0;
++    }
++
++    if (request == LINUX_SYNC_IOC_MERGE) {
++        linux_sync_merge_data_t data;
++        if (guest_read(g, arg, &data, sizeof(data)) < 0)
++            return -LINUX_EFAULT;
++        if (data.flags != 0 || data.pad != 0)
++            return -LINUX_EINVAL;
++        hl_fd_ref_t ref2 __attribute__((cleanup(hl_fd_put))) = {0};
++        if (data.fd2 < 0 || hl_fd_get_pinned(data.fd2, &ref2) < 0 ||
++            !sync_file_ref_info(&ref2, NULL, NULL))
++            return -LINUX_EINVAL;
++        char merged_name[32];
++        memcpy(merged_name, data.name, sizeof(merged_name));
++        merged_name[sizeof(merged_name) - 1] = '\0';
++        int new_fd = sync_file_create_signaled(merged_name[0] ? merged_name : name);
++        if (new_fd < 0)
++            return new_fd;
++        data.fence = new_fd;
++        if (guest_write(g, arg, &data, sizeof(data)) < 0) {
++            (void)sys_close(new_fd);
++            return -LINUX_EFAULT;
++        }
++        return 0;
++    }
++
++    return -LINUX_ENOTTY;
++}
++
++static int64_t dmabuf_handle_ioctl(guest_t *g, const hl_fd_ref_t *ref,
++                                   uint64_t request, uint64_t arg) {
++    if (!dmabuf_ref_valid(ref))
++        return -LINUX_ENOTTY;
++
++    if (request == LINUX_DMA_BUF_IOCTL_SYNC) {
++        linux_dma_buf_sync_t sync;
++        if (guest_read(g, arg, &sync, sizeof(sync)) < 0)
++            return -LINUX_EFAULT;
++        if (sync.flags & ~LINUX_DMA_BUF_SYNC_VALID_MASK)
++            return -LINUX_EINVAL;
++        return 0;
++    }
++
++    if (request == LINUX_DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
++        linux_dma_buf_export_sync_file_t req;
++        if (guest_read(g, arg, &req, sizeof(req)) < 0)
++            return -LINUX_EFAULT;
++        if (req.flags == 0 || (req.flags & ~(uint32_t)LINUX_DMA_BUF_SYNC_RW) != 0)
++            return -LINUX_EINVAL;
++        int new_fd = sync_file_create_signaled("dma_buf");
++        if (new_fd < 0)
++            return new_fd;
++        req.fd = new_fd;
++        if (guest_write(g, arg, &req, sizeof(req)) < 0) {
++            (void)sys_close(new_fd);
++            return -LINUX_EFAULT;
++        }
++        return 0;
++    }
++
++    if (request == LINUX_DMA_BUF_IOCTL_IMPORT_SYNC_FILE) {
++        linux_dma_buf_import_sync_file_t req;
++        if (guest_read(g, arg, &req, sizeof(req)) < 0)
++            return -LINUX_EFAULT;
++        if (req.flags == 0 || (req.flags & ~(uint32_t)LINUX_DMA_BUF_SYNC_RW) != 0)
++            return -LINUX_EINVAL;
++        hl_fd_ref_t sref __attribute__((cleanup(hl_fd_put))) = {0};
++        if (req.fd < 0 || hl_fd_get_pinned(req.fd, &sref) < 0 ||
++            !sync_file_ref_info(&sref, NULL, NULL))
++            return -LINUX_EINVAL;
++        return 0;
++    }
++
++    return -LINUX_ENOTTY;
++}
++
++static int64_t sync_file_rw_einval(hl_open_file_t *of, int host_fd, guest_t *g,
++                                   uint64_t buf_gva, uint64_t count) {
++    (void)of; (void)host_fd; (void)g; (void)buf_gva; (void)count;
++    return -LINUX_EINVAL;
++}
++
++static int64_t sync_file_ops_ioctl(hl_open_file_t *of, int host_fd, guest_t *g,
++                                   uint64_t request, uint64_t arg) {
++    if (request == LINUX_SYNC_IOC_FILE_INFO || request == LINUX_SYNC_IOC_MERGE) {
++        hl_fd_ref_t tmp = { .of = of, .host_fd = host_fd, .kind = FD_REGULAR };
++        return sync_file_handle_ioctl(g, &tmp, request, arg);
++    }
++    if (request == 0x5421 /* LINUX_FIONBIO */)
++        return 0;
++    return -LINUX_ENOTTY;
++}
++
++static void sync_file_destroy(hl_open_file_t *of) {
++    if (of && of->state) {
++        hl_sync_file_state_t *st = of->state;
++        if (st->pipe_wr >= 0) {
++            close(st->pipe_wr);
++            st->pipe_wr = -1;
++        }
++        free(st);
++        of->state = NULL;
++    }
++}
++
++static const hl_fd_ops_t hl_sync_file_ops = {
++    .read    = sync_file_rw_einval,
++    .write   = sync_file_rw_einval,
++    .ioctl   = sync_file_ops_ioctl,
++    .destroy = sync_file_destroy,
++};
++
++/* ---------- End dma_buf & sync_file ioctls ---------- */
++
+ /* ---------- terminal I/O ---------- */
+ 
+ /* Rosetta Virtualization.framework ioctls — type 'a' (0x61).
+@@ -2397,9 +2741,12 @@
+             if (kind == FD_EVENTFD || kind == FD_SIGNALFD || kind == FD_TIMERFD)
+                 return -LINUX_ENOTTY;
+         }
++        int is_pts_slave = (io_ref.of && hl_of_pts_slave_num(io_ref.of) >= 0);
++        int is_ptmx_held = (hl_fd_is_ptmx(fd) && hl_ptmx_has_local_slave(host_fd));
+         int avail = 0;
+-        if (ioctl(host_fd, FIONREAD, &avail) < 0)
+-            return linux_errno();
++        int64_t fr = pty_fionread_query(host_fd, is_pts_slave, is_ptmx_held, &avail);
++        if (fr < 0)
++            return fr;
+         /* Darwin's ioctl(FIONREAD) returns 0 on the write end of a pipe,
+          * whereas Linux returns the unread byte count on either end (pipe12). */
+         if (avail == 0 && io_ref.of && io_ref.of->kind == FD_PIPE &&
+@@ -2410,12 +2757,13 @@
+          * slave output is buffered and readable, causing Qt/KDE KPtyDevice to
+          * treat every POLLIN as EOF and never read from the PTY. Probe with
+          * non-blocking poll(POLLIN) so buffered PTY data reports 4096 bytes
+-         * while pure POLLHUP (EOF) still reports 0. */
+-        if (avail == 0) {
++         * while pure/post-revoke POLLHUP (EOF) and slave fds still report 0. */
++        if (avail == 0 && !is_pts_slave) {
+             char ptyname[128] = {0};
+             if (isatty(host_fd) == 1 || ioctl(host_fd, TIOCPTYGNAME, ptyname) == 0) {
+                 struct pollfd pfd = { .fd = host_fd, .events = POLLIN, .revents = 0 };
+-                if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
++                if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) &&
++                    !(pfd.revents & POLLHUP))
+                     avail = 4096;
+             }
+         }
+@@ -2482,6 +2830,15 @@
+         return 0;
+     }
+ 
++    case LINUX_DMA_BUF_IOCTL_SYNC:
++    case LINUX_DMA_BUF_IOCTL_EXPORT_SYNC_FILE:
++    case LINUX_DMA_BUF_IOCTL_IMPORT_SYNC_FILE:
++        return dmabuf_handle_ioctl(g, &io_ref, request, arg);
++
++    case LINUX_SYNC_IOC_MERGE:
++    case LINUX_SYNC_IOC_FILE_INFO:
++        return sync_file_handle_ioctl(g, &io_ref, request, arg);
++
+     default:
+         if (request >= 0x8910 && request <= 0x8939)
+             return hl_container_net_ioctl(g, request, arg);
+diff --git a/src/syscall_poll.c b/src/syscall_poll.c
+--- a/src/syscall_poll.c
++++ b/src/syscall_poll.c
+@@ -269,6 +269,19 @@
+     return filtered;
+ }
+ 
++/* Mask Darwin post-revoke POLLHUP and spurious empty POLLIN/POLLRDNORM on a
++ * PTY master/slave while the peer stays open locally; keep POLLIN when
++ * readable bytes remain buffered so child output drains first. */
++static int ptmx_mask_post_revoke_revents(int host_fd, short *rev_inout) {
++    short rev = *rev_inout;
++    if (!(rev & POLLHUP)) return 0;
++    rev &= (short)~POLLHUP;
++    if ((rev & (POLLIN | POLLRDNORM)) && !hl_ptmx_has_readable_data(host_fd))
++        rev &= (short)~(POLLIN | POLLRDNORM);
++    *rev_inout = rev;
++    return 1;
++}
++
+ static int poll_filter_ptmx_pre_slave(struct pollfd *host_fds,
+                                       const linux_pollfd_t *guest_fds,
+                                       hl_fd_ref_t *refs,
+@@ -277,20 +290,32 @@
+     if (*ret_inout <= 0) return 0;
+     for (uint32_t i = 0; i < nfds; i++) {
+         if (host_fds[i].fd < 0 || host_fds[i].revents == 0) continue;
+-        if (hl_fd_kind(guest_fds[i].fd, &refs[i]) != FD_DEVICE) continue;
+-        if (!hl_fd_is_ptmx(guest_fds[i].fd)) continue;
+-        if (host_fds[i].revents & (POLLIN | POLLPRI)) {
++        int is_ptmx = (hl_fd_kind(guest_fds[i].fd, &refs[i]) == FD_DEVICE &&
++                       hl_fd_is_ptmx(guest_fds[i].fd));
++        int is_pts = (!is_ptmx && refs[i].of &&
++                      hl_pts_of_has_local_master(refs[i].of));
++        if (!is_ptmx && !is_pts) continue;
++        if ((host_fds[i].revents & POLLHUP) &&
++            !(host_fds[i].revents & (POLLPRI | POLLERR | POLLNVAL))) {
++            int mask_hup = is_ptmx
++                ? (hl_ptmx_is_pre_slave(host_fds[i].fd) ||
++                   hl_ptmx_has_local_slave(host_fds[i].fd))
++                : 1;
++            if (mask_hup) {
++                (void)ptmx_mask_post_revoke_revents(host_fds[i].fd, &host_fds[i].revents);
++                if (is_ptmx && (host_fds[i].revents & POLLIN))
++                    hl_ptmx_mark_fd_slave_seen(host_fds[i].fd);
++                if (host_fds[i].revents == 0 && *ret_inout > 0) {
++                    --(*ret_inout);
++                    filtered = 1;
++                }
++                continue;
++            }
++        }
++        if (is_ptmx && (host_fds[i].revents & (POLLIN | POLLPRI))) {
+             hl_ptmx_mark_fd_slave_seen(host_fds[i].fd);
+             continue;
+         }
+-        if ((host_fds[i].revents & POLLHUP) &&
+-            !(host_fds[i].revents & (POLLERR | POLLNVAL)) &&
+-            hl_ptmx_is_pre_slave(host_fds[i].fd)) {
+-            host_fds[i].revents &= (short)~POLLHUP;
+-            if (host_fds[i].revents == 0 && *ret_inout > 0)
+-                --(*ret_inout);
+-            filtered = 1;
+-        }
+     }
+     return filtered;
+ }
+@@ -501,13 +526,16 @@
+                     (uint16_t)(guest_fds[i].events & (POLLIN | POLLOUT));
+                 if (guest_fds[i].revents != 0)
+                     ready_now_count++;
+-            } else if (hl_fd_kind(gfd, &held.refs[i]) == FD_DEVICE &&
+-                       hl_fd_is_ptmx(gfd) &&
+-                       hl_ptmx_is_pre_slave(host_fds[i].fd)) {
+-                /* Darwin returns POLLHUP immediately on a /dev/ptmx master
+-                 * before the slave is opened (breaking libvte/kgx). Mask it
+-                 * out during blocking waits and probe every 10ms until the
+-                 * child opens /dev/pts/N, then resume 0% CPU kernel poll(). */
++            } else if ((hl_fd_kind(gfd, &held.refs[i]) == FD_DEVICE &&
++                        hl_fd_is_ptmx(gfd) &&
++                        hl_ptmx_should_mask_hup(host_fds[i].fd)) ||
++                       (held.refs[i].of &&
++                        hl_pts_of_should_mask_hup(held.refs[i].of, host_fds[i].fd))) {
++                /* Darwin returns POLLHUP on a /dev/ptmx master before the slave
++                 * is opened (breaking libvte/kgx) and on both master & parent
++                 * slave after a child session leader exits (vnode_revoke,
++                 * breaking util-linux script). Mask spurious POLLHUP during
++                 * waits and probe every 10ms until data or timeout arrives. */
+                 ptmx_orig_fds[i] = host_fds[i].fd;
+                 host_fds[i].fd = -1;
+                 ptmx_pre_count++;
+@@ -726,17 +754,35 @@
+                     .revents = 0,
+                 };
+                 int tpr = poll(&tp, 1, 0);
++                int is_ptmx = (hl_fd_kind(guest_fds[i].fd, &held.refs[i]) == FD_DEVICE &&
++                               hl_fd_is_ptmx(guest_fds[i].fd));
++                int has_data = (tpr > 0 && (tp.revents & (POLLIN | POLLRDNORM)))
++                    ? hl_ptmx_has_readable_data(ptmx_orig_fds[i]) : 0;
+                 int still_pre = (tpr > 0 && (tp.revents & POLLHUP) &&
+-                                 !(tp.revents & (POLLIN | POLLPRI | POLLERR | POLLNVAL)) &&
+-                                 hl_ptmx_is_pre_slave(ptmx_orig_fds[i]));
++                                 !(tp.revents & (POLLPRI | POLLERR | POLLNVAL)) &&
++                                 !has_data &&
++                                 (is_ptmx ? (hl_ptmx_is_pre_slave(ptmx_orig_fds[i]) ||
++                                             hl_ptmx_has_local_slave(ptmx_orig_fds[i]))
++                                          : hl_pts_of_has_local_master(held.refs[i].of)));
+                 if (!still_pre) {
+-                    hl_ptmx_mark_fd_slave_seen(ptmx_orig_fds[i]);
++                    if (is_ptmx && has_data) hl_ptmx_mark_fd_slave_seen(ptmx_orig_fds[i]);
+                     host_fds[i].fd = ptmx_orig_fds[i];
+                     ptmx_orig_fds[i] = -1;
+                     ptmx_pre_count--;
+                     if (tpr > 0 && tp.revents != 0) {
+-                        host_fds[i].revents = tp.revents;
+-                        ret++;
++                        if ((tp.revents & POLLHUP) &&
++                            (is_ptmx ? hl_ptmx_has_local_slave(host_fds[i].fd)
++                                     : hl_pts_of_has_local_master(held.refs[i].of))) {
++                            tp.revents &= (short)~POLLHUP;
++                            if ((tp.revents & (POLLIN | POLLRDNORM)) && !has_data)
++                                tp.revents &= (short)~(POLLIN | POLLRDNORM);
++                        }
++                        if (tp.revents != 0) {
++                            host_fds[i].revents = tp.revents;
++                            ret++;
++                        } else if (ret == 0) {
++                            ptmx_retry = 1;
++                        }
+                     } else if (ret == 0) {
+                         ptmx_retry = 1;
+                     }
+@@ -806,6 +852,22 @@
+         if ((rev & POLLHUP) && host_fds[i].fd >= 0 &&
+             held.refs[i].of && hl_container_is_netlink(held.refs[i].of)) {
+             rev &= (uint16_t)~POLLHUP;
++        } else if ((rev & POLLHUP) && host_fds[i].fd >= 0 &&
++                   hl_fd_kind(guest_fds[i].fd, &held.refs[i]) == FD_DEVICE &&
++                   hl_fd_is_ptmx(guest_fds[i].fd) &&
++                   hl_ptmx_has_local_slave(host_fds[i].fd)) {
++            /* Match Linux PTY semantics: while this process still holds an
++             * open slave fd, Darwin's session-leader vnode_revoke() must not
++             * surface POLLHUP or spurious empty POLLIN on the master. */
++            short srev = (short)rev;
++            (void)ptmx_mask_post_revoke_revents(host_fds[i].fd, &srev);
++            rev = (uint16_t)srev;
++        } else if ((rev & POLLHUP) && host_fds[i].fd >= 0 &&
++                   held.refs[i].of &&
++                   hl_pts_of_has_local_master(held.refs[i].of)) {
++            short srev = (short)rev;
++            (void)ptmx_mask_post_revoke_revents(host_fds[i].fd, &srev);
++            rev = (uint16_t)srev;
+         } else if (host_fds[i].fd >= 0 &&
+                    hl_fd_kind(guest_fds[i].fd, &held.refs[i]) == FD_SOCKET) {
+             if (rev & POLLHUP) {
+@@ -1815,7 +1877,7 @@
+     fresh.is_ptmx = (new_ref.kind == FD_DEVICE && hl_fd_is_ptmx(fd)) ? 1 : 0;
+     fresh.ptmx_pre_slave = (fresh.is_ptmx &&
+                             (ev.events & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP)) &&
+-                            hl_ptmx_is_pre_slave(fresh.host_fd)) ? 1 : 0;
++                            hl_ptmx_should_mask_hup(fresh.host_fd)) ? 1 : 0;
+     fresh.generation = ++epoll_generation;
+     if (op == LINUX_EPOLL_CTL_MOD && (reg->active || reg->oneshot_armed)) {
+         if (reg->active)
+@@ -1943,7 +2005,7 @@
+         reg->is_ptmx = (ref.kind == FD_DEVICE && hl_fd_is_ptmx(fd)) ? 1 : 0;
+         reg->ptmx_pre_slave = (reg->is_ptmx &&
+                                (reg->events & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP)) &&
+-                               hl_ptmx_is_pre_slave(reg->host_fd)) ? 1 : 0;
++                               hl_ptmx_should_mask_hup(reg->host_fd)) ? 1 : 0;
+         reg->oneshot_armed = regs[i].oneshot_fired != 0;
+ 
+         /* EV_ONESHOT removes the host filter after delivery.  Preserve that
+@@ -2102,7 +2164,7 @@
+                 epoll_reg_t *reg = &inst->regs[fd];
+                 if (!reg->active || reg->oneshot_armed || !reg->ptmx_pre_slave)
+                     continue;
+-                if (reg->host_fd < 0 || !hl_ptmx_is_pre_slave(reg->host_fd)) {
++                if (reg->host_fd < 0 || !hl_ptmx_should_mask_hup(reg->host_fd)) {
+                     reg->ptmx_pre_slave = 0;
+                     int prev = atomic_load_explicit(&inst->ptmx_pre_count, memory_order_relaxed);
+                     if (prev > 0)
+@@ -2351,7 +2413,7 @@
+                 }
+                 if (kevents[i].filter == EVFILT_READ && reg->is_ptmx && reg->host_fd >= 0) {
+                     if ((kevents[i].flags & EV_EOF) && kevents[i].data == 0 &&
+-                        hl_ptmx_is_pre_slave(reg->host_fd)) {
++                        hl_ptmx_should_mask_hup(reg->host_fd)) {
+                         if (!reg->ptmx_pre_slave) {
+                             struct kevent del;
+                             EV_SET(&del, reg->host_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+@@ -2520,7 +2582,9 @@
+                 seq_bits |= lbits;
+             }
+             if ((kevents[i].flags & EV_EOF) &&
+-                !(reg->of && hl_container_is_netlink(reg->of))) {
++                !(reg->of && hl_container_is_netlink(reg->of)) &&
++                !(reg->is_ptmx && reg->host_fd >= 0 &&
++                  hl_ptmx_has_local_slave(reg->host_fd))) {
+                 bits |= epoll_ev_eof_hup(&kevents[i], reg);
+                 if (kevents[i].filter == EVFILT_READ &&
+                     (reg->events & LINUX_EPOLLRDHUP))
+diff --git a/src/syscall_proc.c b/src/syscall_proc.c
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -1227,7 +1227,14 @@
+     }
+ }
+ 
++static _Atomic uint64_t g_proc_child_exit_seq;
++
++uint64_t proc_child_exit_seq(void) {
++    return atomic_load_explicit(&g_proc_child_exit_seq, memory_order_acquire);
++}
++
+ static void proc_publish_exit_unlocked(proc_entry_t *p) {
++    atomic_fetch_add_explicit(&g_proc_child_exit_seq, 1, memory_order_release);
+     if (child_notice_count < PROC_TABLE_SIZE)
+         child_notices[child_notice_count++] = (child_notice){p->guest_pid, p->exit_status};
+     /* A guest waiter may reap during discovery, before NOTE_EXIT is armed. */
+diff --git a/src/syscall_proc.h b/src/syscall_proc.h
+--- a/src/syscall_proc.h
++++ b/src/syscall_proc.h
+@@ -125,6 +125,8 @@
+ 
+ /* Count currently running (non-exited) direct child processes. */
+ int proc_active_child_count(void);
++/* Monotonic counter bumped whenever any child exit is published. */
++uint64_t proc_child_exit_seq(void);
+ 
+ /* Register a child process in the process table.
+  * Returns 0 on success, -1 if the table is full. */
+diff --git a/src/thread.c b/src/thread.c
+--- a/src/thread.c
++++ b/src/thread.c
+@@ -11,6 +11,7 @@
+ #include "thread.h"
+ #include "syscall_internal.h"
+ #include "hl_seccomp.h"
++#include "hl_ns.h"
+ #include "futex.h"
+ #include "syscall_poll.h"
+ #include "syscall_proc.h"
+@@ -277,6 +278,8 @@
+         }
+     }
+     pthread_mutex_unlock(&thread_lock);
++    if (result && current_thread)
++        hl_ns_thread_inherit(current_thread->guest_tid, tid);
+ 
+     return result;
+ }
+@@ -318,6 +321,7 @@
+     hl_seccomp_release(t->seccomp_filter);
+     t->seccomp_filter = NULL;
+     int32_t registered_tid = t->container_thread ? (int32_t)t->guest_tid : 0;
++    int64_t deact_tid = t->guest_tid;
+     hl_fd_table_t *files = t->files;
+     t->files = NULL;
+     t->active = 0;
+@@ -331,6 +335,7 @@
+      * condvars when the slot is reused via thread_alloc(). */
+ 
+     pthread_mutex_unlock(&thread_lock);
++    hl_ns_thread_exit(deact_tid);
+     if (registered_tid) hl_container_unregister_thread(registered_tid);
+     hl_fd_put_table(files);
+ }
+diff --git a/src/vfs.c b/src/vfs.c
+--- a/src/vfs.c
++++ b/src/vfs.c
+@@ -516,6 +516,66 @@
+     return hl_vfs_add_bind(norm_guest, host_path ? norm_host : NULL, flags);
+ }
+ 
++int hl_vfs_bind_submounts(const char *src_guest_prefix,
++                          const char *dst_guest_prefix,
++                          uint32_t extra_flags) {
++    if (!src_guest_prefix || src_guest_prefix[0] != '/' ||
++        !dst_guest_prefix || dst_guest_prefix[0] != '/')
++        return 0;
++
++    char src_norm[HL_VFS_PATH_MAX], dst_norm[HL_VFS_PATH_MAX];
++    snprintf(src_norm, sizeof(src_norm), "%s", src_guest_prefix);
++    strip_trailing_slash(src_norm);
++    snprintf(dst_norm, sizeof(dst_norm), "%s", dst_guest_prefix);
++    strip_trailing_slash(dst_norm);
++    if (strcmp(src_norm, dst_norm) == 0) return 0;
++
++    size_t slen = strlen(src_norm);
++    size_t dlen = strlen(dst_norm);
++    int src_is_root = (slen == 1 && src_norm[0] == '/');
++    int dst_is_root = (dlen == 1 && dst_norm[0] == '/');
++
++    hl_mount_t *snap = calloc(HL_VFS_MAX_MOUNTS, sizeof(*snap));
++    if (!snap) return 0;
++
++    hl_vfs_t *v = hl_vfs_get();
++    int nsnap = 0;
++    pthread_mutex_lock(&vfs_lock);
++    for (int i = 0; i < v->nmounts && nsnap < HL_VFS_MAX_MOUNTS; i++) {
++        const hl_mount_t *m = &v->mounts[i];
++        if (m->flags & HL_MOUNT_OLDROOT) continue;
++        if (src_is_root) {
++            if (m->guest_prefix[0] != '/' || m->guest_prefix[1] == '\0') continue;
++        } else {
++            if (strncmp(m->guest_prefix, src_norm, slen) != 0 ||
++                m->guest_prefix[slen] != '/')
++                continue;
++        }
++        /* Avoid recursive self-duplication if dst_norm lies inside src_norm. */
++        if (!dst_is_root && strncmp(m->guest_prefix, dst_norm, dlen) == 0 &&
++            (m->guest_prefix[dlen] == '\0' || m->guest_prefix[dlen] == '/'))
++            continue;
++        snap[nsnap++] = *m;
++    }
++    pthread_mutex_unlock(&vfs_lock);
++
++    int copied = 0;
++    for (int i = 0; i < nsnap; i++) {
++        const char *suf = src_is_root ? snap[i].guest_prefix
++                                      : (snap[i].guest_prefix + slen);
++        char new_dst[HL_VFS_PATH_MAX];
++        int need = dst_is_root
++            ? snprintf(new_dst, sizeof(new_dst), "%s", suf)
++            : snprintf(new_dst, sizeof(new_dst), "%s%s", dst_norm, suf);
++        if (need <= 0 || (size_t)need >= sizeof(new_dst)) continue;
++        uint32_t mflags = (snap[i].flags & ~HL_MOUNT_HOST_CANONICAL) | extra_flags;
++        if (hl_vfs_upsert_bind(new_dst, snap[i].host_path, mflags) == 0)
++            copied++;
++    }
++    free(snap);
++    return copied;
++}
++
+ int hl_vfs_remove_bind(const char *guest_prefix, int recursive) {
+     hl_vfs_t *v = hl_vfs_get();
+     if (!guest_prefix || guest_prefix[0] != '/') return -LINUX_EINVAL;
+@@ -661,6 +721,7 @@
+         vfs_rootfd_retire_mount(0);
+     }
+     if (reset_cwd) (void)hl_ns_fs_cwd_set("/");
++    if (removed > 0) hl_ns_save_mnt_vfs();
+     if (removed > 0 && hl_trace_on(HL_TRACE_FS))
+         hl_trace(HL_TRACE_FS, "detach-oldroot removed=%d", removed);
+     return removed;
+@@ -803,6 +864,7 @@
+     free(next);
+ 
+     hl_vfs_set_cwd("/");
++    hl_ns_save_mnt_vfs();
+ 
+     if (hl_trace_on(HL_TRACE_FS))
+         hl_trace(HL_TRACE_FS, "pivot_root new=%s host=%s put_old=%s detached=%d nmounts=%d",
+@@ -861,6 +923,23 @@
+     return -1;
+ }
+ 
++/* True when a virtual mount (proc, sysfs, cgroup2, or virtual bind) is still
++ * staged below a future container rootfs before pivot_root (e.g.
++ * /var/lib/containers/.../merged/sys). Virtual emulators only serve paths
++ * rooted at /proc, /sys, or /dev; while staged, resolve through the enclosing
++ * real mount so crun's openat2("proc"), openat2("sys"), and
++ * openat2("sys/fs/cgroup") see the underlying rootfs mountpoint directories. */
++static int vfs_virtual_mount_staged(const hl_mount_t *m) {
++    if (m->flags & HL_MOUNT_PROCFS)
++        return strcmp(m->guest_prefix, "/proc") != 0;
++    if (!(m->flags & HL_MOUNT_VIRTUAL))
++        return 0;
++    const char *gp = m->guest_prefix;
++    return strcmp(gp, "/proc") != 0 && strncmp(gp, "/proc/", 6) != 0 &&
++           strcmp(gp, "/sys") != 0 && strncmp(gp, "/sys/", 5) != 0 &&
++           strcmp(gp, "/dev") != 0 && strncmp(gp, "/dev/", 5) != 0;
++}
++
+ /* Longest-prefix mount lookup. */
+ static const hl_mount_t *find_mount(const hl_vfs_t *v, const char *guest_abs) {
+     const hl_mount_t *best = NULL;
+@@ -874,9 +953,7 @@
+         if (guest_abs[len] != '\0' && guest_abs[len] != '/' &&
+             !(len == 1 && m->guest_prefix[0] == '/'))
+             continue;
+-        /* proc emulation only handles /proc. While the mount is staged
+-         * below a future root, resolve through the enclosing mount. */
+-        if ((m->flags & HL_MOUNT_PROCFS) && strcmp(m->guest_prefix, "/proc"))
++        if (vfs_virtual_mount_staged(m))
+             continue;
+         if (len >= best_len) {
+             best = m;
+@@ -1158,7 +1235,9 @@
+ }
+ 
+ /* True when guest_abs is "/" or a proper ancestor directory of some mount
+- * point, e.g. "/home" for a mount at "/home/user". */
++ * point, e.g. "/home" for a mount at "/home/user". Also treat active virtual
++ * root directories ("/sys", "/proc") as synthetic directories when mounted
++ * without a host backing path. */
+ static int mount_ancestor(const hl_vfs_t *v, const char *guest_abs) {
+     if (guest_abs[0] == '/' && guest_abs[1] == '\0') return 1;   /* "/" */
+     size_t len = strlen(guest_abs);
+@@ -1167,6 +1246,11 @@
+         const char *gp = v->mounts[i].guest_prefix;
+         if (strncmp(gp, guest_abs, len) == 0 && gp[len] == '/')
+             return 1;
++        if ((v->mounts[i].flags & HL_MOUNT_VIRTUAL) &&
++            !vfs_virtual_mount_staged(&v->mounts[i]) &&
++            strcmp(gp, guest_abs) == 0 &&
++            (strcmp(gp, "/sys") == 0 || strcmp(gp, "/proc") == 0))
++            return 1;
+     }
+     return 0;
+ }
+diff --git a/src/vfs.h b/src/vfs.h
+--- a/src/vfs.h
++++ b/src/vfs.h
+@@ -92,6 +92,11 @@
+ /* Update an existing bind with the same guest_prefix, or add a new one. */
+ int hl_vfs_upsert_bind(const char *guest_prefix, const char *host_path,
+                        uint32_t flags);
++/* Propagate existing submounts strictly beneath src_guest_prefix under
++ * dst_guest_prefix (for recursive MS_BIND | MS_REC). Returns count copied. */
++int hl_vfs_bind_submounts(const char *src_guest_prefix,
++                          const char *dst_guest_prefix,
++                          uint32_t extra_flags);
+ /* Remove a bind mount by exact guest_prefix (and submounts when recursive != 0).
+  * Returns 0 if removed, negative Linux errno if not found. */
+ int hl_vfs_remove_bind(const char *guest_prefix, int recursive);

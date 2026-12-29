@@ -11,7 +11,7 @@ pub mod hvf_fork;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -49,7 +49,8 @@ pub use hypercage_fuse::FuseBroker;
 pub use hypercage_hvf;
 use hypercage_host_security::HostPrivilegeRatchet;
 pub use hypercage_kernel::{
-    CapabilityPolicy, HostExecPolicy, KernelHostGateway, MachOKind, PortalClass, VirtNetContext,
+    parse_tcp_unix_proxy_spec, CapabilityPolicy, HostExecPolicy, KernelHostGateway, MachOKind,
+    PortalClass, TcpUnixProxySpec, UnixBridgeHostGateway, VirtNetContext,
 };
 use hypercage_kernel::{
     load_elf64_with_interp, AuditStats, CloneThreadRequest, EventBus, FutexTable, GuestKernel,
@@ -76,8 +77,10 @@ pub struct SandboxConfig {
     pub initial_cwd: PathBuf,
     pub root_writable: bool,
     pub ro_binds: Vec<MountSpec>,
-    /// Writable host directory bind mounts (`--bind host:guest` / `HL_VFS_MOUNTS`).
+    /// Writable host directory bind mounts (`--rw-bind host:guest` / `--bind host:guest` / `HL_VFS_MOUNTS`).
     pub rw_binds: Vec<MountSpec>,
+    /// Static guest-TCP to host-Unix-socket proxy routes (`--tcp-unix-proxy <guest-ip:port=host-unix-path>`).
+    pub tcp_unix_proxies: Vec<TcpUnixProxySpec>,
     /// Pre-mounted in-memory `tmpfs` directories inside the guest (e.g. `"/tmp"`).
     pub tmpfs_mounts: Vec<PathBuf>,
     pub no_net: bool,
@@ -149,6 +152,8 @@ impl fmt::Debug for SandboxConfig {
             .field("initial_cwd", &self.initial_cwd)
             .field("root_writable", &self.root_writable)
             .field("ro_binds", &self.ro_binds)
+            .field("rw_binds", &self.rw_binds)
+            .field("tcp_unix_proxies", &self.tcp_unix_proxies)
             .field("no_net", &self.no_net)
             .field("enforce_portals", &self.enforce_portals)
             .field("allow_vulkan_unsafe", &self.allow_vulkan_unsafe)
@@ -180,6 +185,7 @@ impl SandboxConfig {
             root_writable: true,
             ro_binds: Vec::new(),
             rw_binds: Vec::new(),
+            tcp_unix_proxies: Vec::new(),
             tmpfs_mounts: Vec::new(),
             no_net: true,
             enforce_portals: true,
@@ -238,6 +244,7 @@ impl SandboxConfig {
             root_writable: true,
             ro_binds: Vec::new(),
             rw_binds: Vec::new(),
+            tcp_unix_proxies: Vec::new(),
             tmpfs_mounts: Vec::new(),
             no_net: true,
             enforce_portals: false,
@@ -361,8 +368,14 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     kcfg.initial_cwd = config.initial_cwd.clone();
     kcfg.root_writable = config.root_writable;
     kcfg.ro_binds = config.ro_binds.clone();
+    kcfg.rw_binds = config.rw_binds.clone();
+    kcfg.tcp_unix_proxies = config.tcp_unix_proxies.clone();
     kcfg.tmpfs_mounts = config.tmpfs_mounts.clone();
-    kcfg.no_net = config.no_net;
+    kcfg.no_net = if !config.tcp_unix_proxies.is_empty() {
+        false
+    } else {
+        config.no_net
+    };
     kcfg.allow_vulkan_unsafe = config.allow_vulkan_unsafe;
     let mut cap_policy = config.capability_policy_override.clone().unwrap_or_else(|| {
         if config.enforce_portals {
@@ -395,7 +408,15 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     kcfg.argv = argv.to_vec();
     kcfg.custom_devices = config.custom_devices.clone();
     kcfg.fuse_broker = config.fuse_broker.clone();
-    kcfg.virt_net = config.virt_net.clone();
+    kcfg.virt_net = config.virt_net.clone().or_else(|| {
+        if config.tcp_unix_proxies.is_empty() {
+            None
+        } else {
+            Some(VirtNetContext::isolated_with_tcp_unix_proxies(
+                &config.tcp_unix_proxies,
+            ))
+        }
+    });
     kcfg.host_lock_backend = Some(Arc::new(LinuxHostFileLockBackend::new()));
     kcfg.ram_size = config.ram_size;
     kcfg.host_exec_policy = config.host_exec_policy;
@@ -604,6 +625,9 @@ const KVM_CCTRL_PTRACE_ATTACH: u32 = 0x0100_0000;
 const KVM_CCTRL_PTRACE_CONT: u32 = 0x0200_0000;
 const KVM_CCTRL_PTRACE_DETACH: u32 = 0x0300_0000;
 const KVM_CCTRL_EPOLL_REPLY: u32 = 0x0400_0000;
+const KVM_CCTRL_PGID: u32 = 0x0500_0000;
+const KVM_CCTRL_KILL_OWN_PGID: u32 = 0x0600_0000;
+const KVM_CCTRL_REPARENT: u32 = 0x0700_0000;
 
 // Encoded control events sent over the existing 24-byte child->parent signal pipe.
 const KVM_PCTRL_MASK: u32 = 0xFF00_0000;
@@ -613,10 +637,22 @@ const KVM_PCTRL_CONT: u32 = 0x0300_0000;
 const KVM_PCTRL_ASYNC: u32 = 0x0400_0000;
 const KVM_PCTRL_PIPE_WRITE: u32 = 0x0500_0000;
 const KVM_PCTRL_EPOLL_CLAIM: u32 = 0x0600_0000;
+const KVM_PCTRL_PGID: u32 = 0x0700_0000;
+const KVM_PCTRL_EXECED: u32 = 0x0800_0000;
+const KVM_PCTRL_STATE: u32 = 0x0900_0000;
+const KVM_PCTRL_SHM_NATTCH: u32 = 0x0A00_0000;
+const KVM_PCTRL_TIMES: u32 = 0x0B00_0000;
+const KVM_PCTRL_KILL_PGID: u32 = 0x0C00_0000;
+const KVM_PCTRL_ADOPT_RUNNING: u32 = 0x0D00_0000;
+const KVM_PCTRL_ADOPT_EXITED: u32 = 0x0E00_0000;
 
 struct RunningKvmChild {
     reader: ChildStatusReader,
     pgid: u32,
+    execed: bool,
+    proc_state: char,
+    utime_ticks: u64,
+    stime_ticks: u64,
     ptraced: bool,
     stopped_sig: Option<i32>,
     is_currently_stopped: bool,
@@ -624,12 +660,16 @@ struct RunningKvmChild {
     continued: bool,
     ptrace_options: u64,
     ptrace_event_msg: u64,
+    adopted_by_parent: bool,
 }
 
 struct ChildrenInner {
     running: Vec<RunningKvmChild>,
-    inproc_running: Vec<(i32, u32)>,        // (guest_pid, pgid) for CLONE_VM|CLONE_FS children
-    exited: Vec<(i32, i32, i32, u32)>,      // (guest_pid, host_pid, wstatus, pgid)
+    inproc_running: Vec<(i32, u32)>,               // (guest_pid, pgid) for CLONE_VM|CLONE_FS children
+    adopted_running: Vec<(i32, u32)>,              // (guest_pid, pgid) for subreaper / CLONE_PARENT children
+    adopted_exited_pending: Vec<(i32, i32)>,       // (guest_pid, wstatus) for CLONE_PARENT children that exited before sibling
+    relay_readers: Vec<ChildStatusReader>,         // exited intermediate children still relaying adopted grandchildren
+    exited: Vec<(i32, i32, i32, u32, u64, u64)>,   // (guest_pid, host_pid, wstatus, pgid, utime, stime)
     pending_reap_pids: Vec<i32>,
     watcher_started: bool,
     shutdown: bool,
@@ -644,23 +684,39 @@ struct SharedChildrenState {
     event_bus: Arc<EventBus>,
     known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
     known_child_host_pids: Arc<Mutex<BTreeMap<i32, i32>>>,
+    known_child_wstatus: Arc<Mutex<BTreeMap<i32, i32>>>,
+    sysvipc: Arc<hypercage_kernel::sysvipc::SysvIpcState>,
+    child_utime_ticks: Arc<AtomicU64>,
+    child_stime_ticks: Arc<AtomicU64>,
+    self_pgid: Arc<AtomicU32>,
+    kicker: KvmVcpuKicker,
     uid: u32,
     pipe_epoll_gen: Mutex<HashMap<u64, (u64, u64)>>,
 }
 
 impl SharedChildrenState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         signals: Arc<SignalState>,
         futex: Arc<FutexTable>,
         event_bus: Arc<EventBus>,
         known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
         known_child_host_pids: Arc<Mutex<BTreeMap<i32, i32>>>,
+        known_child_wstatus: Arc<Mutex<BTreeMap<i32, i32>>>,
+        sysvipc: Arc<hypercage_kernel::sysvipc::SysvIpcState>,
+        child_utime_ticks: Arc<AtomicU64>,
+        child_stime_ticks: Arc<AtomicU64>,
+        self_pgid: Arc<AtomicU32>,
+        kicker: KvmVcpuKicker,
         uid: u32,
     ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(ChildrenInner {
                 running: Vec::new(),
                 inproc_running: Vec::new(),
+                adopted_running: Vec::new(),
+                adopted_exited_pending: Vec::new(),
+                relay_readers: Vec::new(),
                 exited: Vec::new(),
                 pending_reap_pids: Vec::new(),
                 watcher_started: false,
@@ -673,12 +729,22 @@ impl SharedChildrenState {
             event_bus,
             known_children,
             known_child_host_pids,
+            known_child_wstatus,
+            sysvipc,
+            child_utime_ticks,
+            child_stime_ticks,
+            self_pgid,
+            kicker,
             uid,
             pipe_epoll_gen: Mutex::new(HashMap::new()),
         })
     }
 
-    fn mark_child_exited(&self, gpid: i32) {
+    fn mark_child_exited(&self, gpid: i32, wstatus: i32) {
+        self.known_child_wstatus
+            .lock()
+            .unwrap()
+            .insert(gpid, wstatus);
         if let Some(flag) = self.known_children.lock().unwrap().get(&gpid) {
             flag.store(true, Ordering::Release);
             self.event_bus.notify();
@@ -710,11 +776,11 @@ impl SharedChildrenState {
             } else {
                 0
             };
-            g.exited.push((gpid, 0, wstatus, pg));
+            g.exited.push((gpid, 0, wstatus, pg, 0, 0));
             pg
         };
         let _ = pgid;
-        self.mark_child_exited(gpid);
+        self.mark_child_exited(gpid, wstatus);
         let sig = wstatus & 0x7F;
         let si_code = if sig == 0 { CLD_EXITED } else { CLD_KILLED };
         self.signals.queue_to_process(PendingSignal {
@@ -727,10 +793,20 @@ impl SharedChildrenState {
         });
         self.futex.notify_signals();
         self.event_bus.notify();
+        self.kicker.kick();
         self.cvar.notify_all();
     }
 
     fn push_child(self: &Arc<Self>, reader: ChildStatusReader, pgid: u32) {
+        self.push_child_ex(reader, pgid, false);
+    }
+
+    fn push_child_ex(
+        self: &Arc<Self>,
+        reader: ChildStatusReader,
+        pgid: u32,
+        adopted_by_parent: bool,
+    ) {
         self.known_children
             .lock()
             .unwrap()
@@ -744,6 +820,10 @@ impl SharedChildrenState {
             g.running.push(RunningKvmChild {
                 reader,
                 pgid,
+                execed: false,
+                proc_state: 'R',
+                utime_ticks: 0,
+                stime_ticks: 0,
                 ptraced: false,
                 stopped_sig: None,
                 is_currently_stopped: false,
@@ -751,6 +831,7 @@ impl SharedChildrenState {
                 continued: false,
                 ptrace_options: 0,
                 ptrace_event_msg: 0,
+                adopted_by_parent,
             });
             if !g.watcher_started {
                 g.watcher_started = true;
@@ -771,14 +852,55 @@ impl SharedChildrenState {
         self.cvar.notify_all();
     }
 
+    /// Take running children that must be relayed to our parent (either `CLONE_PARENT`
+    /// children or orphaned descendants under an ancestor subreaper).
+    fn prepare_exit_adoptions(
+        &self,
+        ancestor_subreaper_pid: u32,
+        parent_sig_tx: Option<&Arc<ParentSignalSender>>,
+    ) -> Vec<ChildStatusReader> {
+        let mut relay = Vec::new();
+        let mut g = self.inner.lock().unwrap();
+        if let Some(tx) = parent_sig_tx {
+            for (gpid, ws) in g.adopted_exited_pending.drain(..) {
+                let _ = tx.send_signal(KVM_PCTRL_ADOPT_EXITED, ws, gpid, None);
+            }
+        }
+        let mut i = 0usize;
+        while i < g.running.len() {
+            if g.running[i].adopted_by_parent || ancestor_subreaper_pid != 0 {
+                let ch = g.running.remove(i);
+                if !ch.adopted_by_parent && ancestor_subreaper_pid != 0 {
+                    let _ = ch
+                        .reader
+                        .send_signal(KVM_CCTRL_REPARENT | (ancestor_subreaper_pid & 0x00FF_FFFF));
+                    if let Some(tx) = parent_sig_tx {
+                        let _ = tx.send_signal(
+                            KVM_PCTRL_ADOPT_RUNNING,
+                            ch.pgid as i32,
+                            ch.reader.guest_pid,
+                            None,
+                        );
+                    }
+                }
+                relay.push(ch.reader);
+            } else {
+                i += 1;
+            }
+        }
+        relay
+    }
+
     /// Drain pending packets on a child's `psig` pipe, updating ptrace/stop/cont state in place
-    /// and collecting any normal signals or async-IO forwards for delivery after releasing `inner`.
+    /// and collecting any normal signals, async-IO forwards, or adoption events for delivery.
     fn drain_child_ctrl_packets(
         &self,
         child: &mut RunningKvmChild,
         parent_signals: &mut Vec<(u32, i32, i32, Option<u64>)>,
         async_forwards: &mut Vec<(i32, i32, u32)>,
-        notify_sigchld: &mut Vec<(i32, i32)>, // (gpid, si_code)
+        pgid_kills: &mut Vec<(u32, u32, i32)>, // (target_pgid, signum, sender_pid)
+        notify_sigchld: &mut Vec<(i32, i32)>,  // (gpid, si_code)
+        adopted_events: &mut Vec<(bool, i32, i32)>, // (is_running, gpid, pgid_or_wstatus)
     ) -> bool {
         let mut changed = false;
         while let Some(pkt) = child.reader.try_read_parent_signal() {
@@ -799,12 +921,14 @@ impl SharedChildrenState {
                     child.is_currently_stopped = true;
                     child.last_stop_sig = stop_sig as u32;
                     child.continued = false;
+                    child.proc_state = 'T';
                     notify_sigchld.push((child.reader.guest_pid, CLD_STOPPED));
                 }
                 KVM_PCTRL_CONT => {
                     child.stopped_sig = None;
                     child.is_currently_stopped = false;
                     child.continued = true;
+                    child.proc_state = 'R';
                     notify_sigchld.push((child.reader.guest_pid, CLD_CONTINUED));
                 }
                 KVM_PCTRL_ASYNC => {
@@ -824,22 +948,127 @@ impl SharedChildrenState {
                         .reader
                         .send_signal(KVM_CCTRL_EPOLL_REPLY | u32::from(won));
                 }
+                KVM_PCTRL_PGID => {
+                    if si_code > 0 {
+                        child.pgid = si_code as u32;
+                    }
+                }
+                KVM_PCTRL_EXECED => {
+                    child.execed = true;
+                }
+                KVM_PCTRL_STATE => {
+                    let ch = (word & 0xFF) as u8 as char;
+                    if matches!(ch, 'R' | 'S' | 'T' | 'Z') {
+                        child.proc_state = ch;
+                    }
+                }
+                KVM_PCTRL_SHM_NATTCH => {
+                    let shmid = si_pid;
+                    let delta = i64::from(si_code);
+                    self.sysvipc
+                        .shm_adjust_nattch(shmid, delta, child.reader.guest_pid);
+                }
+                KVM_PCTRL_TIMES => {
+                    child.utime_ticks = child.utime_ticks.saturating_add(si_pid.max(0) as u64);
+                    child.stime_ticks = child.stime_ticks.saturating_add(si_code.max(0) as u64);
+                }
+                KVM_PCTRL_KILL_PGID => {
+                    let sig = word & 0xFF;
+                    if si_code > 0 {
+                        pgid_kills.push((si_code as u32, sig, si_pid));
+                    }
+                }
+                KVM_PCTRL_ADOPT_RUNNING => {
+                    if si_pid > 0 {
+                        adopted_events.push((true, si_pid, si_code));
+                    }
+                }
+                KVM_PCTRL_ADOPT_EXITED => {
+                    if si_pid > 0 {
+                        adopted_events.push((false, si_pid, si_code));
+                    }
+                }
                 _ => {}
             }
         }
         changed
     }
 
+    fn apply_adopted_events(
+        &self,
+        g: &mut ChildrenInner,
+        adopted_events: &mut Vec<(bool, i32, i32)>,
+        newly_exited: &mut Vec<(i32, i32, i32, u32, u64, u64)>,
+    ) -> bool {
+        let mut changed = false;
+        for (is_running, gpid, arg) in adopted_events.drain(..) {
+            changed = true;
+            if is_running {
+                let pgid = arg.max(0) as u32;
+                if !g.adopted_running.iter().any(|&(p, _)| p == gpid) {
+                    g.adopted_running.push((gpid, pgid));
+                    self.known_children
+                        .lock()
+                        .unwrap()
+                        .insert(gpid, Arc::new(AtomicBool::new(false)));
+                }
+            } else {
+                let pgid = if let Some(pos) = g.adopted_running.iter().position(|&(p, _)| p == gpid)
+                {
+                    g.adopted_running.remove(pos).1
+                } else {
+                    0
+                };
+                newly_exited.push((gpid, 0, arg, pgid, 0, 0));
+            }
+        }
+        changed
+    }
+
+    fn drain_relay_readers(
+        &self,
+        g: &mut ChildrenInner,
+        adopted_events: &mut Vec<(bool, i32, i32)>,
+    ) -> bool {
+        let mut changed = false;
+        for reader in &g.relay_readers {
+            while let Some((word, si_code, si_pid, _)) = reader.try_read_parent_signal() {
+                match word & KVM_PCTRL_MASK {
+                    KVM_PCTRL_ADOPT_RUNNING if si_pid > 0 => {
+                        adopted_events.push((true, si_pid, si_code));
+                        changed = true;
+                    }
+                    KVM_PCTRL_ADOPT_EXITED if si_pid > 0 => {
+                        adopted_events.push((false, si_pid, si_code));
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if g.adopted_running.is_empty() && !g.relay_readers.is_empty() && !changed {
+            for r in g.relay_readers.drain(..) {
+                if r.host_pid > 0 {
+                    g.pending_reap_pids.push(r.host_pid);
+                }
+            }
+            reap_host_pids_nonblocking(&mut g.pending_reap_pids);
+        }
+        changed
+    }
+
     fn watcher_loop(&self) {
         loop {
-            let mut newly_exited: Vec<(i32, i32, i32, u32)> = Vec::new();
+            let mut newly_exited: Vec<(i32, i32, i32, u32, u64, u64)> = Vec::new();
             let mut parent_signals: Vec<(u32, i32, i32, Option<u64>)> = Vec::new();
             let mut async_forwards: Vec<(i32, i32, u32)> = Vec::new();
+            let mut pgid_kills: Vec<(u32, u32, i32)> = Vec::new();
             let mut stop_cont_sigchld: Vec<(i32, i32)> = Vec::new();
+            let mut adopted_events: Vec<(bool, i32, i32)> = Vec::new();
             let mut ctrl_changed = false;
             {
                 let mut g = self.inner.lock().unwrap();
-                while g.running.is_empty() && !g.shutdown {
+                while g.running.is_empty() && g.adopted_running.is_empty() && !g.shutdown {
                     g = self.cvar.wait(g).unwrap();
                 }
                 if g.shutdown {
@@ -851,7 +1080,9 @@ impl SharedChildrenState {
                         &mut g.running[i],
                         &mut parent_signals,
                         &mut async_forwards,
+                        &mut pgid_kills,
                         &mut stop_cont_sigchld,
+                        &mut adopted_events,
                     ) {
                         ctrl_changed = true;
                     }
@@ -861,7 +1092,9 @@ impl SharedChildrenState {
                                 &mut g.running[i],
                                 &mut parent_signals,
                                 &mut async_forwards,
+                                &mut pgid_kills,
                                 &mut stop_cont_sigchld,
+                                &mut adopted_events,
                             ) {
                                 ctrl_changed = true;
                             }
@@ -871,11 +1104,25 @@ impl SharedChildrenState {
                                 gpid
                             };
                             let removed = g.running.remove(i);
+                            if removed.adopted_by_parent {
+                                g.adopted_exited_pending.push((actual_gpid, wstatus));
+                                if removed.reader.host_pid > 0 {
+                                    g.pending_reap_pids.push(removed.reader.host_pid);
+                                }
+                                continue;
+                            }
+                            let had_adopts = !adopted_events.is_empty() || !g.adopted_running.is_empty();
+                            let host_pid = if had_adopts { 0 } else { removed.reader.host_pid };
+                            if had_adopts {
+                                g.relay_readers.push(removed.reader);
+                            }
                             newly_exited.push((
                                 actual_gpid,
-                                removed.reader.host_pid,
+                                host_pid,
                                 wstatus,
                                 removed.pgid,
+                                removed.utime_ticks,
+                                removed.stime_ticks,
                             ));
                         }
                         Ok(None) => {
@@ -888,9 +1135,20 @@ impl SharedChildrenState {
                                 removed.reader.host_pid,
                                 9,
                                 removed.pgid,
+                                removed.utime_ticks,
+                                removed.stime_ticks,
                             ));
                         }
                     }
+                }
+                if self.apply_adopted_events(&mut g, &mut adopted_events, &mut newly_exited) {
+                    ctrl_changed = true;
+                }
+                if self.drain_relay_readers(&mut g, &mut adopted_events) {
+                    ctrl_changed = true;
+                }
+                if self.apply_adopted_events(&mut g, &mut adopted_events, &mut newly_exited) {
+                    ctrl_changed = true;
                 }
                 // Queue child->parent signals BEFORE publishing into `g.exited`, AND push
                 // `g.exited` while still holding `g` so `wait_for_child` never sees a child
@@ -906,15 +1164,33 @@ impl SharedChildrenState {
                     });
                     self.futex.notify_signals();
                     self.event_bus.notify();
+                    self.kicker.kick();
                 }
-                for &(gpid, host_pid, wstatus, pgid) in &newly_exited {
-                    g.exited.push((gpid, host_pid, wstatus, pgid));
+                for &(gpid, host_pid, wstatus, pgid, ut, st) in &newly_exited {
+                    g.exited.push((gpid, host_pid, wstatus, pgid, ut, st));
                 }
             }
             let had_activity = !newly_exited.is_empty()
                 || !async_forwards.is_empty()
+                || !pgid_kills.is_empty()
                 || !stop_cont_sigchld.is_empty()
                 || ctrl_changed;
+            for (target_pgid, signum, sender_pid) in pgid_kills {
+                let _ = self.send_signal_to_pgid_except(target_pgid, signum, sender_pid);
+                if self.self_pgid.load(Ordering::Acquire) == target_pgid && signum != 0 {
+                    self.signals.queue_to_process(PendingSignal {
+                        signum,
+                        si_code: SI_USER,
+                        si_pid: sender_pid,
+                        si_uid: self.uid,
+                        si_value: None,
+                        si_sigsys: None,
+                    });
+                    self.futex.notify_signals();
+                    self.event_bus.notify();
+                    self.kicker.kick();
+                }
+            }
             for (owner_pid, owner_type, signum) in async_forwards {
                 if owner_type == 2 || owner_pid < 0 {
                     let pgrp = owner_pid.unsigned_abs();
@@ -929,6 +1205,7 @@ impl SharedChildrenState {
                     });
                     self.futex.notify_signals();
                     self.event_bus.notify();
+                    self.kicker.kick();
                 } else if owner_pid > 0 && self.send_signal_to_child(owner_pid, signum) != 0 {
                     self.signals.queue_to_process(PendingSignal {
                         signum,
@@ -940,6 +1217,7 @@ impl SharedChildrenState {
                     });
                     self.futex.notify_signals();
                     self.event_bus.notify();
+                    self.kicker.kick();
                 }
             }
             if !stop_cont_sigchld.is_empty() || ctrl_changed {
@@ -955,11 +1233,12 @@ impl SharedChildrenState {
                 }
                 self.futex.notify_signals();
                 self.event_bus.notify();
+                self.kicker.kick();
                 self.cvar.notify_all();
             }
             if !newly_exited.is_empty() {
-                for (gpid, _host_pid, wstatus, _pgid) in newly_exited {
-                    self.mark_child_exited(gpid);
+                for (gpid, _host_pid, wstatus, _pgid, _ut, _st) in newly_exited {
+                    self.mark_child_exited(gpid, wstatus);
                     let sig = wstatus & 0x7F;
                     let si_code = if sig == 0 { CLD_EXITED } else { CLD_KILLED };
                     self.signals.queue_to_process(PendingSignal {
@@ -973,6 +1252,7 @@ impl SharedChildrenState {
                 }
                 self.futex.notify_signals();
                 self.event_bus.notify();
+                self.kicker.kick();
                 self.cvar.notify_all();
             } else if !had_activity {
                 let g = self.inner.lock().unwrap();
@@ -1015,28 +1295,104 @@ impl SharedChildrenState {
             };
         }
         // An unreaped zombie child still exists in Linux (kill(zombie, 0/sig) returns 0).
-        if g.exited.iter().any(|&(gp, _, _, _)| gp == target_pid) {
+        if g.exited.iter().any(|&(gp, _, _, _, _, _)| gp == target_pid) {
             return 0;
         }
         errno::neg(ESRCH)
     }
 
     fn send_signal_to_pgid(&self, target_pgid: u32, signum: u32) -> i64 {
+        self.send_signal_to_pgid_except(target_pgid, signum, -1)
+    }
+
+    fn send_signal_to_pgid_except(&self, target_pgid: u32, signum: u32, skip_pid: i32) -> i64 {
         let g = self.inner.lock().unwrap();
         let mut matched = false;
         for child in &g.running {
             if child.pgid == target_pgid {
                 matched = true;
-                if signum != 0 {
-                    let _ = child.reader.send_signal(signum);
+                if signum != 0 && child.reader.guest_pid != skip_pid {
+                    // Use `KVM_CCTRL_KILL_OWN_PGID` so children forward process-group
+                    // signals recursively to grandchildren in the same process group (`kill02`).
+                    let _ = child
+                        .reader
+                        .send_signal(KVM_CCTRL_KILL_OWN_PGID | (signum & 0xFF));
                 }
             }
         }
-        if matched || g.exited.iter().any(|&(_, _, _, pg)| pg == target_pgid) {
+        if matched || g.exited.iter().any(|&(_, _, _, pg, _, _)| pg == target_pgid) {
             0
         } else {
             errno::neg(ESRCH)
         }
+    }
+
+    fn set_child_pgid(&self, target_pid: i32, new_pgid: u32) {
+        let mut g = self.inner.lock().unwrap();
+        for ch in &mut g.running {
+            if ch.reader.guest_pid == target_pid {
+                ch.pgid = new_pgid;
+                let _ = ch
+                    .reader
+                    .send_signal(KVM_CCTRL_PGID | (new_pgid & 0x00FF_FFFF));
+                break;
+            }
+        }
+        for (gp, pg) in &mut g.inproc_running {
+            if *gp == target_pid {
+                *pg = new_pgid;
+            }
+        }
+    }
+
+    fn has_child_pgid(&self, pgid: u32) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let mut ps = Vec::new();
+        let mut af = Vec::new();
+        let mut pk = Vec::new();
+        let mut sc = Vec::new();
+        let mut ae = Vec::new();
+        for ch in &mut g.running {
+            let _ = self.drain_child_ctrl_packets(ch, &mut ps, &mut af, &mut pk, &mut sc, &mut ae);
+        }
+        g.running.iter().any(|c| c.pgid == pgid)
+            || g.inproc_running.iter().any(|&(_, pg)| pg == pgid)
+            || g.exited.iter().any(|&(_, _, _, pg, _, _)| pg == pgid)
+    }
+
+    fn has_child_execed(&self, pid: i32) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let mut ps = Vec::new();
+        let mut af = Vec::new();
+        let mut pk = Vec::new();
+        let mut sc = Vec::new();
+        let mut ae = Vec::new();
+        for ch in &mut g.running {
+            if ch.reader.guest_pid == pid {
+                let _ = self.drain_child_ctrl_packets(ch, &mut ps, &mut af, &mut pk, &mut sc, &mut ae);
+                return ch.execed;
+            }
+        }
+        false
+    }
+
+    fn child_proc_state(&self, pid: i32) -> Option<char> {
+        let mut g = self.inner.lock().unwrap();
+        let mut ps = Vec::new();
+        let mut af = Vec::new();
+        let mut pk = Vec::new();
+        let mut sc = Vec::new();
+        let mut ae = Vec::new();
+        for ch in &mut g.running {
+            if ch.reader.guest_pid == pid {
+                let _ = self.drain_child_ctrl_packets(ch, &mut ps, &mut af, &mut pk, &mut sc, &mut ae);
+                return Some(ch.proc_state);
+            }
+        }
+        if g.exited.iter().any(|&(gp, _, _, _, _, _)| gp == pid) {
+            return Some('Z');
+        }
+        None
     }
 
     fn record_pipe_write(&self, pipe_ino: u64) {
@@ -1196,15 +1552,17 @@ impl SharedChildrenState {
             if let Some(pos) = g
                 .exited
                 .iter()
-                .position(|&(gp, _, _, pg)| filter.matches(gp, pg))
+                .position(|&(gp, _, _, pg, _, _)| filter.matches(gp, pg))
             {
                 if nowait {
-                    let (gpid, _, wstatus, _) = g.exited[pos];
-                    self.mark_child_exited(gpid);
+                    let (gpid, _, wstatus, _, _, _) = g.exited[pos];
+                    self.mark_child_exited(gpid, wstatus);
                     return Ok(Some((gpid, wstatus)));
                 }
-                let (gpid, host_pid, wstatus, _) = g.exited.remove(pos);
-                self.mark_child_exited(gpid);
+                let (gpid, host_pid, wstatus, _, ut, st) = g.exited.remove(pos);
+                self.child_utime_ticks.fetch_add(ut, Ordering::AcqRel);
+                self.child_stime_ticks.fetch_add(st, Ordering::AcqRel);
+                self.mark_child_exited(gpid, wstatus);
                 self.known_children.lock().unwrap().remove(&gpid);
                 self.known_child_host_pids.lock().unwrap().remove(&gpid);
                 if host_pid > 0 {
@@ -1220,25 +1578,55 @@ impl SharedChildrenState {
                 .any(|c| filter.matches(c.reader.guest_pid, c.pgid))
                 || g.inproc_running
                     .iter()
+                    .any(|&(gp, pg)| filter.matches(gp, pg))
+                || g.adopted_running
+                    .iter()
                     .any(|&(gp, pg)| filter.matches(gp, pg));
             if !has_matching_running {
                 return Err(ECHILD);
             }
 
-            // 2. Drain any pending control packets (PTRACE_TRACEME / STOP / CONT) on matching children
+            // 2. Drain any pending control packets (PTRACE_TRACEME / STOP / CONT / ADOPT) on matching children
             // before checking stop/continued/exited status so stop notifications never race.
             let mut parent_sigs = Vec::new();
             let mut async_fwds = Vec::new();
+            let mut pgid_kills = Vec::new();
             let mut sc_sigchld = Vec::new();
+            let mut ae = Vec::new();
             for ch in &mut g.running {
                 if filter.matches(ch.reader.guest_pid, ch.pgid) {
                     let _ = self.drain_child_ctrl_packets(
                         ch,
                         &mut parent_sigs,
                         &mut async_fwds,
+                        &mut pgid_kills,
                         &mut sc_sigchld,
+                        &mut ae,
                     );
                 }
+            }
+            let _ = self.drain_relay_readers(&mut g, &mut ae);
+            let mut adopted_exited = Vec::new();
+            let _ = self.apply_adopted_events(&mut g, &mut ae, &mut adopted_exited);
+            for item in adopted_exited {
+                self.mark_child_exited(item.0, item.2);
+                let sig = item.2 & 0x7F;
+                let si_code = if sig == 0 { CLD_EXITED } else { CLD_KILLED };
+                self.signals.queue_to_process(PendingSignal {
+                    signum: SIGCHLD,
+                    si_code,
+                    si_pid: item.0,
+                    si_uid: self.uid,
+                    si_value: None,
+                    si_sigsys: None,
+                });
+                g.exited.push(item);
+            }
+            if g.exited
+                .iter()
+                .any(|&(gp, _, _, pg, _, _)| filter.matches(gp, pg))
+            {
+                continue;
             }
             for (signum, si_code, si_pid, si_value) in parent_sigs {
                 self.signals.queue_to_process(PendingSignal {
@@ -1284,25 +1672,65 @@ impl SharedChildrenState {
                 }
                 match g.running[idx].reader.try_read_status() {
                     Ok(Some((gpid, wstatus))) => {
+                        let mut ps2 = Vec::new();
+                        let mut af2 = Vec::new();
+                        let mut pk2 = Vec::new();
+                        let mut sc2 = Vec::new();
+                        let mut ae2 = Vec::new();
+                        let _ = self.drain_child_ctrl_packets(
+                            &mut g.running[idx],
+                            &mut ps2,
+                            &mut af2,
+                            &mut pk2,
+                            &mut sc2,
+                            &mut ae2,
+                        );
                         let actual_gpid = if gpid == 0 {
                             g.running[idx].reader.guest_pid
                         } else {
                             gpid
                         };
                         let removed = g.running.remove(idx);
-                        self.mark_child_exited(actual_gpid);
+                        let mut adopt_ex = Vec::new();
+                        let _ = self.apply_adopted_events(&mut g, &mut ae2, &mut adopt_ex);
+                        for item in adopt_ex {
+                            self.mark_child_exited(item.0, item.2);
+                            g.exited.push(item);
+                        }
+                        let keep_relay = !g.adopted_running.is_empty();
+                        let host_pid = if keep_relay {
+                            0
+                        } else {
+                            removed.reader.host_pid
+                        };
+                        if keep_relay {
+                            g.relay_readers.push(removed.reader);
+                        }
+                        self.mark_child_exited(actual_gpid, wstatus);
                         if nowait {
-                            g.exited
-                                .push((actual_gpid, removed.reader.host_pid, wstatus, removed.pgid));
+                            g.exited.push((
+                                actual_gpid,
+                                host_pid,
+                                wstatus,
+                                removed.pgid,
+                                removed.utime_ticks,
+                                removed.stime_ticks,
+                            ));
                             return Ok(Some((actual_gpid, wstatus)));
                         }
+                        self.child_utime_ticks
+                            .fetch_add(removed.utime_ticks, Ordering::AcqRel);
+                        self.child_stime_ticks
+                            .fetch_add(removed.stime_ticks, Ordering::AcqRel);
                         self.known_children.lock().unwrap().remove(&actual_gpid);
                         self.known_child_host_pids
                             .lock()
                             .unwrap()
                             .remove(&actual_gpid);
-                        g.pending_reap_pids.push(removed.reader.host_pid);
-                        reap_host_pids_nonblocking(&mut g.pending_reap_pids);
+                        if host_pid > 0 {
+                            g.pending_reap_pids.push(host_pid);
+                            reap_host_pids_nonblocking(&mut g.pending_reap_pids);
+                        }
                         return Ok(Some((actual_gpid, wstatus)));
                     }
                     Ok(None) => {
@@ -1311,12 +1739,22 @@ impl SharedChildrenState {
                     Err(_) => {
                         let removed = g.running.remove(idx);
                         let gpid = removed.reader.guest_pid;
-                        self.mark_child_exited(gpid);
+                        self.mark_child_exited(gpid, 9);
                         if nowait {
-                            g.exited
-                                .push((gpid, removed.reader.host_pid, 9, removed.pgid));
+                            g.exited.push((
+                                gpid,
+                                removed.reader.host_pid,
+                                9,
+                                removed.pgid,
+                                removed.utime_ticks,
+                                removed.stime_ticks,
+                            ));
                             return Ok(Some((gpid, 9)));
                         }
+                        self.child_utime_ticks
+                            .fetch_add(removed.utime_ticks, Ordering::AcqRel);
+                        self.child_stime_ticks
+                            .fetch_add(removed.stime_ticks, Ordering::AcqRel);
                         self.known_children.lock().unwrap().remove(&gpid);
                         self.known_child_host_pids.lock().unwrap().remove(&gpid);
                         g.pending_reap_pids.push(removed.reader.host_pid);
@@ -1343,11 +1781,62 @@ impl SharedChildrenState {
 struct KvmProcessHooks {
     children: Arc<SharedChildrenState>,
     parent_sig_tx: Option<Arc<ParentSignalSender>>,
+    self_pid: i32,
+    self_ppid: Arc<AtomicU32>,
+    self_pgid: Arc<AtomicU32>,
     parent_ns_pid: i32,
     epoll_claim_ack: Arc<(Mutex<Option<bool>>, Condvar)>,
 }
 
 impl ProcessControlHooks for KvmProcessHooks {
+    fn on_setpgid(&self, target_pid: i32, new_pgid: u32) {
+        if target_pid == self.self_pid || target_pid == 0 {
+            self.self_pgid.store(new_pgid, Ordering::Release);
+            if let Some(ref tx) = self.parent_sig_tx {
+                let _ = tx.send_signal(KVM_PCTRL_PGID, new_pgid as i32, self.parent_ns_pid, None);
+            }
+        } else {
+            self.children.set_child_pgid(target_pid, new_pgid);
+        }
+    }
+
+    fn effective_ppid(&self) -> Option<u32> {
+        Some(self.self_ppid.load(Ordering::Acquire))
+    }
+
+    fn effective_pgid(&self) -> Option<u32> {
+        Some(self.self_pgid.load(Ordering::Acquire))
+    }
+
+    fn has_child_pgid(&self, pgid: u32) -> bool {
+        self.children.has_child_pgid(pgid)
+    }
+
+    fn has_child_execed(&self, pid: i32) -> bool {
+        self.children.has_child_execed(pid)
+    }
+
+    fn on_proc_state(&self, state: char) {
+        if let Some(ref tx) = self.parent_sig_tx {
+            let _ = tx.send_signal(
+                KVM_PCTRL_STATE | (state as u32 & 0xFF),
+                0,
+                self.parent_ns_pid,
+                None,
+            );
+        }
+    }
+
+    fn child_proc_state(&self, pid: i32) -> Option<char> {
+        self.children.child_proc_state(pid)
+    }
+
+    fn on_shm_nattch_change(&self, shmid: i32, delta: i32) {
+        if let Some(ref tx) = self.parent_sig_tx {
+            let _ = tx.send_signal(KVM_PCTRL_SHM_NATTCH, delta, shmid, None);
+        }
+    }
+
     fn on_ptrace_traceme(&self) {
         if let Some(ref tx) = self.parent_sig_tx {
             let _ = tx.send_signal(KVM_PCTRL_TRACEME, 0, self.parent_ns_pid, None);
@@ -1565,13 +2054,47 @@ fn handle_kill_outcome<R: PrivilegeRatchet>(
     kernel: &GuestKernel<R>,
     shared_children: &SharedChildrenState,
     parent_sig_tx: Option<&Arc<ParentSignalSender>>,
+    is_inproc_waitable_child: bool,
     req: KillRequest,
 ) -> i64 {
+    if req.pid == i32::MIN {
+        return errno::neg(ESRCH);
+    }
     if req.pid == 1 && kernel.config.pid != 1 {
         return errno::neg(EPERM);
     }
+    let live_pgid = kernel
+        .process_hooks
+        .as_ref()
+        .and_then(|h| h.effective_pgid())
+        .unwrap_or(kernel.config.pgid);
     if req.pid > 0 {
         if req.pid == kernel.config.ppid as i32 {
+            if is_inproc_waitable_child {
+                if req.signum != 0 {
+                    // Target the parent thread directly so a CLONE_VM|CLONE_SIGHAND child
+                    // signalling its parent (`clone02`) never steals its own signal.
+                    let sig = PendingSignal {
+                        signum: req.signum,
+                        si_code: req.si_code,
+                        si_pid: kernel.config.pid as i32,
+                        si_uid: kernel.config.uid,
+                        si_value: req.si_value,
+                        si_sigsys: None,
+                    };
+                    if shared_children
+                        .signals
+                        .queue_to_thread(kernel.config.ppid, sig)
+                        .is_err()
+                    {
+                        shared_children.signals.queue_to_process(sig);
+                    }
+                    shared_children.futex.notify_signals();
+                    shared_children.event_bus.notify();
+                    shared_children.kicker.kick();
+                }
+                return 0;
+            }
             if let Some(tx) = parent_sig_tx {
                 let sender_pid = if kernel.parent_ns_pid > 0 {
                     kernel.parent_ns_pid
@@ -1587,20 +2110,40 @@ fn handle_kill_outcome<R: PrivilegeRatchet>(
         shared_children.send_signal_to_child(req.pid, req.signum)
     } else if req.pid == 0 || req.pid < -1 {
         let target_pgid = if req.pid == 0 {
-            kernel.config.pgid
+            live_pgid
         } else {
             (-req.pid) as u32
         };
         let mut delivered = false;
-        if target_pgid == kernel.config.pgid {
+        let sender_pid = if kernel.parent_ns_pid > 0 {
+            kernel.parent_ns_pid
+        } else {
+            kernel.config.pid as i32
+        };
+        if target_pgid == live_pgid {
             delivered = true;
-            if let Some(tx) = parent_sig_tx {
-                let sender_pid = if kernel.parent_ns_pid > 0 {
-                    kernel.parent_ns_pid
-                } else {
-                    kernel.config.pid as i32
-                };
-                let _ = tx.send_signal(req.signum, req.si_code, sender_pid, req.si_value);
+            if req.signum != 0 {
+                kernel.signals.queue_to_process(PendingSignal {
+                    signum: req.signum,
+                    si_code: req.si_code,
+                    si_pid: kernel.config.pid as i32,
+                    si_uid: kernel.config.uid,
+                    si_value: req.si_value,
+                    si_sigsys: None,
+                });
+                kernel.futex.notify_signals();
+                kernel.fs.event_bus().notify();
+            }
+        }
+        if let Some(tx) = parent_sig_tx {
+            let _ = tx.send_signal(
+                KVM_PCTRL_KILL_PGID | (req.signum & 0xFF),
+                target_pgid as i32,
+                sender_pid,
+                None,
+            );
+            if target_pgid != live_pgid {
+                delivered = true;
             }
         }
         if shared_children.send_signal_to_pgid(target_pgid, req.signum) == 0 {
@@ -1640,6 +2183,9 @@ fn spawn_child_signal_receiver<R: PrivilegeRatchet>(
     kernel: &GuestKernel<R>,
     kicker: KvmVcpuKicker,
     epoll_claim_ack: Arc<(Mutex<Option<bool>>, Condvar)>,
+    self_pgid: Arc<AtomicU32>,
+    self_ppid: Arc<AtomicU32>,
+    children: Arc<SharedChildrenState>,
 ) -> Option<JoinHandle<()>> {
     let signals = Arc::clone(&kernel.signals);
     let futex = Arc::clone(&kernel.futex);
@@ -1702,6 +2248,54 @@ fn spawn_child_signal_receiver<R: PrivilegeRatchet>(
                                 let (lock, cv) = &*epoll_claim_ack;
                                 *lock.lock().unwrap() = Some(arg != 0);
                                 cv.notify_all();
+                            }
+                            KVM_CCTRL_PGID => {
+                                let new_pgid = word & 0x00FF_FFFF;
+                                if new_pgid > 0 {
+                                    self_pgid.store(new_pgid, Ordering::Release);
+                                }
+                            }
+                            KVM_CCTRL_REPARENT => {
+                                let new_ppid = word & 0x00FF_FFFF;
+                                if new_ppid > 0 {
+                                    self_ppid.store(new_ppid, Ordering::Release);
+                                }
+                            }
+                            KVM_CCTRL_KILL_OWN_PGID => {
+                                let sig = word & 0xFF;
+                                let cur_pgid = self_pgid.load(Ordering::Acquire);
+                                let _ = children.send_signal_to_pgid(cur_pgid, sig);
+                                if sig == SIGKILL {
+                                    let _ = exit_sig.compare_exchange(
+                                        0,
+                                        SIGKILL as i32,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    );
+                                    let _ = exit_code.compare_exchange(
+                                        -1,
+                                        128 + SIGKILL as i32,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    );
+                                    futex.wake_all_for_exit();
+                                    bus.notify();
+                                    kicker.kick();
+                                    return;
+                                }
+                                if sig != 0 {
+                                    signals.queue_to_process(PendingSignal {
+                                        signum: sig,
+                                        si_code: SI_USER,
+                                        si_pid: ppid,
+                                        si_uid: uid,
+                                        si_value: None,
+                                        si_sigsys: None,
+                                    });
+                                    futex.notify_signals();
+                                    bus.notify();
+                                    kicker.kick();
+                                }
                             }
                             _ => {}
                         }
@@ -2105,6 +2699,7 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                                                 clone_newipc: false,
                                                 clone_newuts: false,
                                                 clone_vfork: false,
+                                                clone_flags: 0,
                                             };
                                             kernel.become_fork_child(&handoff_fork_req);
                                             let mono_anchor = Instant::now();
@@ -2221,6 +2816,7 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                             &kernel,
                             &shared_children,
                             parent_sig_tx.as_ref(),
+                            waitable_pid.is_some(),
                             req,
                         );
                         match kernel.try_deliver_pending_signal(&mut vcpu, &regs, ret) {
@@ -2287,6 +2883,20 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                                         .write_u32(req.parent_tid_ptr, req.child_guest_pid as u32);
                                 }
                                 shared_children.push_child(reader, kernel.config.pgid);
+                                if req.pidfd_ptr != 0 {
+                                    let flag = kernel
+                                        .known_children
+                                        .lock()
+                                        .unwrap()
+                                        .get(&req.child_guest_pid)
+                                        .cloned()
+                                        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                                    if let Ok(pfd) =
+                                        kernel.fs.pidfd_open(req.child_guest_pid, 0, flag)
+                                    {
+                                        let _ = vcpu.write_u32(req.pidfd_ptr, pfd as u32);
+                                    }
+                                }
                                 if vcpu.complete_syscall(i64::from(req.child_guest_pid)).is_err() {
                                     kernel.handle_thread_exit(&mut vcpu);
                                     return;
@@ -2406,6 +3016,13 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                 ..
             }) => {
                 if vector == 14 && kernel.vma.handle_wx_page_fault(&mut vcpu, cr2, error_code) {
+                    if vcpu.resume_from_sigreturn(&regs).is_err() {
+                        kernel.handle_thread_exit(&mut vcpu);
+                        return;
+                    }
+                    continue;
+                }
+                if vector == 14 && kernel.vma.handle_shared_file_fault(&mut vcpu, cr2, error_code) {
                     if vcpu.resume_from_sigreturn(&regs).is_err() {
                         kernel.handle_thread_exit(&mut vcpu);
                         return;
@@ -2556,12 +3173,20 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
     initial_signal_rx: Option<ChildSignalReceiver>,
     mut parent_sig_tx: Option<Arc<ParentSignalSender>>,
 ) -> Result<i32, SandboxError> {
+    let mut self_pgid = Arc::new(AtomicU32::new(kernel.config.pgid));
+    let mut self_ppid = Arc::new(AtomicU32::new(kernel.config.ppid));
     let mut shared_children = SharedChildrenState::new(
         Arc::clone(&kernel.signals),
         Arc::clone(&kernel.futex),
         kernel.fs.event_bus(),
         Arc::clone(&kernel.known_children),
         Arc::clone(&kernel.known_child_host_pids),
+        Arc::clone(&kernel.known_child_wstatus),
+        Arc::clone(&kernel.sysvipc),
+        Arc::clone(&kernel.child_utime_ticks),
+        Arc::clone(&kernel.child_stime_ticks),
+        Arc::clone(&self_pgid),
+        vm.kicker(),
         kernel.config.uid,
     );
     let mut epoll_claim_ack: Arc<(Mutex<Option<bool>>, Condvar)> =
@@ -2569,6 +3194,9 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
     kernel.process_hooks = Some(Arc::new(KvmProcessHooks {
         children: Arc::clone(&shared_children),
         parent_sig_tx: parent_sig_tx.clone(),
+        self_pid: kernel.config.pid as i32,
+        self_ppid: Arc::clone(&self_ppid),
+        self_pgid: Arc::clone(&self_pgid),
         parent_ns_pid: kernel.parent_ns_pid,
         epoll_claim_ack: Arc::clone(&epoll_claim_ack),
     }));
@@ -2578,8 +3206,19 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
     }
     let mut worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
     let mut sig_rx_handle: Option<JoinHandle<()>> = initial_signal_rx.and_then(|rx| {
-        spawn_child_signal_receiver(rx, kernel, vm.kicker(), Arc::clone(&epoll_claim_ack))
+        spawn_child_signal_receiver(
+            rx,
+            kernel,
+            vm.kicker(),
+            Arc::clone(&epoll_claim_ack),
+            Arc::clone(&self_pgid),
+            Arc::clone(&self_ppid),
+            Arc::clone(&shared_children),
+        )
     });
+
+    let exit_parent_sig_tx: std::cell::RefCell<Option<Arc<ParentSignalSender>>> =
+        std::cell::RefCell::new(parent_sig_tx.clone());
 
     let finish_exit = |code: i32,
                        term_sig: Option<i32>,
@@ -2604,11 +3243,35 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
         } else {
             let _ = sig_rx_handle.take();
         }
+        let relay_children = if parent_status_writer.is_some() {
+            let ptx = exit_parent_sig_tx.borrow();
+            shared_children.prepare_exit_adoptions(kernel.ancestor_subreaper_pid, ptx.as_ref())
+        } else {
+            Vec::new()
+        };
         shared_children.shutdown();
         kernel.flush_shared_mappings(vm);
         kernel.fs.flush_stdio();
         kernel.fs.shutdown_all_io_urings();
         if let Some(writer) = parent_status_writer.take() {
+            // Report remaining SysV SHM detaches and accumulated CPU ticks to parent before exit.
+            if let Some(ref hooks) = kernel.process_hooks {
+                for shmid in kernel.sysvipc.shm_attached_ids() {
+                    hooks.on_shm_nattch_change(shmid, -1);
+                }
+            }
+            if let Some(ref tx) = *exit_parent_sig_tx.borrow() {
+                let ticks = (kernel.start_instant.elapsed().as_millis() / 10) as u64;
+                let stime = (kernel.stats.total_syscalls / 500).min(ticks);
+                let utime = ticks.saturating_sub(stime).max(u64::from(ticks > 0));
+                let tot_u = utime
+                    .saturating_add(kernel.child_utime_ticks.load(Ordering::Acquire))
+                    .min(i32::MAX as u64) as i32;
+                let tot_s = stime
+                    .saturating_add(kernel.child_stime_ticks.load(Ordering::Acquire))
+                    .min(i32::MAX as u64) as i32;
+                let _ = tx.send_signal(KVM_PCTRL_TIMES, tot_s, tot_u, None);
+            }
             kernel.fs.close_range(0, u32::MAX);
             let final_sig = term_sig
                 .filter(|&s| s > 0)
@@ -2630,7 +3293,53 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
             } else {
                 (code & 0xFF) << 8
             };
+            if !relay_children.is_empty() {
+                // Allow reparented grandchildren to process `KVM_CCTRL_REPARENT` before
+                // the subreaper parent wakes them upon observing our exit.
+                std::thread::sleep(Duration::from_millis(10));
+            }
             writer.notify_exit_and_close(kernel.parent_ns_pid, wstatus);
+            // If we have `CLONE_PARENT` or subreaper-adopted grandchildren still running,
+            // relay their exit status up to the parent before terminating this host process.
+            if !relay_children.is_empty() {
+                if let Some(ref tx) = *exit_parent_sig_tx.borrow() {
+                    let mut pending = relay_children;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !pending.is_empty() && Instant::now() < deadline {
+                        if tx.send_signal(0, 0, 0, None).is_err() {
+                            break;
+                        }
+                        let mut idx = 0usize;
+                        while idx < pending.len() {
+                            match pending[idx].try_read_status() {
+                                Ok(Some((gpid, child_ws))) => {
+                                    let r = pending.remove(idx);
+                                    let actual = if gpid == 0 { r.guest_pid } else { gpid };
+                                    let _ = tx.send_signal(
+                                        KVM_PCTRL_ADOPT_EXITED,
+                                        child_ws,
+                                        actual,
+                                        None,
+                                    );
+                                }
+                                Ok(None) => idx += 1,
+                                Err(_) => {
+                                    let r = pending.remove(idx);
+                                    let _ = tx.send_signal(
+                                        KVM_PCTRL_ADOPT_EXITED,
+                                        9,
+                                        r.guest_pid,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        if !pending.is_empty() {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                }
+            }
             exit_child_process_now(0);
         }
         shared_children.reap_pending();
@@ -2692,7 +3401,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             vm.enter_ring3_with_regs(&handler_regs)?;
                         }
                         Ok(Some(SignalDelivery::Stop(stop_sig))) => {
-                            if let Some(ref tx) = parent_sig_tx {
+                            if let Some(ref tx) = *exit_parent_sig_tx.borrow() {
                                 let _ = tx.send_signal(
                                     KVM_PCTRL_STOP | (stop_sig & 0xFF),
                                     0,
@@ -2705,7 +3414,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             }) {
                                 Ok(()) => {
                                     if !kernel.signals.is_ptrace_traced() {
-                                        if let Some(ref tx) = parent_sig_tx {
+                                        if let Some(ref tx) = *exit_parent_sig_tx.borrow() {
                                             let _ = tx.send_signal(
                                                 KVM_PCTRL_CONT,
                                                 0,
@@ -2774,7 +3483,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             vm.enter_ring3_with_regs(&handler_regs)?;
                         }
                         Ok(Some(SignalDelivery::Stop(stop_sig))) => {
-                            if let Some(ref tx) = parent_sig_tx {
+                            if let Some(ref tx) = *exit_parent_sig_tx.borrow() {
                                 let _ = tx.send_signal(
                                     KVM_PCTRL_STOP | (stop_sig & 0xFF),
                                     0,
@@ -2787,7 +3496,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             }) {
                                 Ok(()) => {
                                     if !kernel.signals.is_ptrace_traced() {
-                                        if let Some(ref tx) = parent_sig_tx {
+                                        if let Some(ref tx) = *exit_parent_sig_tx.borrow() {
                                             let _ = tx.send_signal(
                                                 KVM_PCTRL_CONT,
                                                 0,
@@ -3005,8 +3714,11 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                                             clone_newipc: false,
                                             clone_newuts: false,
                                             clone_vfork: false,
+                                            clone_flags: 0,
                                         };
                                         kernel.become_fork_child(&handoff_fork_req);
+                                        self_pgid = Arc::new(AtomicU32::new(kernel.config.pgid));
+                                        self_ppid = Arc::new(AtomicU32::new(kernel.config.ppid));
                                         let old_children = std::mem::replace(
                                             &mut shared_children,
                                             SharedChildrenState::new(
@@ -3015,6 +3727,12 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                                                 kernel.fs.event_bus(),
                                                 Arc::clone(&kernel.known_children),
                                                 Arc::clone(&kernel.known_child_host_pids),
+                                                Arc::clone(&kernel.known_child_wstatus),
+                                                Arc::clone(&kernel.sysvipc),
+                                                Arc::clone(&kernel.child_utime_ticks),
+                                                Arc::clone(&kernel.child_stime_ticks),
+                                                Arc::clone(&self_pgid),
+                                                vm.kicker(),
                                                 kernel.config.uid,
                                             ),
                                         );
@@ -3024,6 +3742,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                                         {
                                             std::mem::forget(old_ptx);
                                         }
+                                        *exit_parent_sig_tx.borrow_mut() = parent_sig_tx.clone();
                                         let mono_anchor = Instant::now();
                                         if let Ok(vvar) = vm.populate_vvar(
                                             vvar_addr,
@@ -3047,6 +3766,9 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                                         kernel.process_hooks = Some(Arc::new(KvmProcessHooks {
                                             children: Arc::clone(&shared_children),
                                             parent_sig_tx: parent_sig_tx.clone(),
+                                            self_pid: kernel.config.pid as i32,
+                                            self_ppid: Arc::clone(&self_ppid),
+                                            self_pgid: Arc::clone(&self_pgid),
                                             parent_ns_pid: kernel.parent_ns_pid,
                                             epoll_claim_ack: Arc::clone(&epoll_claim_ack),
                                         }));
@@ -3063,6 +3785,9 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                                             kernel,
                                             vm.kicker(),
                                             Arc::clone(&epoll_claim_ack),
+                                            Arc::clone(&self_pgid),
+                                            Arc::clone(&self_ppid),
+                                            Arc::clone(&shared_children),
                                         );
                                         parent_status_writer = Some(writer);
                                     }
@@ -3094,7 +3819,34 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         if req.parent_tid_ptr != 0 {
                             let _ = vm.write_u32(req.parent_tid_ptr, req.child_guest_pid as u32);
                         }
-                        shared_children.push_child(reader, kernel.config.pgid);
+                        let parent_pgid = self_pgid.load(Ordering::Acquire);
+                        let adopted_parent = req.clone_parent && parent_sig_tx.is_some();
+                        if adopted_parent {
+                            if let Some(ref tx) = parent_sig_tx {
+                                let _ = tx.send_signal(
+                                    KVM_PCTRL_ADOPT_RUNNING,
+                                    parent_pgid as i32,
+                                    req.child_guest_pid,
+                                    None,
+                                );
+                            }
+                        }
+                        shared_children.push_child_ex(reader, parent_pgid, adopted_parent);
+                        for shmid in kernel.sysvipc.shm_attached_ids() {
+                            kernel.sysvipc.shm_adjust_nattch(shmid, 1, req.child_guest_pid);
+                        }
+                        if req.pidfd_ptr != 0 {
+                            let flag = kernel
+                                .known_children
+                                .lock()
+                                .unwrap()
+                                .get(&req.child_guest_pid)
+                                .cloned()
+                                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                            if let Ok(pfd) = kernel.fs.pidfd_open(req.child_guest_pid, 0, flag) {
+                                let _ = vm.write_u32(req.pidfd_ptr, pfd as u32);
+                            }
+                        }
                         vm.complete_syscall(i64::from(req.child_guest_pid))?;
                     }
                     Ok(ForkOutcome::Child(writer, sig_rx, child_parent_sig_tx)) => {
@@ -3131,6 +3883,8 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             std::mem::forget(old_sig_h);
                         }
                         kernel.become_fork_child(&req);
+                        self_pgid = Arc::new(AtomicU32::new(kernel.config.pgid));
+                        self_ppid = Arc::new(AtomicU32::new(kernel.config.ppid));
                         let old_children = std::mem::replace(
                             &mut shared_children,
                             SharedChildrenState::new(
@@ -3139,12 +3893,22 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                                 kernel.fs.event_bus(),
                                 Arc::clone(&kernel.known_children),
                                 Arc::clone(&kernel.known_child_host_pids),
+                                Arc::clone(&kernel.known_child_wstatus),
+                                Arc::clone(&kernel.sysvipc),
+                                Arc::clone(&kernel.child_utime_ticks),
+                                Arc::clone(&kernel.child_stime_ticks),
+                                Arc::clone(&self_pgid),
+                                vm.kicker(),
                                 kernel.config.uid,
                             ),
                         );
                         std::mem::forget(old_children);
                         if let Some(old_ptx) = parent_sig_tx.replace(Arc::new(child_parent_sig_tx)) {
                             std::mem::forget(old_ptx);
+                        }
+                        *exit_parent_sig_tx.borrow_mut() = parent_sig_tx.clone();
+                        if req.parent_tid_ptr != 0 {
+                            let _ = vm.write_u32(req.parent_tid_ptr, kernel.config.pid);
                         }
                         if req.set_child_tid && req.child_tid_ptr != 0 {
                             let _ = vm.write_u32(req.child_tid_ptr, kernel.config.pid);
@@ -3169,6 +3933,9 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         kernel.process_hooks = Some(Arc::new(KvmProcessHooks {
                             children: Arc::clone(&shared_children),
                             parent_sig_tx: parent_sig_tx.clone(),
+                            self_pid: kernel.config.pid as i32,
+                            self_ppid: Arc::clone(&self_ppid),
+                            self_pgid: Arc::clone(&self_pgid),
                             parent_ns_pid: kernel.parent_ns_pid,
                             epoll_claim_ack: Arc::clone(&epoll_claim_ack),
                         }));
@@ -3185,6 +3952,9 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             kernel,
                             vm.kicker(),
                             Arc::clone(&epoll_claim_ack),
+                            Arc::clone(&self_pgid),
+                            Arc::clone(&self_ppid),
+                            Arc::clone(&shared_children),
                         );
                         parent_status_writer = Some(writer);
                     }
@@ -3364,6 +4134,9 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                     )?;
                     vvar_addr = loaded.vvar_addr;
                     kernel.apply_execve_image(&loaded, cur_virtual_path, argv);
+                    if let Some(ref tx) = *exit_parent_sig_tx.borrow() {
+                        let _ = tx.send_signal(KVM_PCTRL_EXECED, 0, kernel.parent_ns_pid, None);
+                    }
                     if kernel.signals.is_ptrace_traced() {
                         let _ = kernel.signals.queue_to_thread(
                             kernel.tid,
@@ -3437,6 +4210,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         kernel,
                         &shared_children,
                         parent_sig_tx.as_ref(),
+                        false,
                         req,
                     );
                     match kernel.try_deliver_pending_signal(vm, &regs, ret) {
@@ -3444,7 +4218,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             vm.enter_ring3_with_regs(&handler_regs)?;
                         }
                         Ok(Some(SignalDelivery::Stop(stop_sig))) => {
-                            if let Some(ref tx) = parent_sig_tx {
+                            if let Some(ref tx) = *exit_parent_sig_tx.borrow() {
                                 let _ = tx.send_signal(
                                     KVM_PCTRL_STOP | (stop_sig & 0xFF),
                                     0,
@@ -3457,7 +4231,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             }) {
                                 Ok(()) => {
                                     if !kernel.signals.is_ptrace_traced() {
-                                        if let Some(ref tx) = parent_sig_tx {
+                                        if let Some(ref tx) = *exit_parent_sig_tx.borrow() {
                                             let _ = tx.send_signal(
                                                 KVM_PCTRL_CONT,
                                                 0,
@@ -3547,6 +4321,10 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                     vm.resume_from_sigreturn(&regs)?;
                     continue;
                 }
+                if vector == 14 && kernel.vma.handle_shared_file_fault(vm, cr2, error_code) {
+                    vm.resume_from_sigreturn(&regs)?;
+                    continue;
+                }
                 let rlim_stack = kernel.rlimits.lock().unwrap()
                     [hypercage_abi::syscall::RLIMIT_STACK as usize]
                     .rlim_cur;
@@ -3566,6 +4344,11 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         0 => 8,  // SIGFPE
                         3 => 5,  // SIGTRAP
                         6 => 4,  // SIGILL
+                        14 if kernel.vma.is_shared_file_past_eof(cr2, 1)
+                            || kernel.vma.is_poisoned_page(cr2) =>
+                        {
+                            7 // SIGBUS
+                        }
                         _ => 11, // SIGSEGV
                     };
                     writer.notify_exit_and_close(kernel.parent_ns_pid, sig);
@@ -3585,7 +4368,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         vm.enter_ring3_with_regs(&handler_regs)?;
                     }
                     Ok(Some(SignalDelivery::Stop(stop_sig))) => {
-                        if let Some(ref tx) = parent_sig_tx {
+                        if let Some(ref tx) = *exit_parent_sig_tx.borrow() {
                             let _ = tx.send_signal(
                                 KVM_PCTRL_STOP | (stop_sig & 0xFF),
                                 0,
@@ -3598,7 +4381,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         }) {
                             Ok(()) => {
                                 if !kernel.signals.is_ptrace_traced() {
-                                    if let Some(ref tx) = parent_sig_tx {
+                                    if let Some(ref tx) = *exit_parent_sig_tx.borrow() {
                                         let _ = tx.send_signal(
                                             KVM_PCTRL_CONT,
                                             0,
@@ -3828,9 +4611,6 @@ pub fn run_elf_live(
         |interp| read_interp_for_config(config, interp),
     )?;
     let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
-    for b in &config.rw_binds {
-        let _ = kernel.fs.mount_rw_bind(&b.host_path, &b.guest_path);
-    }
     kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
     let mono_anchor = Instant::now();
     let vvar = vm.populate_vvar(loaded.vvar_addr, kernel.config.pid, kernel.config.pid)?;
@@ -3855,7 +4635,8 @@ pub fn run_elf_live(
         let allow_unix_portals = config.allow_vulkan_unsafe
             || config.allow_audio
             || config.allow_wayland
-            || config.allow_dbus;
+            || config.allow_dbus
+            || !config.tcp_unix_proxies.is_empty();
         kernel
             .ratchet
             .harden_vmm_baseline_with_portals(allow_unix_portals)

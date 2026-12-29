@@ -74,6 +74,7 @@
 #define LINUX_MS_REMOUNT     0x000020ULL
 #define LINUX_MS_BIND        0x001000ULL
 #define LINUX_MS_MOVE        0x002000ULL
+#define LINUX_MS_REC         0x004000ULL
 #define LINUX_MS_UNBINDABLE  (1ULL << 17)
 #define LINUX_MS_PRIVATE     (1ULL << 18)
 #define LINUX_MS_SLAVE       (1ULL << 19)
@@ -722,6 +723,7 @@ void hl_container_init(const char *elf_path) {
         g_active = 1;
         g_vpid = vpid;
         proc_set_identity((int64_t)vpid, vpid == 1 ? 0 : 1);
+        hl_ns_republish_pid((int64_t)vpid);
         if (vpid == 1) {
             g_local_subreaper = 1;
             proc_set_subreaper(1);
@@ -1594,17 +1596,23 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
 
     const char *dst_key = dst;
     hl_vfs_resolve_t rdst;
-    /* crun mounts procfs, /dev and devpts on /proc/self/fd/N. Register the directory
-     * beneath the new root, or pivot_root moves the mount to the old
-     * root along with the proc-fd link used to name it. */
-    int fd_mount = !strcmp(fstype, "proc") || !strcmp(fstype, "devpts") ||
-                   !strcmp(fstype, "tmpfs");
-    int proc_target = rooted && fd_mount && !(flags & (LINUX_MS_BIND | LINUX_MS_MOVE))
-                    ? parse_proc_self_fd_path(dst) : -1;
+    char ct_dst_buf[LINUX_PATH_MAX];
+    /* crun opens mount targets (including MS_BIND, MS_MOVE, procfs, /dev, and
+     * devpts) beneath the new rootfs and passes /proc/self/fd/N as target.
+     * Resolve the fd back to its guest path beneath the new root, otherwise
+     * pivot_root discards the mount with OLDROOT leaving the target empty.
+     * Use follow_final_symlink=0 so O_PATH|O_NOFOLLOW targets stay on the
+     * mountpoint itself, and fall back to literal dst for non-VFS fds. */
+    int proc_target = rooted ? parse_proc_self_fd_path(dst) : -1;
     if (proc_target >= 0) {
-        int rc = hl_vfs_resolve_at(proc_target, ".", 1, 0, &rdst);
-        if (rc < 0) return rc;
-        dst_key = rdst.guest_abs;
+        if (hl_vfs_resolve_at(proc_target, ".", 0, 0, &rdst) == 0 &&
+            rdst.guest_abs[0] == '/') {
+            dst_key = rdst.guest_abs;
+        } else if (hl_container_resolve_dirfd(proc_target, ".",
+                                              ct_dst_buf, sizeof(ct_dst_buf)) &&
+                   ct_dst_buf[0] == '/') {
+            dst_key = ct_dst_buf;
+        }
     } else if (rooted &&
         hl_vfs_resolve_at(LINUX_AT_FDCWD, dst, 1, 0, &rdst) == 0 &&
         rdst.guest_abs[0] == '/') {
@@ -1614,8 +1622,13 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
     if ((flags & LINUX_MS_MOVE) != 0) {
         const char *src_key = src;
         hl_vfs_resolve_t rsrc;
-        int src_ok = (rooted && src[0] != '\0' &&
-                      hl_vfs_resolve_at(LINUX_AT_FDCWD, src, 1, 0, &rsrc) == 0);
+        int proc_src = (rooted && src[0] != '\0') ? parse_proc_self_fd_path(src) : -1;
+        int src_ok = 0;
+        if (proc_src >= 0) {
+            src_ok = (hl_vfs_resolve_at(proc_src, ".", 0, 0, &rsrc) == 0);
+        } else if (rooted && src[0] != '\0') {
+            src_ok = (hl_vfs_resolve_at(LINUX_AT_FDCWD, src, 1, 0, &rsrc) == 0);
+        }
         if (src_ok && rsrc.guest_abs[0] == '/') {
             src_key = rsrc.guest_abs;
         }
@@ -1632,11 +1645,31 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
 
     if ((flags & LINUX_MS_BIND) != 0) {
         hl_vfs_resolve_t rsrc;
-        if (src[0] != '\0' &&
-            hl_vfs_resolve_at(LINUX_AT_FDCWD, src, 1, 0, &rsrc) == 0) {
+        memset(&rsrc, 0, sizeof(rsrc));
+        char src_host_fallback[HL_VFS_PATH_MAX] = "";
+        int proc_src = (rooted && src[0] != '\0') ? parse_proc_self_fd_path(src) : -1;
+        int src_ok = 0;
+        if (proc_src >= 0) {
+            src_ok = (hl_vfs_resolve_at(proc_src, ".", 0, 0, &rsrc) == 0);
+            if (!src_ok) {
+                hl_fd_ref_t sref;
+                if (hl_fd_get_pinned(proc_src, &sref) == 0) {
+                    if (sref.host_fd >= 0 &&
+                        fcntl(sref.host_fd, F_GETPATH, src_host_fallback) != 0) {
+                        src_host_fallback[0] = '\0';
+                    }
+                    hl_fd_put(&sref);
+                }
+            }
+        } else if (src[0] != '\0') {
+            src_ok = (hl_vfs_resolve_at(LINUX_AT_FDCWD, src, 1, 0, &rsrc) == 0);
+        }
+        if (src_ok) {
             if (!rsrc.is_virtual && rsrc.host_path[0] != '\0') {
                 if (rooted && dst_key[0] == '/') {
                     (void)hl_vfs_upsert_bind(dst_key, rsrc.host_path, ro_flag);
+                    if ((flags & LINUX_MS_REC) != 0 && rsrc.guest_abs[0] == '/')
+                        (void)hl_vfs_bind_submounts(rsrc.guest_abs, dst_key, ro_flag);
                 }
                 if (!g_active || private_ns) return 0;
                 int32_t rc = wc_hl_container_mount(g_vpid, src, dst_key, "bind", rsrc.host_path);
@@ -1644,7 +1677,14 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
             }
             if (rsrc.is_virtual && rooted && dst_key[0] == '/') {
                 (void)hl_vfs_upsert_bind(dst_key, "", HL_MOUNT_VIRTUAL | ro_flag);
+                if ((flags & LINUX_MS_REC) != 0 && rsrc.guest_abs[0] == '/')
+                    (void)hl_vfs_bind_submounts(rsrc.guest_abs, dst_key, ro_flag);
             }
+        } else if (src_host_fallback[0] == '/' && rooted && dst_key[0] == '/') {
+            (void)hl_vfs_upsert_bind(dst_key, src_host_fallback, ro_flag);
+            if (!g_active || private_ns) return 0;
+            int32_t rc = wc_hl_container_mount(g_vpid, src, dst_key, "bind", src_host_fallback);
+            return (rc < 0) ? host_err_to_linux(rc) : 0;
         }
         if (!g_active || private_ns) return 0;
         int32_t rc = wc_hl_container_mount(g_vpid, src, dst_key,
@@ -1832,7 +1872,12 @@ int64_t hl_container_umount2(guest_t *g, uint64_t dst_gva, int flags) {
         const char *dst_key = dst;
         hl_vfs_resolve_t rdst;
         int follow = (flags & 8 /* UMOUNT_NOFOLLOW */) ? 0 : 1;
-        if (hl_vfs_resolve_at(LINUX_AT_FDCWD, dst, follow, 0, &rdst) == 0 &&
+        int proc_umount = parse_proc_self_fd_path(dst);
+        if (proc_umount >= 0 &&
+            hl_vfs_resolve_at(proc_umount, ".", 1, 0, &rdst) == 0 &&
+            rdst.guest_abs[0] == '/') {
+            dst_key = rdst.guest_abs;
+        } else if (hl_vfs_resolve_at(LINUX_AT_FDCWD, dst, follow, 0, &rdst) == 0 &&
             rdst.guest_abs[0] == '/') {
             dst_key = rdst.guest_abs;
         }
@@ -3384,6 +3429,8 @@ int hl_container_stat(const char *path, struct stat *st) {
         size_t out_len = 0;
         int32_t rc = wc_hl_proc_read(g_vpid, norm, tmp, sizeof(tmp), &out_len);
         if (rc < 0) {
+            if ((rc == -ENOENT || rc == -ESRCH) && proc_is_oom_score_adj(norm))
+                return -2;
             errno = -rc;
             return -1;
         }
@@ -4034,9 +4081,12 @@ int64_t hl_container_open(const char *path, int linux_flags) {
         if (linux_flags & LINUX_O_NONBLOCK) oflags |= O_NONBLOCK;
         int sfd = open(slave, oflags);
         if (sfd < 0) return linux_errno();
-        hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file,
-            (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), NULL);
+        unsigned long pnum = strtoul(path + 9, NULL, 10);
+        hl_open_file_t *of = hl_open_file_create(FD_REGULAR, hl_pts_slave_ops(),
+            (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC),
+            (void *)(uintptr_t)(pnum + 1UL));
         if (!of) { close(sfd); return -LINUX_ENOMEM; }
+        hl_pts_slave_acquire((unsigned)pnum);
         int gfd = hl_fd_install(of, sfd, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
         if (gfd < 0) return -LINUX_EMFILE;
         fd_table[gfd].linux_flags = linux_flags;
@@ -4283,16 +4333,27 @@ int64_t hl_container_open(const char *path, int linux_flags) {
     size_t len = 0;
     int is_opath = (linux_flags & LINUX_O_PATH) != 0;
     int wr_only = ((linux_flags & 3) == 1);
+    int is_oom = (!is_cg && proc_is_oom_score_adj(norm));
     if (!wr_only && !is_opath) {
         int32_t rc = is_cg
             ? wc_hl_cgroup_read(rel, buf, sizeof(buf), &len)
             : container_proc_read_with_fuse(norm, buf, sizeof(buf), &len);
-        if (rc < 0) return host_err_to_linux(rc);
+        if (rc < 0) {
+            if (is_oom && (rc == -ENOENT || rc == -ESRCH))
+                return INT64_MIN;
+            return host_err_to_linux(rc);
+        }
         if (len > sizeof(buf)) len = sizeof(buf);
-    } else if (!is_cg && is_opath) {
-        /* Validate existence of container /proc path (cgroup already statted above). */
+    } else if (!is_cg && (is_opath || is_oom)) {
+        /* Validate existence of container /proc path (cgroup already statted above).
+         * For oom_score_adj of PID-namespace children unknown to wc-hl-manager,
+         * fall through to proc_oom_open() instead of failing on write(). */
         int32_t rc = wc_hl_proc_read(g_vpid, norm, buf, sizeof(buf), &len);
-        if (rc < 0 && rc != -EACCES) return host_err_to_linux(rc);
+        if (rc < 0 && rc != -EACCES) {
+            if (is_oom && (rc == -ENOENT || rc == -ESRCH))
+                return INT64_MIN;
+            return host_err_to_linux(rc);
+        }
         len = 0;
     }
 

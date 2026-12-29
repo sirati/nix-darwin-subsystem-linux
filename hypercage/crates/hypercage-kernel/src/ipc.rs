@@ -8,7 +8,7 @@ use std::net::Shutdown;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -677,10 +677,32 @@ impl PipeWriter {
         self.write_interruptible(data, nonblocking, || false)
     }
 
+    pub fn write_with_backend(
+        &self,
+        data: &[u8],
+        nonblocking: bool,
+        backend: Option<&Arc<dyn HostFileLockBackend>>,
+    ) -> Result<usize, i32> {
+        self.write_interruptible_with_backend(data, nonblocking, backend, || false)
+    }
+
     pub fn write_interruptible<F>(
         &self,
         data: &[u8],
         nonblocking: bool,
+        should_interrupt: F,
+    ) -> Result<usize, i32>
+    where
+        F: Fn() -> bool,
+    {
+        self.write_interruptible_with_backend(data, nonblocking, None, should_interrupt)
+    }
+
+    pub fn write_interruptible_with_backend<F>(
+        &self,
+        data: &[u8],
+        nonblocking: bool,
+        backend: Option<&Arc<dyn HostFileLockBackend>>,
         should_interrupt: F,
     ) -> Result<usize, i32>
     where
@@ -694,9 +716,9 @@ impl PipeWriter {
                 let mut spins = 0u32;
                 loop {
                     let gen = w.bus.snapshot();
-                    let enforce_cap = !w.cross_process.load(Ordering::Acquire);
-                    let to_write = if enforce_cap {
-                        let cap = w.pipe_size.load(Ordering::Acquire) as usize;
+                    let cap = w.pipe_size.load(Ordering::Acquire) as usize;
+                    let is_cross = w.cross_process.load(Ordering::Acquire);
+                    let to_write = if !is_cross {
                         let cur = w.queued.load(Ordering::Acquire) as usize;
                         let avail = cap.saturating_sub(cur);
                         if avail == 0 {
@@ -716,6 +738,26 @@ impl PipeWriter {
                             continue;
                         }
                         &data[..data.len().min(avail)]
+                    } else if let Some(outq) =
+                        backend.and_then(|bk| bk.unix_outq_bytes(w.stream.as_raw_fd()))
+                    {
+                        if outq >= cap {
+                            if nonblocking {
+                                return Err(EAGAIN);
+                            }
+                            if should_interrupt() {
+                                return Err(EINTR);
+                            }
+                            if spins < 16 {
+                                spins += 1;
+                                std::thread::yield_now();
+                            } else {
+                                w.bus
+                                    .wait_until(gen, Some(Instant::now() + Duration::from_millis(1)));
+                            }
+                            continue;
+                        }
+                        &data[..data.len().min(cap)]
                     } else {
                         data
                     };
@@ -805,10 +847,16 @@ impl PipeWriter {
                         POLLERR
                     }
                     _ => {
+                        let cap = w.pipe_size.load(Ordering::Acquire) as usize;
                         if !w.cross_process.load(Ordering::Acquire) {
-                            let cap = w.pipe_size.load(Ordering::Acquire);
-                            let cur = w.queued.load(Ordering::Acquire);
+                            let cur = w.queued.load(Ordering::Acquire) as usize;
                             if cap.saturating_sub(cur) < 4096 {
+                                return 0;
+                            }
+                        } else if let Some(outq) =
+                            backend.and_then(|bk| bk.unix_outq_bytes(w.stream.as_raw_fd()))
+                        {
+                            if outq >= cap {
                                 return 0;
                             }
                         }
@@ -898,6 +946,21 @@ impl EventFd {
         *self.bus.lock().unwrap() = new_bus;
     }
 
+    /// Prepare this `EventFd` for a cross-process `fork()`: flush any locally buffered
+    /// counter into `os_pair` and enable `cross_process` mode so writers never drain peer events.
+    pub fn prepare_for_fork(&self) {
+        if let Some((_, ref w)) = self.os_pair {
+            self.cross_process.store(true, Ordering::Release);
+            let mut st = self.state.lock().unwrap();
+            if st.counter > 0 {
+                let val = st.counter;
+                if (&*w).write_all(&val.to_le_bytes()).is_ok() {
+                    st.counter = 0;
+                }
+            }
+        }
+    }
+
     /// Export raw `(read_fd, write_fd, semaphore)` for transferring an `eventfd`
     /// across Darwin `posix_spawn("--fork-child")`, flushing any locally buffered
     /// counter value into the shared OS socketpair so both parent and child see it.
@@ -959,6 +1022,18 @@ impl EventFd {
     }
 
     pub fn read(&self, buf: &mut [u8], nonblocking: bool) -> Result<usize, i32> {
+        self.read_interruptible(buf, nonblocking, || false)
+    }
+
+    pub fn read_interruptible<F>(
+        &self,
+        buf: &mut [u8],
+        nonblocking: bool,
+        should_interrupt: F,
+    ) -> Result<usize, i32>
+    where
+        F: Fn() -> bool,
+    {
         if buf.len() < 8 {
             return Err(EINVAL);
         }
@@ -970,6 +1045,9 @@ impl EventFd {
             }
             if nonblocking {
                 return Err(EAGAIN);
+            }
+            if should_interrupt() {
+                return Err(EINTR);
             }
             let (g, _) = self
                 .cvar
@@ -993,6 +1071,18 @@ impl EventFd {
     }
 
     pub fn write(&self, data: &[u8], nonblocking: bool) -> Result<usize, i32> {
+        self.write_interruptible(data, nonblocking, || false)
+    }
+
+    pub fn write_interruptible<F>(
+        &self,
+        data: &[u8],
+        nonblocking: bool,
+        should_interrupt: F,
+    ) -> Result<usize, i32>
+    where
+        F: Fn() -> bool,
+    {
         if data.len() < 8 {
             return Err(EINVAL);
         }
@@ -1020,6 +1110,9 @@ impl EventFd {
             }
             if nonblocking {
                 return Err(EAGAIN);
+            }
+            if should_interrupt() {
+                return Err(EINTR);
             }
             let (g, _) = self
                 .cvar
@@ -1464,6 +1557,8 @@ struct HostUnixClient {
     is_seqpacket: bool,
     passcred: AtomicBool,
     listening: AtomicBool,
+    rd_closed: AtomicBool,
+    wr_closed: AtomicBool,
     bound_vpath: Mutex<Option<Vec<u8>>>,
     stream: Mutex<Option<UnixStream>>,
     listener: Mutex<Option<UnixListener>>,
@@ -1488,6 +1583,8 @@ type CredQueue = Arc<Mutex<VecDeque<(i32, u32, u32)>>>;
 pub struct UnixSocketEnd {
     kind: UnixSocketKind,
     passcred: Arc<AtomicBool>,
+    rx_bpf_prog: Arc<AtomicU32>,
+    tx_peer_bpf_prog: Arc<AtomicU32>,
     tx_rights: RightsQueue,
     rx_rights: RightsQueue,
     tx_creds: CredQueue,
@@ -1507,6 +1604,8 @@ pub fn create_unix_socketpair_typed(
     let b_to_a_rights: RightsQueue = Arc::new(Mutex::new(VecDeque::new()));
     let a_to_b_creds: CredQueue = Arc::new(Mutex::new(VecDeque::new()));
     let b_to_a_creds: CredQueue = Arc::new(Mutex::new(VecDeque::new()));
+    let a_rx_bpf = Arc::new(AtomicU32::new(0));
+    let b_rx_bpf = Arc::new(AtomicU32::new(0));
     if is_dgram && !is_seqpacket {
         if let Ok((a, b)) = UnixDatagram::pair() {
             if a.set_nonblocking(true).is_ok() && b.set_nonblocking(true).is_ok() {
@@ -1520,6 +1619,8 @@ pub fn create_unix_socketpair_typed(
                         bus: Arc::clone(&bus),
                     })),
                     passcred: Arc::new(AtomicBool::new(false)),
+                    rx_bpf_prog: Arc::clone(&a_rx_bpf),
+                    tx_peer_bpf_prog: Arc::clone(&b_rx_bpf),
                     tx_rights: Arc::clone(&a_to_b_rights),
                     rx_rights: Arc::clone(&b_to_a_rights),
                     tx_creds: Arc::clone(&a_to_b_creds),
@@ -1535,6 +1636,8 @@ pub fn create_unix_socketpair_typed(
                         bus,
                     })),
                     passcred: Arc::new(AtomicBool::new(false)),
+                    rx_bpf_prog: b_rx_bpf,
+                    tx_peer_bpf_prog: a_rx_bpf,
                     tx_rights: b_to_a_rights,
                     rx_rights: a_to_b_rights,
                     tx_creds: b_to_a_creds,
@@ -1557,6 +1660,8 @@ pub fn create_unix_socketpair_typed(
                     bus: Arc::clone(&bus),
                 })),
                 passcred: Arc::new(AtomicBool::new(false)),
+                rx_bpf_prog: Arc::clone(&a_rx_bpf),
+                tx_peer_bpf_prog: Arc::clone(&b_rx_bpf),
                 tx_rights: Arc::clone(&a_to_b_rights),
                 rx_rights: Arc::clone(&b_to_a_rights),
                 tx_creds: Arc::clone(&a_to_b_creds),
@@ -1574,6 +1679,8 @@ pub fn create_unix_socketpair_typed(
                     bus,
                 })),
                 passcred: Arc::new(AtomicBool::new(false)),
+                rx_bpf_prog: b_rx_bpf,
+                tx_peer_bpf_prog: a_rx_bpf,
                 tx_rights: b_to_a_rights,
                 rx_rights: a_to_b_rights,
                 tx_creds: b_to_a_creds,
@@ -1592,6 +1699,8 @@ pub fn create_unix_socketpair_typed(
             refs: Mutex::new(1),
         })),
         passcred: Arc::new(AtomicBool::new(false)),
+        rx_bpf_prog: Arc::clone(&a_rx_bpf),
+        tx_peer_bpf_prog: Arc::clone(&b_rx_bpf),
         tx_rights: Arc::clone(&a_to_b_rights),
         rx_rights: Arc::clone(&b_to_a_rights),
         tx_creds: Arc::clone(&a_to_b_creds),
@@ -1604,6 +1713,8 @@ pub fn create_unix_socketpair_typed(
             refs: Mutex::new(1),
         })),
         passcred: Arc::new(AtomicBool::new(false)),
+        rx_bpf_prog: b_rx_bpf,
+        tx_peer_bpf_prog: a_rx_bpf,
         tx_rights: b_to_a_rights,
         rx_rights: a_to_b_rights,
         tx_creds: b_to_a_creds,
@@ -1621,6 +1732,8 @@ impl UnixSocketEnd {
                 is_seqpacket: false,
                 passcred: AtomicBool::new(false),
                 listening: AtomicBool::new(false),
+                rd_closed: AtomicBool::new(false),
+                wr_closed: AtomicBool::new(false),
                 bound_vpath: Mutex::new(None),
                 stream: Mutex::new(None),
                 listener: Mutex::new(None),
@@ -1630,6 +1743,8 @@ impl UnixSocketEnd {
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
+            rx_bpf_prog: Arc::new(AtomicU32::new(0)),
+            tx_peer_bpf_prog: Arc::new(AtomicU32::new(0)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
             tx_creds: Arc::new(Mutex::new(VecDeque::new())),
@@ -1653,6 +1768,8 @@ impl UnixSocketEnd {
                 is_seqpacket,
                 passcred: AtomicBool::new(false),
                 listening: AtomicBool::new(false),
+                rd_closed: AtomicBool::new(false),
+                wr_closed: AtomicBool::new(false),
                 bound_vpath: Mutex::new(None),
                 stream: Mutex::new(Some(stream)),
                 listener: Mutex::new(None),
@@ -1662,6 +1779,8 @@ impl UnixSocketEnd {
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
+            rx_bpf_prog: Arc::new(AtomicU32::new(0)),
+            tx_peer_bpf_prog: Arc::new(AtomicU32::new(0)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
             tx_creds: Arc::new(Mutex::new(VecDeque::new())),
@@ -1677,6 +1796,8 @@ impl UnixSocketEnd {
                 is_seqpacket: false,
                 passcred: AtomicBool::new(false),
                 listening: AtomicBool::new(false),
+                rd_closed: AtomicBool::new(false),
+                wr_closed: AtomicBool::new(false),
                 bound_vpath: Mutex::new(None),
                 stream: Mutex::new(None),
                 listener: Mutex::new(None),
@@ -1686,6 +1807,8 @@ impl UnixSocketEnd {
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
+            rx_bpf_prog: Arc::new(AtomicU32::new(0)),
+            tx_peer_bpf_prog: Arc::new(AtomicU32::new(0)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
             tx_creds: Arc::new(Mutex::new(VecDeque::new())),
@@ -1929,6 +2052,38 @@ impl UnixSocketEnd {
         Err(EOPNOTSUPP)
     }
 
+    /// Return the connected host raw FD for kernel `SCM_RIGHTS` sendmsg/recvmsg.
+    /// Supports both `HostClient` and OS-backed `OsStream`/`OsDgram` socketpairs
+    /// (provided no bytes were pre-buffered in `peek_buf`).
+    pub fn scm_raw_fd(&self) -> Option<i32> {
+        match &self.kind {
+            UnixSocketKind::HostClient(c) => {
+                if let Some(ref s) = *c.stream.lock().unwrap() {
+                    return Some(s.as_raw_fd());
+                }
+                if let Some(ref d) = *c.dgram.lock().unwrap() {
+                    return Some(d.as_raw_fd());
+                }
+                None
+            }
+            UnixSocketKind::OsStream(s) => {
+                if s.peek_buf.lock().unwrap().is_empty() {
+                    Some(s.stream.as_raw_fd())
+                } else {
+                    None
+                }
+            }
+            UnixSocketKind::OsDgram(d) => {
+                if d.peek_buf.lock().unwrap().is_empty() {
+                    Some(d.sock.as_raw_fd())
+                } else {
+                    None
+                }
+            }
+            UnixSocketKind::InMem(_) => None,
+        }
+    }
+
     /// Return the connected host raw FD if this is a connected `HostClient` Unix socket.
     pub fn host_client_raw_fd(&self) -> Option<i32> {
         let UnixSocketKind::HostClient(c) = &self.kind else {
@@ -1965,7 +2120,8 @@ impl UnixSocketEnd {
 
     /// Export raw OS FD + subtype tag for cross-process Darwin `posix_spawn("--fork-child")`.
     /// Returns `(raw_fd, tag)` where `tag`:
-    /// 0 = OsStream, 1 = OsSeqpacket, 2 = OsDgram, 3 = HostStream, 4 = HostListener, 5 = HostDgram.
+    /// 0 = OsStream, 1 = OsSeqpacket, 2 = OsDgram, 3 = HostStream, 4 = HostListener,
+    /// 5 = HostDgram, 6 = HostSeqpacket.
     pub fn fork_export_info(&self) -> Option<(i32, u8)> {
         match &self.kind {
             UnixSocketKind::OsStream(s) => Some((
@@ -1975,7 +2131,7 @@ impl UnixSocketEnd {
             UnixSocketKind::OsDgram(d) => Some((d.sock.as_raw_fd(), 2)),
             UnixSocketKind::HostClient(c) => {
                 if let Some(ref s) = *c.stream.lock().unwrap() {
-                    return Some((s.as_raw_fd(), 3));
+                    return Some((s.as_raw_fd(), if c.is_seqpacket { 6 } else { 3 }));
                 }
                 if let Some(ref l) = *c.listener.lock().unwrap() {
                     return Some((l.as_raw_fd(), 4));
@@ -2004,6 +2160,8 @@ impl UnixSocketEnd {
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
+            rx_bpf_prog: Arc::new(AtomicU32::new(0)),
+            tx_peer_bpf_prog: Arc::new(AtomicU32::new(0)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
             tx_creds: Arc::new(Mutex::new(VecDeque::new())),
@@ -2024,6 +2182,8 @@ impl UnixSocketEnd {
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
+            rx_bpf_prog: Arc::new(AtomicU32::new(0)),
+            tx_peer_bpf_prog: Arc::new(AtomicU32::new(0)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
             tx_creds: Arc::new(Mutex::new(VecDeque::new())),
@@ -2036,6 +2196,11 @@ impl UnixSocketEnd {
         Self::from_host_stream_typed(stream, false, bus)
     }
 
+    /// Reconstruct a connected `HostClient` seqpacket `UnixSocketEnd` in a fork child.
+    pub fn from_fork_host_seqpacket(stream: UnixStream, bus: Arc<EventBus>) -> Self {
+        Self::from_host_stream_typed(stream, true, bus)
+    }
+
     /// Reconstruct a listening `HostClient` `UnixSocketEnd` in a fork child.
     pub fn from_fork_host_listener(listener: UnixListener, bus: Arc<EventBus>) -> Self {
         let _ = listener.set_nonblocking(true);
@@ -2045,6 +2210,8 @@ impl UnixSocketEnd {
                 is_seqpacket: false,
                 passcred: AtomicBool::new(false),
                 listening: AtomicBool::new(true),
+                rd_closed: AtomicBool::new(false),
+                wr_closed: AtomicBool::new(false),
                 bound_vpath: Mutex::new(None),
                 stream: Mutex::new(None),
                 listener: Mutex::new(Some(listener)),
@@ -2054,6 +2221,8 @@ impl UnixSocketEnd {
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
+            rx_bpf_prog: Arc::new(AtomicU32::new(0)),
+            tx_peer_bpf_prog: Arc::new(AtomicU32::new(0)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
             tx_creds: Arc::new(Mutex::new(VecDeque::new())),
@@ -2080,6 +2249,8 @@ impl UnixSocketEnd {
                 is_seqpacket: false,
                 passcred: AtomicBool::new(false),
                 listening: AtomicBool::new(false),
+                rd_closed: AtomicBool::new(false),
+                wr_closed: AtomicBool::new(false),
                 bound_vpath: Mutex::new(None),
                 stream: Mutex::new(Some(stream)),
                 listener: Mutex::new(None),
@@ -2089,6 +2260,8 @@ impl UnixSocketEnd {
                 bus,
             })),
             passcred: Arc::new(AtomicBool::new(false)),
+            rx_bpf_prog: Arc::new(AtomicU32::new(0)),
+            tx_peer_bpf_prog: Arc::new(AtomicU32::new(0)),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
             tx_creds: Arc::new(Mutex::new(VecDeque::new())),
@@ -2159,10 +2332,39 @@ impl UnixSocketEnd {
         Self {
             kind,
             passcred: Arc::clone(&self.passcred),
+            rx_bpf_prog: Arc::clone(&self.rx_bpf_prog),
+            tx_peer_bpf_prog: Arc::clone(&self.tx_peer_bpf_prog),
             tx_rights: Arc::clone(&self.tx_rights),
             rx_rights: Arc::clone(&self.rx_rights),
             tx_creds: Arc::clone(&self.tx_creds),
             rx_creds: Arc::clone(&self.rx_creds),
+        }
+    }
+
+    pub fn link_bpf_peers(a: &mut Self, b: &mut Self) {
+        a.tx_peer_bpf_prog = Arc::clone(&b.rx_bpf_prog);
+        b.tx_peer_bpf_prog = Arc::clone(&a.rx_bpf_prog);
+    }
+
+    pub fn set_rx_bpf_prog(&self, prog_id: u32) {
+        self.rx_bpf_prog.store(prog_id, Ordering::Release);
+    }
+
+    pub fn rx_bpf_prog(&self) -> Option<u32> {
+        let id = self.rx_bpf_prog.load(Ordering::Acquire);
+        if id == 0 {
+            None
+        } else {
+            Some(id)
+        }
+    }
+
+    pub fn peer_rx_bpf_prog(&self) -> Option<u32> {
+        let id = self.tx_peer_bpf_prog.load(Ordering::Acquire);
+        if id != 0 {
+            Some(id)
+        } else {
+            None
         }
     }
 
@@ -2840,9 +3042,23 @@ impl UnixSocketEnd {
             UnixSocketKind::HostClient(c) => {
                 if let Some(ref s) = *c.stream.lock().unwrap() {
                     s.shutdown(shut).map_err(|e| errno::from_io_error(&e))?;
+                    if matches!(how, 0 | 2) {
+                        c.rd_closed.store(true, Ordering::Release);
+                    }
+                    if matches!(how, 1 | 2) {
+                        c.wr_closed.store(true, Ordering::Release);
+                    }
+                    c.seq.fetch_add(1, Ordering::AcqRel);
                     c.bus.notify();
                 } else if let Some(ref d) = *c.dgram.lock().unwrap() {
                     d.shutdown(shut).map_err(|e| errno::from_io_error(&e))?;
+                    if matches!(how, 0 | 2) {
+                        c.rd_closed.store(true, Ordering::Release);
+                    }
+                    if matches!(how, 1 | 2) {
+                        c.wr_closed.store(true, Ordering::Release);
+                    }
+                    c.seq.fetch_add(1, Ordering::AcqRel);
                     c.bus.notify();
                 } else if c.listener.lock().unwrap().is_some() {
                     c.bus.notify();
@@ -2919,12 +3135,16 @@ impl UnixSocketEnd {
     ) -> (u32, u64) {
         if let UnixSocketKind::HostClient(c) = &self.kind {
             let seq = c.seq.load(Ordering::Acquire);
+            let rd_shut = c.rd_closed.load(Ordering::Acquire);
             if let Some(ref s) = *c.stream.lock().unwrap() {
-                let mask = if let Some(bk) = backend {
-                    bk.poll_raw_fd(s.as_raw_fd(), POLLIN | POLLOUT)
+                let mut mask = if let Some(bk) = backend {
+                    bk.poll_raw_fd(s.as_raw_fd(), POLLIN | POLLOUT | POLLRDHUP)
                 } else {
                     POLLOUT
                 };
+                if rd_shut {
+                    mask |= POLLIN | POLLRDHUP;
+                }
                 return (mask, seq);
             }
             if let Some(ref l) = *c.listener.lock().unwrap() {
@@ -2936,11 +3156,14 @@ impl UnixSocketEnd {
                 return (mask, seq);
             }
             if let Some(ref d) = *c.dgram.lock().unwrap() {
-                let mask = if let Some(bk) = backend {
-                    bk.poll_raw_fd(d.as_raw_fd(), POLLIN | POLLOUT)
+                let mut mask = if let Some(bk) = backend {
+                    bk.poll_raw_fd(d.as_raw_fd(), POLLIN | POLLOUT | POLLRDHUP)
                 } else {
                     POLLOUT
                 };
+                if rd_shut {
+                    mask |= POLLIN | POLLRDHUP;
+                }
                 return (mask, seq);
             }
             return (POLLOUT | POLLHUP, seq);
@@ -2951,10 +3174,15 @@ impl UnixSocketEnd {
     pub fn poll_readiness_with_seq(&self) -> (u32, u64) {
         match &self.kind {
             UnixSocketKind::HostClient(c) => {
+                let rd_shut = c.rd_closed.load(Ordering::Acquire);
                 if c.stream.lock().unwrap().is_some() {
-                    (POLLOUT, 0)
+                    let mut mask = POLLOUT;
+                    if rd_shut {
+                        mask |= POLLIN | POLLRDHUP;
+                    }
+                    (mask, c.seq.load(Ordering::Acquire))
                 } else {
-                    (POLLOUT | POLLHUP, 0)
+                    (POLLOUT | POLLHUP, c.seq.load(Ordering::Acquire))
                 }
             }
             UnixSocketKind::OsStream(s) => {
@@ -2964,7 +3192,10 @@ impl UnixSocketEnd {
                     mask |= POLLIN;
                 }
                 if eof {
-                    mask |= POLLHUP;
+                    mask |= POLLHUP | POLLRDHUP;
+                }
+                if s.rd_closed.load(Ordering::Acquire) {
+                    mask |= POLLIN | POLLRDHUP;
                 }
                 if !s.wr_closed.load(Ordering::Acquire) && !eof {
                     mask |= POLLOUT;
@@ -3362,6 +3593,18 @@ impl InotifyInstance {
     }
 
     pub fn read(&self, out: &mut [u8], nonblocking: bool) -> Result<usize, i32> {
+        self.read_interruptible(out, nonblocking, || false)
+    }
+
+    pub fn read_interruptible<F>(
+        &self,
+        out: &mut [u8],
+        nonblocking: bool,
+        should_interrupt: F,
+    ) -> Result<usize, i32>
+    where
+        F: Fn() -> bool,
+    {
         loop {
             {
                 let mut st = self.state.lock().unwrap();
@@ -3385,6 +3628,9 @@ impl InotifyInstance {
             }
             if nonblocking {
                 return Err(EAGAIN);
+            }
+            if should_interrupt() {
+                return Err(EINTR);
             }
             let bus = Arc::clone(&self.bus.lock().unwrap());
             let gen = bus.snapshot();
@@ -3801,7 +4047,7 @@ pub fn validate_epoll_fd(is_epoll: bool) -> Result<(), i32> {
 pub struct PidFd {
     pub pid: i32,
     exited: Arc<AtomicBool>,
-    unmapped_in_ns: bool,
+    unmapped_in_ns: AtomicBool,
     bus: Arc<EventBus>,
 }
 
@@ -3810,7 +4056,7 @@ impl PidFd {
         Self {
             pid,
             exited,
-            unmapped_in_ns: false,
+            unmapped_in_ns: AtomicBool::new(false),
             bus,
         }
     }
@@ -3824,7 +4070,7 @@ impl PidFd {
         Self {
             pid,
             exited,
-            unmapped_in_ns,
+            unmapped_in_ns: AtomicBool::new(unmapped_in_ns),
             bus,
         }
     }
@@ -3834,7 +4080,11 @@ impl PidFd {
     }
 
     pub fn is_unmapped_in_ns(&self) -> bool {
-        self.unmapped_in_ns
+        self.unmapped_in_ns.load(Ordering::Acquire)
+    }
+
+    pub fn mark_unmapped_in_ns(&self) {
+        self.unmapped_in_ns.store(true, Ordering::Release);
     }
 
     pub fn mark_exited(&self) {
@@ -3848,5 +4098,39 @@ impl PidFd {
         } else {
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inotify_and_eventfd_blocking_reads_interrupt_on_exit() {
+        let bus = EventBus::new();
+        let ino = Arc::new(InotifyInstance::new(Arc::clone(&bus)));
+        let efd = Arc::new(EventFd::new(0, false, Arc::clone(&bus)));
+        let exiting = Arc::new(AtomicBool::new(false));
+
+        let ino_c = Arc::clone(&ino);
+        let ex1 = Arc::clone(&exiting);
+        let t1 = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            ino_c.read_interruptible(&mut buf, false, || ex1.load(Ordering::Acquire))
+        });
+
+        let efd_c = Arc::clone(&efd);
+        let ex2 = Arc::clone(&exiting);
+        let t2 = std::thread::spawn(move || {
+            let mut buf = [0u8; 8];
+            efd_c.read_interruptible(&mut buf, false, || ex2.load(Ordering::Acquire))
+        });
+
+        std::thread::sleep(Duration::from_millis(15));
+        exiting.store(true, Ordering::Release);
+        bus.notify();
+
+        assert_eq!(t1.join().unwrap(), Err(EINTR));
+        assert_eq!(t2.join().unwrap(), Err(EINTR));
     }
 }

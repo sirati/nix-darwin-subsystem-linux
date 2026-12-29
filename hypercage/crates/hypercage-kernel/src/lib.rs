@@ -37,11 +37,11 @@ use hypercage_abi::ratchet::PrivilegeRatchet;
 use hypercage_abi::structs::{GuestRegs, LinuxRlimit};
 use hypercage_abi::syscall::{
     CAP_LAST_CAP, CAP_SETPCAP, FUTEX_BITSET_MATCH_ANY, LANDLOCK_ACCESS_FS_ALL_READ,
-    LANDLOCK_ACCESS_FS_ALL_WRITE, LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_REFER, RLIMIT_AS,
-    RLIMIT_CORE, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_MEMLOCK, RLIMIT_NOFILE,
-    RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_STACK, RLIM_NLIMITS, SYS_ACCEPT, SYS_ACCEPT4, SYS_FLOCK,
-    SYS_FUTEX, SYS_READ, SYS_READV, SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_WAIT4,
-    SYS_WAITID, SYS_WRITE, SYS_WRITEV,
+    LANDLOCK_ACCESS_FS_ALL_WRITE, LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_REFER,
+    LANDLOCK_ACCESS_FS_WRITE_FILE, RLIMIT_AS, RLIMIT_CORE, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE,
+    RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_STACK, RLIM_NLIMITS,
+    SYS_ACCEPT, SYS_ACCEPT4, SYS_FLOCK, SYS_FUTEX, SYS_READ, SYS_READV, SYS_RECVFROM, SYS_RECVMSG,
+    SYS_SENDMSG, SYS_SENDTO, SYS_WAIT4, SYS_WAITID, SYS_WRITE, SYS_WRITEV,
 };
 use hypercage_abi::{GuestMemory, HostFileLockBackend};
 
@@ -62,7 +62,10 @@ pub use loader::{
     InitialMapping, LoadError, LoadedImage,
 };
 pub use macho::{detect_macho, is_macho_file, HostExecDecision, HostExecPolicy, MachOKind};
-pub use net::{KernelHostGateway, VirtNetContext};
+pub use net::{
+    parse_tcp_unix_proxy_spec, KernelHostGateway, TcpUnixProxySpec, UnixBridgeHostGateway,
+    VirtNetContext,
+};
 pub use seccomp::{GuestSeccompProgram, SeccompData, SharedSeccompState};
 pub use sync::{
     signal_dumps_core, AlarmTimer, EventBus, FutexTable, PendingSignal, SignalDelivery, SignalState,
@@ -91,6 +94,10 @@ pub struct KernelConfig {
     pub root_writable: bool,
     /// Additional read-only bind mounts (`(host_path, guest_path)`).
     pub ro_binds: Vec<MountSpec>,
+    /// Additional writable bind mounts (`(host_path, guest_path)`).
+    pub rw_binds: Vec<MountSpec>,
+    /// Static guest-TCP to host-Unix-socket proxy routes (`--tcp-unix-proxy`).
+    pub tcp_unix_proxies: Vec<TcpUnixProxySpec>,
     /// Pre-mounted in-memory `tmpfs` directories (e.g. `"/tmp"` inside `--ro-root`).
     pub tmpfs_mounts: Vec<PathBuf>,
     /// Deny all networking syscalls with `-EPERM` (default: true).
@@ -160,6 +167,8 @@ impl std::fmt::Debug for KernelConfig {
             .field("initial_cwd", &self.initial_cwd)
             .field("root_writable", &self.root_writable)
             .field("ro_binds", &self.ro_binds)
+            .field("rw_binds", &self.rw_binds)
+            .field("tcp_unix_proxies", &self.tcp_unix_proxies)
             .field("no_net", &self.no_net)
             .field("allow_vulkan_unsafe", &self.allow_vulkan_unsafe)
             .field("capability_policy", &self.capability_policy)
@@ -215,6 +224,8 @@ impl KernelConfig {
             initial_cwd: PathBuf::from("/"),
             root_writable: true,
             ro_binds: Vec::new(),
+            rw_binds: Vec::new(),
+            tcp_unix_proxies: Vec::new(),
             tmpfs_mounts: Vec::new(),
             no_net: true,
             allow_vulkan_unsafe: false,
@@ -259,6 +270,8 @@ impl KernelConfig {
             initial_cwd: cwd,
             root_writable: true,
             ro_binds: Vec::new(),
+            rw_binds: Vec::new(),
+            tcp_unix_proxies: Vec::new(),
             tmpfs_mounts: Vec::new(),
             no_net: true,
             allow_vulkan_unsafe: false,
@@ -312,6 +325,7 @@ pub struct ForkRequest {
     pub clone_newipc: bool,
     pub clone_newuts: bool,
     pub clone_vfork: bool,
+    pub clone_flags: u64,
 }
 
 /// Request returned by `GuestKernel` when the guest invokes `execve`.
@@ -452,6 +466,11 @@ pub trait ProcessControlHooks: Send + Sync {
         false
     }
 
+    /// Deliver `signum` to any child processes in process group `pgid` (e.g. `SIGWINCH` on `TIOCSWINSZ`).
+    fn send_signal_to_pgid(&self, _pgid: u32, _signum: u32) -> i64 {
+        0
+    }
+
     /// Notify parent VMM of a SysV SHM `nattch` delta (`+1` attach, `-1` detach) across Darwin fork.
     fn on_shm_nattch_change(&self, _shmid: i32, _delta: i32) {}
 
@@ -572,16 +591,26 @@ pub struct AuditStats {
     pub total_syscalls: u64,
     pub syscall_counts: BTreeMap<u64, u64>,
     pub denied_syscalls: BTreeMap<u64, u64>,
+    /// True when collected for an AArch64 guest (so `denied_syscalls` keys are raw AArch64 numbers).
+    pub guest_arch_aarch64: bool,
+    /// Active raw guest syscall number for the in-flight syscall (used by `record_denied` so
+    /// AArch64 guests record raw AArch64 syscall numbers instead of canonicalized x86_64 constants).
+    active_raw_nr: Option<u64>,
 }
 
 impl AuditStats {
+    pub fn set_active_raw_nr(&mut self, raw: Option<u64>) -> Option<u64> {
+        std::mem::replace(&mut self.active_raw_nr, raw)
+    }
+
     pub fn record_syscall(&mut self, nr: u64) {
         self.total_syscalls += 1;
         *self.syscall_counts.entry(nr).or_insert(0) += 1;
     }
 
     pub fn record_denied(&mut self, nr: u64) {
-        *self.denied_syscalls.entry(nr).or_insert(0) += 1;
+        let key = self.active_raw_nr.unwrap_or(nr);
+        *self.denied_syscalls.entry(key).or_insert(0) += 1;
     }
 
     pub fn total_denied(&self) -> u64 {
@@ -600,6 +629,20 @@ pub struct PosixTimer {
     pub interval_ns: u64,
     pub armed_at: Option<Instant>,
     pub overrun: Arc<AtomicI32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AioCompletionEvent {
+    pub data: u64,
+    pub obj: u64,
+    pub res: i64,
+    pub res2: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AioContext {
+    pub max_events: u32,
+    pub events: std::collections::VecDeque<AioCompletionEvent>,
 }
 
 /// Host-side userspace syscall translator for a Ring-3 guest thread (sharing
@@ -687,6 +730,15 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub tsc_mode: Arc<AtomicU32>,
     /// Per-process `personality(2)` execution domain bitmask.
     pub personality: Arc<AtomicU32>,
+    /// Per-process `ioprio_set(2)` / `ioprio_get(2)` I/O priority word (`(class << 13) | level`).
+    pub ioprio: Arc<AtomicU32>,
+    /// Clone flags shared with parent process (used by `kcmp(2)`).
+    pub shared_with_parent_clone_flags: u64,
+    /// Per-process `membarrier(2)` registered command bitmask.
+    pub membarrier_registered: Arc<AtomicU32>,
+    /// Per-process Linux AIO contexts (`io_setup` / `io_submit` / `io_getevents` / `io_destroy`).
+    pub aio_contexts: Arc<Mutex<BTreeMap<u64, AioContext>>>,
+    pub next_aio_ctx_id: Arc<AtomicU64>,
     /// Per-process POSIX timers (`timer_create` / `timer_settime` / `timer_gettime` / `timer_delete`).
     pub posix_timers: Arc<Mutex<BTreeMap<i32, PosixTimer>>>,
     pub next_posix_timer_id: Arc<AtomicI32>,
@@ -707,6 +759,9 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub execution_deadline: Option<Instant>,
     /// Container `bpffs` + `SYS_BPF` engine (gated by `config.allow_container_bpf_keyring`).
     pub bpf: Arc<Mutex<hypercage_container::BpfSubsystem>>,
+    /// Classic-BPF (`SO_ATTACH_FILTER`) socket filter registry (IDs `>= 0x8000_0000`).
+    pub cbpf_socket_filters: Arc<Mutex<BTreeMap<u32, Arc<seccomp::GuestSocketFilter>>>>,
+    pub next_cbpf_filter_id: Arc<AtomicU32>,
     /// Container Linux keyring engine (`add_key` / `request_key` / `keyctl`).
     pub keyring: Arc<Mutex<hypercage_container::KeyringSubsystem>>,
     /// Per-process namespace inode set (`/proc/self/ns/*`).
@@ -756,6 +811,10 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             config.initial_cwd.clone(),
             stdio,
         )?;
+        for b in &config.rw_binds {
+            fs.mount_rw_bind(&b.host_path, &b.guest_path)
+                .map_err(std::io::Error::from_raw_os_error)?;
+        }
         let mut cap_policy = config.capability_policy.clone();
         if config.allow_vulkan_unsafe {
             cap_policy.allow_vulkan_unsafe = true;
@@ -908,7 +967,14 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             sigmask: 0,
             temp_sigmask_override: None,
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
-            rlimits: Arc::new(Mutex::new(default_rlimits())),
+            rlimits: {
+                let mut lims = default_rlimits();
+                let mapped_stack = loaded.stack_top.saturating_sub(loaded.stack_bottom);
+                if mapped_stack > lims[RLIMIT_STACK as usize].rlim_cur {
+                    lims[RLIMIT_STACK as usize].rlim_cur = mapped_stack;
+                }
+                Arc::new(Mutex::new(lims))
+            },
             nice: Arc::new(AtomicI32::new(0)),
             sched_policy: Arc::new(AtomicU32::new(0)),
             sched_priority: Arc::new(AtomicI32::new(0)),
@@ -919,6 +985,11 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             default_timer_slack_ns: Arc::new(AtomicU64::new(50_000)),
             tsc_mode: Arc::new(AtomicU32::new(1)),
             personality: Arc::new(AtomicU32::new(0)),
+            ioprio: Arc::new(AtomicU32::new((2 << 13) | 4)), // IOPRIO_CLASS_BE, prio 4
+            shared_with_parent_clone_flags: 0,
+            membarrier_registered: Arc::new(AtomicU32::new(0)),
+            aio_contexts: Arc::new(Mutex::new(BTreeMap::new())),
+            next_aio_ctx_id: Arc::new(AtomicU64::new(0x1000)),
             posix_timers: Arc::new(Mutex::new(BTreeMap::new())),
             next_posix_timer_id: Arc::new(AtomicI32::new(0)),
             next_child_pid,
@@ -931,6 +1002,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             mono_base: Duration::ZERO,
             execution_deadline: None,
             bpf: Arc::new(Mutex::new(hypercage_container::BpfSubsystem::new())),
+            cbpf_socket_filters: Arc::new(Mutex::new(BTreeMap::new())),
+            next_cbpf_filter_id: Arc::new(AtomicU32::new(1)),
             keyring: Arc::new(Mutex::new(hypercage_container::KeyringSubsystem::new())),
             namespaces: Arc::new(Mutex::new(hypercage_container::NamespaceSet::initial())),
             netns_registry: Arc::new(Mutex::new(hypercage_container::NetnsRegistry::new())),
@@ -1011,6 +1084,11 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             default_timer_slack_ns: Arc::clone(&self.default_timer_slack_ns),
             tsc_mode: Arc::clone(&self.tsc_mode),
             personality: Arc::clone(&self.personality),
+            ioprio: Arc::clone(&self.ioprio),
+            shared_with_parent_clone_flags: self.shared_with_parent_clone_flags,
+            membarrier_registered: Arc::clone(&self.membarrier_registered),
+            aio_contexts: Arc::clone(&self.aio_contexts),
+            next_aio_ctx_id: Arc::clone(&self.next_aio_ctx_id),
             posix_timers: Arc::clone(&self.posix_timers),
             next_posix_timer_id: Arc::clone(&self.next_posix_timer_id),
             next_child_pid: Arc::clone(&self.next_child_pid),
@@ -1023,6 +1101,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             mono_base: self.mono_base,
             execution_deadline: self.execution_deadline,
             bpf: Arc::clone(&self.bpf),
+            cbpf_socket_filters: Arc::clone(&self.cbpf_socket_filters),
+            next_cbpf_filter_id: Arc::clone(&self.next_cbpf_filter_id),
             keyring: Arc::clone(&self.keyring),
             namespaces: Arc::clone(&self.namespaces),
             netns_registry: Arc::clone(&self.netns_registry),
@@ -1067,6 +1147,17 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         }
         child.config.ppid = self.config.pid;
         child.config.pid = child_pid as u32;
+        let mut shared_flags = hypercage_abi::syscall::CLONE_VM;
+        if clone_fs {
+            shared_flags |= hypercage_abi::syscall::CLONE_FS;
+        }
+        if clone_files {
+            shared_flags |= hypercage_abi::syscall::CLONE_FILES;
+        }
+        if clone_sighand {
+            shared_flags |= hypercage_abi::syscall::CLONE_SIGHAND;
+        }
+        child.shared_with_parent_clone_flags = shared_flags;
         child.tsc_mode = Arc::new(AtomicU32::new(self.tsc_mode.load(Ordering::Acquire)));
         child.process_hooks = None;
         child.exit_group_code = Arc::new(AtomicI32::new(-1));
@@ -1261,9 +1352,16 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         error_code: u64,
         fault_regs: &GuestRegs,
     ) -> Result<Option<SignalDelivery>, i32> {
+        let eff_vector = if vector == 14
+            && (self.vma.is_shared_file_past_eof(cr2, 1) || self.vma.is_poisoned_page(cr2))
+        {
+            18 // SIGBUS (BUS_ADRERR)
+        } else {
+            vector
+        };
         let delivery = self.signals.try_deliver_fault(
             mem,
-            vector,
+            eff_vector,
             cr2,
             error_code,
             self.sigmask,
@@ -1340,7 +1438,20 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         let cur_slack = self.timer_slack_ns.load(Ordering::Acquire);
         self.timer_slack_ns = Arc::new(AtomicU64::new(cur_slack));
         self.default_timer_slack_ns = Arc::new(AtomicU64::new(cur_slack));
+        let parent_was_subreaper = self.child_subreaper.load(Ordering::Acquire);
+        let parent_pid_before_fork = self.config.pid;
         self.parent_ns_pid = req.child_guest_pid;
+        self.shared_with_parent_clone_flags = req.clone_flags;
+        self.ioprio = Arc::new(AtomicU32::new(self.ioprio.load(Ordering::Acquire)));
+        self.membarrier_registered =
+            Arc::new(AtomicU32::new(self.membarrier_registered.load(Ordering::Acquire)));
+        self.aio_contexts = Arc::new(Mutex::new(BTreeMap::new()));
+        self.next_aio_ctx_id = Arc::new(AtomicU64::new(0x1000));
+        self.child_utime_ticks = Arc::new(AtomicU64::new(0));
+        self.child_stime_ticks = Arc::new(AtomicU64::new(0));
+        if parent_was_subreaper {
+            self.ancestor_subreaper_pid = parent_pid_before_fork;
+        }
         let new_pid_ns = req.clone_newpid || self.pid_ns_for_children.load(Ordering::Acquire);
         if new_pid_ns {
             self.config.ppid = 0;
@@ -1348,6 +1459,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             self.config.pgid = 1;
             self.config.sid = 1;
             self.pid_ns_for_children = Arc::new(AtomicBool::new(false));
+            self.fs.mark_pidfds_unmapped_in_ns();
         } else {
             self.config.ppid = if req.clone_parent {
                 self.config.ppid
@@ -1856,6 +1968,24 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
                 allowed_access: LANDLOCK_ACCESS_FS_ALL_READ | LANDLOCK_ACCESS_FS_ALL_WRITE,
             });
         }
+        // Allow the parent directory of every `--tcp-unix-proxy` host socket (not just the
+        // single socket inode) so host-side socket unlink + rebind reloads inside a dedicated
+        // `0700` directory continue working while the HyperCage VM remains live.
+        let mut allowed_proxy_dirs: Vec<PathBuf> = Vec::new();
+        for proxy in &self.config.tcp_unix_proxies {
+            let parent = proxy
+                .host_parent_dir()
+                .ok_or(hypercage_abi::errno::EINVAL)?;
+            let canonical_parent = std::fs::canonicalize(parent)
+                .map_err(|e| hypercage_abi::errno::from_io_error(&e))?;
+            if !allowed_proxy_dirs.contains(&canonical_parent) {
+                allowed_proxy_dirs.push(canonical_parent.clone());
+                rules.push(hypercage_abi::FsPathRule {
+                    host_path: canonical_parent,
+                    allowed_access: LANDLOCK_ACCESS_FS_ALL_READ | LANDLOCK_ACCESS_FS_WRITE_FILE,
+                });
+            }
+        }
         let handled = LANDLOCK_ACCESS_FS_ALL_READ
             | LANDLOCK_ACCESS_FS_ALL_WRITE
             | LANDLOCK_ACCESS_FS_EXECUTE
@@ -1963,12 +2093,13 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             dispatch::dispatch_syscall_with_raw_nr(self, mem, &canonical, raw_nr_override);
         // Preserve full 31-register AArch64 EL0 state for `clone` / `fork` children!
         if let VcpuRegs::Aarch64(aregs) = *regs {
+            self.stats.guest_arch_aarch64 = true;
             match &mut outcome {
                 SyscallOutcome::CloneThread(req) => {
                     let mut child = aregs;
                     child.x[0] = 0;
-                    if aregs.x[1] != 0 {
-                        child.sp = aregs.x[1];
+                    if req.child_regs.rsp != aregs.sp && req.child_regs.rsp != 0 {
+                        child.sp = req.child_regs.rsp;
                     }
                     if let Some(tls) = req.child_tls {
                         child.tpidr_el0 = tls;
@@ -1978,8 +2109,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
                 SyscallOutcome::Fork(req) => {
                     let mut child = aregs;
                     child.x[0] = 0;
-                    if aregs.x[1] != 0 {
-                        child.sp = aregs.x[1];
+                    if req.child_regs.rsp != aregs.sp && req.child_regs.rsp != 0 {
+                        child.sp = req.child_regs.rsp;
                     }
                     req.child_aarch64_regs = Some(child);
                 }
@@ -2385,5 +2516,696 @@ mod tests {
         let ev_out = LinuxEpollEvent::from_bytes_aarch64(&ev_out_raw);
         assert_eq!(ev_out.data, 0x1122_3344_5566_7788);
         assert_ne!(ev_out.events & EPOLLIN, 0);
+    }
+
+    #[test]
+    fn milestone5o_syscalls_mseal_aio_dnotify_pty_and_fork_state() {
+        use hypercage_abi::elf::build_minimal_elf64;
+        use hypercage_abi::errno::{self, E2BIG, EAGAIN, EBADF, EINVAL, EOPNOTSUPP, EPERM, ESRCH};
+        use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms};
+        use hypercage_abi::ratchet::NoopPrivilegeRatchet;
+        use hypercage_abi::structs::GuestRegs;
+        use hypercage_abi::syscall::{
+            DN_ATTRIB, DN_MULTISHOT, F_NOTIFY, F_SETSIG, MADV_DONTNEED, MAP_ANONYMOUS, MAP_FIXED,
+            MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, SYS_CACHESTAT, SYS_FCNTL, SYS_IOPRIO_GET,
+            SYS_IOPRIO_SET, SYS_IO_CANCEL, SYS_IO_DESTROY, SYS_IO_GETEVENTS, SYS_IO_SETUP,
+            SYS_IO_SUBMIT, SYS_KCMP, SYS_LISTMOUNT, SYS_LSM_GET_SELF_ATTR, SYS_LSM_LIST_MODULES,
+            SYS_MADVISE, SYS_MEMBARRIER, SYS_MMAP, SYS_MPROTECT, SYS_MREMAP, SYS_MSEAL, SYS_MUNMAP,
+            SYS_OPENAT, SYS_READAHEAD, SYS_SYNC_FILE_RANGE, SYS_SYSFS, SYS_USTAT,
+        };
+
+        struct FlatMem {
+            ram: Vec<u8>,
+            fs_base: u64,
+        }
+        impl GuestMemory for FlatMem {
+            fn ram_size(&self) -> u64 {
+                self.ram.len() as u64
+            }
+            fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s + buf.len();
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds {
+                        addr,
+                        len: buf.len(),
+                    });
+                }
+                buf.copy_from_slice(&self.ram[s..e]);
+                Ok(())
+            }
+            fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s + data.len();
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds {
+                        addr,
+                        len: data.len(),
+                    });
+                }
+                self.ram[s..e].copy_from_slice(data);
+                Ok(())
+            }
+            fn map_pages(&mut self, _a: u64, _l: u64, _p: PagePerms) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn unmap_pages(&mut self, _a: u64, _l: u64) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
+                self.fs_base = base;
+                Ok(())
+            }
+            fn fs_base(&self) -> u64 {
+                self.fs_base
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hypercage_m5o_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut mem = FlatMem {
+            ram: vec![0u8; 8 * 1024 * 1024],
+            fs_base: 0,
+        };
+        let elf = build_minimal_elf64(&[0x0f, 0x05], 0x0040_0000);
+        let loaded = load_elf64_for_arch(
+            &mut mem,
+            Arch::X86_64,
+            &elf,
+            &["/bin/test".into()],
+            &[],
+            1000,
+            1000,
+        )
+        .unwrap();
+        let cfg = KernelConfig::new(tmp.clone());
+        let mut kernel = GuestKernel::new(
+            cfg,
+            &loaded,
+            StdioMode::Capture,
+            NoopPrivilegeRatchet::default(),
+        )
+        .unwrap();
+        let scratch = 0x200000u64;
+
+        let call = |k: &mut GuestKernel<NoopPrivilegeRatchet>,
+                    m: &mut FlatMem,
+                    nr: u64,
+                    a0: u64,
+                    a1: u64,
+                    a2: u64,
+                    a3: u64,
+                    a4: u64,
+                    a5: u64|
+         -> i64 {
+            let regs = GuestRegs {
+                rax: nr,
+                rdi: a0,
+                rsi: a1,
+                rdx: a2,
+                r10: a3,
+                r8: a4,
+                r9: a5,
+                ..GuestRegs::default()
+            };
+            match k.handle_syscall(m, &regs) {
+                SyscallOutcome::Continue(v) => v,
+                other => panic!("unexpected outcome for syscall {nr}: {other:?}"),
+            }
+        };
+
+        // 1. mseal(2) blocks munmap, mprotect, mremap, mmap(MAP_FIXED), and MADV_DONTNEED on RO anon VMA.
+        let base = call(
+            &mut kernel,
+            &mut mem,
+            SYS_MMAP,
+            0,
+            4096 * 4,
+            u64::from(PROT_READ),
+            u64::from(MAP_PRIVATE | MAP_ANONYMOUS),
+            u64::MAX,
+            0,
+        );
+        assert!(base > 0);
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_MSEAL, base as u64, 4096, 1, 0, 0, 0),
+            errno::neg(EINVAL)
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_MSEAL, base as u64, 4096 * 2, 0, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_MUNMAP, base as u64, 4096, 0, 0, 0, 0),
+            errno::neg(EPERM)
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_MPROTECT,
+                base as u64,
+                4096,
+                u64::from(PROT_NONE),
+                0,
+                0,
+                0
+            ),
+            errno::neg(EPERM)
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_MADVISE,
+                base as u64,
+                4096,
+                MADV_DONTNEED as u64,
+                0,
+                0,
+                0
+            ),
+            errno::neg(EPERM)
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_MREMAP,
+                base as u64,
+                4096,
+                8192,
+                1, // MREMAP_MAYMOVE
+                0,
+                0
+            ),
+            errno::neg(EPERM)
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_MMAP,
+                base as u64,
+                4096,
+                u64::from(PROT_READ | PROT_WRITE),
+                u64::from(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED),
+                u64::MAX,
+                0
+            ),
+            errno::neg(EPERM)
+        );
+
+        // 2. ioprio_get / ioprio_set
+        let orig = call(&mut kernel, &mut mem, SYS_IOPRIO_GET, 1, 0, 0, 0, 0, 0);
+        assert_eq!(orig, (2 << 13) | 4);
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_IOPRIO_SET, 1, 0, (2 << 13) | 2, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_IOPRIO_GET, 1, 0, 0, 0, 0, 0),
+            (2 << 13) | 2
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_IOPRIO_SET, 1, 0, (2 << 13) | 8, 0, 0, 0),
+            errno::neg(EINVAL)
+        );
+
+        // 3. kcmp(2)
+        let pid = u64::from(kernel.config.pid);
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_KCMP, pid, pid, 1 /* KCMP_VM */, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_KCMP, pid, 999_999, 0, 0, 0, 0),
+            errno::neg(ESRCH)
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_KCMP, pid, pid, 99, 0, 0, 0),
+            errno::neg(EINVAL)
+        );
+
+        // 4. sysfs(2) & ustat(2)
+        let n_fs = call(&mut kernel, &mut mem, SYS_SYSFS, 3, 0, 0, 0, 0, 0);
+        assert!(n_fs >= 4);
+        mem.write_bytes(scratch, b"ext4\0").unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_SYSFS, 1, scratch, 0, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_USTAT, u64::from(u32::MAX), scratch, 0, 0, 0, 0),
+            errno::neg(EINVAL)
+        );
+
+        // 5. lsm_list_modules & lsm_get_self_attr
+        mem.write_u32(scratch, 4).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_LSM_LIST_MODULES, scratch + 16, scratch, 0, 0, 0, 0),
+            errno::neg(E2BIG)
+        );
+        mem.write_u32(scratch, 64).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_LSM_LIST_MODULES, scratch + 16, scratch, 0, 0, 0, 0),
+            2
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_LSM_GET_SELF_ATTR, 100, 0, scratch, 0, 0, 0),
+            errno::neg(EOPNOTSUPP)
+        );
+
+        // 6. membarrier(2), listmount(2), readahead(2), sync_file_range(2), cachestat(2)
+        let mb_mask = call(&mut kernel, &mut mem, SYS_MEMBARRIER, 0, 0, 0, 0, 0, 0);
+        assert_ne!(mb_mask & 1, 0);
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_MEMBARRIER, 1 << 3, 0, 0, 0, 0, 0),
+            errno::neg(EPERM)
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_MEMBARRIER, 1 << 4, 0, 0, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_MEMBARRIER, 1 << 3, 0, 0, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_READAHEAD, u64::MAX, 0, 4096, 0, 0, 0),
+            errno::neg(EBADF)
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_SYNC_FILE_RANGE, u64::MAX, 0, 1, 2, 0, 0),
+            errno::neg(EBADF)
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_LISTMOUNT, 0, scratch, 4, 0, 0, 0),
+            errno::neg(hypercage_abi::errno::EFAULT)
+        );
+        mem.write_bytes(scratch + 0x100, b"/\0").unwrap();
+        let dir_fd = call(
+            &mut kernel,
+            &mut mem,
+            SYS_OPENAT,
+            hypercage_abi::syscall::AT_FDCWD as u64,
+            scratch + 0x100,
+            0,
+            0,
+            0,
+            0,
+        );
+        assert!(dir_fd >= 3);
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_FCNTL, dir_fd as u64, F_SETSIG, 35, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_FCNTL,
+                dir_fd as u64,
+                F_NOTIFY,
+                u64::from(DN_ATTRIB | DN_MULTISHOT),
+                0,
+                0,
+                0
+            ),
+            0
+        );
+        // cachestat on directory fd returns 0 cached pages cleanly
+        mem.write_bytes(scratch + 0x200, &[0u8; 16]).unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_CACHESTAT,
+                dir_fd as u64,
+                scratch + 0x200,
+                scratch + 0x240,
+                0,
+                0,
+                0
+            ),
+            0
+        );
+
+        // 7. Linux AIO (io_setup / io_submit / io_getevents / io_cancel / io_destroy)
+        mem.write_u64(scratch + 0x300, 0).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_IO_SETUP, 4, scratch + 0x300, 0, 0, 0, 0),
+            0
+        );
+        let ctx_id = mem.read_u64(scratch + 0x300).unwrap();
+        assert_ne!(ctx_id, 0);
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_IO_SUBMIT, ctx_id, 0, 0, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_IO_GETEVENTS, ctx_id, 0, 4, scratch + 0x320, 0, 0),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_IO_CANCEL,
+                ctx_id,
+                scratch + 0x320,
+                scratch + 0x380,
+                0,
+                0,
+                0
+            ),
+            errno::neg(EAGAIN)
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_IO_DESTROY, ctx_id, 0, 0, 0, 0, 0),
+            0
+        );
+
+        // 8. Virtual /dev/ptmx + become_fork_child resets child CPU ticks & propagates subreaper
+        mem.write_bytes(scratch + 0x400, b"/dev/ptmx\0").unwrap();
+        let ptmx_fd = call(
+            &mut kernel,
+            &mut mem,
+            SYS_OPENAT,
+            hypercage_abi::syscall::AT_FDCWD as u64,
+            scratch + 0x400,
+            2, // O_RDWR
+            0,
+            0,
+            0,
+        );
+        assert!(ptmx_fd >= 3);
+        assert!(kernel.fs.pty_index(ptmx_fd as i32).is_some());
+
+        kernel.child_subreaper.store(true, Ordering::Release);
+        kernel.child_utime_ticks.store(42, Ordering::Release);
+        let parent_pid = kernel.config.pid;
+        let fork_req = ForkRequest {
+            child_guest_pid: 2001,
+            child_regs: GuestRegs::default(),
+            child_aarch64_regs: None,
+            parent_tid_ptr: 0,
+            child_tid_ptr: 0,
+            set_child_tid: false,
+            clear_child_tid: false,
+            clone_parent: false,
+            pidfd_ptr: 0,
+            clone_newpid: false,
+            clone_newuser: false,
+            clone_newns: false,
+            clone_newnet: false,
+            clone_newipc: false,
+            clone_newuts: false,
+            clone_vfork: false,
+            clone_flags: 0,
+        };
+        kernel.become_fork_child(&fork_req);
+        assert_eq!(kernel.child_utime_ticks.load(Ordering::Acquire), 0);
+        assert_eq!(kernel.ancestor_subreaper_pid, parent_pid);
+        assert!(!kernel.child_subreaper.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn milestone_5p_pty_ioctls_fork_cbpf_clone3_and_arm64_raw_denied_stats() {
+        use hypercage_abi::elf::build_minimal_elf64;
+        use hypercage_abi::errno::{self, EAGAIN, ENOSYS};
+        use hypercage_abi::hypervisor::{Aarch64Regs, Arch, VcpuRegs};
+        use hypercage_abi::memory::{MemoryError, PagePerms};
+        use hypercage_abi::ratchet::NoopPrivilegeRatchet;
+        use hypercage_abi::syscall::{
+            AF_UNIX, AT_FDCWD, CLONE_SETTLS, CLONE_THREAD, CLONE_VM, SIGWINCH, SOCK_DGRAM,
+            SOL_SOCKET, SYS_CLONE3, SYS_CLOSE, SYS_IOCTL, SYS_OPENAT, SYS_READ, SYS_RECVFROM,
+            SYS_SENDTO, SYS_SETSOCKOPT, SYS_SOCKETPAIR, SYS_WRITE, TCGETS, TIOCGPGRP, TIOCGWINSZ,
+            TIOCSPGRP,
+        };
+
+        struct FlatMem {
+            ram: Vec<u8>,
+            fs_base: u64,
+        }
+        impl GuestMemory for FlatMem {
+            fn ram_size(&self) -> u64 {
+                self.ram.len() as u64
+            }
+            fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s
+                    .checked_add(buf.len())
+                    .ok_or(MemoryError::OutOfBounds { addr, len: buf.len() })?;
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: buf.len() });
+                }
+                buf.copy_from_slice(&self.ram[s..e]);
+                Ok(())
+            }
+            fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s
+                    .checked_add(data.len())
+                    .ok_or(MemoryError::OutOfBounds { addr, len: data.len() })?;
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: data.len() });
+                }
+                self.ram[s..e].copy_from_slice(data);
+                Ok(())
+            }
+            fn map_pages(&mut self, _addr: u64, _len: u64, _perms: PagePerms) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn unmap_pages(&mut self, _addr: u64, _len: u64) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
+                self.fs_base = base;
+                Ok(())
+            }
+            fn fs_base(&self) -> u64 {
+                self.fs_base
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hc_m5p_kernel_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let mut mem = FlatMem {
+            ram: vec![0u8; 8 * 1024 * 1024],
+            fs_base: 0,
+        };
+        let elf = build_minimal_elf64(&[0x0f, 0x05], 0x0040_0000);
+        let loaded = load_elf64_for_arch(
+            &mut mem,
+            Arch::X86_64,
+            &elf,
+            &["/bin/test".into()],
+            &[],
+            1000,
+            1000,
+        )
+        .unwrap();
+        let mut cfg = KernelConfig::new(tmp.clone());
+        cfg.guest_arch = Arch::Aarch64;
+        cfg.allow_container_bpf_keyring = false;
+        let mut kernel = GuestKernel::new(
+            cfg,
+            &loaded,
+            StdioMode::Capture,
+            NoopPrivilegeRatchet::default(),
+        )
+        .unwrap();
+        let scratch = 0x200000u64;
+
+        let call = |k: &mut GuestKernel<NoopPrivilegeRatchet>,
+                    m: &mut FlatMem,
+                    nr: u64,
+                    a0: u64,
+                    a1: u64,
+                    a2: u64,
+                    a3: u64,
+                    a4: u64,
+                    a5: u64|
+         -> i64 {
+            let regs = GuestRegs {
+                rax: nr,
+                rdi: a0,
+                rsi: a1,
+                rdx: a2,
+                r10: a3,
+                r8: a4,
+                r9: a5,
+                ..Default::default()
+            };
+            match k.handle_syscall(m, &regs) {
+                SyscallOutcome::Continue(r) => r,
+                other => panic!("unexpected outcome for syscall {nr}: {other:?}"),
+            }
+        };
+
+        // 1. Bug R6: Virtual PTY (/dev/ptmx + /dev/pts/<n>) ioctls + SIGWINCH + I/O + fork export/import
+        mem.write_bytes(scratch, b"/dev/ptmx\0").unwrap();
+        let mfd = call(&mut kernel, &mut mem, SYS_OPENAT, AT_FDCWD as u64, scratch, 2, 0, 0, 0);
+        assert!(mfd >= 3);
+        const TIOCGPTN: u64 = 0x8004_5430;
+        const TIOCSPTLCK: u64 = 0x4004_5431;
+        const TIOCSWINSZ: u64 = 0x5414;
+        const TIOCSCTTY: u64 = 0x540E;
+        const TCSETS: u64 = 0x5402;
+
+        mem.write_u32(scratch + 0x100, 0).unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_IOCTL, mfd as u64, TIOCSPTLCK, scratch + 0x100, 0, 0, 0), 0);
+        assert_eq!(call(&mut kernel, &mut mem, SYS_IOCTL, mfd as u64, TIOCGPTN, scratch + 0x104, 0, 0, 0), 0);
+        let pty_n = mem.read_u32(scratch + 0x104).unwrap();
+        let pts_path = format!("/dev/pts/{pty_n}\0");
+        mem.write_bytes(scratch + 0x120, pts_path.as_bytes()).unwrap();
+        let sfd = call(&mut kernel, &mut mem, SYS_OPENAT, AT_FDCWD as u64, scratch + 0x120, 2, 0, 0, 0);
+        assert!(sfd >= 3);
+
+        // TIOCSCTTY + TIOCSPGRP/TIOCGPGRP
+        assert_eq!(call(&mut kernel, &mut mem, SYS_IOCTL, sfd as u64, TIOCSCTTY, 0, 0, 0, 0), 0);
+        mem.write_u32(scratch + 0x140, 777).unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_IOCTL, sfd as u64, TIOCSPGRP, scratch + 0x140, 0, 0, 0), 0);
+        assert_eq!(call(&mut kernel, &mut mem, SYS_IOCTL, mfd as u64, TIOCGPGRP, scratch + 0x144, 0, 0, 0), 0);
+        assert_eq!(mem.read_u32(scratch + 0x144).unwrap(), 777);
+
+        // TIOCSWINSZ -> TIOCGWINSZ round-trip + SIGWINCH delivery when pgrp matches self
+        let own_pgid = kernel.config.pgid;
+        mem.write_u32(scratch + 0x140, own_pgid).unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_IOCTL, sfd as u64, TIOCSPGRP, scratch + 0x140, 0, 0, 0), 0);
+        let mut ws = [0u8; 8];
+        ws[0..2].copy_from_slice(&40u16.to_le_bytes());
+        ws[2..4].copy_from_slice(&120u16.to_le_bytes());
+        mem.write_bytes(scratch + 0x150, &ws).unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_IOCTL, mfd as u64, TIOCSWINSZ, scratch + 0x150, 0, 0, 0), 0);
+        let mut ws_out = [0u8; 8];
+        assert_eq!(call(&mut kernel, &mut mem, SYS_IOCTL, sfd as u64, TIOCGWINSZ, scratch + 0x160, 0, 0, 0), 0);
+        mem.read_bytes(scratch + 0x160, &mut ws_out).unwrap();
+        assert_eq!(u16::from_le_bytes([ws_out[0], ws_out[1]]), 40);
+        assert_eq!(u16::from_le_bytes([ws_out[2], ws_out[3]]), 120);
+        assert_ne!(kernel.signals.pending_mask(kernel.tid) & (1u64 << (SIGWINCH - 1)), 0);
+
+        // TCGETS / TCSETS persistence across master <-> slave
+        let mut termios = [0u8; 60];
+        assert_eq!(call(&mut kernel, &mut mem, SYS_IOCTL, sfd as u64, TCGETS, scratch + 0x200, 0, 0, 0), 0);
+        mem.read_bytes(scratch + 0x200, &mut termios).unwrap();
+        termios[12..16].copy_from_slice(&0x1234u32.to_le_bytes());
+        mem.write_bytes(scratch + 0x200, &termios).unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_IOCTL, sfd as u64, TCSETS, scratch + 0x200, 0, 0, 0), 0);
+        let mut termios2 = [0u8; 60];
+        assert_eq!(call(&mut kernel, &mut mem, SYS_IOCTL, mfd as u64, TCGETS, scratch + 0x240, 0, 0, 0), 0);
+        mem.read_bytes(scratch + 0x240, &mut termios2).unwrap();
+        assert_eq!(&termios2[12..16], &0x1234u32.to_le_bytes());
+
+        // Live master -> slave I/O + ForkFdSpec export/import preservation
+        mem.write_bytes(scratch + 0x300, b"pty-hi").unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_WRITE, mfd as u64, scratch + 0x300, 6, 0, 0, 0), 6);
+        assert_eq!(call(&mut kernel, &mut mem, SYS_READ, sfd as u64, scratch + 0x310, 6, 0, 0, 0), 6);
+        let mut pty_buf = [0u8; 6];
+        mem.read_bytes(scratch + 0x310, &mut pty_buf).unwrap();
+        assert_eq!(&pty_buf, b"pty-hi");
+
+        let (specs, raw_fds) = kernel.fs.export_fork_fd_specs();
+        assert!(specs.iter().any(|s| s.guest_fd == mfd as i32 && s.kind == ForkFdKind::PtyMaster));
+        assert!(specs.iter().any(|s| s.guest_fd == sfd as i32 && s.kind == ForkFdKind::PtySlave));
+        assert!(raw_fds.len() >= 2);
+
+        // 2. Bug R5a: SO_ATTACH_FILTER (classic BPF sock_fprog) on AF_UNIX SOCK_DGRAM
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_SOCKETPAIR, u64::from(AF_UNIX), (SOCK_DGRAM as u64) | 0o4000, 0, scratch + 0x400, 0, 0),
+            0
+        );
+        let sv0 = mem.read_u32(scratch + 0x400).unwrap() as i32;
+        let sv1 = mem.read_u32(scratch + 0x404).unwrap() as i32;
+        // Filter: accept if byte[0] == b'K' returning 3 bytes, else return 0 (drop).
+        let filter_addr = scratch + 0x440;
+        let mut insns = Vec::new();
+        for (code, jt, jf, k) in [
+            (0x30u16, 0u8, 0u8, 0u32),             // BPF_LD | BPF_B | BPF_ABS, k=0
+            (0x15u16, 0u8, 1u8, u32::from(b'K')),  // BPF_JMP | BPF_JEQ | BPF_K
+            (0x06u16, 0u8, 0u8, 3u32),             // BPF_RET | BPF_K, k=3
+            (0x06u16, 0u8, 0u8, 0u32),             // BPF_RET | BPF_K, k=0
+        ] {
+            insns.extend_from_slice(&code.to_le_bytes());
+            insns.push(jt);
+            insns.push(jf);
+            insns.extend_from_slice(&k.to_le_bytes());
+        }
+        mem.write_bytes(filter_addr, &insns).unwrap();
+        let mut fprog = [0u8; 16];
+        fprog[0..2].copy_from_slice(&4u16.to_le_bytes());
+        fprog[8..16].copy_from_slice(&filter_addr.to_le_bytes());
+        mem.write_bytes(scratch + 0x420, &fprog).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_SETSOCKOPT, sv1 as u64, SOL_SOCKET as u64, 26, scratch + 0x420, 16, 0),
+            0
+        );
+        mem.write_bytes(scratch + 0x500, b"DROPME").unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_SENDTO, sv0 as u64, scratch + 0x500, 6, 0, 0, 0), 6);
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_RECVFROM, sv1 as u64, scratch + 0x520, 16, 0, 0, 0),
+            errno::neg(EAGAIN)
+        );
+        mem.write_bytes(scratch + 0x500, b"KEEPME").unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_SENDTO, sv0 as u64, scratch + 0x500, 6, 0, 0, 0), 6);
+        assert_eq!(call(&mut kernel, &mut mem, SYS_RECVFROM, sv1 as u64, scratch + 0x520, 16, 0, 0, 0), 3);
+        let mut kept = [0u8; 3];
+        mem.read_bytes(scratch + 0x520, &mut kept).unwrap();
+        assert_eq!(&kept, b"KEE");
+
+        // 3. Bug R5b: SYS_CLONE3(NULL, 0) -> -ENOSYS, valid clone_args -> CloneThread with stack top + TLS
+        assert_eq!(call(&mut kernel, &mut mem, SYS_CLONE3, 0, 0, 0, 0, 0, 0), errno::neg(ENOSYS));
+        let mut cl_args = [0u8; 64];
+        cl_args[0..8].copy_from_slice(&(CLONE_VM | CLONE_THREAD | CLONE_SETTLS).to_le_bytes());
+        cl_args[40..48].copy_from_slice(&0x20000u64.to_le_bytes()); // stack base
+        cl_args[48..56].copy_from_slice(&0x4000u64.to_le_bytes());  // stack size
+        cl_args[56..64].copy_from_slice(&0x1234_5678u64.to_le_bytes()); // tls
+        mem.write_bytes(scratch + 0x600, &cl_args).unwrap();
+        let mut aarch64_clone3 = Aarch64Regs::default();
+        aarch64_clone3.x[8] = 435; // AArch64 SYS_clone3
+        aarch64_clone3.x[0] = scratch + 0x600;
+        aarch64_clone3.x[1] = 64;
+        aarch64_clone3.sp = 0x30000;
+        match kernel.handle_vcpu_syscall(&mut mem, &VcpuRegs::Aarch64(aarch64_clone3)) {
+            SyscallOutcome::CloneThread(req) => {
+                assert_eq!(req.child_regs.rsp, 0x24000);
+                assert_eq!(req.child_tls, Some(0x1234_5678));
+                let child_a64 = req.child_aarch64_regs.expect("aarch64 child regs");
+                assert_eq!(child_a64.sp, 0x24000);
+                assert_eq!(child_a64.tpidr_el0, 0x1234_5678);
+            }
+            other => panic!("expected CloneThread from clone3, got {other:?}"),
+        }
+
+        // 4. Bug R8: ARM64 denied syscall records raw AArch64 nr (217 for add_key, NOT x86_64 248)
+        let mut aarch64_add_key = Aarch64Regs::default();
+        aarch64_add_key.x[8] = 217; // AArch64 SYS_add_key (x86_64 is 248)
+        let _ = kernel.handle_vcpu_syscall(&mut mem, &VcpuRegs::Aarch64(aarch64_add_key));
+        assert!(kernel.stats.guest_arch_aarch64);
+        assert_eq!(kernel.stats.denied_syscalls.get(&217), Some(&1));
+        assert_eq!(kernel.stats.denied_syscalls.get(&248), None);
+
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, mfd as u64, 0, 0, 0, 0, 0);
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, sfd as u64, 0, 0, 0, 0, 0);
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, sv0 as u64, 0, 0, 0, 0, 0);
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, sv1 as u64, 0, 0, 0, 0, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
