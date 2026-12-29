@@ -46,13 +46,22 @@ impl DynamicLibrary {
     /// pointer must remain unused after the library is dropped.
     pub unsafe fn symbol<F: Copy>(&self, name: &str) -> io::Result<Symbol<'_, F>> {
         let name = CString::new(name)?;
-        assert_eq!(size_of::<F>(), size_of::<*mut c_void>());
-        // SAFETY: self keeps the library open and name is NUL terminated.
-        let ptr = unsafe { libc::dlsym(self.0.as_ptr(), name.as_ptr()) };
+        if size_of::<F>() != size_of::<*mut c_void>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "symbol type size does not match pointer size",
+            ));
+        }
+        // SAFETY: clear any stale thread-local error before dlsym per POSIX;
+        // self keeps the library open and name is NUL terminated.
+        let ptr = unsafe {
+            let _ = libc::dlerror();
+            libc::dlsym(self.0.as_ptr(), name.as_ptr())
+        };
         if ptr.is_null() {
             return Err(loader_error());
         }
-        // SAFETY: caller guarantees the POSIX function pointer signature.
+        // SAFETY: caller guarantees the POSIX function pointer signature and size matches.
         Ok(Symbol(
             unsafe { std::mem::transmute_copy(&ptr) },
             PhantomData,
@@ -96,6 +105,10 @@ mod tests {
             let lib = DynamicLibrary::open(path).unwrap();
             assert!(lib.symbol::<GetPid>("wc_nonexistent_92817").is_err());
             assert!(lib.symbol::<GetPid>("getpid\0").is_err());
+            assert_eq!(
+                lib.symbol::<u8>("getpid").err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidInput)
+            );
             assert_eq!(
                 lib.symbol::<GetPid>("getpid").unwrap()() as u32,
                 std::process::id()

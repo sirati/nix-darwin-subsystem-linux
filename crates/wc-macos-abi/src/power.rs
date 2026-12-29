@@ -88,9 +88,12 @@ mod native {
             (info, list)
         };
         for source in list.values() {
-            // SAFETY: source came from the same info snapshot. Retain the +0 dictionary.
+            if source.is_null() {
+                continue;
+            }
+            // SAFETY: source came from the same info snapshot. Verify CFDictionary type before retaining.
             let Some(d) = (unsafe {
-                CfDict::from_borrowed(IOPSGetPowerSourceDescription(info.as_ptr(), source))
+                CfDict::from_borrowed_checked(IOPSGetPowerSourceDescription(info.as_ptr(), source))
             }) else {
                 continue;
             };

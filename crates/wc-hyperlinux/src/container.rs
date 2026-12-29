@@ -250,7 +250,7 @@ pub unsafe extern "C" fn wc_hl_container_connect(socket_path: *const libc::c_cha
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wc_hl_container_is_connected() -> i32 {
-    i32::from(is_connected())
+    panic::catch_unwind(|| i32::from(is_connected())).unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -565,15 +565,22 @@ pub unsafe extern "C" fn wc_hl_cgroup_stat(
     rel_path: *const libc::c_char,
     out_stat: *mut WcHlVfsStat,
 ) -> i32 {
-    // SAFETY: caller guarantees `out_stat` is writable; `out_mut` checks null/alignment.
-    let stat_slot = match unsafe { ffi_check::out_mut(out_stat) } {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+    if out_stat.is_null() || !out_stat.is_aligned() {
+        return -libc::EINVAL;
+    }
     guard_i32(|| {
         // SAFETY: caller guarantees `rel_path` is a valid C string.
         let p = unsafe { ffi_check::cstr_in(rel_path, ffi_check::MAX_PATH_LEN)? };
+        ffi_check::non_overlapping(
+            rel_path.cast::<u8>(),
+            p.len() + 1,
+            out_stat.cast_const(),
+            1,
+        )?;
         let st = with_client(|c| c.cgroup_stat(p))?;
+        // SAFETY: `non_overlapping` proved `out_stat` is disjoint from `rel_path`,
+        // and `out_mut` checks non-null and alignment.
+        let stat_slot = unsafe { ffi_check::out_mut(out_stat)? };
         *stat_slot = WcHlVfsStat {
             ino: st.ino,
             is_dir: i32::from(st.kind == VfsEntryKind::Dir),
@@ -643,6 +650,7 @@ pub unsafe extern "C" fn wc_hl_cgroup_write(
         // SAFETY: caller guarantees `rel_path` is a valid C string.
         let p = unsafe { ffi_check::cstr_in(rel_path, ffi_check::MAX_PATH_LEN)? };
         let ranges = [
+            ffi_check::byte_range(rel_path.cast::<u8>(), p.len() + 1)?,
             ffi_check::byte_range(data, len)?,
             ffi_check::byte_range(kill_pids_out.cast_const(), kill_cap)?,
             ffi_check::opt_ptr_range(out_kill_count.cast_const())?,
@@ -676,22 +684,32 @@ pub unsafe extern "C" fn wc_hl_cgroup_readdir(
     cap: usize,
     out_count: *mut usize,
 ) -> i32 {
+    if out_count.is_null()
+        || !out_count.is_aligned()
+        || (cap > 0 && (entries_out.is_null() || !entries_out.is_aligned()))
+    {
+        return -libc::EINVAL;
+    }
     if let Err(e) =
         ffi_check::non_overlapping(entries_out.cast_const(), cap, out_count.cast_const(), 1)
     {
         return e;
     }
-    // SAFETY: `non_overlapping` proved `entries_out` and `out_count` are disjoint;
-    // helpers check non-null, alignment, and bounded `cap`.
-    let (count_slot, entries_slice) = match (unsafe { ffi_check::out_mut(out_count) }, unsafe {
-        ffi_check::slice_out(entries_out, cap, ffi_check::MAX_LIST_CAP)
-    }) {
-        (Ok(c), Ok(s)) => (c, s),
-        (Err(e), _) | (_, Err(e)) => return e,
-    };
     guard_i32(|| {
         // SAFETY: caller guarantees `rel_path` is a valid C string.
         let p = unsafe { ffi_check::cstr_in(rel_path, ffi_check::MAX_PATH_LEN)? };
+        let ranges = [
+            ffi_check::byte_range(rel_path.cast::<u8>(), p.len() + 1)?,
+            ffi_check::byte_range(entries_out.cast_const(), cap)?,
+            ffi_check::byte_range(out_count.cast_const(), 1)?,
+        ];
+        ffi_check::non_overlapping_ranges(&ranges)?;
+        // SAFETY: `non_overlapping_ranges` proved `entries_out` and `out_count` are disjoint
+        // from `rel_path` and each other; helpers check non-null, alignment, and bounded `cap`.
+        let count_slot = unsafe { ffi_check::out_mut(out_count)? };
+        // SAFETY: disjoint from `count_slot` and `p`; null/alignment/bounds checked.
+        let entries_slice =
+            unsafe { ffi_check::slice_out(entries_out, cap, ffi_check::MAX_LIST_CAP)? };
         let entries = with_client(|c| c.cgroup_readdir(p))?;
         for (dst, e) in entries_slice.iter_mut().zip(entries.iter()) {
             let mut item = WcHlDirEntry {
@@ -718,14 +736,16 @@ pub unsafe extern "C" fn wc_hl_cgroup_watch(
     rel_path: *const libc::c_char,
     out_fd: *mut i32,
 ) -> i32 {
-    // SAFETY: caller guarantees `out_fd` is writable; `out_mut` checks null/alignment.
-    let fd_slot = match unsafe { ffi_check::out_mut(out_fd) } {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+    if out_fd.is_null() || !out_fd.is_aligned() {
+        return -libc::EINVAL;
+    }
     guard_i32(|| {
         // SAFETY: caller guarantees `rel_path` is a valid C string.
         let p = unsafe { ffi_check::cstr_in(rel_path, ffi_check::MAX_PATH_LEN)? };
+        ffi_check::non_overlapping(rel_path.cast::<u8>(), p.len() + 1, out_fd.cast_const(), 1)?;
+        // SAFETY: `non_overlapping` proved `out_fd` is disjoint from `rel_path`.
+        let fd_slot = unsafe { ffi_check::out_mut(out_fd)? };
+        *fd_slot = -1;
         let fd = with_client(|c| c.cgroup_watch(p))?;
         *fd_slot = fd.into_raw_fd();
         Ok(0)
@@ -805,22 +825,32 @@ pub unsafe extern "C" fn wc_hl_proc_readdir(
     cap: usize,
     out_count: *mut usize,
 ) -> i32 {
+    if out_count.is_null()
+        || !out_count.is_aligned()
+        || (cap > 0 && (entries_out.is_null() || !entries_out.is_aligned()))
+    {
+        return -libc::EINVAL;
+    }
     if let Err(e) =
         ffi_check::non_overlapping(entries_out.cast_const(), cap, out_count.cast_const(), 1)
     {
         return e;
     }
-    // SAFETY: `non_overlapping` proved `entries_out` and `out_count` are disjoint;
-    // helpers check non-null, alignment, and bounded `cap`.
-    let (count_slot, entries_slice) = match (unsafe { ffi_check::out_mut(out_count) }, unsafe {
-        ffi_check::slice_out(entries_out, cap, ffi_check::MAX_LIST_CAP)
-    }) {
-        (Ok(c), Ok(s)) => (c, s),
-        (Err(e), _) | (_, Err(e)) => return e,
-    };
     guard_i32(|| {
         // SAFETY: caller guarantees `path` is a valid C string.
         let p = unsafe { ffi_check::cstr_in(path, ffi_check::MAX_PATH_LEN)? };
+        let ranges = [
+            ffi_check::byte_range(path.cast::<u8>(), p.len() + 1)?,
+            ffi_check::byte_range(entries_out.cast_const(), cap)?,
+            ffi_check::byte_range(out_count.cast_const(), 1)?,
+        ];
+        ffi_check::non_overlapping_ranges(&ranges)?;
+        // SAFETY: `non_overlapping_ranges` proved outputs are disjoint from `path`
+        // and each other; helpers check non-null, alignment, and bounded `cap`.
+        let count_slot = unsafe { ffi_check::out_mut(out_count)? };
+        // SAFETY: disjoint from `count_slot` and `p`; null/alignment/bounds checked.
+        let entries_slice =
+            unsafe { ffi_check::slice_out(entries_out, cap, ffi_check::MAX_LIST_CAP)? };
         let entries = with_client(|c| c.proc_readdir(p))?;
         for (dst, e) in entries_slice.iter_mut().zip(entries.iter()) {
             let mut item = WcHlDirEntry {
@@ -1072,6 +1102,7 @@ pub unsafe extern "C" fn wc_hl_binder_open(
         Ok(s) => s,
         Err(e) => return e,
     };
+    *wake_slot = -1;
     guard_i32(|| {
         let dom = BinderDomain::from_u8(domain)?;
         let fd = with_client(|c| c.binder_open(dom, vpid))?;
@@ -1133,6 +1164,9 @@ pub unsafe extern "C" fn wc_hl_binder_transact(
         let offs = unsafe { ffi_check::slice_in(offsets, offsets_count, MAX_BINDER_OFFSETS)? };
         // SAFETY: caller guarantees `send_fds` has `send_fds_count` readable `i32`s when non-zero.
         let fds = unsafe { ffi_check::slice_in(send_fds, send_fds_count, MAX_FDS_PER_MSG)? };
+        if fds.iter().any(|&fd| fd < 0) {
+            return Err(-libc::EBADF);
+        }
         with_client(|c| {
             c.binder_transact(dom, sender_vpid, sender_uid, target_handle, code, flags, pl, offs, fds)
         })
@@ -1164,6 +1198,9 @@ pub unsafe extern "C" fn wc_hl_binder_reply(
         let offs = unsafe { ffi_check::slice_in(offsets, offsets_count, MAX_BINDER_OFFSETS)? };
         // SAFETY: caller guarantees `send_fds` has `send_fds_count` readable `i32`s when non-zero.
         let fds = unsafe { ffi_check::slice_in(send_fds, send_fds_count, MAX_FDS_PER_MSG)? };
+        if fds.iter().any(|&fd| fd < 0) {
+            return Err(-libc::EBADF);
+        }
         with_client(|c| {
             c.binder_reply(dom, sender_vpid, sender_uid, code, flags, pl, offs, fds)
         })
@@ -1271,6 +1308,8 @@ pub unsafe extern "C" fn wc_hl_binder_open_v2(
         (Ok(c), Ok(w)) => (c, w),
         (Err(e), _) | (_, Err(e)) => return e,
     };
+    *cid_slot = 0;
+    *wake_slot = -1;
     guard_i32(|| {
         let dom = BinderDomain::from_u8(domain)?;
         let (client_id, fd) = with_client(|c| c.binder_open_v2(dom, vpid))?;
@@ -1394,6 +1433,9 @@ pub unsafe extern "C" fn wc_hl_binder_transact_v2(
         let sg = unsafe { ffi_check::slice_in(sg_buf, sg_len, MAX_FRAME_LEN)? };
         // SAFETY: caller guarantees `send_fds` has `send_fds_count` readable `i32`s when non-zero.
         let fds = unsafe { ffi_check::slice_in(send_fds, send_fds_count, MAX_FDS_PER_MSG)? };
+        if fds.iter().any(|&fd| fd < 0) {
+            return Err(-libc::EBADF);
+        }
         with_client(|c| {
             c.binder_transact_v2(
                 dom,
@@ -1444,6 +1486,9 @@ pub unsafe extern "C" fn wc_hl_binder_reply_v2(
         let sg = unsafe { ffi_check::slice_in(sg_buf, sg_len, MAX_FRAME_LEN)? };
         // SAFETY: caller guarantees `send_fds` has `send_fds_count` readable `i32`s when non-zero.
         let fds = unsafe { ffi_check::slice_in(send_fds, send_fds_count, MAX_FDS_PER_MSG)? };
+        if fds.iter().any(|&fd| fd < 0) {
+            return Err(-libc::EBADF);
+        }
         with_client(|c| {
             c.binder_reply_v2(
                 dom,
@@ -2108,6 +2153,82 @@ mod tests {
             -libc::EINVAL
         );
         assert_eq!(wc_hl_binder_looper(0, 1, 1, 1, 99), -libc::EINVAL);
+        let bad_fds = [3, -1];
+        assert_eq!(
+            // SAFETY: `bad_fds` is readable for 2 elements; negative fd returns -EBADF.
+            unsafe {
+                wc_hl_binder_transact(
+                    0,
+                    1,
+                    0,
+                    0,
+                    1,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    bad_fds.as_ptr(),
+                    bad_fds.len(),
+                )
+            },
+            -libc::EBADF
+        );
+        assert_eq!(
+            // SAFETY: `bad_fds` is readable for 2 elements; negative fd returns -EBADF.
+            unsafe {
+                wc_hl_binder_transact_v2(
+                    0,
+                    1,
+                    1,
+                    1,
+                    0,
+                    0,
+                    1,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    bad_fds.as_ptr(),
+                    bad_fds.len(),
+                )
+            },
+            -libc::EBADF
+        );
+    }
+
+    #[test]
+    fn cgroup_path_output_overlap_is_rejected() {
+        let mut storage = [0u64; 8];
+        let bytes = storage.as_mut_ptr().cast::<libc::c_char>();
+        // SAFETY: `storage` holds 64 writable bytes; NUL-terminated path fits easily.
+        unsafe {
+            *bytes = b'a' as libc::c_char;
+            *bytes.add(1) = 0;
+            assert_eq!(
+                wc_hl_cgroup_stat(bytes.cast_const(), storage.as_mut_ptr().cast::<WcHlVfsStat>()),
+                -libc::EINVAL
+            );
+            assert_eq!(
+                wc_hl_cgroup_watch(bytes.cast_const(), storage.as_mut_ptr().cast::<i32>()),
+                -libc::EINVAL
+            );
+            assert_eq!(
+                wc_hl_cgroup_write(
+                    1,
+                    bytes.cast_const(),
+                    std::ptr::null(),
+                    0,
+                    storage.as_mut_ptr().cast::<i32>(),
+                    1,
+                    std::ptr::null_mut(),
+                ),
+                -libc::EINVAL
+            );
+        }
     }
 
     #[test]

@@ -195,6 +195,42 @@ static void test_longest_prefix_precedence(void) {
     assert(hl_fuse_has_exact_mount("/system/bin") == 0);
     assert(hl_fuse_has_exact_mount("/vendor") == 1);
     assert(hl_fuse_has_exact_mount("/") == 0);
+
+    /* Scenario 3 (Wave 93.2): Virtual /proc and /sys unconditionally beat a
+     * root "/" FUSE mount even when --sysroot has no /proc or /sys binds,
+     * while sibling paths (/procfoo, /sysroot, /system/bin/init) still route
+     * to "/" FUSE and explicit submounts under /proc/... or /sys/... work. */
+    g_fuse_mount_count = 1;
+    snprintf(g_fuse_mounts[0], sizeof(g_fuse_mounts[0]), "/");
+    g_bind_mounts[0] = "/";
+    g_bind_mount_count = 1;
+
+    assert(hl_fuse_path_is_mounted("/proc") == 0);
+    assert(hl_fuse_path_is_mounted("/proc/") == 0);
+    assert(hl_fuse_path_is_mounted("/proc/self/status") == 0);
+    assert(hl_fuse_path_is_mounted("/proc/self/task") == 0);
+    assert(hl_fuse_path_is_mounted("/proc/self/fd/3") == 0);
+    assert(hl_fuse_path_is_mounted("/proc/self/exe") == 0);
+    assert(hl_fuse_dev_minor_for_path("/proc/self/status") == 0);
+    assert(hl_fuse_path_is_mounted("/sys") == 0);
+    assert(hl_fuse_path_is_mounted("/sys/class/net") == 0);
+    assert(hl_fuse_dev_minor_for_path("/sys/class/net") == 0);
+    assert(hl_fuse_path_is_mounted("/etc/hosts") == 1);
+    assert(hl_fuse_path_is_mounted("/system/bin/init") == 1);
+    assert(hl_fuse_path_is_mounted("/procfoo/bar") == 1);
+    assert(hl_fuse_path_is_mounted("/sysroot/bin/sh") == 1);
+
+    /* Explicit FUSE submount under /proc/... or /sys/... still matches. */
+    g_fuse_mount_count = 3;
+    snprintf(g_fuse_mounts[0], sizeof(g_fuse_mounts[0]), "/");
+    snprintf(g_fuse_mounts[1], sizeof(g_fuse_mounts[1]), "/proc/custom");
+    snprintf(g_fuse_mounts[2], sizeof(g_fuse_mounts[2]), "/sys/fs/fuse");
+    assert(hl_fuse_path_is_mounted("/proc/self/status") == 0);
+    assert(hl_fuse_path_is_mounted("/proc/custom/entry") == 1);
+    assert(hl_fuse_dev_minor_for_path("/proc/custom/entry") != 0);
+    assert(hl_fuse_path_is_mounted("/sys/class/net") == 0);
+    assert(hl_fuse_path_is_mounted("/sys/fs/fuse/connections") == 1);
+    assert(hl_fuse_dev_minor_for_path("/sys/fs/fuse/connections") != 0);
 }
 
 int main(void) {

@@ -471,8 +471,8 @@ static int hl_wc_fork_export_owner(hl_wc_fork_plan *p, int32_t i, hl_wc_fork_own
     (void)p; (void)i; (void)o; (void)fd; return -1;
 }
 static void hl_wc_fork_end(hl_wc_fork_plan *p) { (void)p; }
-static int64_t hl_wc_mmap_host_fd_shared(guest_t *g, uint64_t a, uint64_t l, int p, int f, int fd, int64_t o) {
-    (void)g; (void)a; (void)l; (void)p; (void)f; (void)fd; (void)o; return -LINUX_ENOMEM;
+static int64_t hl_wc_mmap_host_fd_shared(guest_t *g, uint64_t a, uint64_t l, int p, int f, int fd, int64_t o, const char *gp) {
+    (void)g; (void)a; (void)l; (void)p; (void)f; (void)fd; (void)o; (void)gp; return -LINUX_ENOMEM;
 }
 static void hl_mlock_remove(uint64_t a, uint64_t l) { (void)a; (void)l; }
 

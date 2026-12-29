@@ -560,8 +560,13 @@ fn header(uid: u32, pid: u32) -> InHeader {
     }
 }
 
+fn pos_errno(rc: i32) -> i32 {
+    rc.checked_abs().unwrap_or(libc::EIO)
+}
+
 fn errno(f: impl FnOnce() -> Result<i32, i32>) -> i32 {
-    catch_unwind(AssertUnwindSafe(f)).map_or(-libc::EIO, |r| r.unwrap_or_else(|e| -e))
+    catch_unwind(AssertUnwindSafe(f))
+        .map_or(-libc::EIO, |r| r.unwrap_or_else(|e| e.checked_neg().unwrap_or(-libc::EIO)))
 }
 
 fn open_in_runtime(
@@ -609,7 +614,7 @@ unsafe fn open_kind_ffi(kind: DrmNodeKind, uid: u32, pid: u32, out: *mut *mut Op
             let (fh, wake_rfd, transfer_fd) = crate::container::with_client(|c| {
                 c.drm_open(kind, uid, pid)
             })
-            .map_err(|e| e.abs())?;
+            .map_err(pos_errno)?;
             Open(Mutex::new(OpenInner::Remote(RemoteState {
                 fh,
                 kind,
@@ -684,10 +689,11 @@ pub unsafe extern "C" fn wc_hl_drm_attach(
 
     errno(|| {
         let (kind, wake_rfd, transfer_fd) =
-            crate::container::with_client(|c| c.drm_attach(fh)).map_err(|e| e.abs())?;
-        let ret_wake = dup_cloexec(wake_rfd.as_raw_fd())?;
-        let ret_xfer = dup_cloexec(transfer_fd.as_raw_fd())?;
-        let open = Open(Mutex::new(OpenInner::Remote(RemoteState {
+            crate::container::with_client(|c| c.drm_attach(fh)).map_err(pos_errno)?;
+        // Construct `RemoteState` immediately so that if either `dup_cloexec`
+        // fails (e.g. `EMFILE`), `RemoteState::drop` balances the daemon-side
+        // refcount via `drm_close(fh)`.
+        let state = RemoteState {
             fh,
             kind,
             wake_rfd,
@@ -700,7 +706,10 @@ pub unsafe extern "C" fn wc_hl_drm_attach(
                 func: None,
                 context: std::ptr::null_mut(),
             },
-        })));
+        };
+        let ret_wake = dup_cloexec(state.wake_rfd.as_raw_fd())?;
+        let ret_xfer = dup_cloexec(state.transfer_fd.as_raw_fd())?;
+        let open = Open(Mutex::new(OpenInner::Remote(state)));
         *handle_slot = Box::into_raw(Box::new(open));
         if let Some(p) = primary_slot {
             *p = i32::from(kind == DrmNodeKind::Primary);
@@ -779,7 +788,7 @@ pub unsafe extern "C" fn wc_hl_drm_transfer_ref(handle: *mut Open, delta: i32) -
                 OpenInner::Local(_) => return Err(libc::ENOTCONN),
             }
         };
-        crate::container::with_client(|c| c.drm_transfer_ref(fh, delta)).map_err(|e| e.abs())?;
+        crate::container::with_client(|c| c.drm_transfer_ref(fh, delta)).map_err(pos_errno)?;
         Ok(0)
     })
 }
@@ -897,7 +906,7 @@ fn read_guest_iovs(cb: &Callbacks, inputs: &[IoVec]) -> Result<Vec<u8>, i32> {
         // has `len == v.len` writable bytes.
         let r = unsafe { (cb.read)(cb.context, v.base, data[off..].as_mut_ptr(), v.len) };
         if r < 0 {
-            return Err(-r);
+            return Err(pos_errno(r));
         }
     }
     Ok(data)
@@ -912,7 +921,7 @@ fn write_guest_iovs(cb: &Callbacks, outputs: &[IoVec], data: &[u8]) -> Result<()
             // is readable for `n` bytes.
             let r = unsafe { (cb.write)(cb.context, v.base, data[off..].as_ptr(), n as u64) };
             if r < 0 {
-                return Err(-r);
+                return Err(pos_errno(r));
             }
             off += n;
         }
@@ -928,7 +937,7 @@ fn ioctl_svdrm_connect(cmd: u32, arg: u64, cb: &Callbacks) -> Result<i32, i32> {
     // SAFETY: `cb` is valid for this synchronous call and `buf` is writable.
     let r = unsafe { (cb.read)(cb.context, arg, buf.as_mut_ptr(), buf.len() as u64) };
     if r < 0 {
-        return Err(-r);
+        return Err(pos_errno(r));
     }
     let (guest_fd, service) = relay_api::decode_connect(&buf)?;
     // SAFETY: `cb` is valid for this synchronous call and `service` is readable.
@@ -940,7 +949,7 @@ fn ioctl_svdrm_connect(cmd: u32, arg: u64, cb: &Callbacks) -> Result<i32, i32> {
             service.len() as u64,
         )
     };
-    if rc < 0 { Err(-rc) } else { Ok(0) }
+    if rc < 0 { Err(pos_errno(rc)) } else { Ok(0) }
 }
 
 fn ioctl_remote(
@@ -987,7 +996,7 @@ fn ioctl_remote(
                         // SAFETY: callback transferred ownership of `raw_host_fd` to us.
                         unsafe { libc::close(raw_host_fd) };
                     }
-                    return Err(-n);
+                    return Err(pos_errno(n));
                 }
                 if n as usize > tok_buf.len() {
                     if raw_host_fd >= 0 {
@@ -1012,7 +1021,7 @@ fn ioctl_remote(
                     )
                 };
                 if n < 0 {
-                    return Err(-n);
+                    return Err(pos_errno(n));
                 }
                 if n as usize > tok_buf.len() {
                     return Err(libc::EINVAL);
@@ -1034,7 +1043,7 @@ fn ioctl_remote(
                 prime_host_fd.as_ref().map(AsRawFd::as_raw_fd),
             )
         })
-        .map_err(|e| e.abs())?;
+        .map_err(pos_errno)?;
         drop(prime_host_fd);
 
         match reply {
@@ -1083,7 +1092,7 @@ fn ioctl_remote(
                     )
                 };
                 if gfd < 0 {
-                    return Err(-gfd);
+                    return Err(pos_errno(gfd));
                 }
                 out_data[8..12].copy_from_slice(&gfd.to_ne_bytes());
                 write_guest_iovs(cb, &outputs, &out_data)?;
@@ -1168,7 +1177,7 @@ pub unsafe extern "C" fn wc_hl_drm_ioctl(
                     (cb.token)(cb.context, guest_fd, bytes.as_mut_ptr(), bytes.len() as u64)
                 };
                 if n < 0 {
-                    return Err(-n);
+                    return Err(pos_errno(n));
                 }
                 if n as usize > bytes.len() {
                     return Err(libc::EINVAL);
@@ -1358,7 +1367,7 @@ pub unsafe extern "C" fn wc_hl_drm_read_events(
         };
         let bytes =
             crate::container::with_client(|c| c.drm_read_events(remote_fh, max_bytes as u32))
-                .map_err(|e| e.abs())?;
+                .map_err(pos_errno)?;
         let n = bytes.len().min(out_buf.len());
         out_buf[..n].copy_from_slice(&bytes[..n]);
         Ok(n as i32)
@@ -1451,7 +1460,7 @@ pub unsafe extern "C" fn wc_hl_drm_dumb_mmap(
             r.fh
         };
         let info = crate::container::with_client(|c| c.drm_dumb_mmap(fh, offset))
-            .map_err(|e| e.abs())?;
+            .map_err(pos_errno)?;
         *info_slot = WcHlDrmDumbInfo {
             gem_id: info.gem_id,
             width: info.width,
@@ -1523,7 +1532,7 @@ pub unsafe extern "C" fn wc_hl_drm_dumb_mmap_info(
             }
         };
         let info = crate::container::with_client(|c| c.drm_dumb_mmap(remote_fh, offset))
-            .map_err(|e| e.abs())?;
+            .map_err(pos_errno)?;
         *out_slot = WcHlDrmDumbInfo {
             gem_id: info.gem_id,
             width: info.width,

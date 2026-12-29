@@ -23,7 +23,11 @@ pub fn send_tag(sock: &UnixStream, tag: u8, fd: BorrowedFd<'_>) -> io::Result<()
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
     // SAFETY: `CMSG_SPACE` is a pure size calculation for one `i32` fd payload.
-    msg.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as _) } as _;
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as _) } as usize;
+    if space > std::mem::size_of_val(&control) {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    msg.msg_controllen = space as _;
     // SAFETY: `msg.msg_control` points to aligned `control` storage large enough
     // for one `SCM_RIGHTS` control message; `fd` is a valid borrowed descriptor.
     unsafe {
@@ -39,8 +43,22 @@ pub fn send_tag(sock: &UnixStream, tag: u8, fd: BorrowedFd<'_>) -> io::Result<()
         let flags = libc::MSG_NOSIGNAL;
         #[cfg(not(target_os = "linux"))]
         let flags = 0;
-        if libc::sendmsg(sock.as_raw_fd(), &msg, flags) != 1 {
-            return Err(io::Error::last_os_error());
+        loop {
+            let rc = libc::sendmsg(sock.as_raw_fd(), &msg, flags);
+            if rc == 1 {
+                break;
+            }
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short sendmsg while transferring descriptor",
+            ));
         }
     }
     Ok(())
@@ -74,11 +92,18 @@ pub fn receive_tag(sock: &UnixStream) -> io::Result<(u8, OwnedFd)> {
     let flags = libc::MSG_CMSG_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
     let flags = 0;
-    // SAFETY: `sock` is a valid UnixStream fd and `msg` points to writable stack buffers.
-    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, flags) };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let n = loop {
+        // SAFETY: `sock` is a valid UnixStream fd and `msg` points to writable stack buffers.
+        let rc = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, flags) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break rc;
+    };
     let mut fds = Vec::new();
     // SAFETY: `recvmsg` succeeded and populated `control`; we walk valid cmsg
     // headers via `CMSG_FIRSTHDR`/`CMSG_NXTHDR` and adopt non-negative received fds.
@@ -113,4 +138,27 @@ pub fn receive_tag(sock: &UnixStream) -> io::Result<(u8, OwnedFd)> {
         return Err(io::Error::last_os_error());
     }
     Ok((byte, fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsFd;
+
+    #[test]
+    fn send_receive_roundtrip_and_rejects_bad_tag_and_eof() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        send(&a, file.as_fd()).unwrap();
+        let got = receive(&b).unwrap();
+        // SAFETY: `got` is a valid open fd returned by `receive`.
+        let flags = unsafe { libc::fcntl(got.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && (flags & libc::FD_CLOEXEC) != 0);
+
+        send_tag(&a, 0x42, file.as_fd()).unwrap();
+        assert_eq!(receive(&b).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        drop(a);
+        assert_eq!(receive(&b).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
 }

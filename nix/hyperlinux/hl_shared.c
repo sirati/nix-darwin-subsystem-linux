@@ -2253,7 +2253,10 @@ int64_t hl_wc_mmap(guest_t *g, uint64_t addr, uint64_t len, int prot,
     if (hl_fd_get_pinned(fd, &fdref) < 0 || fdref.host_fd < 0) return -LINUX_EBADF;
     void *prime = (fdref.of && fdref.of->state && hl_wc_is_memfd(fdref.of))
         ? wc_hl_prime_clone(fdref.of->state) : NULL;
-    return map_host(g, addr, len, prot, flags, fdref.host_fd, (uint64_t)offset, 0, prime, NULL, -1, NULL, 0, NULL);
+    const char *path_hint = (fdref.of && fdref.of->guest_path_hint &&
+                             fdref.of->guest_path_hint[0] == '/')
+        ? fdref.of->guest_path_hint : NULL;
+    return map_host(g, addr, len, prot, flags, fdref.host_fd, (uint64_t)offset, 0, prime, NULL, -1, NULL, 0, path_hint);
 }
 
 static int64_t mmap_cow_common(guest_t *g, uint64_t addr, uint64_t len, int prot,
@@ -2405,10 +2408,14 @@ int64_t hl_wc_mmap_cow(guest_t *g, uint64_t addr, uint64_t len, int prot,
         ((prot & LINUX_PROT_WRITE) && (prot & LINUX_PROT_EXEC))) return -LINUX_ENODEV;
     hl_fd_ref_t fdref __attribute__((cleanup(hl_fd_put))) = {0};
     if (hl_fd_get_pinned(fd, &fdref) < 0) return -LINUX_EBADF;
-    if (fdref.kind != FD_REGULAR || fdref.host_fd < 0) return -LINUX_ENODEV;
+    if ((fdref.kind != FD_REGULAR && fdref.kind != FD_FUSE_FILE) || fdref.host_fd < 0)
+        return -LINUX_ENODEV;
     int is_memfd = (fdref.of && hl_wc_is_memfd(fdref.of));
     void *prime = (is_memfd && fdref.of->state) ? wc_hl_prime_clone(fdref.of->state) : NULL;
-    return mmap_cow_common(g, addr, len, prot, flags, fdref.host_fd, offset, is_memfd, prime, NULL);
+    const char *path_hint = (fdref.of && fdref.of->guest_path_hint &&
+                             fdref.of->guest_path_hint[0] == '/')
+        ? fdref.of->guest_path_hint : NULL;
+    return mmap_cow_common(g, addr, len, prot, flags, fdref.host_fd, offset, is_memfd, prime, path_hint);
 }
 void hl_wc_reset(guest_t *g) {
     if (g->vm_shared) {

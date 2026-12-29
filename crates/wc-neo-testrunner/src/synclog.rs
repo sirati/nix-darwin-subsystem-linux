@@ -188,6 +188,14 @@ fn extract_json_str(line: &str, key: &str) -> Option<String> {
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
                 other => out.push(other),
             }
         } else {
@@ -257,5 +265,15 @@ mod tests {
         assert!(rec.completed.contains("vm-limit-probe"));
         assert_eq!(rec.interrupted_in_flight.as_deref(), Some("safe-fork"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn extract_json_str_decodes_unicode_control_escapes() {
+        let escaped = json_escape("probe\x07\x1bname");
+        let line = format!("{{\"event\":\"test_start\",\"name\":\"{escaped}\"}}");
+        assert_eq!(
+            extract_json_str(&line, "name").as_deref(),
+            Some("probe\x07\x1bname")
+        );
     }
 }

@@ -827,6 +827,75 @@ let
       cat "$out"
     '';
   };
+  fuseGuestPathsCheck = pkgs.stdenv.mkDerivation {
+    pname = "hl-fuse-guest-paths-check"; version = "0.1.0";
+    src = import ./source.nix;
+    patches = runtimeInputs.patches;
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    postPatch = lib.concatMapStringsSep "\n"
+      (source: "cp ${source} src/${builtins.baseNameOf source}") runtimeInputs.sources;
+    buildPhase = ''
+      python3 - <<'PYCODE'
+      from pathlib import Path
+      fu = Path('src/hl_fuse_uring.c').read_text()
+      f0 = fu.index('static int fuse_normalize_abs_path(')
+      f1 = fu.index('static void hl_fuse_invalidate_mount_cache(', f0)
+      Path('w932-fuse-prefix.inc').write_text(fu[f0:f1])
+
+      g0 = fu.index('int hl_fuse_canonicalize_guest_path(')
+      g1 = fu.index('\nint hl_fuse_stat(', g0)
+      Path('w932-fuse-guest-paths.inc').write_text(fu[g0:g1])
+
+      sc = Path('src/syscall.c').read_text()
+      m0 = sc.index('static const char *mmap_resolve_region_name(')
+      m1 = sc.index('/* Helper: map a host fd via hl_wc_mmap()', m0)
+      Path('w932-mmap-name.inc').write_text(sc[m0:m1])
+
+      pe = Path('src/proc_emulation.c').read_text()
+      a0 = pe.index('const char *proc_alias_own_pid(')
+      a1 = pe.index('/* Linux hides the kernel wait channel', a0)
+      Path('w932-proc-alias.inc').write_text(pe[a0:a1])
+
+      e0 = pe.index('int proc_open_exe(void) {')
+      e1 = pe.index('/* procfd opens must not turn protocol sockets', e0)
+      Path('w932-proc-open-exe.inc').write_text(pe[e0:e1])
+
+      # Structural assertions across all Wave 93.2 patched C sources.
+      assert 'of->guest_path_hint = strdup(resolved);' in fu
+      assert 'fuse_is_virtual_proc_or_sys(' in fu
+      assert 'int hl_fuse_reopen_host_ro_fd(int host_fd)' in fu
+      assert 'hl_fuse_reopen_host_ro_fd(host_fd)' in fu
+      assert 'if (atomic_load(&of->status_flags) & LINUX_O_PATH) return -LINUX_EBADF;' in fu
+      assert 'hl_fuse_fd_guest_path(guest_fd, gpath, sizeof(gpath), 1)' in fu
+      assert 'hl_fuse_fd_guest_path((int)n, fdpath, sizeof(fdpath), 1)' in pe
+      assert '!(exe[0] == \'/\' && hl_fuse_path_is_mounted(exe))' in pe
+      assert 'hl_fuse_reopen_host_ro_fd(exe_fd)' in pe
+      fs = Path('src/syscall_fs.c').read_text()
+      assert 'hl_fuse_fd_readlink_empty(dirfd, linkbuf, sizeof(linkbuf))' in fs
+      assert 'if (!confined && proc_is_self_exe(eff))' in fs
+      assert 'hl_fuse_openat(LINUX_AT_FDCWD, exe_path, exe_flags, 0)' in fs
+      ex = Path('src/syscall_exec.c').read_text()
+      assert 'hl_fuse_canonicalize_guest_path(guest_path, path_out, path_cap, 1)' in ex
+      assert 'hl_fuse_fd_guest_path(gfd, path, sizeof(path), 1)' in ex
+      sh = Path('src/hl_shared.c').read_text()
+      assert 'fdref.kind != FD_REGULAR && fdref.kind != FD_FUSE_FILE' in sh
+      assert 'fdref.of->guest_path_hint' in sh
+      fk = Path('src/fork_ipc.c').read_text()
+      assert 'hl_fuse_fd_fork_export(' in fk
+      assert 'hl_fuse_fd_fork_restore(' in fk
+      vfs = Path('src/vfs.c').read_text()
+      assert 'hl_fuse_resolve_dirfd(guest_fd, ".", ct_dir, sizeof(ct_dir))' in vfs
+      PYCODE
+      cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I. -I${./.} \
+        ${./fuse-guest-paths-check.c} -o fuse-guest-paths-check
+      ./fuse-guest-paths-check > "$TMPDIR/fuse-guest-paths-result"
+    '';
+    installPhase = ''
+      cp "$TMPDIR/fuse-guest-paths-result" "$out"
+      cat "$out"
+    '';
+  };
   hvmapGuardCheck = t.stdenv.mkDerivation {
     pname = "hl-hvmap-guard-check"; version = "0.1.0";
     dontUnpack = true; dontStrip = true;
@@ -1261,7 +1330,7 @@ PLIST
     '';
   };
 in {
-  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck chromium36bitIpaCheck mremapDontunmapCheck fuseOpenat2Check hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu appleGpuKsystemstats androidIme;
+  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck chromium36bitIpaCheck mremapDontunmapCheck fuseOpenat2Check fuseGuestPathsCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu appleGpuKsystemstats androidIme;
   inherit hl backend hostTools kosmickrisp session macosPipewire compositor firefox chromium copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
   darwinRcodesign = native.rcodesign;
   darwin-subsystem-linux-podman = podmanContainer.podmanLauncher;

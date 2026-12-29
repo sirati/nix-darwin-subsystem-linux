@@ -100,12 +100,13 @@ mod native {
     }
     impl CfString {
         pub fn new(s: &str) -> Option<Self> {
+            let len = isize::try_from(s.len()).ok()?;
             // SAFETY: CF copies the entire UTF-8 slice and returns a +1 string.
             unsafe {
                 Self::from_owned(CFStringCreateWithBytes(
                     std::ptr::null_mut(),
                     s.as_ptr(),
-                    s.len() as isize,
+                    len,
                     UTF8,
                     0,
                 ))
@@ -115,8 +116,15 @@ mod native {
             // SAFETY: live CFString, full UTF-16 range and explicit writable byte capacity.
             unsafe {
                 let length = CFStringGetLength(self.as_ptr());
+                if length < 0 {
+                    return None;
+                }
+                if length == 0 {
+                    return Some(String::new());
+                }
                 let n = length.checked_mul(3)?;
-                let mut bytes = vec![0; n as usize];
+                let cap = usize::try_from(n).ok()?;
+                let mut bytes = vec![0; cap];
                 let mut used = 0;
                 if CFStringGetBytes(
                     self.as_ptr(),
@@ -134,12 +142,27 @@ mod native {
                 {
                     return None;
                 }
-                bytes.truncate(used as usize);
+                let used = usize::try_from(used).ok()?;
+                if used > cap {
+                    return None;
+                }
+                bytes.truncate(used);
                 String::from_utf8(bytes).ok()
             }
         }
     }
     impl CfDict {
+        /// # Safety
+        /// A non-null pointer must be a live CF object through this call.
+        pub(crate) unsafe fn from_borrowed_checked(p: Ptr) -> Option<Self> {
+            // SAFETY: caller guarantees `p` is null or a live CF object.
+            unsafe {
+                if p.is_null() || CFGetTypeID(p) != CFDictionaryGetTypeID() {
+                    return None;
+                }
+                Self::from_borrowed(p)
+            }
+        }
         fn get<T>(&self, key: &str, id: unsafe extern "C" fn() -> usize) -> Option<CfRef<T>> {
             let key = CfString::new(key)?;
             // SAFETY: dictionary holds CF values. Private callers pair T with its type ID.

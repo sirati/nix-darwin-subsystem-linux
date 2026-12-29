@@ -64,8 +64,8 @@ mod unix {
             socket.write_all(&[1])?;
             Ok(())
         })();
-        std::fs::remove_file(&args[2])?;
-        std::fs::remove_file(&args[1])?;
+        let _ = std::fs::remove_file(&args[2]);
+        let _ = std::fs::remove_file(&args[1]);
         result
     }
 }

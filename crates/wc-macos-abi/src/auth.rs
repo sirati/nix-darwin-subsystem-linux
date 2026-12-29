@@ -7,7 +7,7 @@ use crate::{
     objc::{AutoreleasePool, ObjcClass, ObjcObject, msg_send},
 };
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     mpsc::{self, Sender},
 };
 #[cfg(target_os = "macos")]
@@ -71,7 +71,7 @@ impl LAContext {
         AutoreleasePool::scoped(|| {
             let reason = CfString::new(reason).ok_or(io::ErrorKind::OutOfMemory)?;
             let (tx, rx) = mpsc::channel();
-            let state = Arc::into_raw(Arc::new(tx));
+            let state = Arc::into_raw(Arc::new(Mutex::new(Some(tx))));
             let mut block = Reply {
                 isa: std::ptr::addr_of!(_NSConcreteStackBlock),
                 flags: 1 << 25, // BLOCK_HAS_COPY_DISPOSE
@@ -110,7 +110,7 @@ struct Reply {
     reserved: i32,
     invoke: unsafe extern "C" fn(*const Reply, Bool, Raw),
     descriptor: *const Descriptor,
-    state: *const Sender<bool>,
+    state: *const Mutex<Option<Sender<bool>>>,
 }
 static DESCRIPTOR: Descriptor = Descriptor {
     reserved: 0,
@@ -128,13 +128,18 @@ unsafe extern "C" fn dispose(block: *const Reply) {
     unsafe { Arc::decrement_strong_count((*block).state) }
 }
 unsafe extern "C" fn invoke(block: *const Reply, ok: Bool, _error: Raw) {
-    // SAFETY: invoking block holds its Arc for this call. Sender is Sync.
-    let tx = unsafe { &*(*block).state };
-    let _ = tx.send(ok as u8 != 0);
+    // SAFETY: invoking block holds its Arc for this call. Mutex<Option<Sender<bool>>> is Send + Sync.
+    let slot = unsafe { &*(*block).state };
+    let tx = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(tx) = tx {
+        let _ = tx.send(ok as u8 != 0);
+    }
 }
 
 #[test]
 fn copied_reply_outlives_stack_and_releases_sender() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Arc<Mutex<Option<Sender<bool>>>>>();
     let (tx, rx) = mpsc::channel();
     let stack = Reply {
         isa: std::ptr::null(),
@@ -142,7 +147,7 @@ fn copied_reply_outlives_stack_and_releases_sender() {
         reserved: 0,
         invoke,
         descriptor: &DESCRIPTOR,
-        state: Arc::into_raw(Arc::new(tx)),
+        state: Arc::into_raw(Arc::new(Mutex::new(Some(tx)))),
     };
     // SAFETY: simulate the Blocks runtime's byte copy and copy helper, then
     // release each count exactly once. No Objective-C runtime is involved.
@@ -151,6 +156,8 @@ fn copied_reply_outlives_stack_and_releases_sender() {
         (DESCRIPTOR.copy)(&mut heap, &stack);
         dispose(&stack);
         (heap.invoke)(&heap, true as Bool, std::ptr::null_mut());
+        // A second invocation must not send a second reply or race on Sender.
+        (heap.invoke)(&heap, false as Bool, std::ptr::null_mut());
         (DESCRIPTOR.dispose)(&heap);
     }
     assert_eq!(rx.try_recv(), Ok(true));

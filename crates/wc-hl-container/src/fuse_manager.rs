@@ -277,6 +277,7 @@ const LINUX_O_TRUNC: u32 = 0o1000;
 const LINUX_O_APPEND: u32 = 0o2000;
 const LINUX_O_DIRECTORY: u32 = 0o40000;
 const LINUX_O_NOFOLLOW: u32 = 0o100000;
+const LINUX_O_PATH: u32 = 0o10000000; // 0x200000 (Linux aarch64 & x86_64)
 
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
@@ -305,6 +306,12 @@ enum OpenVfsKind {
     Dir {
         handle: OpenDirHandle,
         cursor: u64,
+    },
+    /// Path-only descriptor (`O_PATH`): references an inode (including a
+    /// symlink when combined with `O_NOFOLLOW`) without opening it on the
+    /// FUSE daemon. Supports `fstat` and `close`; I/O ops return `-EBADF`.
+    Path {
+        is_dir: bool,
     },
 }
 
@@ -661,6 +668,7 @@ impl BrokerState {
         let res = match guard.kind {
             OpenVfsKind::File { handle, .. } => guard.vfs.release(handle),
             OpenVfsKind::Dir { handle, .. } => guard.vfs.releasedir(handle),
+            OpenVfsKind::Path { .. } => Ok(()),
         };
         match res {
             Ok(()) | Err(FuseError::Aborted) => Ok(()),
@@ -954,6 +962,7 @@ fn handle_request(
             let mode = dec.u32()?;
             let umask = dec.u32()?;
 
+            let want_path = (flags & LINUX_O_PATH) != 0;
             let want_dir = (flags & LINUX_O_DIRECTORY) != 0;
             let want_nofollow = (flags & LINUX_O_NOFOLLOW) != 0;
             let want_creat = (flags & LINUX_O_CREAT) != 0;
@@ -963,7 +972,25 @@ fn handle_request(
                 || (flags & LINUX_O_ACCMODE) == LINUX_O_RDWR;
             let follow_final = !want_nofollow && !(want_creat && want_excl);
 
-            let (vfs, ino, attr, kind) = if want_dir {
+            let (vfs, ino, attr, kind) = if want_path {
+                // Linux open(2): with O_PATH, flags other than O_CLOEXEC,
+                // O_DIRECTORY, and O_NOFOLLOW are ignored; never create,
+                // truncate, or send FUSE_OPEN / FUSE_OPENDIR. With O_NOFOLLOW
+                // on a symlink, open a path-only handle to the symlink itself.
+                let (vfs, entry) = state.lookup_path_opts(&path, !want_nofollow)?;
+                let entry_is_dir = (entry.attr.mode & S_IFMT) == S_IFDIR;
+                if want_dir && !entry_is_dir {
+                    return Err(-linux_errno::ENOTDIR);
+                }
+                (
+                    vfs,
+                    entry.nodeid,
+                    entry.attr,
+                    OpenVfsKind::Path {
+                        is_dir: entry_is_dir,
+                    },
+                )
+            } else if want_dir {
                 let (vfs, entry) = state.lookup_path_opts(&path, !want_nofollow)?;
                 if want_nofollow && (entry.attr.mode & S_IFMT) == S_IFLNK {
                     return Err(-linux_errno::ELOOP);
@@ -1058,7 +1085,10 @@ fn handle_request(
                 }
             };
 
-            let is_dir = matches!(kind, OpenVfsKind::Dir { .. });
+            let is_dir = matches!(
+                kind,
+                OpenVfsKind::Dir { .. } | OpenVfsKind::Path { is_dir: true }
+            );
             let is_passthrough =
                 matches!(&kind, OpenVfsKind::File { handle, .. } if handle.is_passthrough());
             if let OpenVfsKind::File { handle, .. } = &kind
@@ -1098,6 +1128,7 @@ fn handle_request(
                         (Arc::clone(&h.vfs), handle.clone(), off)
                     }
                     OpenVfsKind::Dir { .. } => return Err(-linux_errno::EISDIR),
+                    OpenVfsKind::Path { .. } => return Err(-linux_errno::EBADF),
                 }
             };
             let data = vfs
@@ -1134,6 +1165,7 @@ fn handle_request(
                         (Arc::clone(&h.vfs), h.ino, handle.clone(), off, *append)
                     }
                     OpenVfsKind::Dir { .. } => return Err(-linux_errno::EISDIR),
+                    OpenVfsKind::Path { .. } => return Err(-linux_errno::EBADF),
                 }
             };
             let eff_offset = if use_cursor && append {
@@ -1171,6 +1203,7 @@ fn handle_request(
                     OpenVfsKind::Dir { cursor, .. } => {
                         (Arc::clone(&h.vfs), h.ino, true, *cursor, None)
                     }
+                    OpenVfsKind::Path { .. } => return Err(-linux_errno::EBADF),
                 }
             };
 
@@ -1226,6 +1259,7 @@ fn handle_request(
                     OpenVfsKind::File { cursor, .. } | OpenVfsKind::Dir { cursor, .. } => {
                         *cursor = new_pos;
                     }
+                    OpenVfsKind::Path { .. } => {}
                 }
             }
             enc.u64(new_pos);
@@ -1257,6 +1291,7 @@ fn handle_request(
                 match &h.kind {
                     OpenVfsKind::File { handle, .. } => (Arc::clone(&h.vfs), handle.clone()),
                     OpenVfsKind::Dir { .. } => return Ok((enc.finish(), out_fds)),
+                    OpenVfsKind::Path { .. } => return Err(-linux_errno::EBADF),
                 }
             };
             vfs.fsync(&fh, datasync).map_err(fuse_error_to_wire)?;
@@ -1284,6 +1319,7 @@ fn handle_request(
                         (Arc::clone(&h.vfs), handle.clone(), off)
                     }
                     OpenVfsKind::File { .. } => return Err(-linux_errno::ENOTDIR),
+                    OpenVfsKind::Path { .. } => return Err(-linux_errno::EBADF),
                 }
             };
             let entries = vfs
@@ -1373,6 +1409,7 @@ fn handle_request(
                 let fh = match &h.kind {
                     OpenVfsKind::File { handle, .. } => handle.fh,
                     OpenVfsKind::Dir { .. } => return Err(-linux_errno::EISDIR),
+                    OpenVfsKind::Path { .. } => return Err(-linux_errno::EBADF),
                 };
                 (Arc::clone(&h.vfs), h.ino, Some(fh))
             } else {
@@ -1426,6 +1463,7 @@ fn handle_request(
                 let fh = match &h.kind {
                     OpenVfsKind::File { handle, .. } => handle.fh,
                     OpenVfsKind::Dir { .. } => 0,
+                    OpenVfsKind::Path { .. } => return Err(-linux_errno::EBADF),
                 };
                 (Arc::clone(&h.vfs), h.ino, Some(fh))
             } else {
@@ -3532,6 +3570,308 @@ mod tests {
             -linux_errno::ENOENT
         );
 
+        server.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opath_nofollow_opens_symlink_without_fuse_open_and_enforces_ebadf() {
+        let (dir, sock) = temp_sock("opath-symlink");
+        let server = FuseBrokerServer::start_at(sock.clone(), Arc::new(FuseBroker::new())).unwrap();
+
+        let backing_path = dir.join("libtest.so");
+        fs::write(&backing_path, b"\x7fELF_FAKE_SO_BYTES").unwrap();
+        let backing_file = File::open(&backing_path).unwrap();
+
+        let mut daemon_ctl = FuseBrokerClient::connect(&sock).unwrap();
+        let (sid, rx_fd) = daemon_ctl.session_open(true).unwrap();
+        let mut rx_stream = UnixStream::from(rx_fd.unwrap());
+        let bid = daemon_ctl
+            .backing_open(sid, backing_file.as_raw_fd(), 0)
+            .unwrap();
+        daemon_ctl
+            .mount(sid, "/system", "fuse.opath", 0, false)
+            .unwrap();
+
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let opendir_calls = Arc::new(AtomicUsize::new(0));
+        let release_calls = Arc::new(AtomicUsize::new(0));
+        let releasedir_calls = Arc::new(AtomicUsize::new(0));
+        let open_calls_d = Arc::clone(&open_calls);
+        let opendir_calls_d = Arc::clone(&opendir_calls);
+        let release_calls_d = Arc::clone(&release_calls);
+        let releasedir_calls_d = Arc::clone(&releasedir_calls);
+
+        let sock_d = sock.clone();
+        let daemon = thread::spawn(move || {
+            let mut wr = FuseBrokerClient::connect(&sock_d).unwrap();
+            let link_attr = |ino: u64| FuseAttr {
+                ino,
+                size: 10,
+                blocks: 0,
+                mode: S_IFLNK | 0o777,
+                nlink: 1,
+                blksize: 4096,
+                ..Default::default()
+            };
+            while let Ok(pkt) = read_stream_packet(&mut rx_stream) {
+                let hdr = abi::FuseInHeader::decode(&pkt[..abi::FuseInHeader::SIZE]).unwrap();
+                let body = &pkt[abi::FuseInHeader::SIZE..];
+                let reply = match abi::FuseOpcode::from_u32(hdr.opcode) {
+                    Some(abi::FuseOpcode::Init) => {
+                        let caps =
+                            abi::FUSE_INIT_EXT | abi::FUSE_PASSTHROUGH | abi::FUSE_PASSTHROUGH_V2;
+                        build_reply(hdr.unique, 0, &init_out_748(caps))
+                    }
+                    Some(abi::FuseOpcode::Lookup) => {
+                        let name = std::str::from_utf8(body)
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        let entry = match (hdr.nodeid, name) {
+                            (abi::FUSE_ROOT_ID, "lib64") => Some((2, dir_attr(2))),
+                            (2, "libtest.so") => Some((10, file_attr(10, 18))),
+                            (2, "libtest.link") => Some((11, link_attr(11))),
+                            _ => None,
+                        };
+                        match entry {
+                            Some((ino, attr)) => {
+                                let out = abi::FuseEntryOut {
+                                    nodeid: ino,
+                                    generation: 1,
+                                    entry_valid: 60,
+                                    attr_valid: 60,
+                                    entry_valid_nsec: 0,
+                                    attr_valid_nsec: 0,
+                                    attr,
+                                };
+                                build_reply(hdr.unique, 0, &out.to_bytes())
+                            }
+                            None => build_reply(hdr.unique, -linux_errno::ENOENT, &[]),
+                        }
+                    }
+                    Some(abi::FuseOpcode::Getattr) => {
+                        let attr = match hdr.nodeid {
+                            abi::FUSE_ROOT_ID => Some(dir_attr(abi::FUSE_ROOT_ID)),
+                            2 => Some(dir_attr(2)),
+                            10 => Some(file_attr(10, 18)),
+                            11 => Some(link_attr(11)),
+                            _ => None,
+                        };
+                        match attr {
+                            Some(attr) => {
+                                let out = abi::FuseAttrOut {
+                                    attr_valid: 60,
+                                    attr_valid_nsec: 0,
+                                    dummy: 0,
+                                    attr,
+                                };
+                                build_reply(hdr.unique, 0, &out.to_bytes())
+                            }
+                            None => build_reply(hdr.unique, -linux_errno::ENOENT, &[]),
+                        }
+                    }
+                    Some(abi::FuseOpcode::Readlink) => match hdr.nodeid {
+                        11 => build_reply(hdr.unique, 0, b"libtest.so"),
+                        _ => build_reply(hdr.unique, -linux_errno::EINVAL, &[]),
+                    },
+                    Some(abi::FuseOpcode::Open) => {
+                        open_calls_d.fetch_add(1, Ordering::Relaxed);
+                        let out = abi::FuseOpenOut {
+                            fh: 500,
+                            open_flags: abi::FOPEN_PASSTHROUGH,
+                            backing_id: bid,
+                        };
+                        build_reply(hdr.unique, 0, &out.to_bytes())
+                    }
+                    Some(abi::FuseOpcode::Opendir) => {
+                        opendir_calls_d.fetch_add(1, Ordering::Relaxed);
+                        let out = abi::FuseOpenOut {
+                            fh: 600,
+                            open_flags: 0,
+                            backing_id: 0,
+                        };
+                        build_reply(hdr.unique, 0, &out.to_bytes())
+                    }
+                    Some(abi::FuseOpcode::Release) => {
+                        release_calls_d.fetch_add(1, Ordering::Relaxed);
+                        build_reply(hdr.unique, 0, &[])
+                    }
+                    Some(abi::FuseOpcode::Releasedir) => {
+                        releasedir_calls_d.fetch_add(1, Ordering::Relaxed);
+                        build_reply(hdr.unique, 0, &[])
+                    }
+                    Some(abi::FuseOpcode::Destroy) => {
+                        let _ = wr.dev_write(sid, &build_reply(hdr.unique, 0, &[]));
+                        break;
+                    }
+                    _ => build_reply(hdr.unique, -linux_errno::ENOSYS, &[]),
+                };
+                if wr.dev_write(sid, &reply).is_err() {
+                    break;
+                }
+            }
+        });
+
+        daemon_ctl.sync_init(sid, 3000).unwrap();
+        let mut client = FuseBrokerClient::connect(&sock).unwrap();
+
+        // Non-O_PATH O_NOFOLLOW on symlink still fails with -ELOOP (-40).
+        assert_eq!(
+            client
+                .vfs_open_with_fd("/system/lib64/libtest.link", LINUX_O_NOFOLLOW, 0, 0)
+                .unwrap_err(),
+            -linux_errno::ELOOP
+        );
+
+        // O_PATH | O_NOFOLLOW on symlink succeeds without FUSE_OPEN and returns S_IFLNK.
+        let (sym_reply, sym_fd) = client
+            .vfs_open_with_fd(
+                "/system/lib64/libtest.link",
+                LINUX_O_PATH | LINUX_O_NOFOLLOW,
+                0,
+                0,
+            )
+            .unwrap();
+        assert!(!sym_reply.is_dir);
+        assert!(!sym_reply.is_passthrough);
+        assert!(sym_fd.is_none());
+        assert_eq!(sym_reply.attr.ino, 11);
+        assert_eq!(sym_reply.attr.mode & S_IFMT, S_IFLNK);
+        assert_eq!(open_calls.load(Ordering::Relaxed), 0);
+
+        // fstat on the O_PATH symlink handle reports S_IFLNK.
+        let sym_st = client.vfs_fstat(sym_reply.handle_id).unwrap();
+        assert_eq!(sym_st.ino, 11);
+        assert_eq!(sym_st.mode & S_IFMT, S_IFLNK);
+
+        // readlink on the symlink path returns its relative target.
+        assert_eq!(
+            client.vfs_readlink("/system/lib64/libtest.link").unwrap(),
+            "libtest.so"
+        );
+
+        // All I/O & mutating handle RPCs on an O_PATH handle return -EBADF (-9).
+        assert_eq!(
+            client.vfs_read(sym_reply.handle_id, 0, 16, true).unwrap_err(),
+            -linux_errno::EBADF
+        );
+        assert_eq!(
+            client
+                .vfs_write(sym_reply.handle_id, 0, true, b"x")
+                .unwrap_err(),
+            -linux_errno::EBADF
+        );
+        assert_eq!(
+            client
+                .vfs_lseek(sym_reply.handle_id, 0, passthrough::SEEK_SET)
+                .unwrap_err(),
+            -linux_errno::EBADF
+        );
+        assert_eq!(
+            client.vfs_fsync(sym_reply.handle_id, false).unwrap_err(),
+            -linux_errno::EBADF
+        );
+        assert_eq!(
+            client
+                .vfs_readdir(sym_reply.handle_id, 0, 4096, true)
+                .unwrap_err(),
+            -linux_errno::EBADF
+        );
+        {
+            let mut enc = Encoder::new();
+            enc.u16(FUSE_RPC_VFS_TRUNCATE);
+            enc.str("");
+            enc.u64(sym_reply.handle_id);
+            enc.u64(0);
+            assert_eq!(client.call(&enc.finish(), &[]).unwrap_err(), -linux_errno::EBADF);
+        }
+        {
+            let mut enc = Encoder::new();
+            enc.u16(FUSE_RPC_VFS_SETATTR);
+            enc.str("");
+            enc.u64(sym_reply.handle_id);
+            enc.u32(abi::FATTR_MODE);
+            enc.u32(0o644);
+            enc.u32(0);
+            enc.u32(0);
+            enc.u64(0);
+            enc.u64(0);
+            enc.u32(0);
+            enc.u64(0);
+            enc.u32(0);
+            assert_eq!(client.call(&enc.finish(), &[]).unwrap_err(), -linux_errno::EBADF);
+        }
+        client.vfs_close(sym_reply.handle_id).unwrap();
+        assert_eq!(release_calls.load(Ordering::Relaxed), 0);
+
+        // O_PATH | O_DIRECTORY | O_NOFOLLOW on symlink returns -ENOTDIR (-20).
+        assert_eq!(
+            client
+                .vfs_open_with_fd(
+                    "/system/lib64/libtest.link",
+                    LINUX_O_PATH | LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW,
+                    0,
+                    0,
+                )
+                .unwrap_err(),
+            -linux_errno::ENOTDIR
+        );
+
+        // O_PATH without O_NOFOLLOW follows symlink to libtest.so without FUSE_OPEN.
+        let (follow_reply, follow_fd) = client
+            .vfs_open_with_fd("/system/lib64/libtest.link", LINUX_O_PATH, 0, 0)
+            .unwrap();
+        assert!(!follow_reply.is_dir);
+        assert!(!follow_reply.is_passthrough);
+        assert!(follow_fd.is_none());
+        assert_eq!(follow_reply.attr.ino, 10);
+        assert_eq!(follow_reply.attr.mode & S_IFMT, 0o100000);
+        assert_eq!(
+            client
+                .vfs_read(follow_reply.handle_id, 0, 16, true)
+                .unwrap_err(),
+            -linux_errno::EBADF
+        );
+        client.vfs_close(follow_reply.handle_id).unwrap();
+
+        // O_PATH | O_DIRECTORY on directory succeeds without FUSE_OPENDIR.
+        let (dir_reply, dir_fd) = client
+            .vfs_open_with_fd("/system/lib64", LINUX_O_PATH | LINUX_O_DIRECTORY, 0, 0)
+            .unwrap();
+        assert!(dir_reply.is_dir);
+        assert!(!dir_reply.is_passthrough);
+        assert!(dir_fd.is_none());
+        assert_eq!(dir_reply.attr.mode & S_IFMT, S_IFDIR);
+        assert_eq!(
+            client
+                .vfs_readdir(dir_reply.handle_id, 0, 4096, true)
+                .unwrap_err(),
+            -linux_errno::EBADF
+        );
+        client.vfs_close(dir_reply.handle_id).unwrap();
+
+        // O_PATH ignores O_WRONLY / O_CREAT / O_TRUNC per Linux open(2).
+        let (ign_reply, _) = client
+            .vfs_open_with_fd(
+                "/system/lib64/libtest.so",
+                LINUX_O_PATH | LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_TRUNC,
+                0o644,
+                0,
+            )
+            .unwrap();
+        assert_eq!(ign_reply.attr.ino, 10);
+        client.vfs_close(ign_reply.handle_id).unwrap();
+
+        // Confirm zero daemon OPEN / OPENDIR / RELEASE / RELEASEDIR calls occurred.
+        assert_eq!(open_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(opendir_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(release_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(releasedir_calls.load(Ordering::Relaxed), 0);
+
+        daemon_ctl.umount("/system", 0).unwrap();
+        daemon.join().unwrap();
+        daemon_ctl.backing_close(sid, bid).unwrap();
+        daemon_ctl.session_close(sid).unwrap();
         server.stop();
         let _ = fs::remove_dir_all(&dir);
     }

@@ -45,6 +45,21 @@ fn parse_pos_f64(flag: &str, raw: Option<String>) -> f64 {
     v
 }
 
+fn parse_duration_nonneg(flag: &str, raw: Option<String>) -> Duration {
+    let secs = parse_nonneg_f64(flag, raw);
+    Duration::try_from_secs_f64(secs).unwrap_or_else(|_| {
+        eprintln!("invalid duration for {flag}: {secs} (out of range)");
+        std::process::exit(2);
+    })
+}
+
+fn parse_duration_pos(flag: &str, raw: Option<String>) -> Duration {
+    let secs = parse_pos_f64(flag, raw);
+    Duration::try_from_secs_f64(secs).unwrap_or_else(|_| {
+        eprintln!("invalid duration for {flag}: {secs} (out of range)");
+        std::process::exit(2);
+    })
+}
 fn parse_string(flag: &str, raw: Option<String>) -> String {
     match raw {
         Some(s) => s,
@@ -82,12 +97,10 @@ fn run_idle_cpu_subcommand<I: Iterator<Item = String>>(mut args: I) {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--settle-secs" => {
-                let secs = parse_nonneg_f64("--settle-secs", args.next());
-                cfg.settle = Duration::from_secs_f64(secs);
+                cfg.settle = parse_duration_nonneg("--settle-secs", args.next());
             }
             "--window-secs" => {
-                let secs = parse_pos_f64("--window-secs", args.next());
-                cfg.window = Duration::from_secs_f64(secs);
+                cfg.window = parse_duration_pos("--window-secs", args.next());
             }
             "--max-proc-pct" => {
                 cfg.max_proc_pct = parse_pos_f64("--max-proc-pct", args.next());
@@ -183,12 +196,10 @@ fn main() {
             "--headless-approved" => headless_approved = true,
             "--resume" => resume = true,
             "--idle-settle-secs" => {
-                let secs = parse_nonneg_f64("--idle-settle-secs", args.next());
-                idle_cpu_gate.settle = Duration::from_secs_f64(secs);
+                idle_cpu_gate.settle = parse_duration_nonneg("--idle-settle-secs", args.next());
             }
             "--idle-window-secs" => {
-                let secs = parse_pos_f64("--idle-window-secs", args.next());
-                idle_cpu_gate.window = Duration::from_secs_f64(secs);
+                idle_cpu_gate.window = parse_duration_pos("--idle-window-secs", args.next());
             }
             "--idle-max-proc-pct" => {
                 idle_cpu_gate.max_proc_pct = parse_pos_f64("--idle-max-proc-pct", args.next());

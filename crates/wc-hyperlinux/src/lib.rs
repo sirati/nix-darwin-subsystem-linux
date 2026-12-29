@@ -67,6 +67,10 @@ impl Backing {
             .map(|n| n & !(page - 1))
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
         let file_offset = offset - delta as u64;
+        let _mapped_end = file_offset
+            .checked_add(mapped_len as u64)
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
         let end = offset
             .checked_add(len as u64)
             .filter(|n| *n <= i64::MAX as u64)

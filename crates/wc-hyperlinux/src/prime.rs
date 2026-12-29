@@ -49,20 +49,20 @@ pub unsafe extern "C" fn wc_hl_prime_register(
     len: u64,
     out: *mut *mut c_void,
 ) -> i32 {
-    // SAFETY: caller guarantees `out` is a writable pointer when valid;
-    // `out_mut` checks non-null and alignment.
-    let out_slot = match unsafe { ffi_check::out_mut(out) } {
-        Ok(slot) => slot,
-        Err(e) => return e,
-    };
-    *out_slot = std::ptr::null_mut();
-
     let Ok(len_usize) = usize::try_from(len) else {
         return -libc::EINVAL;
     };
     if let Err(e) = ffi_check::non_overlapping(bytes, len_usize, out.cast_const(), 1) {
         return e;
     }
+    // SAFETY: `non_overlapping` proved `bytes` does not alias `out`;
+    // `out_mut` checks non-null and alignment, and caller guarantees writable storage.
+    let out_slot = match unsafe { ffi_check::out_mut(out) } {
+        Ok(slot) => slot,
+        Err(e) => return e,
+    };
+    *out_slot = std::ptr::null_mut();
+
     // SAFETY: `non_overlapping` proved `bytes` does not alias `out_slot`, and
     // `slice_in` checks non-null, alignment, and `<= MAX_TOKEN_LEN`.
     let bytes = match unsafe { ffi_check::slice_in(bytes, len_usize, MAX_TOKEN_LEN) } {
@@ -202,7 +202,8 @@ mod tests {
             -libc::EINVAL
         );
 
-        // Oversized `len` -> -EINVAL.
+        // Oversized `len` -> -EINVAL without clobbering `*out2` on overlap; valid
+        // non-overlapping `out2` is cleared before rejecting oversized `len`.
         let mut out2: *mut c_void = std::ptr::dangling_mut();
         assert_eq!(
             // SAFETY: oversized `len` is rejected before reading past `encoded`.
@@ -211,11 +212,12 @@ mod tests {
         );
         assert!(out2.is_null());
 
-        // Overlapping `bytes` and `out` -> -EINVAL.
-        let mut overlap: *mut c_void = std::ptr::dangling_mut();
+        // Overlapping `bytes` and `out` -> -EINVAL and must NOT clobber `overlap`!
+        let sentinel: *mut c_void = std::ptr::without_provenance_mut(0x1234_5678);
+        let mut overlap: *mut c_void = sentinel;
         let overlap_bytes = (&overlap as *const *mut c_void).cast::<u8>();
         assert_eq!(
-            // SAFETY: overlap is rejected before creating aliasing references.
+            // SAFETY: overlap is rejected before creating aliasing references or mutating `*out`.
             unsafe {
                 wc_hl_prime_register(
                     0,
@@ -226,6 +228,7 @@ mod tests {
             },
             -libc::EINVAL
         );
+        assert_eq!(overlap, sentinel);
 
         // Token validation guards.
         assert_eq!(

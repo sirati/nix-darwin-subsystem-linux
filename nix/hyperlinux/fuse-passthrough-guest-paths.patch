@@ -1,0 +1,1335 @@
+--- a/src/hl_fuse_uring.h
++++ b/src/hl_fuse_uring.h
+@@ -28,11 +28,42 @@
+ int64_t hl_fuse_umount2(guest_t *g, uint64_t dst_gva, int flags);
+ 
+ /* ---------- FUSE VFS interception hooks ---------- */
++/* Return 1 if normalized guest path is served by an active FUSE mount
++ * (respecting longest-prefix --bind precedence and unconditional virtual
++ * /proc & /sys precedence over a root "/" FUSE mount). */
++int hl_fuse_path_is_mounted(const char *path);
+ /* Return INT64_MIN when path/fd does not belong to an active FUSE mount. */
+ int64_t hl_fuse_openat(int dirfd, const char *path, int linux_flags, int mode);
+ /* Resolve a path relative to an open FD_FUSE_FILE dirfd into a normalized absolute guest path.
+  * Returns 1 if dirfd is a FUSE directory fd (out filled), 0 otherwise. */
+ int hl_fuse_resolve_dirfd(int dirfd, const char *path, char *out, size_t cap);
++/* Lookup the normalized canonical guest path for an open FD_FUSE_FILE.
++ * When resolve_symlinks is non-zero and the fd was not opened with O_NOFOLLOW,
++ * resolves symlink chains in guest space (never returning a macOS host path).
++ * Returns 1 if guest_fd is an open FUSE file/dir (out filled), 0 otherwise. */
++int hl_fuse_fd_guest_path(int guest_fd, char *out, size_t cap, int resolve_symlinks);
++/* Resolve a guest path in guest space across FUSE and VFS symlinks (up to
++ * MAXSYMLINKS=40 hops), normalizing "." and "..". Never leaks host paths.
++ * Returns 1 on success (out filled), 0 on invalid input. */
++int hl_fuse_canonicalize_guest_path(const char *guest_path, char *out,
++                                    size_t cap, int follow_final);
++/* Handle Linux readlinkat(fd, "", buf, bufsiz) for an open FD_FUSE_FILE.
++ * Returns link length >= 0, -1 on error (setting host errno), or -2 if not FUSE. */
++int hl_fuse_fd_readlink_empty(int guest_fd, char *buf, size_t bufsiz);
++/* Open a FUSE guest path and export a host-readable CLOEXEC fd suitable for
++ * open("/proc/self/exe") / execve("/proc/self/exe").
++ * Returns >= 0 host fd, -1 on error (with host errno set), or -2 if not FUSE. */
++int hl_fuse_open_exec_host_fd(const char *guest_path, struct stat *st_out);
++/* Reopen an independent O_RDONLY|O_CLOEXEC host Open File Description at offset 0
++ * for a host backing fd (via F_GETPATH + open + (st_dev, st_ino) match, falling
++ * back to pread-copy into an unlinked temp file). Never mutates host_fd's offset.
++ * Returns >= 0 host fd on success, or negative Linux errno on error. */
++int hl_fuse_reopen_host_ro_fd(int host_fd);
++/* Fork export/restore for FD_FUSE_FILE guest-path metadata. */
++int hl_fuse_fd_fork_export(int guest_fd, char *path_out, size_t path_cap,
++                           int *is_pt_out, int *is_dir_out);
++int hl_fuse_fd_fork_restore(int guest_fd, const char *guest_path,
++                            int linux_flags, int is_pt, int is_dir);
+ /* Append active FUSE mount lines into a /proc/mounts (is_mountinfo=0) or
+  * /proc/self/mountinfo (is_mountinfo=1) buffer, deduplicating existing targets.
+  * Returns updated byte length. */
+--- a/src/hl_fuse_uring.c
++++ b/src/hl_fuse_uring.c
+@@ -659,6 +659,14 @@
+     return found;
+ }
+ 
++static int fuse_is_virtual_proc_or_sys(const char *norm_path) {
++    if (!norm_path) return 0;
++    return strcmp(norm_path, "/proc") == 0 ||
++           strncmp(norm_path, "/proc/", 6) == 0 ||
++           strcmp(norm_path, "/sys") == 0 ||
++           strncmp(norm_path, "/sys/", 5) == 0;
++}
++
+ static uint32_t hl_fuse_dev_minor_for_path(const char *path) {
+     if (!path || path[0] != '/') return 0;
+     char norm[LINUX_PATH_MAX];
+@@ -681,6 +689,10 @@
+     uint32_t minor = (best >= 0) ? fuse_mount_dev_minor(g_fuse_mounts[best]) : 0;
+     pthread_mutex_unlock(&g_fuse_mnt_lock);
+     if (minor == 0) return 0;
++    /* Virtual /proc and /sys take unconditional precedence over a root "/"
++     * FUSE mount (even when --sysroot lacks /proc or /sys directories), while
++     * still allowing an explicit FUSE mount rooted under /proc/... or /sys/... */
++    if (fuse_is_virtual_proc_or_sys(norm) && best_len <= 1) return 0;
+     /* Longest-prefix precedence across FUSE and --bind mounts:
+      * more specific --bind mounts (e.g. /dev, /data, /apex, or single-file
+      * HAL overrides) win over a shallower FUSE mount (e.g. /), while
+@@ -690,12 +702,13 @@
+     return (best_len >= best_bind) ? minor : 0;
+ }
+ 
+-static int hl_fuse_path_is_mounted(const char *path) {
++int hl_fuse_path_is_mounted(const char *path) {
+     if (!path || path[0] != '/') return 0;
+     char norm[LINUX_PATH_MAX];
+     if (!fuse_normalize_abs_path(path, norm, sizeof(norm))) return 0;
+     size_t best_fuse = hl_fuse_best_mount_prefix_len(norm);
+     if (best_fuse == 0) return 0;
++    if (fuse_is_virtual_proc_or_sys(norm) && best_fuse <= 1) return 0;
+     size_t best_bind = hl_vfs_best_mount_prefix_len(norm);
+     return (best_fuse >= best_bind) ? 1 : 0;
+ }
+@@ -1496,25 +1509,61 @@
+ 
+ static int64_t fuse_file_read(hl_open_file_t *of, int host_fd,
+                               guest_t *g, uint64_t buf_gva, uint64_t count) {
+-    (void)host_fd;
++    if (atomic_load(&of->status_flags) & LINUX_O_PATH) return -LINUX_EBADF;
+     hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)of->state;
+     if (!st) return -LINUX_EBADF;
++    if (st->handle_id == 0 && st->is_passthrough && host_fd >= 0) {
++        if (count == 0) return 0;
++        size_t chunk = count > (1024U * 1024U) ? (1024U * 1024U) : (size_t)count;
++        uint8_t *buf = malloc(chunk);
++        if (!buf) return -LINUX_ENOMEM;
++        ssize_t n = read(host_fd, buf, chunk);
++        if (n < 0) {
++            int err = linux_errno();
++            free(buf);
++            return err;
++        }
++        if (n > 0 && guest_write(g, buf_gva, buf, (size_t)n) < 0) {
++            free(buf);
++            return -LINUX_EFAULT;
++        }
++        free(buf);
++        return (int64_t)n;
++    }
+     return fuse_file_read_common(st, g, buf_gva, count, 0, 1);
+ }
+ 
+ static int64_t fuse_file_write(hl_open_file_t *of, int host_fd,
+                                guest_t *g, uint64_t buf_gva, uint64_t count) {
+-    (void)host_fd;
++    if (atomic_load(&of->status_flags) & LINUX_O_PATH) return -LINUX_EBADF;
+     hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)of->state;
+     if (!st) return -LINUX_EBADF;
++    if (st->handle_id == 0 && st->is_passthrough && host_fd >= 0) {
++        if (count == 0) return 0;
++        size_t chunk = count > (1024U * 1024U) ? (1024U * 1024U) : (size_t)count;
++        uint8_t *buf = malloc(chunk);
++        if (!buf) return -LINUX_ENOMEM;
++        if (guest_read(g, buf_gva, buf, chunk) < 0) {
++            free(buf);
++            return -LINUX_EFAULT;
++        }
++        ssize_t n = write(host_fd, buf, chunk);
++        int err = n < 0 ? linux_errno() : 0;
++        free(buf);
++        return n < 0 ? err : (int64_t)n;
++    }
+     return fuse_file_write_common(st, g, buf_gva, count, 0, 1);
+ }
+ 
+ static int64_t fuse_file_lseek(hl_open_file_t *of, int host_fd,
+                                int64_t offset, int whence) {
+-    (void)host_fd;
++    if (atomic_load(&of->status_flags) & LINUX_O_PATH) return -LINUX_EBADF;
+     hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)of->state;
+     if (!st) return -LINUX_EBADF;
++    if (st->handle_id == 0 && st->is_passthrough && host_fd >= 0) {
++        off_t pos = lseek(host_fd, (off_t)offset, whence);
++        return pos < 0 ? linux_errno() : (int64_t)pos;
++    }
+     rpc_enc_t req = {0};
+     if (enc_u16(&req, FUSE_RPC_VFS_LSEEK) < 0 ||
+         enc_u64(&req, st->handle_id) < 0 ||
+@@ -1538,11 +1587,24 @@
+     return (int64_t)pos;
+ }
+ 
+-static int64_t fuse_file_fstat_attr(hl_fuse_file_state_t *st, hl_fuse_attr_t *attr_out) {
++static int64_t fuse_file_fstat_attr(hl_fuse_file_state_t *st,
++                                    int follow_if_no_handle,
++                                    hl_fuse_attr_t *attr_out) {
+     rpc_enc_t req = {0};
+-    if (enc_u16(&req, FUSE_RPC_VFS_FSTAT) < 0 || enc_u64(&req, st->handle_id) < 0) {
+-        enc_free(&req);
+-        return -LINUX_ENOMEM;
++    if (st->handle_id != 0) {
++        if (enc_u16(&req, FUSE_RPC_VFS_FSTAT) < 0 || enc_u64(&req, st->handle_id) < 0) {
++            enc_free(&req);
++            return -LINUX_ENOMEM;
++        }
++    } else if (st->guest_path[0] == '/') {
++        if (enc_u16(&req, FUSE_RPC_VFS_STAT) < 0 ||
++            enc_str(&req, st->guest_path) < 0 ||
++            enc_u8(&req, follow_if_no_handle ? 1U : 0U) < 0) {
++            enc_free(&req);
++            return -LINUX_ENOMEM;
++        }
++    } else {
++        return -LINUX_EBADF;
+     }
+     uint8_t *body = NULL;
+     size_t body_len = 0;
+@@ -1564,7 +1626,8 @@
+     hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)of->state;
+     if (!st) return -LINUX_EBADF;
+     hl_fuse_attr_t attr;
+-    int64_t rc = fuse_file_fstat_attr(st, &attr);
++    int follow_no_handle = !(atomic_load(&of->status_flags) & LINUX_O_NOFOLLOW);
++    int64_t rc = fuse_file_fstat_attr(st, follow_no_handle, &attr);
+     if (rc < 0) return rc;
+     linux_stat_t lin;
+     fuse_attr_to_linux_stat(&attr, st->dev_minor, &lin);
+@@ -1575,15 +1638,17 @@
+ static void fuse_file_destroy(hl_open_file_t *of) {
+     hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)of->state;
+     if (!st) return;
+-    rpc_enc_t req = {0};
+-    if (enc_u16(&req, FUSE_RPC_VFS_CLOSE) == 0 && enc_u64(&req, st->handle_id) == 0) {
+-        if (st->owner_sock >= 0) {
+-            (void)fuse_rpc_on_sock(st->owner_sock, &req, -1, NULL, NULL, NULL);
+-        } else {
+-            (void)fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++    if (st->handle_id != 0) {
++        rpc_enc_t req = {0};
++        if (enc_u16(&req, FUSE_RPC_VFS_CLOSE) == 0 && enc_u64(&req, st->handle_id) == 0) {
++            if (st->owner_sock >= 0) {
++                (void)fuse_rpc_on_sock(st->owner_sock, &req, -1, NULL, NULL, NULL);
++            } else {
++                (void)fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++            }
+         }
++        enc_free(&req);
+     }
+-    enc_free(&req);
+     if (st->owner_sock >= 0) close(st->owner_sock);
+     free(st);
+     of->state = NULL;
+@@ -1725,12 +1790,337 @@
+         close(owner_sock);
+         return -LINUX_ENOMEM;
+     }
++    /* Populate guest_path_hint on the shared open-file description so
++     * hl_wc_mmap(), hl_wc_mmap_cow(), and vfs_dirfd_path() automatically see
++     * the canonical guest path across dup/dup2/dup3/F_DUPFD* without calling
++     * host F_GETPATH on passthrough backing fds. */
++    of->guest_path_hint = strdup(resolved);
+     int gfd = hl_fd_install(
+         of, hfd, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+     if (gfd < 0) return -LINUX_EMFILE;
+     return gfd;
+ }
+ 
++int hl_fuse_canonicalize_guest_path(const char *guest_path, char *out,
++                                    size_t cap, int follow_final) {
++    if (!guest_path || guest_path[0] != '/' || !out || cap < 2) return 0;
++    char cur[LINUX_PATH_MAX];
++    if (!fuse_normalize_abs_path(guest_path, cur, sizeof(cur))) return 0;
++
++    for (int depth = 0; depth < 40; depth++) {
++        int expanded = 0;
++        const char *p = cur;
++        char prefix[LINUX_PATH_MAX];
++        size_t plen = 0;
++        prefix[0] = '\0';
++
++        while (*p == '/') p++;
++        while (*p) {
++            const char *start = p;
++            while (*p && *p != '/') p++;
++            size_t clen = (size_t)(p - start);
++            const char *rest = p;
++            while (*rest == '/') rest++;
++            int is_last = (*rest == '\0');
++
++            char parent[LINUX_PATH_MAX];
++            if (plen == 0) {
++                parent[0] = '/';
++                parent[1] = '\0';
++            } else {
++                memcpy(parent, prefix, plen + 1);
++            }
++
++            if (plen + 1 + clen >= sizeof(prefix)) break;
++            prefix[plen++] = '/';
++            memcpy(prefix + plen, start, clen);
++            plen += clen;
++            prefix[plen] = '\0';
++
++            if (is_last && !follow_final) break;
++
++            char target[LINUX_PATH_MAX];
++            target[0] = '\0';
++            int is_link = 0;
++            if (hl_fuse_path_is_mounted(prefix)) {
++                int rlen = hl_fuse_readlink(prefix, target, sizeof(target) - 1);
++                if (rlen > 0) {
++                    target[rlen] = '\0';
++                    is_link = 1;
++                }
++            } else if (hl_vfs_mode() == HL_FS_ROOTED) {
++                hl_vfs_resolve_t vr;
++                memset(&vr, 0, sizeof(vr));
++                (void)hl_vfs_resolve_at(LINUX_AT_FDCWD, prefix, 1, 0, &vr);
++                if (vr.guest_abs[0] == '/' && strcmp(vr.guest_abs, prefix) != 0) {
++                    snprintf(target, sizeof(target), "%s", vr.guest_abs);
++                    is_link = 1;
++                }
++            }
++
++            if (is_link) {
++                char joined[LINUX_PATH_MAX];
++                int n;
++                if (target[0] == '/') {
++                    n = is_last
++                        ? snprintf(joined, sizeof(joined), "%s", target)
++                        : snprintf(joined, sizeof(joined), "%s/%s", target, rest);
++                } else {
++                    const char *sep = (strcmp(parent, "/") == 0) ? "" : "/";
++                    n = is_last
++                        ? snprintf(joined, sizeof(joined), "%s%s%s", parent, sep, target)
++                        : snprintf(joined, sizeof(joined), "%s%s%s/%s", parent, sep, target, rest);
++                }
++                if (n <= 0 || (size_t)n >= sizeof(joined)) {
++                    snprintf(out, cap, "%s", cur);
++                    return 1;
++                }
++                char next[LINUX_PATH_MAX];
++                if (!fuse_normalize_abs_path(joined, next, sizeof(next))) {
++                    snprintf(out, cap, "%s", cur);
++                    return 1;
++                }
++                if (strcmp(next, cur) != 0) {
++                    snprintf(cur, sizeof(cur), "%s", next);
++                    expanded = 1;
++                }
++                break;
++            }
++
++            p = rest;
++        }
++        if (!expanded) break;
++    }
++
++    int n = snprintf(out, cap, "%s", cur);
++    return (n > 0 && (size_t)n < cap) ? 1 : 0;
++}
++
++int hl_fuse_fd_guest_path(int guest_fd, char *out, size_t cap, int resolve_symlinks) {
++    if (!out || cap < 2 || guest_fd < 0) return 0;
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(guest_fd, &ref) < 0) return 0;
++    char raw[LINUX_PATH_MAX];
++    raw[0] = '\0';
++    int follow_final = 1;
++    if (ref.of && ref.of->kind == FD_FUSE_FILE) {
++        if (ref.of->state) {
++            hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)ref.of->state;
++            snprintf(raw, sizeof(raw), "%s", st->guest_path);
++        } else if (ref.of->guest_path_hint && ref.of->guest_path_hint[0] == '/') {
++            snprintf(raw, sizeof(raw), "%s", ref.of->guest_path_hint);
++        }
++        uint32_t sfl = atomic_load(&ref.of->status_flags);
++        follow_final = !(sfl & LINUX_O_NOFOLLOW);
++    }
++    hl_fd_put(&ref);
++    if (raw[0] != '/') return 0;
++    if (resolve_symlinks && hl_fuse_canonicalize_guest_path(raw, out, cap, follow_final))
++        return 1;
++    int n = snprintf(out, cap, "%s", raw);
++    return (n > 0 && (size_t)n < cap) ? 1 : 0;
++}
++
++int hl_fuse_fd_readlink_empty(int guest_fd, char *buf, size_t bufsiz) {
++    char gpath[LINUX_PATH_MAX];
++    if (!hl_fuse_fd_guest_path(guest_fd, gpath, sizeof(gpath), 1))
++        return -2;
++    int rc = hl_fuse_readlink(gpath, buf, bufsiz);
++    if (rc == -2) {
++        errno = EINVAL;
++        return -1;
++    }
++    return rc;
++}
++
++static int fuse_host_fd_get_path(int host_fd, char *out, size_t cap) {
++    if (host_fd < 0 || !out || cap < 2) return -1;
++#if defined(__APPLE__)
++    if (fcntl(host_fd, F_GETPATH, out) == 0 && out[0] == '/')
++        return 0;
++#elif defined(__linux__)
++    char proc_fd[64];
++    snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", host_fd);
++    ssize_t n = readlink(proc_fd, out, cap - 1);
++    if (n > 0 && (size_t)n < cap) {
++        out[n] = '\0';
++        if (out[0] == '/') return 0;
++    }
++#elif defined(F_GETPATH)
++    if (fcntl(host_fd, F_GETPATH, out) == 0 && out[0] == '/')
++        return 0;
++#endif
++    return -1;
++}
++
++int hl_fuse_reopen_host_ro_fd(int host_fd) {
++    if (host_fd < 0) return -LINUX_EBADF;
++    struct stat want;
++    if (fstat(host_fd, &want) < 0) return linux_errno();
++
++    /* Reopen a fresh independent O_RDONLY|O_CLOEXEC Open File Description at
++     * offset 0 so callers never share or mutate wc-hl-manager's passthrough
++     * backing_fd kernel file offset. Verify (st_dev, st_ino) against rename. */
++    if (want.st_nlink > 0) {
++        char host_path[LINUX_PATH_MAX];
++        if (fuse_host_fd_get_path(host_fd, host_path, sizeof(host_path)) == 0) {
++            int rfd = open(host_path, O_RDONLY | O_CLOEXEC);
++            if (rfd >= 0) {
++                struct stat got;
++                if (fstat(rfd, &got) == 0 &&
++                    got.st_dev == want.st_dev &&
++                    got.st_ino == want.st_ino) {
++                    return rfd;
++                }
++                close(rfd);
++            }
++        }
++    }
++
++    /* Unlinked or inaccessible backing file fallback: pread-copy into an
++     * unlinked temp file without mutating host_fd's kernel file offset. */
++    const char *tmpdir = getenv("TMPDIR");
++    if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
++    char tmpl[LINUX_PATH_MAX];
++    if ((size_t)snprintf(tmpl, sizeof(tmpl), "%s/hl-fuse-pt-exec-XXXXXX", tmpdir) >= sizeof(tmpl))
++        return -LINUX_ENAMETOOLONG;
++    int tmp_fd = mkstemp(tmpl);
++    if (tmp_fd < 0) return linux_errno();
++    unlink(tmpl);
++    (void)fcntl(tmp_fd, F_SETFD, FD_CLOEXEC);
++
++    uint8_t *buf = malloc(262144U);
++    if (!buf) {
++        close(tmp_fd);
++        return -LINUX_ENOMEM;
++    }
++    off_t off = 0;
++    const uint64_t max_bytes = 512ULL * 1024ULL * 1024ULL;
++    for (;;) {
++        ssize_t n = pread(host_fd, buf, 262144U, off);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            int err = linux_errno();
++            free(buf);
++            close(tmp_fd);
++            return err;
++        }
++        if (n == 0) break;
++        if ((uint64_t)off + (uint64_t)n > max_bytes) {
++            free(buf);
++            close(tmp_fd);
++            return -LINUX_EFBIG;
++        }
++        size_t written = 0;
++        while (written < (size_t)n) {
++            ssize_t w = write(tmp_fd, buf + written, (size_t)n - written);
++            if (w < 0) {
++                if (errno == EINTR) continue;
++                int err = linux_errno();
++                free(buf);
++                close(tmp_fd);
++                return err;
++            }
++            written += (size_t)w;
++        }
++        off += n;
++    }
++    free(buf);
++    (void)lseek(tmp_fd, 0, SEEK_SET);
++    return tmp_fd;
++}
++
++int hl_fuse_open_exec_host_fd(const char *guest_path, struct stat *st_out) {
++    if (!guest_path || guest_path[0] != '/') return -2;
++    int64_t fuse_fd = hl_fuse_openat(
++        LINUX_AT_FDCWD, guest_path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
++    if (fuse_fd == INT64_MIN) return -2;
++    if (fuse_fd < 0) {
++        errno = (int)(-fuse_fd);
++        return -1;
++    }
++    int exp_fd = hl_fuse_export_exec_fd((int)fuse_fd, st_out);
++    hl_fd_detached_t fdet = {0};
++    if (hl_fd_remove((int)fuse_fd, &fdet) == 0)
++        hl_fd_detached_finish(&fdet);
++    if (exp_fd < 0) {
++        errno = (int)(-exp_fd);
++        return -1;
++    }
++    return exp_fd;
++}
++
++int hl_fuse_fd_fork_export(int guest_fd, char *path_out, size_t path_cap,
++                           int *is_pt_out, int *is_dir_out) {
++    if (!path_out || path_cap < 2 || guest_fd < 0) return 0;
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(guest_fd, &ref) < 0) return 0;
++    int ok = 0;
++    if (ref.of && ref.of->kind == FD_FUSE_FILE && ref.of->state) {
++        hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)ref.of->state;
++        if (st->guest_path[0] == '/') {
++            int n = snprintf(path_out, path_cap, "%s", st->guest_path);
++            if (n > 0 && (size_t)n < path_cap) {
++                if (is_pt_out) *is_pt_out = st->is_passthrough ? 1 : 0;
++                if (is_dir_out) *is_dir_out = st->is_dir ? 1 : 0;
++                ok = 1;
++            }
++        }
++    }
++    hl_fd_put(&ref);
++    return ok;
++}
++
++int hl_fuse_fd_fork_restore(int guest_fd, const char *guest_path,
++                            int linux_flags, int is_pt, int is_dir) {
++    if (guest_fd < 0 || guest_fd >= FD_TABLE_SIZE || !guest_path || guest_path[0] != '/')
++        return -1;
++    char norm[LINUX_PATH_MAX];
++    if (!fuse_normalize_abs_path(guest_path, norm, sizeof(norm)))
++        return -1;
++
++    int existing_host_fd = -1;
++    pthread_mutex_lock(&fd_lock);
++    if (fd_table[guest_fd].type != FD_CLOSED && fd_table[guest_fd].host_fd >= 0) {
++        existing_host_fd = dup(fd_table[guest_fd].host_fd);
++        if (existing_host_fd >= 0)
++            (void)fcntl(existing_host_fd, F_SETFD, FD_CLOEXEC);
++    }
++    pthread_mutex_unlock(&fd_lock);
++
++    int hfd = existing_host_fd;
++    if (hfd < 0)
++        hfd = open("/dev/null", O_RDWR | O_CLOEXEC);
++    if (hfd < 0) return -1;
++
++    hl_fuse_file_state_t *st = calloc(1, sizeof(*st));
++    if (!st) {
++        close(hfd);
++        return -1;
++    }
++    st->handle_id = 0;
++    st->is_dir = is_dir ? 1 : 0;
++    st->is_passthrough = (is_pt && !is_dir && existing_host_fd >= 0) ? 1 : 0;
++    st->owner_sock = -1;
++    st->dev_minor = hl_fuse_dev_minor_for_path(norm);
++    if (st->dev_minor == 0) st->dev_minor = 0x40U;
++    snprintf(st->guest_path, sizeof(st->guest_path), "%s", norm);
++
++    hl_open_file_t *of = hl_open_file_create(
++        FD_FUSE_FILE, &fuse_file_fd_ops,
++        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), st);
++    if (!of) {
++        free(st);
++        close(hfd);
++        return -1;
++    }
++    of->guest_path_hint = strdup(norm);
++    int rc = hl_fd_install_at(
++        guest_fd, of, hfd,
++        (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0, true);
++    return rc < 0 ? -1 : 0;
++}
++
+ int hl_fuse_stat(const char *path, int follow_symlinks, struct stat *st) {
+     char norm[LINUX_PATH_MAX];
+     if (!fuse_resolve_abs_at(LINUX_AT_FDCWD, path, norm, sizeof(norm))) return -2;
+@@ -1773,8 +2163,9 @@
+     }
+     hl_fuse_file_state_t *fst = (hl_fuse_file_state_t *)ref.of->state;
+     uint32_t dev_minor = fst->dev_minor;
++    int follow_no_handle = !(atomic_load(&ref.of->status_flags) & LINUX_O_NOFOLLOW);
+     hl_fuse_attr_t attr;
+-    int64_t rc = fuse_file_fstat_attr(fst, &attr);
++    int64_t rc = fuse_file_fstat_attr(fst, follow_no_handle, &attr);
+     hl_fd_put(&ref);
+     if (rc < 0) return 0;
+     fuse_attr_to_host_stat(&attr, dev_minor, st);
+@@ -1795,7 +2186,8 @@
+     int host_fd = ref.host_fd;
+ 
+     hl_fuse_attr_t attr;
+-    int64_t arc = fuse_file_fstat_attr(fst, &attr);
++    int follow_no_handle = !(atomic_load(&ref.of->status_flags) & LINUX_O_NOFOLLOW);
++    int64_t arc = fuse_file_fstat_attr(fst, follow_no_handle, &attr);
+     if (arc < 0) {
+         hl_fd_put(&ref);
+         return (int)arc;
+@@ -1810,14 +2202,9 @@
+     }
+ 
+     if (is_pt && host_fd >= 0) {
+-        int dup_fd = fcntl(host_fd, F_DUPFD_CLOEXEC, 0);
+-        int saved = errno;
++        int ind_fd = hl_fuse_reopen_host_ro_fd(host_fd);
+         hl_fd_put(&ref);
+-        if (dup_fd < 0) {
+-            errno = saved;
+-            return linux_errno();
+-        }
+-        return dup_fd;
++        return ind_fd;
+     }
+ 
+     /* Non-passthrough FUSE executable: materialize bytes via FUSE_RPC_VFS_READ
+@@ -1910,6 +2297,10 @@
+         hl_fd_put(&ref);
+         return INT64_MIN;
+     }
++    if (atomic_load(&ref.of->status_flags) & LINUX_O_PATH) {
++        hl_fd_put(&ref);
++        return -LINUX_EBADF;
++    }
+     hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)ref.of->state;
+     if (!st->is_dir) {
+         hl_fd_put(&ref);
+@@ -1990,12 +2381,41 @@
+         hl_fd_put(&ref);
+         return INT64_MIN;
+     }
++    if (atomic_load(&ref.of->status_flags) & LINUX_O_PATH) {
++        hl_fd_put(&ref);
++        return -LINUX_EBADF;
++    }
+     if (offset < 0) {
+         hl_fd_put(&ref);
+         return -LINUX_EINVAL;
+     }
+-    int64_t r = fuse_file_read_common((hl_fuse_file_state_t *)ref.of->state,
+-                                      g, buf_gva, count, (uint64_t)offset, 0);
++    hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)ref.of->state;
++    if (st->handle_id == 0 && st->is_passthrough && ref.host_fd >= 0) {
++        if (count == 0) {
++            hl_fd_put(&ref);
++            return 0;
++        }
++        size_t chunk = count > (1024U * 1024U) ? (1024U * 1024U) : (size_t)count;
++        uint8_t *buf = malloc(chunk);
++        if (!buf) {
++            hl_fd_put(&ref);
++            return -LINUX_ENOMEM;
++        }
++        ssize_t n = pread(ref.host_fd, buf, chunk, (off_t)offset);
++        int err = n < 0 ? linux_errno() : 0;
++        hl_fd_put(&ref);
++        if (n < 0) {
++            free(buf);
++            return err;
++        }
++        if (n > 0 && guest_write(g, buf_gva, buf, (size_t)n) < 0) {
++            free(buf);
++            return -LINUX_EFAULT;
++        }
++        free(buf);
++        return (int64_t)n;
++    }
++    int64_t r = fuse_file_read_common(st, g, buf_gva, count, (uint64_t)offset, 0);
+     hl_fd_put(&ref);
+     return r;
+ }
+@@ -2007,12 +2427,38 @@
+         hl_fd_put(&ref);
+         return INT64_MIN;
+     }
++    if (atomic_load(&ref.of->status_flags) & LINUX_O_PATH) {
++        hl_fd_put(&ref);
++        return -LINUX_EBADF;
++    }
+     if (offset < 0) {
+         hl_fd_put(&ref);
+         return -LINUX_EINVAL;
+     }
+-    int64_t r = fuse_file_write_common((hl_fuse_file_state_t *)ref.of->state,
+-                                       g, buf_gva, count, (uint64_t)offset, 0);
++    hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)ref.of->state;
++    if (st->handle_id == 0 && st->is_passthrough && ref.host_fd >= 0) {
++        if (count == 0) {
++            hl_fd_put(&ref);
++            return 0;
++        }
++        size_t chunk = count > (1024U * 1024U) ? (1024U * 1024U) : (size_t)count;
++        uint8_t *buf = malloc(chunk);
++        if (!buf) {
++            hl_fd_put(&ref);
++            return -LINUX_ENOMEM;
++        }
++        if (guest_read(g, buf_gva, buf, chunk) < 0) {
++            free(buf);
++            hl_fd_put(&ref);
++            return -LINUX_EFAULT;
++        }
++        ssize_t n = pwrite(ref.host_fd, buf, chunk, (off_t)offset);
++        int err = n < 0 ? linux_errno() : 0;
++        free(buf);
++        hl_fd_put(&ref);
++        return n < 0 ? err : (int64_t)n;
++    }
++    int64_t r = fuse_file_write_common(st, g, buf_gva, count, (uint64_t)offset, 0);
+     hl_fd_put(&ref);
+     return r;
+ }
+@@ -2024,6 +2470,10 @@
+         hl_fd_put(&ref);
+         return INT64_MIN;
+     }
++    if (atomic_load(&ref.of->status_flags) & LINUX_O_PATH) {
++        hl_fd_put(&ref);
++        return -LINUX_EBADF;
++    }
+     uint64_t hid = ((hl_fuse_file_state_t *)ref.of->state)->handle_id;
+     hl_fd_put(&ref);
+     rpc_enc_t req = {0};
+@@ -2147,6 +2597,10 @@
+         hl_fd_put(&ref);
+         return INT64_MIN;
+     }
++    if (atomic_load(&ref.of->status_flags) & LINUX_O_PATH) {
++        hl_fd_put(&ref);
++        return -LINUX_EBADF;
++    }
+     if (length < 0) {
+         hl_fd_put(&ref);
+         return -LINUX_EINVAL;
+--- a/src/proc_emulation.c
++++ b/src/proc_emulation.c
+@@ -30,6 +30,7 @@
+ #include "hl_ns.h"
+ #include "hl_seccomp.h"
+ #include "hl_container.h"
++#include "hl_fuse_uring.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -60,30 +61,35 @@
+     size_t plen_raw = strlen(path);
+     while (plen_raw > 1 && path[plen_raw - 1] == '/') plen_raw--;
+     char trimmed[LINUX_PATH_MAX];
++    const char *src = path;
++    int wrote_buf = 0;
+     if (plen_raw < sizeof(trimmed) && path[plen_raw] == '/') {
+         memcpy(trimmed, path, plen_raw);
+         trimmed[plen_raw] = '\0';
+-        path = trimmed;
++        src = trimmed;
+     }
+-    if (strncmp(path, "/proc/thread-self/", 18) == 0) {
+-        snprintf(buf, cap, "/proc/self/%s", path + 18);
+-        path = buf;
++    if (strncmp(src, "/proc/thread-self/", 18) == 0) {
++        snprintf(buf, cap, "/proc/self/%s", src + 18);
++        src = buf;
++        wrote_buf = 1;
+     } else {
+         char prefix[48];
+         int plen = snprintf(prefix, sizeof(prefix), "/proc/%lld", (long long)proc_get_pid());
+-        if (plen > 0 && strncmp(path, prefix, (size_t)plen) == 0) {
+-            if (path[plen] == '\0') {
++        if (plen > 0 && strncmp(src, prefix, (size_t)plen) == 0) {
++            if (src[plen] == '\0') {
+                 snprintf(buf, cap, "/proc/self");
+-                path = buf;
+-            } else if (path[plen] == '/') {
+-                snprintf(buf, cap, "/proc/self/%s", path + plen + 1);
+-                path = buf;
++                src = buf;
++                wrote_buf = 1;
++            } else if (src[plen] == '/') {
++                snprintf(buf, cap, "/proc/self/%s", src + plen + 1);
++                src = buf;
++                wrote_buf = 1;
+             }
+         }
+     }
+     /* Rewrite /proc/self/task/<own_tid>/comm -> /proc/self/comm (prctl05). */
+-    if (strncmp(path, "/proc/self/task/", 16) == 0) {
+-        const char *tp = path + 16;
++    if (strncmp(src, "/proc/self/task/", 16) == 0) {
++        const char *tp = src + 16;
+         char *ep = NULL;
+         long long tid = strtoll(tp, &ep, 10);
+         int64_t own_tid = current_thread ? current_thread->guest_tid : proc_get_pid();
+@@ -92,7 +98,8 @@
+             return "/proc/self/comm";
+         }
+     }
+-    if (path == trimmed) {
++    if (wrote_buf) return buf;
++    if (src == trimmed) {
+         snprintf(buf, cap, "%s", trimmed);
+         return buf;
+     }
+@@ -134,7 +141,14 @@
+ int proc_open_exe(void) {
+     const char *exe = proc_get_elf_path();
+     if (!exe) { errno = ENOENT; return -1; }
+-    if (exe_fd < 0) return open(exe, O_RDONLY | O_CLOEXEC);
++    int is_fuse_exe = (exe[0] == '/' && hl_fuse_path_is_mounted(exe));
++    if (exe_fd < 0) {
++        if (is_fuse_exe) {
++            int ffd = hl_fuse_open_exec_host_fd(exe, NULL);
++            if (ffd != -2) return ffd;
++        }
++        return open(exe, O_RDONLY | O_CLOEXEC);
++    }
+ 
+     /* Reopen with an independent offset and verify the inode against rename. */
+     struct stat want, got;
+@@ -143,6 +157,15 @@
+     if (hl_wc_memfd_link(exe_fd, name, sizeof(name)) >= 0) {
+         int fd = hl_wc_memfd_reopen(exe_fd, O_RDONLY);
+         if (fd >= 0) return fd;
++    } else if (is_fuse_exe) {
++        int ffd = hl_fuse_open_exec_host_fd(exe, NULL);
++        if (ffd >= 0) return ffd;
++        /* Binary may have been unlinked after exec: reopen an independent
++         * offset-0 host OFD from exe_fd (never dup a shared offset). */
++        int ind = hl_fuse_reopen_host_ro_fd(exe_fd);
++        if (ind >= 0) return ind;
++        errno = (int)(-ind);
++        return -1;
+     } else if (want.st_nlink) {
+         int fd = open(exe, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+         if (fd >= 0) {
+@@ -2161,6 +2184,10 @@
+         if (exe_fd >= 0) return fstat(exe_fd, st);
+         const char *exe = proc_get_elf_path();
+         if (!exe) { errno = ENOENT; return -1; }
++        if (exe[0] == '/' && hl_fuse_path_is_mounted(exe)) {
++            int frc = hl_fuse_stat(exe, 1, st);
++            if (frc != -2) return frc;
++        }
+         return stat(exe, st);
+     }
+     if (proc_is_wchan(path)) {
+@@ -2289,6 +2316,8 @@
+             n < 0 || n >= FD_TABLE_SIZE) { errno = EBADF; return -1; }
+         if (hl_container_fstat_meta((int)n, st))
+             return 0;
++        if (hl_fuse_fstat_meta((int)n, st))
++            return 0;
+         {
+             char sp[LINUX_PATH_MAX];
+             if (hl_fs_opath_sock_path((int)n, sp, sizeof(sp))) {
+@@ -2364,11 +2393,12 @@
+         /* Map back into the guest namespace, as /proc/self/cwd already
+          * does. The raw host path leaks the host layout and username, and
+          * the guest cannot open it — anything that re-execs itself through
+-         * /proc/self/exe got ENOENT. Falls back to the host path when the
+-         * binary lies outside every mount, which is the best available
+-         * answer. */
++         * /proc/self/exe got ENOENT. FUSE executables already store their
++         * canonical guest path directly, so never pass them through host
++         * realpath() or reverse mount mapping. */
+         char guest[LINUX_PATH_MAX];
+-        if (hl_vfs_mode() == HL_FS_ROOTED) {
++        if (hl_vfs_mode() == HL_FS_ROOTED &&
++            !(exe[0] == '/' && hl_fuse_path_is_mounted(exe))) {
+             /* Canonicalize first: mount roots are stored resolved, and on
+              * macOS the path hl was invoked with usually is not
+              * (/var/... vs /private/var/...), so the reverse map missed. */
+@@ -2423,6 +2453,15 @@
+             size_t len = strlen(fdpath);
+             if (len > bufsiz) len = bufsiz;
+             memcpy(buf, fdpath, len);
++            return (int)len;
++        }
++        /* FUSE passthrough backing fds live outside --sysroot; return the
++         * canonical guest path recorded on the FUSE open-file description
++         * instead of calling host F_GETPATH (which leaks /Users/...). */
++        if (hl_fuse_fd_guest_path((int)n, fdpath, sizeof(fdpath), 1)) {
++            size_t len = strlen(fdpath);
++            if (len > bufsiz) len = bufsiz;
++            memcpy(buf, fdpath, len);
+             return (int)len;
+         }
+         if (hl_fs_opath_sock_path((int)n, fdpath, sizeof(fdpath))) {
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -1842,10 +1842,19 @@
+             return dfd; /* success (>=0) or device error (<0, not -2) */
+     }
+ 
+-    /* Reopening a synthetic FD_VIRTUAL_DIR or PSI fd via /proc/self/fd/N (e.g.
+-     * upgrading an O_PATH fd for getdents64 or O_RDWR PSI trigger writes). */
++    /* Reopening a synthetic FD_VIRTUAL_DIR, PSI, or FUSE fd via /proc/self/fd/N
++     * (e.g. upgrading an O_PATH fd for getdents64, O_RDONLY read, or O_RDWR PSI). */
+     if (!confined) {
+         int vdir_gfd = parse_proc_self_fd_path(eff);
++        if (vdir_gfd >= 0 && vdir_gfd < FD_TABLE_SIZE) {
++            char fuse_reopen_path[LINUX_PATH_MAX];
++            if (hl_fuse_fd_guest_path(vdir_gfd, fuse_reopen_path,
++                                      sizeof(fuse_reopen_path), 0)) {
++                int64_t rfd = hl_fuse_openat(LINUX_AT_FDCWD, fuse_reopen_path,
++                                             linux_flags, mode);
++                if (rfd != INT64_MIN) return rfd;
++            }
++        }
+         if (vdir_gfd >= 0 && vdir_gfd < FD_TABLE_SIZE &&
+             fd_table[vdir_gfd].of && proc_is_psi_of(fd_table[vdir_gfd].of)) {
+             int pfd = proc_psi_reopen(fd_table[vdir_gfd].of, linux_flags);
+@@ -1879,6 +1888,25 @@
+         }
+     }
+ 
++    /* Opening /proc/self/exe (or /proc/thread-self/exe, /proc/<pid>/exe) for a
++     * FUSE executable: open a fresh FD_FUSE_FILE directly so every open gets an
++     * independent per-handle PositionedBackingFile cursor at offset 0 and keeps
++     * the canonical guest path in /proc/self/fd/<fd> and /proc/self/maps. */
++    if (!confined && proc_is_self_exe(eff)) {
++        const char *exe_path = proc_get_elf_path();
++        if (exe_path && exe_path[0] == '/' && hl_fuse_path_is_mounted(exe_path)) {
++            if ((linux_flags & LINUX_O_NOFOLLOW) && !(linux_flags & LINUX_O_PATH))
++                return -LINUX_ELOOP;
++            int exe_flags = linux_flags & ~(LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_TRUNC);
++            if (!(exe_flags & LINUX_O_PATH) &&
++                (exe_flags & (LINUX_O_WRONLY | LINUX_O_RDWR)))
++                return -LINUX_ETXTBSY;
++            int64_t rfd = hl_fuse_openat(LINUX_AT_FDCWD, exe_path, exe_flags, 0);
++            if (rfd >= 0) return rfd;
++            if (rfd != INT64_MIN && rfd != -LINUX_ENOENT) return rfd;
++        }
++    }
++
+     /* Intercept /proc and remaining /dev paths before host filesystem */
+     int intercepted = confined ? -2 : proc_intercept_open(g, eff, linux_flags, mode);
+     if (intercepted >= 0) {
+@@ -4354,11 +4382,19 @@
+     /* Linux >= 2.6.39 allows readlinkat(fd, "", buf, bufsiz) on an O_PATH |
+      * O_NOFOLLOW symlink fd (used by systemd's chaseat() -> readlinkat_malloc). */
+     if (path[0] == '\0' && dirfd >= 0 && dirfd != LINUX_AT_FDCWD) {
++        char linkbuf[LINUX_PATH_MAX];
++        int fuse_rl = hl_fuse_fd_readlink_empty(dirfd, linkbuf, sizeof(linkbuf));
++        if (fuse_rl >= 0) {
++            size_t copy_len = (size_t)fuse_rl < bufsiz ? (size_t)fuse_rl : bufsiz;
++            if (guest_write(g, buf_gva, linkbuf, copy_len) < 0)
++                return -LINUX_EFAULT;
++            return (int64_t)copy_len;
++        }
++        if (fuse_rl == -1) return linux_errno();
+         int hfd = fs_fd_pin(&fd_scope, dirfd);
+         if (hfd < 0) return -LINUX_EBADF;
+         char hpath[LINUX_PATH_MAX];
+         if (fcntl(hfd, F_GETPATH, hpath) < 0) return linux_errno();
+-        char linkbuf[LINUX_PATH_MAX];
+         ssize_t len = readlink(hpath, linkbuf, sizeof(linkbuf) - 1);
+         if (len < 0) return linux_errno();
+         size_t copy_len = (size_t)len < bufsiz ? (size_t)len : bufsiz;
+--- a/src/syscall_exec.c
++++ b/src/syscall_exec.c
+@@ -517,7 +517,7 @@
+         return -LINUX_EACCES;
+     }
+     *fd_out = exp_fd;
+-    if (fcntl(exp_fd, F_GETPATH, path_out) < 0 || !path_out[0])
++    if (!hl_fuse_canonicalize_guest_path(guest_path, path_out, path_cap, 1))
+         snprintf(path_out, path_cap, "%s", guest_path);
+     return 0;
+ }
+@@ -564,15 +564,34 @@
+         hl_fd_ref_t ref __attribute__((cleanup(hl_fd_put))) = {0};
+         if (hl_fd_get_pinned(gfd, &ref) < 0 || ref.host_fd < 0)
+             return execfd >= 0 ? -LINUX_EBADF : -LINUX_ENOENT;
+-        image_fd = fcntl(ref.host_fd, F_DUPFD_CLOEXEC, 0);
+-        if (image_fd < 0) return linux_errno();
+-        /* Path is only descriptive for a native Linux ELF. */
+-        if (fcntl(image_fd, F_GETPATH, path) < 0 || !path[0])
+-            snprintf(path, sizeof(path), "%s", guest_path);
++        if (ref.of && ref.of->kind == FD_FUSE_FILE) {
++            struct stat fst;
++            memset(&fst, 0, sizeof(fst));
++            int exp_fd = hl_fuse_export_exec_fd(gfd, &fst);
++            if (exp_fd < 0) return exp_fd;
++            if (!S_ISREG(fst.st_mode) || !(fst.st_mode & 0111)) {
++                close(exp_fd);
++                return -LINUX_EACCES;
++            }
++            image_fd = exp_fd;
++            image_fd_from_fuse = 1;
++            if (!hl_fuse_fd_guest_path(gfd, path, sizeof(path), 1))
++                snprintf(path, sizeof(path), "%s", guest_path);
++        } else {
++            image_fd = fcntl(ref.host_fd, F_DUPFD_CLOEXEC, 0);
++            if (image_fd < 0) return linux_errno();
++            /* Path is only descriptive for a native Linux ELF. */
++            if (fcntl(image_fd, F_GETPATH, path) < 0 || !path[0])
++                snprintf(path, sizeof(path), "%s", guest_path);
++        }
+     } else if (emulate_proc && !strcmp(target, "/proc/self/exe")) {
+         image_fd = proc_open_exe();
+         if (image_fd < 0) return linux_errno();
+-        snprintf(path, sizeof(path), "%s", proc_get_elf_path());
++        const char *cur_exe = proc_get_elf_path();
++        if (!cur_exe) return -LINUX_ENOENT;
++        snprintf(path, sizeof(path), "%s", cur_exe);
++        if (path[0] == '/' && hl_fuse_path_is_mounted(path))
++            image_fd_from_fuse = 1;
+     } else if (hl_vfs_mode() == HL_FS_ROOTED) {
+         if (hl_container_active() && !hl_ns_in_private_mnt_ns()) {
+             hl_container_sync_binds();
+@@ -918,6 +937,7 @@
+      * binaries. Leaves EM_AARCH64 and default Rosetta EM_X86_64 untouched. */
+     int binfmt_dispatched = 0;
+     int binfmt_high_base = 0;
++    int binfmt_exec_host_fd __attribute__((cleanup(close_exec_fd))) = -1;
+     char binfmt_execfd_path[LINUX_PATH_MAX];
+     binfmt_execfd_path[0] = '\0';
+     {
+@@ -973,10 +993,17 @@
+                 free(argv_buf);
+                 argv_buf = new_argv_buf;
+ 
+-                if (bspec.needs_execfd)
+-                    snprintf(binfmt_execfd_path, sizeof(binfmt_execfd_path), "%s", path);
++                if (bspec.needs_execfd) {
++                    if (image_fd_from_fuse && image_fd >= 0) {
++                        binfmt_exec_host_fd = image_fd;
++                        image_fd = -1;
++                    } else {
++                        snprintf(binfmt_execfd_path, sizeof(binfmt_execfd_path), "%s", path);
++                    }
++                }
+                 close_exec_fd(&image_fd);
+                 image_fd = -1;
++                image_fd_from_fuse = 0;
+                 binfmt_dispatched = 1;
+                 binfmt_high_base = bspec.high_load_base;
+                 snprintf(path, sizeof(path), "%s", trans_host);
+@@ -1360,7 +1387,8 @@
+     /* In rosetta mode, don't register x86_64 binary segments (rosetta
+      * reserves them via MAP_FIXED_NOREPLACE) */
+     if (!need_rosetta) {
+-        const char *elf_region_name = guest_path[0] ? guest_path : path;
++        const char *elf_region_name = (image_fd_from_fuse && path[0] == '/')
++            ? path : (guest_path[0] ? guest_path : path);
+         for (int i = 0; i < elf_info.num_segments; i++) {
+             int seg_prot = LINUX_PROT_READ;
+             if (elf_info.segments[i].flags & PF_W) seg_prot |= LINUX_PROT_WRITE;
+@@ -1391,6 +1419,12 @@
+                              elf_info.segments[i].offset, elf_region_name);
+         }
+     }
++    char rosetta_host_path[LINUX_PATH_MAX];
++    rosetta_host_path[0] = '\0';
++    if (need_rosetta && image_fd_from_fuse && image_fd >= 0) {
++        if (fcntl(image_fd, F_GETPATH, rosetta_host_path) < 0)
++            rosetta_host_path[0] = '\0';
++    }
+     if (own_elf_fd) {
+         close(elf_fd);
+     } else {
+@@ -1461,7 +1495,8 @@
+         int rosetta_argc;
+         const char **rosetta_argv;
+         uint64_t vdso_addr;
+-        if (rosetta_finalize(g, vcpu, path,
++        const char *rpath = rosetta_host_path[0] ? rosetta_host_path : path;
++        if (rosetta_finalize(g, vcpu, rpath,
+                              argc, argv_const, &rr, verbose,
+                              &rosetta_argc, &rosetta_argv, &vdso_addr) < 0) {
+             fprintf(stderr, "hl: FATAL: execve failed after point of no return: "
+@@ -1483,9 +1518,10 @@
+         /* Update /proc/self/exe. Cmdline already set by rosetta_finalize()
+          * to binfmt_misc format [rosetta_path, binary_path, args...] that
+          * rosetta needs for /proc/self/cmdline parsing during init. */
++        const char *exec_display = (image_fd_from_fuse && path[0] == '/') ? path : guest_path;
+         proc_set_elf_path(path);
+-        hl_proctitle_set_argv(guest_path, argv_const, argc, 1);
+-        hl_container_update_exec(guest_path, argv_const, argc);
++        hl_proctitle_set_argv(exec_display, argv_const, argc, 1);
++        hl_container_update_exec(exec_display, argv_const, argc);
+     } else {
+         /* Build vDSO for signal restorer fallback (sa_restorer == 0) */
+         uint64_t exec_vdso = vdso_build(g);
+@@ -1493,8 +1529,11 @@
+             vdso_publisher_start(g);
+ 
+         int binfmt_execfd = -1;
+-        if (binfmt_execfd_path[0] != '\0') {
+-            int bfd = open(binfmt_execfd_path, O_RDONLY);
++        if (binfmt_exec_host_fd >= 0 || binfmt_execfd_path[0] != '\0') {
++            int bfd = binfmt_exec_host_fd >= 0
++                ? binfmt_exec_host_fd
++                : open(binfmt_execfd_path, O_RDONLY);
++            binfmt_exec_host_fd = -1;
+             if (bfd < 0) {
+                 fprintf(stderr, "hl: FATAL: execve failed after point of no return: "
+                         "failed to pre-open binfmt target %s\n", binfmt_execfd_path);
+@@ -1527,10 +1566,11 @@
+         }
+ 
+         /* Update /proc/self/exe and /proc/self/cmdline */
++        const char *exec_display = (image_fd_from_fuse && path[0] == '/') ? path : guest_path;
+         proc_set_elf_path(path);
+         proc_set_cmdline(argc, argv_const);
+-        hl_proctitle_set_argv(guest_path, argv_const, argc, 0);
+-        hl_container_update_exec(guest_path, argv_const, argc);
++        hl_proctitle_set_argv(exec_display, argv_const, argc, 0);
++        hl_container_update_exec(exec_display, argv_const, argc);
+     }
+ 
+     /* Step 10: Set vCPU state for new process */
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -1149,17 +1149,22 @@
+  * guests (Chromium PartitionAlloc GigaCage, V8 sandbox) also reserve sparse
+  * high-VA ranges here and commit sub-ranges on demand. */
+ static int64_t sys_mmap_high_va(guest_t *g, uint64_t va, uint64_t length,
+-                                int prot, int flags, int host_fd, int64_t offset) {
++                                int prot, int flags, int host_fd, int64_t offset,
++                                const char *region_name) {
+     int is_anon = (flags & LINUX_MAP_ANONYMOUS) != 0;
+ 
+     if (!is_anon && hl_trace_on(HL_TRACE_PROC)) {
+         char host_path[LINUX_PATH_MAX] = "(unavailable)";
+         char guest_path[LINUX_PATH_MAX] = "(unmapped)";
+-        if (host_fd >= 0)
+-            (void)fcntl(host_fd, F_GETPATH, host_path);
+-        if (hl_vfs_host_to_guest(host_path, guest_path,
+-                                 sizeof(guest_path)) != 0)
+-            snprintf(guest_path, sizeof(guest_path), "%s", host_path);
++        if (region_name && region_name[0] != '\0') {
++            snprintf(guest_path, sizeof(guest_path), "%s", region_name);
++        } else {
++            if (host_fd >= 0)
++                (void)fcntl(host_fd, F_GETPATH, host_path);
++            if (hl_vfs_host_to_guest(host_path, guest_path,
++                                     sizeof(guest_path)) != 0)
++                snprintf(guest_path, sizeof(guest_path), "%s", host_path);
++        }
+         hl_trace(HL_TRACE_PROC,
+                  "mmap file va=0x%llx len=0x%llx prot=0x%x off=0x%llx path=%s",
+                  (unsigned long long)va, (unsigned long long)length, prot,
+@@ -1178,7 +1183,8 @@
+     if (prot == LINUX_PROT_NONE && (!g->is_rosetta || length >= HL_SPARSE_VA_MIN_LEN)) {
+         int track_flags = is_anon ? (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS)
+                                   : LINUX_MAP_PRIVATE;
+-        if (guest_sparse_va_add(g, va, va_end, LINUX_PROT_NONE, track_flags, NULL) < 0)
++        if (guest_sparse_va_add(g, va, va_end, LINUX_PROT_NONE, track_flags,
++                                is_anon ? NULL : region_name) < 0)
+             return -LINUX_ENOMEM;
+         for (int i = g->nregions - 1; i >= 0; i--) {
+             const guest_region_t *r = &g->regions[i];
+@@ -1217,7 +1223,8 @@
+         int track_flags = is_anon ? (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS)
+                                   : LINUX_MAP_PRIVATE;
+         if (guest_sparse_va_add(g, va, va_end, prot,
+-                                track_flags | HL_REGION_EVER_MAPPED, NULL) < 0)
++                                track_flags | HL_REGION_EVER_MAPPED,
++                                is_anon ? NULL : region_name) < 0)
+             return -LINUX_ENOMEM;
+ 
+         uint64_t blk_start = va & ~(BLOCK_2MB - 1);
+@@ -1563,17 +1570,51 @@
+     return 0;
+ }
+ 
++static const char *mmap_resolve_region_name(int fd, const hl_fd_ref_t *file,
++                                            char *out, size_t cap) {
++    if (!out || cap < 2) return NULL;
++    out[0] = '\0';
++    if (fd >= 0 && hl_fuse_fd_guest_path(fd, out, cap, 0))
++        return out;
++    if (file && file->of && file->of->guest_path_hint &&
++        file->of->guest_path_hint[0] == '/') {
++        snprintf(out, cap, "%s", file->of->guest_path_hint);
++        return out;
++    }
++    if (file && file->host_fd >= 0) {
++        if (file->of && hl_wc_is_memfd(file->of)) {
++            int n = hl_wc_memfd_link(file->host_fd, out, cap);
++            if (n > 0) return out;
++        }
++        char hpath[LINUX_PATH_MAX];
++        if (fcntl(file->host_fd, F_GETPATH, hpath) == 0 && hpath[0] == '/') {
++            if (hl_vfs_mode() == HL_FS_ROOTED) {
++                if (hl_vfs_host_to_guest(hpath, out, cap) == 0 && out[0] == '/')
++                    return out;
++            } else {
++                snprintf(out, cap, "%s", hpath);
++                return out;
++            }
++        }
++    }
++    out[0] = '\0';
++    return NULL;
++}
++
+ /* Helper: map a host fd via hl_wc_mmap() using a temporary guest fd slot,
+  * then immediately close the temporary guest fd (hl_wc_mmap retains its own
+  * backing fd reference). Caller holds mmap_lock. */
+ static int64_t hl_wc_mmap_host_fd_shared(guest_t *g, uint64_t addr, uint64_t length,
+-                                         int prot, int flags, int host_fd, int64_t offset) {
++                                         int prot, int flags, int host_fd, int64_t offset,
++                                         const char *guest_path) {
+     hl_open_file_t *tmp_of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file,
+                                                  LINUX_O_RDWR, NULL);
+     if (!tmp_of) {
+         close(host_fd);
+         return -LINUX_ENOMEM;
+     }
++    if (guest_path && guest_path[0] == '/')
++        tmp_of->guest_path_hint = strdup(guest_path);
+     int tmp_gfd = hl_fd_install(tmp_of, host_fd, LINUX_O_CLOEXEC);
+     if (tmp_gfd < 0) {
+         return -LINUX_EMFILE;
+@@ -1688,7 +1729,7 @@
+                     fcntl(hfd, F_SETFD, FD_CLOEXEC);
+                     if (ftruncate(hfd, (off_t)alen) == 0) {
+                         int64_t sr = hl_wc_mmap_host_fd_shared(
+-                            g, addr, alen, prot, flags, hfd, 0);
++                            g, addr, alen, prot, flags, hfd, 0, NULL);
+                         if (sr >= 0) {
+                             if (flags & LINUX_MAP_LOCKED)
+                                 hl_mlock_add((uint64_t)sr, alen);
+@@ -1741,10 +1782,14 @@
+      * subsequently reused internal host descriptor. */
+     hl_fd_ref_t file __attribute__((cleanup(hl_fd_put))) = {0};
+     int host_fd = -1;
++    char mmap_name_buf[LINUX_PATH_MAX];
++    const char *mmap_region_name = NULL;
+     if (!is_anon) {
+         if (hl_fd_get_pinned(fd, &file) < 0 || file.host_fd < 0)
+             return -LINUX_EBADF;
+         host_fd = file.host_fd;
++        mmap_region_name = mmap_resolve_region_name(fd, &file, mmap_name_buf,
++                                                    sizeof(mmap_name_buf));
+     }
+     int needs_exec = (prot & LINUX_PROT_EXEC) != 0;
+     int is_prot_none = (prot == LINUX_PROT_NONE);
+@@ -1822,7 +1867,8 @@
+ 
+             /* Track region at the user VA alias for /proc/self/maps */
+             guest_region_add(g, user_va, user_va + length, prot,
+-                             flags & ~LINUX_MAP_FIXED_NOREPLACE, 0, NULL);
++                             flags & ~LINUX_MAP_FIXED_NOREPLACE,
++                             is_anon ? 0 : (uint64_t)offset, mmap_region_name);
+             return (int64_t)user_va;
+         }
+ 
+@@ -1844,7 +1890,8 @@
+                  guest_region_overlaps(g, addr, addr + length)))
+                 return -LINUX_EEXIST;
+             if (hl_wc_unmap(g, addr, length) < 0) return -LINUX_ENOMEM;
+-            return sys_mmap_high_va(g, addr, length, prot, flags, host_fd, offset);
++            return sys_mmap_high_va(g, addr, length, prot, flags, host_fd, offset,
++                                    mmap_region_name);
+         }
+         result_off = off;
+ 
+@@ -2170,7 +2217,8 @@
+     if (!is_prot_none) track_flags |= HL_REGION_EVER_MAPPED;
+     if (rdonly_shared_file) track_flags |= HL_REGION_NO_WRITE;
+     guest_region_add(g, result_off, result_off + length,
+-                     prot, track_flags, is_anon ? 0 : (uint64_t)offset, NULL);
++                     prot, track_flags, is_anon ? 0 : (uint64_t)offset,
++                     mmap_region_name);
+     if (flags & LINUX_MAP_LOCKED)
+         hl_mlock_add(guest_ipa(g, result_off), length);
+ 
+@@ -2601,7 +2649,8 @@
+                 int64_t mr = hl_wc_mmap_host_fd_shared(
+                     g, ext_va, ext_len, matched_v.prot,
+                     LINUX_MAP_SHARED | LINUX_MAP_FIXED,
+-                    backing_fd, (int64_t)(file_off + old_size));
++                    backing_fd, (int64_t)(file_off + old_size),
++                    orec.guest_path[0] == '/' ? orec.guest_path : NULL);
+                 if (mr < 0) return mr;
+                 g->need_tlbi = 1;
+                 return (int64_t)old_addr;
+@@ -2610,7 +2659,8 @@
+             int map_flags = LINUX_MAP_SHARED | (fixed ? LINUX_MAP_FIXED : 0);
+             int64_t mapped = hl_wc_mmap_host_fd_shared(
+                 g, map_addr, new_size, matched_v.prot,
+-                map_flags, backing_fd, (int64_t)file_off);
++                map_flags, backing_fd, (int64_t)file_off,
++                orec.guest_path[0] == '/' ? orec.guest_path : NULL);
+             if (mapped < 0) return mapped;
+             if ((uint64_t)mapped >= g->ipa_base + g->guest_size)
+                 guest_sparse_va_remove(g, (uint64_t)mapped, (uint64_t)mapped + new_size);
+--- a/src/vfs.c
++++ b/src/vfs.c
+@@ -12,6 +12,7 @@
+ #include "hl_fd_lifecycle.h"
+ #include "hl_ns.h"
+ #include "hl_container.h"
++#include "hl_fuse_uring.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -1953,6 +1954,13 @@
+             hl_vfs_set_cwd(ct_dir);
+             return 0;
+         }
++        if (hl_fuse_resolve_dirfd(guest_fd, ".", ct_dir, sizeof(ct_dir))) {
++            struct stat fst;
++            if (!hl_fuse_fstat_meta(guest_fd, &fst) || !S_ISDIR(fst.st_mode))
++                return -LINUX_ENOTDIR;
++            hl_vfs_set_cwd(ct_dir);
++            return 0;
++        }
+     }
+     vfs_dirfd_snapshot_t s;
+     int rc = vfs_dirfd_snapshot(guest_fd, &s);
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -41,6 +41,7 @@
+ #include <limits.h>
+ #include "hl_ns.h"
+ #include "hl_container.h"
++#include "hl_fuse_uring.h"
+ #include "trace.h"
+ 
+ #include <stdio.h>
+@@ -2558,6 +2559,11 @@
+                 else if (vrec.kind == 2)
+                     (void)hl_vdir_fork_restore(vrec.guest_fd, vrec.path,
+                                                vrec.linux_flags);
++                else if (vrec.kind == 3)
++                    (void)hl_fuse_fd_fork_restore(vrec.guest_fd, vrec.path,
++                                                  vrec.linux_flags,
++                                                  (vrec.is_cgroup & 1U) != 0,
++                                                  (vrec.is_cgroup & 2U) != 0);
+             }
+         }
+     }
+@@ -4934,6 +4940,12 @@
+                 kind = 1;
+             } else if (hl_vdir_fork_export(fd, vpath, sizeof(vpath))) {
+                 kind = 2;
++            } else {
++                int is_pt = 0, is_dir = 0;
++                if (hl_fuse_fd_fork_export(fd, vpath, sizeof(vpath), &is_pt, &is_dir)) {
++                    kind = 3;
++                    is_cg = (is_pt ? 1 : 0) | (is_dir ? 2 : 0);
++                }
+             }
+             if (kind == 0) continue;
+             pthread_mutex_lock(&fd_lock);
+@@ -4943,7 +4955,7 @@
+             vr->guest_fd = fd;
+             vr->linux_flags = lflags;
+             vr->kind = kind;
+-            vr->is_cgroup = (uint8_t)(is_cg ? 1 : 0);
++            vr->is_cgroup = (uint8_t)is_cg;
+             snprintf(vr->path, sizeof(vr->path), "%s", vpath);
+         }
+         int verr = ipc_write_all(ipc_sock, &num_vdirs, sizeof(num_vdirs));
