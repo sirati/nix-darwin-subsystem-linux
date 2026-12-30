@@ -9,30 +9,34 @@ use std::path::Path;
 use dwsl_drm::cuse::IoVec;
 use dwsl_drm::drm::DrmNodeKind;
 
-use crate::binder::{BinderDomain, BinderLooperOp, BinderMsg, BinderMsgKind, BinderRefEvent};
+use crate::binder::{
+    BinderDomain, BinderLooperOp, BinderMsg, BinderMsgKind, BinderRefEvent, MAX_BINDER_OFFSETS,
+};
 use crate::cgroup::{VfsDirEntry, VfsStat};
 use crate::drm::{
     DrmDumbMmapInfo, DrmIoctlReply, PrimeExportInfo, drm_kind_from_u8, drm_kind_to_u8,
 };
 use crate::evdev::EvdevKind;
+#[cfg(test)]
 use crate::eventfd::CrossEventFd;
 use crate::host_exec::{HostExecConfig, HostExecDecision, HostExecPolicy, HostExecRlimits};
 use crate::macos_apps::LaunchedMacApp;
 use crate::protocol::{
-    self, Decoder, Encoder, OP_BINDER_CLEAR_DEATH, OP_BINDER_CLOSE, OP_BINDER_CLOSE_V2,
-    OP_BINDER_LOOPER, OP_BINDER_OPEN, OP_BINDER_OPEN_V2, OP_BINDER_RECV, OP_BINDER_RECV_V2,
-    OP_BINDER_REPLY, OP_BINDER_REPLY_V2, OP_BINDER_REQUEST_DEATH, OP_BINDER_SET_CONTEXT_MGR,
-    OP_BINDER_SET_CONTEXT_MGR_V2, OP_BINDER_SET_MAX_THREADS, OP_BINDER_SET_MAX_THREADS_V2,
-    OP_BINDER_TRANSACT, OP_BINDER_TRANSACT_V2, OP_CGROUP_MKDIR, OP_CGROUP_READ, OP_CGROUP_READDIR,
+    self, Decoder, Encoder, OP_BINDER_ABORT_TXN, OP_BINDER_ASYNC_DONE, OP_BINDER_CLEAR_DEATH,
+    OP_BINDER_CLOSE, OP_BINDER_CLOSE_V2, OP_BINDER_HANDLE_REF, OP_BINDER_LOOPER, OP_BINDER_OPEN,
+    OP_BINDER_OPEN_V2, OP_BINDER_RECV, OP_BINDER_RECV_V2, OP_BINDER_REPLY, OP_BINDER_REPLY_V2,
+    OP_BINDER_REQUEST_DEATH, OP_BINDER_SET_CONTEXT_MGR, OP_BINDER_SET_CONTEXT_MGR_V2,
+    OP_BINDER_SET_MAX_THREADS, OP_BINDER_SET_MAX_THREADS_V2, OP_BINDER_TRANSACT,
+    OP_BINDER_TRANSACT_V2, OP_CGROUP_MKDIR, OP_CGROUP_READ, OP_CGROUP_READDIR,
     OP_CGROUP_RMDIR, OP_CGROUP_STAT, OP_CGROUP_WATCH, OP_CGROUP_WRITE, OP_DRM_ATTACH, OP_DRM_CLOSE,
     OP_DRM_DUMB_MMAP, OP_DRM_IOCTL, OP_DRM_OPEN, OP_DRM_POLL_FD, OP_DRM_READ_EVENTS,
     OP_DRM_TRANSFER_REF, OP_EVDEV_ATTACH, OP_EVDEV_CLOSE, OP_EVDEV_INJECT, OP_EVDEV_IOCTL,
     OP_EVDEV_OPEN, OP_EVDEV_POLL, OP_EVDEV_READ, OP_EVDEV_TRANSFER_REF, EVDEV_INJECT_ABS_MOTION,
     EVDEV_INJECT_BUTTON, EVDEV_INJECT_KEY,
-    OP_EVENTFD_CREATE, OP_EVENTFD_LOOKUP, OP_EXEC, OP_EXIT, OP_GET_PEER_CRED, OP_GET_SUBREAPER,
+    OP_EXEC, OP_EXIT, OP_GET_PEER_CRED, OP_GET_SUBREAPER,
     OP_HOST_EXEC_DROP_CAP, OP_HOST_EXEC_EVAL, OP_HOST_EXEC_REGISTER_CHILD, OP_HOST_EXEC_SET_CONFIG,
-    OP_LIST_BINDS, OP_MACOS_LAUNCH_APP, OP_MACOS_LIST_LAUNCHED, OP_MOUNT, OP_PING, OP_PROC_READ,
-    OP_PROC_READDIR, OP_PROC_READLINK, OP_PROC_WRITE, OP_REGISTER, OP_RESOLVE_PID,
+    OP_LIST_BINDS, OP_MACOS_LAUNCH_APP, OP_MACOS_LIST_LAUNCHED, OP_MOUNT, OP_PID_EXISTS, OP_PING,
+    OP_PROC_READ, OP_PROC_READDIR, OP_PROC_READLINK, OP_PROC_WRITE, OP_REGISTER, OP_RESOLVE_PID,
     OP_ROUTE_BROADCAST, OP_ROUTE_SUBSCRIBE, OP_SECCOMP_META,
     OP_SET_CRED, OP_SETHOSTNAME, OP_SET_SUBREAPER, OP_UEVENT_SUBSCRIBE, OP_UMOUNT, OP_UNSHARE,
     OP_WAIT_CHILD,
@@ -45,6 +49,7 @@ pub struct ContainerClient {
 impl ContainerClient {
     pub fn connect(socket_path: &Path) -> io::Result<Self> {
         let stream = UnixStream::connect(socket_path)?;
+        protocol::tune_stream_socket(&stream);
         let sock = stream.as_raw_fd();
         let expected_uid = wc_unix_ipc::current_euid();
         let peer = protocol::peer_uid(sock)?;
@@ -173,6 +178,14 @@ impl ContainerClient {
         Decoder::new(&body).i32()
     }
 
+    /// Non-disclosing PID-namespace visibility and liveness check.
+    /// Returns `Ok(true)` if `vpid` is alive and visible to the caller's PID
+    /// namespace, or `Err(-ESRCH)` if absent/invisible (never returns host PID).
+    pub fn pid_exists(&mut self, vpid: i32) -> Result<bool, i32> {
+        self.call(OP_PID_EXISTS, |e| e.i32(vpid))?;
+        Ok(true)
+    }
+
     pub fn sethostname(&mut self, vpid: i32, name: &str) -> Result<(), i32> {
         self.call(OP_SETHOSTNAME, |e| {
             e.i32(vpid);
@@ -293,6 +306,9 @@ impl ContainerClient {
         })?;
         let mut dec = Decoder::new(&body);
         let n = dec.u32()? as usize;
+        if n > 65536 || n > dec.remaining() / 4 {
+            return Err(-libc::EINVAL);
+        }
         let mut kills = Vec::with_capacity(n);
         for _ in 0..n {
             kills.push(dec.i32()?);
@@ -359,35 +375,6 @@ impl ContainerClient {
             e.u32(filters);
         })?;
         Ok(())
-    }
-
-    pub fn eventfd_create(&mut self, initval: u64, flags: u32) -> Result<(u64, CrossEventFd), i32> {
-        let (body, mut fds) = self.call(OP_EVENTFD_CREATE, |e| {
-            e.u64(initval);
-            e.u32(flags);
-        })?;
-        let id = Decoder::new(&body).u64()?;
-        if fds.len() != 3 {
-            return Err(-libc::EIO);
-        }
-        let w_fd = fds.pop().ok_or(-libc::EIO)?;
-        let r_fd = fds.pop().ok_or(-libc::EIO)?;
-        let b_fd = fds.pop().ok_or(-libc::EIO)?;
-        let efd = CrossEventFd::from_fds(b_fd, r_fd, w_fd)
-            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
-        Ok((id, efd))
-    }
-
-    pub fn eventfd_lookup(&mut self, id: u64) -> Result<CrossEventFd, i32> {
-        let (_, mut fds) = self.call(OP_EVENTFD_LOOKUP, |e| e.u64(id))?;
-        if fds.len() != 3 {
-            return Err(-libc::EIO);
-        }
-        let w_fd = fds.pop().ok_or(-libc::EIO)?;
-        let r_fd = fds.pop().ok_or(-libc::EIO)?;
-        let b_fd = fds.pop().ok_or(-libc::EIO)?;
-        CrossEventFd::from_fds(b_fd, r_fd, w_fd)
-            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))
     }
 
     pub fn binder_open(&mut self, domain: BinderDomain, vpid: i32) -> Result<OwnedFd, i32> {
@@ -505,6 +492,9 @@ impl ContainerClient {
         let flags = dec.u32()?;
         let payload = dec.bytes()?.to_vec();
         let noff = dec.u32()? as usize;
+        if noff > MAX_BINDER_OFFSETS || noff > dec.remaining() / 8 {
+            return Err(-libc::EINVAL);
+        }
         let mut offsets = Vec::with_capacity(noff);
         for _ in 0..noff {
             offsets.push(dec.u64()?);
@@ -534,6 +524,7 @@ impl ContainerClient {
             has_more: false,
             spawn_looper: false,
             death_cookie: 0,
+            async_token: 0,
             ref_events: Vec::new(),
         }))
     }
@@ -744,12 +735,19 @@ impl ContainerClient {
         let flags = dec.u32()?;
         let payload = dec.bytes()?.to_vec();
         let noff = dec.u32()? as usize;
+        if noff > MAX_BINDER_OFFSETS || noff > dec.remaining() / 8 {
+            return Err(-libc::EINVAL);
+        }
         let mut offsets = Vec::with_capacity(noff);
         for _ in 0..noff {
             offsets.push(dec.u64()?);
         }
         let sg_buf = dec.bytes()?.to_vec();
         let nrefs = dec.u32()? as usize;
+        // Minimum encoded BinderRefEvent: u64 + u64 + u8 = 17 bytes.
+        if nrefs > 4096 || nrefs > dec.remaining() / 17 {
+            return Err(-libc::EINVAL);
+        }
         let mut ref_events = Vec::with_capacity(nrefs);
         for _ in 0..nrefs {
             let binder_ptr = dec.u64()?;
@@ -761,6 +759,7 @@ impl ContainerClient {
                 strong,
             });
         }
+        let async_token = if dec.has_remaining() { dec.u64()? } else { 0 };
         Ok(Some(BinderMsg {
             kind,
             is_reply,
@@ -777,8 +776,59 @@ impl ContainerClient {
             has_more,
             spawn_looper,
             death_cookie,
+            async_token,
             ref_events,
         }))
+    }
+
+    pub fn binder_async_done(
+        &mut self,
+        domain: BinderDomain,
+        client_id: u64,
+        async_token: u64,
+    ) -> Result<(), i32> {
+        self.call(OP_BINDER_ASYNC_DONE, |e| {
+            e.u8(domain as u8);
+            e.u64(client_id);
+            e.u64(async_token);
+        })?;
+        Ok(())
+    }
+
+    pub fn binder_handle_ref(
+        &mut self,
+        domain: BinderDomain,
+        client_id: u64,
+        vpid: i32,
+        handle: u32,
+        strong_delta: i32,
+        weak_delta: i32,
+    ) -> Result<(), i32> {
+        self.call(OP_BINDER_HANDLE_REF, |e| {
+            e.u8(domain as u8);
+            e.u64(client_id);
+            e.i32(vpid);
+            e.u32(handle);
+            e.i32(strong_delta);
+            e.i32(weak_delta);
+        })?;
+        Ok(())
+    }
+
+    pub fn binder_abort_txn(
+        &mut self,
+        domain: BinderDomain,
+        client_id: u64,
+        vpid: i32,
+        vtid: i32,
+    ) -> Result<(), i32> {
+        self.call(OP_BINDER_ABORT_TXN, |e| {
+            e.u8(domain as u8);
+            e.u64(client_id);
+            e.i32(vpid);
+            e.i32(vtid);
+        })?;
+        Ok(())
     }
 
     pub fn set_host_exec_config(&mut self, config: &HostExecConfig) -> Result<(), i32> {
@@ -908,17 +958,32 @@ impl ContainerClient {
         Ok((fh, wake_rfd, transfer_fd))
     }
 
-    pub fn drm_attach(&mut self, fh: u64) -> Result<(DrmNodeKind, OwnedFd, OwnedFd), i32> {
+    pub fn drm_attach(&mut self, fh: u64) -> Result<(DrmNodeKind, OwnedFd), i32> {
         let (body, mut fds) = self.call(OP_DRM_ATTACH, |e| {
             e.u64(fh);
         })?;
         let kind = drm_kind_from_u8(Decoder::new(&body).u8()?)?;
-        if fds.len() != 2 {
+        if fds.len() != 1 {
             return Err(-libc::EIO);
         }
-        let transfer_fd = fds.pop().ok_or(-libc::EIO)?;
         let wake_rfd = fds.pop().ok_or(-libc::EIO)?;
-        Ok((kind, wake_rfd, transfer_fd))
+        Ok((kind, wake_rfd))
+    }
+
+    pub fn drm_attach_with_fd(
+        &mut self,
+        fh: u64,
+        transfer_fd: i32,
+    ) -> Result<(DrmNodeKind, OwnedFd), i32> {
+        let (body, mut fds) = self.call_with_fds(OP_DRM_ATTACH, &[transfer_fd], |e| {
+            e.u64(fh);
+        })?;
+        let kind = drm_kind_from_u8(Decoder::new(&body).u8()?)?;
+        if fds.len() != 1 {
+            return Err(-libc::EIO);
+        }
+        let wake_rfd = fds.pop().ok_or(-libc::EIO)?;
+        Ok((kind, wake_rfd))
     }
 
     pub fn drm_close(&mut self, fh: u64) -> Result<(), i32> {
@@ -1073,17 +1138,32 @@ impl ContainerClient {
         Ok((id, wake_rfd, transfer_fd))
     }
 
-    pub fn evdev_attach(&mut self, id: u64) -> Result<(EvdevKind, OwnedFd, OwnedFd), i32> {
+    pub fn evdev_attach(&mut self, id: u64) -> Result<(EvdevKind, OwnedFd), i32> {
         let (body, mut fds) = self.call(OP_EVDEV_ATTACH, |e| {
             e.u64(id);
         })?;
         let kind = EvdevKind::from_u8(Decoder::new(&body).u8()?)?;
-        if fds.len() != 2 {
+        if fds.len() != 1 {
             return Err(-libc::EIO);
         }
-        let transfer_fd = fds.pop().ok_or(-libc::EIO)?;
         let wake_rfd = fds.pop().ok_or(-libc::EIO)?;
-        Ok((kind, wake_rfd, transfer_fd))
+        Ok((kind, wake_rfd))
+    }
+
+    pub fn evdev_attach_with_fd(
+        &mut self,
+        id: u64,
+        transfer_fd: i32,
+    ) -> Result<(EvdevKind, OwnedFd), i32> {
+        let (body, mut fds) = self.call_with_fds(OP_EVDEV_ATTACH, &[transfer_fd], |e| {
+            e.u64(id);
+        })?;
+        let kind = EvdevKind::from_u8(Decoder::new(&body).u8()?)?;
+        if fds.len() != 1 {
+            return Err(-libc::EIO);
+        }
+        let wake_rfd = fds.pop().ok_or(-libc::EIO)?;
+        Ok((kind, wake_rfd))
     }
 
     pub fn evdev_close(&mut self, id: u64) -> Result<(), i32> {
@@ -1231,7 +1311,14 @@ mod tests {
         assert_eq!(c2_init.ping().unwrap(), "lepton");
 
         let p1 = c1_init
-            .register_process(100, None, 0, "systemd", "/sbin/init", &["/sbin/init".into()])
+            .register_process(
+                std::process::id() as i32,
+                None,
+                0,
+                "systemd",
+                "/sbin/init",
+                &["/sbin/init".into()],
+            )
             .unwrap();
         assert_eq!(p1, 1);
 
@@ -1264,13 +1351,17 @@ mod tests {
         let n = unsafe { libc::read(watch_fd.as_raw_fd(), byte.as_mut_ptr().cast(), byte.len()) };
         assert!(n >= 1);
 
-        // PipeWire creates a cross-box eventfd; probe_backing_fd identifies it for SCM_RIGHTS adoption.
-        let (efd_id, efd_pw) = c1_pw.eventfd_create(0, 0).unwrap();
+        // PipeWire creates a local peer-to-peer CrossEventFd; probe_backing_fd
+        // identifies it for direct 3-FD SCM_RIGHTS adoption without manager RPCs.
+        let efd_pw = CrossEventFd::new_local(0, 0).unwrap();
+        let efd_id = efd_pw.id();
+        assert_ne!(efd_id, 0);
         assert_eq!(
             CrossEventFd::probe_backing_fd(efd_pw.backing_raw_fd()),
             Some(efd_id)
         );
-        let efd_app = c1_init.eventfd_lookup(efd_id).unwrap();
+        let (b_fd, r_fd, w_fd) = efd_pw.try_clone_fds().unwrap();
+        let efd_app = CrossEventFd::from_fds(b_fd, r_fd, w_fd).unwrap();
         efd_app.write(5).unwrap();
         assert_eq!(efd_pw.try_read().unwrap(), 5);
 
@@ -1311,7 +1402,7 @@ mod tests {
 
         let mut app = ContainerClient::connect(&sock).unwrap();
         let app_pid = app
-            .register_process(501, Some(mgr_pid), 0, "android-app", "/system/bin/app_process64", &[])
+            .register_process(501, None, 0, "android-app", "/system/bin/app_process64", &[])
             .unwrap();
         let app_wake = app.binder_open(BinderDomain::Binder, app_pid).unwrap();
 
@@ -1531,7 +1622,7 @@ mod tests {
 
         let mut gralloc = ContainerClient::connect(&sock).unwrap();
         let gr_pid = gralloc
-            .register_process(601, Some(hwmgr_pid), 0, "allocator", "/vendor/bin/hw/allocator", &[])
+            .register_process(601, None, 0, "allocator", "/vendor/bin/hw/allocator", &[])
             .unwrap();
         let (gr_cid, _gr_wake) = gralloc
             .binder_open_v2(BinderDomain::HwBinder, gr_pid)
@@ -1642,7 +1733,7 @@ mod tests {
 
         let mut app = ContainerClient::connect(&sock).unwrap();
         let app_pid = app
-            .register_process(701, Some(sf_pid), 0, "system_server", "/system/bin/app_process64", &[])
+            .register_process(701, None, 0, "system_server", "/system/bin/app_process64", &[])
             .unwrap();
         let (app_cid, _app_wake) = app.binder_open_v2(BinderDomain::Binder, app_pid).unwrap();
 
@@ -1844,7 +1935,7 @@ mod tests {
 
         let mut svc = ContainerClient::connect(&sock).unwrap();
         let svc_pid = svc
-            .register_process(801, Some(mgr_pid), 0, "hwcomposer", "/vendor/bin/hwcomposer", &[])
+            .register_process(801, None, 0, "hwcomposer", "/vendor/bin/hwcomposer", &[])
             .unwrap();
         let (svc_cid, _svc_wake) = svc.binder_open_v2(BinderDomain::Binder, svc_pid).unwrap();
 
@@ -1924,7 +2015,7 @@ mod tests {
 
         let mut cli = ContainerClient::connect(&sock).unwrap();
         let cli_pid = cli
-            .register_process(901, Some(srv_pid), 0, "gms", "/system/bin/app_process64", &[])
+            .register_process(901, None, 0, "gms", "/system/bin/app_process64", &[])
             .unwrap();
         let (cli_cid, _cli_wake) = cli.binder_open_v2(BinderDomain::Binder, cli_pid).unwrap();
 
@@ -2026,7 +2117,7 @@ mod tests {
 
         let mut cli = ContainerClient::connect(&sock).unwrap();
         let cli_pid = cli
-            .register_process(951, Some(srv_pid), 0, "sf", "/system/bin/surfaceflinger", &[])
+            .register_process(951, None, 0, "sf", "/system/bin/surfaceflinger", &[])
             .unwrap();
         let (cli_cid, _cli_wake) = cli.binder_open_v2(BinderDomain::HwBinder, cli_pid).unwrap();
 
@@ -2101,8 +2192,9 @@ mod tests {
         let daemon = ContainerDaemon::spawn("android13".into(), sock.clone()).unwrap();
 
         let mut init = ContainerClient::connect(&sock).unwrap();
+        let init_host_pid = std::process::id() as i32;
         let init_vpid = init
-            .register_process(5001, None, 0, "init", "/system/bin/init", &[])
+            .register_process(init_host_pid, None, 0, "init", "/system/bin/init", &[])
             .unwrap();
         assert_eq!(init_vpid, 1);
 
@@ -2152,7 +2244,7 @@ mod tests {
 
         // Virtual root init (uid 0) spawns servicemanager (uid 1000) and app (uid 10042).
         init.set_cred(init_vpid, 0, 0, 0, 0, 0, 0).unwrap();
-        assert_eq!(init.get_peer_cred(5001).unwrap(), (1, 0, 0));
+        assert_eq!(init.get_peer_cred(init_host_pid).unwrap(), (1, 0, 0));
 
         let mut svc = ContainerClient::connect(&sock).unwrap();
         let svc_vpid = svc
@@ -2223,18 +2315,16 @@ mod tests {
         sr.set_subreaper(sr_vpid, true).unwrap();
         assert!(sr.get_subreaper(sr_vpid).unwrap());
 
-        // subreaper -> intermediate -> grandchild.
-        let mut mid = ContainerClient::connect(&sock).unwrap();
-        let mid_vpid = mid
+        // subreaper -> intermediate -> grandchild (pre-registered by parent on its connection).
+        let mid_vpid = sr
             .register_process(6003, Some(sr_vpid), 0, "sh", "/bin/sh", &[])
             .unwrap();
-        let mut gc = ContainerClient::connect(&sock).unwrap();
-        let gc_vpid = gc
+        let gc_vpid = sr
             .register_process(6004, Some(mid_vpid), 0, "pipewire", "/bin/pipewire", &[])
             .unwrap();
 
         // Intermediate exits -> grandchild reparents to systemd --user (sr_vpid).
-        assert_eq!(mid.process_exit(mid_vpid, 0).unwrap(), sr_vpid);
+        assert_eq!(sr.process_exit(mid_vpid, 0).unwrap(), sr_vpid);
         assert_eq!(sr.wait_child(sr_vpid, mid_vpid).unwrap(), Some((mid_vpid, 0)));
 
         let stat = String::from_utf8(
@@ -2258,7 +2348,7 @@ mod tests {
         assert!(status.contains(&format!("PPid:\t{sr_vpid}\n")));
 
         // Grandchild exits -> subreaper receives exit status via wait_child.
-        assert_eq!(gc.process_exit(gc_vpid, 0x0500).unwrap(), sr_vpid);
+        assert_eq!(sr.process_exit(gc_vpid, 0x0500).unwrap(), sr_vpid);
         assert_eq!(sr.wait_child(sr_vpid, -1).unwrap(), Some((gc_vpid, 0x0500)));
 
         drop(daemon);
@@ -2404,9 +2494,14 @@ mod tests {
         )
         .unwrap();
 
-        // Box 2 (compositor): attach to the exact same fh via OP_DRM_ATTACH.
+        // Box 2 (compositor): attach to the exact same fh via OP_DRM_ATTACH
+        // proving possession of logind_xfer received via SCM_RIGHTS.
+        logind.drm_transfer_ref(fh, 1).unwrap();
         let mut comp = ContainerClient::connect(&sock).unwrap();
-        let (kind, comp_wake, _comp_xfer) = comp.drm_attach(fh).unwrap();
+        assert_eq!(comp.drm_attach(fh).err(), Some(-libc::EPERM));
+        let (kind, comp_wake) = comp
+            .drm_attach_with_fd(fh, logind_xfer.as_raw_fd())
+            .unwrap();
         assert_eq!(kind, DrmNodeKind::Primary);
         assert_eq!(daemon.drm().lock().unwrap().refs_for(fh), Some(2));
 
@@ -2812,11 +2907,13 @@ mod tests {
         let daemon = ContainerDaemon::spawn("kms-crash".into(), sock.clone()).unwrap();
 
         let mut c1 = ContainerClient::connect(&sock).unwrap();
-        let (fh, _, _) = c1.drm_open(DrmNodeKind::Primary, 0, 300).unwrap();
+        let (fh, _, xfer1) = c1.drm_open(DrmNodeKind::Primary, 0, 300).unwrap();
         assert_eq!(daemon.drm().lock().unwrap().active_master(), Some(fh));
 
+        c1.drm_transfer_ref(fh, 1).unwrap();
         let mut c2 = ContainerClient::connect(&sock).unwrap();
-        let _ = c2.drm_attach(fh).unwrap();
+        assert_eq!(c2.drm_attach(fh).err(), Some(-libc::EPERM));
+        let _ = c2.drm_attach_with_fd(fh, xfer1.as_raw_fd()).unwrap();
         assert_eq!(daemon.drm().lock().unwrap().refs_for(fh), Some(2));
 
         // Simulate box 1 crashing without calling OP_DRM_CLOSE.
@@ -2976,10 +3073,18 @@ mod tests {
         assert_eq!((phdr.dev_major, phdr.dev_minor), (13, 65));
         assert_eq!(phdr.handle_id, ptr_id);
 
-        // Box 2 (compositor): attach to both handles via OP_EVDEV_ATTACH.
+        // Box 2 (compositor): attach to both handles via OP_EVDEV_ATTACH with
+        // transfer_fd proof received over SCM_RIGHTS.
+        logind.evdev_transfer_ref(kbd_id, 1).unwrap();
+        logind.evdev_transfer_ref(ptr_id, 1).unwrap();
         let mut comp = ContainerClient::connect(&sock).unwrap();
-        let (kkind, kwake2, _) = comp.evdev_attach(kbd_id).unwrap();
-        let (pkind, pwake2, _) = comp.evdev_attach(ptr_id).unwrap();
+        assert_eq!(comp.evdev_attach(kbd_id).err(), Some(-libc::EPERM));
+        let (kkind, kwake2) = comp
+            .evdev_attach_with_fd(kbd_id, kxfer.as_raw_fd())
+            .unwrap();
+        let (pkind, pwake2) = comp
+            .evdev_attach_with_fd(ptr_id, pxfer.as_raw_fd())
+            .unwrap();
         assert_eq!(kkind, EvdevKind::Keyboard);
         assert_eq!(pkind, EvdevKind::Pointer);
         assert_eq!(daemon.evdev().lock().unwrap().refs_for(kbd_id), Some(2));
@@ -3103,14 +3208,19 @@ mod tests {
         let mut receiver = ContainerClient::connect(&sock).unwrap();
 
         // DRM: sender opens, bumps in-flight ref (+1), closes before receiver attaches.
-        let (fh, _dwake1, _dxfer1) = sender.drm_open(DrmNodeKind::Primary, 1000, 10).unwrap();
+        let (fh, _dwake1, dxfer1) = sender.drm_open(DrmNodeKind::Primary, 1000, 10).unwrap();
         sender.drm_transfer_ref(fh, 1).unwrap();
         sender.drm_close(fh).unwrap();
         assert_eq!(daemon.drm().lock().unwrap().open_count(), 1);
         assert_eq!(daemon.drm().lock().unwrap().refs_for(fh), Some(0));
 
-        // Receiver attaches successfully after sender already closed.
-        let (kind, _dwake2, _dxfer2) = receiver.drm_attach(fh).unwrap();
+        // Unauthenticated attach without transfer_fd is rejected even during in_flight!
+        assert_eq!(receiver.drm_attach(fh).err(), Some(-libc::EPERM));
+
+        // Receiver attaches successfully with transfer_fd after sender already closed.
+        let (kind, _dwake2) = receiver
+            .drm_attach_with_fd(fh, dxfer1.as_raw_fd())
+            .unwrap();
         assert_eq!(kind, DrmNodeKind::Primary);
         assert_eq!(daemon.drm().lock().unwrap().refs_for(fh), Some(1));
 
@@ -3125,13 +3235,18 @@ mod tests {
         assert_eq!(daemon.drm().lock().unwrap().open_count(), 0);
 
         // Evdev: same send-then-close-before-attach + cancel roundtrip.
-        let (ev_id, _ewake1, _exfer1) = sender.evdev_open(EvdevKind::Keyboard).unwrap();
+        let (ev_id, _ewake1, exfer1) = sender.evdev_open(EvdevKind::Keyboard).unwrap();
         sender.evdev_transfer_ref(ev_id, 1).unwrap();
         sender.evdev_close(ev_id).unwrap();
         assert_eq!(daemon.evdev().lock().unwrap().open_count(), 1);
         assert_eq!(daemon.evdev().lock().unwrap().refs_for(ev_id), Some(0));
 
-        let (ev_kind, _ewake2, _exfer2) = receiver.evdev_attach(ev_id).unwrap();
+        // Unauthenticated attach without transfer_fd is rejected even during in_flight!
+        assert_eq!(receiver.evdev_attach(ev_id).err(), Some(-libc::EPERM));
+
+        let (ev_kind, _ewake2) = receiver
+            .evdev_attach_with_fd(ev_id, exfer1.as_raw_fd())
+            .unwrap();
         assert_eq!(ev_kind, EvdevKind::Keyboard);
         assert_eq!(daemon.evdev().lock().unwrap().refs_for(ev_id), Some(1));
 
@@ -3197,7 +3312,10 @@ mod tests {
 
         // Simulate netd broadcasting RTM_NEWADDR on RTMGRP_IPV4_IFADDR.
         let mut c_netd = ContainerClient::connect(&sock).unwrap();
-        let rtm_newaddr = [0x24u8, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 24, 0, 0];
+        let _netd_vpid = c_netd
+            .register_process(3200, None, 0, "netd", "/system/bin/netd", &[])
+            .unwrap();
+        let rtm_newaddr = [20u8, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 24, 0, 0];
         assert_eq!(c_netd.route_broadcast(RTMGRP_IPV4_IFADDR, &rtm_newaddr).unwrap(), 1);
         assert_eq!(recv_nb(r_netstack.as_raw_fd()).as_deref(), Some(&rtm_newaddr[..]));
         assert_eq!(recv_nb(r_other.as_raw_fd()), None);
@@ -3223,6 +3341,187 @@ mod tests {
         drop(c_netstack);
         drop(c_other);
         drop(c_netd);
+        drop(daemon);
+    }
+
+    #[test]
+    fn binder_v2_oneway_async_serialization_handle_ref_and_abort_e2e() {
+        use crate::binder::{BINDER_TYPE_BINDER, FLAT_BINDER_OBJ_SIZE, TF_ONE_WAY};
+
+        let sock = tmp_sock("binder-async-fifo-e2e");
+        let daemon = ContainerDaemon::spawn("binder-async-test".into(), sock.clone()).unwrap();
+
+        let mut mgr = ContainerClient::connect(&sock).unwrap();
+        let mgr_vpid = mgr
+            .register_process(4100, None, 0, "servicemanager", "/system/bin/servicemanager", &[])
+            .unwrap();
+        let (mgr_cid, _mgr_wake) = mgr.binder_open_v2(BinderDomain::Binder, mgr_vpid).unwrap();
+        mgr.binder_set_context_mgr_v2(BinderDomain::Binder, mgr_cid, mgr_vpid)
+            .unwrap();
+
+        let mut srv = ContainerClient::connect(&sock).unwrap();
+        let srv_vpid = srv
+            .register_process(4101, None, 0, "gms", "/system/bin/app_process64", &[])
+            .unwrap();
+        let (srv_cid, srv_wake) = srv.binder_open_v2(BinderDomain::Binder, srv_vpid).unwrap();
+        srv.binder_looper(BinderDomain::Binder, srv_cid, srv_vpid, 1, BinderLooperOp::Enter)
+            .unwrap();
+        srv.binder_looper(BinderDomain::Binder, srv_cid, srv_vpid, 2, BinderLooperOp::Enter)
+            .unwrap();
+
+        // Export a BBinder node from srv to mgr.
+        let mut obj = [0u8; FLAT_BINDER_OBJ_SIZE];
+        obj[0..4].copy_from_slice(&BINDER_TYPE_BINDER.to_le_bytes());
+        obj[8..16].copy_from_slice(&0x1234_0000u64.to_le_bytes());
+        obj[16..24].copy_from_slice(&0x5678u64.to_le_bytes());
+        srv.binder_transact_v2(
+            BinderDomain::Binder,
+            srv_cid,
+            srv_vpid,
+            3,
+            1000,
+            0,
+            1,
+            TF_ONE_WAY,
+            &obj,
+            &[0],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let reg = mgr
+            .binder_recv_v2(BinderDomain::Binder, mgr_cid, mgr_vpid, 10)
+            .unwrap()
+            .expect("mgr receives registration");
+        assert_ne!(reg.async_token, 0);
+        let srv_handle = u64::from_le_bytes(reg.payload[8..16].try_into().unwrap()) as u32;
+        mgr.binder_async_done(BinderDomain::Binder, mgr_cid, reg.async_token)
+            .unwrap();
+
+        // Send 2 TF_ONE_WAY transactions to srv_handle (scheduleCreateService + scheduleBindService).
+        mgr.binder_transact_v2(
+            BinderDomain::Binder,
+            mgr_cid,
+            mgr_vpid,
+            10,
+            1000,
+            srv_handle,
+            101,
+            TF_ONE_WAY,
+            b"scheduleCreateService".as_slice(),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        mgr.binder_transact_v2(
+            BinderDomain::Binder,
+            mgr_cid,
+            mgr_vpid,
+            10,
+            1000,
+            srv_handle,
+            102,
+            TF_ONE_WAY,
+            b"scheduleBindService".as_slice(),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        // Looper 1 pops txn 101; looper 2 MUST see None until async_done fires!
+        let m1 = srv
+            .binder_recv_v2(BinderDomain::Binder, srv_cid, srv_vpid, 1)
+            .unwrap()
+            .expect("looper 1 pops createService");
+        assert_eq!(m1.code, 101);
+        assert_ne!(m1.async_token, 0);
+        assert!(
+            srv.binder_recv_v2(BinderDomain::Binder, srv_cid, srv_vpid, 2)
+                .unwrap()
+                .is_none()
+        );
+
+        // Non-owner mgr attempting to spoof async_done for srv's token fails with -EPERM!
+        assert_eq!(
+            mgr.binder_async_done(BinderDomain::Binder, mgr_cid, m1.async_token),
+            Err(-libc::EPERM)
+        );
+        assert!(
+            srv.binder_recv_v2(BinderDomain::Binder, srv_cid, srv_vpid, 2)
+                .unwrap()
+                .is_none()
+        );
+
+        // Owner srv sends OP_BINDER_ASYNC_DONE -> wakes srv_wake and releases txn 102!
+        srv.binder_async_done(BinderDomain::Binder, srv_cid, m1.async_token)
+            .unwrap();
+        let mut pfd = [wc_unix_ipc::PollEntry::new(srv_wake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 100).unwrap(), 1);
+        let m2 = srv
+            .binder_recv_v2(BinderDomain::Binder, srv_cid, srv_vpid, 2)
+            .unwrap()
+            .expect("looper 2 pops bindService after async_done");
+        assert_eq!(m2.code, 102);
+        assert_ne!(m2.async_token, 0);
+        srv.binder_async_done(BinderDomain::Binder, srv_cid, m2.async_token)
+            .unwrap();
+
+        // Sync transaction aborted via OP_BINDER_ABORT_TXN delivers DeadReply(code=1).
+        mgr.binder_transact_v2(
+            BinderDomain::Binder,
+            mgr_cid,
+            mgr_vpid,
+            10,
+            1000,
+            srv_handle,
+            200,
+            0,
+            b"sync-req".as_slice(),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let sync_in = srv
+            .binder_recv_v2(BinderDomain::Binder, srv_cid, srv_vpid, 1)
+            .unwrap()
+            .expect("srv receives sync request");
+        assert_eq!(sync_in.code, 200);
+        srv.binder_abort_txn(BinderDomain::Binder, srv_cid, srv_vpid, 1)
+            .unwrap();
+        let aborted = mgr
+            .binder_recv_v2(BinderDomain::Binder, mgr_cid, mgr_vpid, 10)
+            .unwrap()
+            .expect("mgr receives BR_FAILED_REPLY");
+        assert_eq!(aborted.kind, BinderMsgKind::DeadReply);
+        assert_eq!(aborted.code, 1);
+
+        // Releasing mgr's handle ref removes the handle cleanly.
+        mgr.binder_handle_ref(BinderDomain::Binder, mgr_cid, mgr_vpid, srv_handle, -1, 0)
+            .unwrap();
+        assert_eq!(
+            mgr.binder_transact_v2(
+                BinderDomain::Binder,
+                mgr_cid,
+                mgr_vpid,
+                10,
+                1000,
+                srv_handle,
+                201,
+                TF_ONE_WAY,
+                &[],
+                &[],
+                &[],
+                &[],
+            ),
+            Err(-libc::ENOENT)
+        );
+
+        drop(srv_wake);
+        drop(srv);
+        drop(mgr);
         drop(daemon);
     }
 }

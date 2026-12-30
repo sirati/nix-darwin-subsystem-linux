@@ -95,21 +95,21 @@ pub fn hit_test_csd(
     maximized: bool,
     fullscreen: bool,
 ) -> CsdHitZone {
-    let xi = x.round() as i32;
-    let yi = y.round() as i32;
-
-    if fullscreen {
+    if fullscreen || !x.is_finite() || !y.is_finite() {
         return CsdHitZone::Content;
     }
+    let xi = x.round() as i32;
+    let yi = y.round() as i32;
 
     // 1. Check circular headerbar buttons first so clicks near the top-right
     // corner never accidentally initiate a resize instead of Close.
     if (0..CSD_HEADER_HEIGHT).contains(&yi) {
+        let r2 = i64::from(BTN_RADIUS) * i64::from(BTN_RADIUS);
         for btn in [CsdButton::Close, CsdButton::Maximize, CsdButton::Minimize] {
             let (cx, cy) = button_center(width, btn);
-            let dx = xi - cx;
-            let dy = yi - cy;
-            if dx * dx + dy * dy <= BTN_RADIUS * BTN_RADIUS {
+            let dx = i64::from(xi) - i64::from(cx);
+            let dy = i64::from(yi) - i64::from(cy);
+            if dx * dx + dy * dy <= r2 {
                 return CsdHitZone::Button(btn);
             }
         }
@@ -120,12 +120,12 @@ pub fn hit_test_csd(
         let mut edges: u32 = opcodes::XDG_TOPLEVEL_RESIZE_EDGE_NONE;
         if yi < CSD_RESIZE_BORDER {
             edges |= opcodes::XDG_TOPLEVEL_RESIZE_EDGE_TOP;
-        } else if yi >= height - CSD_RESIZE_BORDER {
+        } else if yi >= height.saturating_sub(CSD_RESIZE_BORDER) {
             edges |= opcodes::XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
         }
         if xi < CSD_RESIZE_BORDER {
             edges |= opcodes::XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
-        } else if xi >= width - CSD_RESIZE_BORDER {
+        } else if xi >= width.saturating_sub(CSD_RESIZE_BORDER) {
             edges |= opcodes::XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
         }
         if edges != opcodes::XDG_TOPLEVEL_RESIZE_EDGE_NONE {
@@ -141,14 +141,20 @@ pub fn hit_test_csd(
     CsdHitZone::Content
 }
 
+/// Maximum CSD surface width/height accepted by [`render_adwaita_csd_argb8888`]
+/// to prevent integer overflow or OOM on malformed compositor configures.
+pub const MAX_CSD_SURFACE_DIM: i32 = 8192;
+
 /// Render a full ARGB8888 pixel buffer (`width * height * 4` bytes) containing:
 /// - A 38px Adwaita-styled CSD headerbar (rounded top corners, centered title,
 ///   circular minimize/maximize/close buttons with hover highlights)
 /// - A solid `#010201` (`SENTINEL_HOLE_ARGB`) content area below `y = 38`
 ///   for `wc-compositor`'s scoped Metal hole punch-out.
 pub fn render_adwaita_csd_argb8888(state: &CsdPaintState) -> Vec<u8> {
-    let w = state.width.max(1) as usize;
-    let h = state.height.max(1) as usize;
+    let clamped_w = state.width.clamp(1, MAX_CSD_SURFACE_DIM);
+    let clamped_h = state.height.clamp(1, MAX_CSD_SURFACE_DIM);
+    let w = clamped_w as usize;
+    let h = clamped_h as usize;
     let mut pixels = vec![0u32; w * h];
 
     let header_h = if state.fullscreen {
@@ -159,7 +165,7 @@ pub fn render_adwaita_csd_argb8888(state: &CsdPaintState) -> Vec<u8> {
     let radius = if state.maximized || state.fullscreen {
         0
     } else {
-        CSD_CORNER_RADIUS.min(state.width / 2).min(state.height / 2)
+        CSD_CORNER_RADIUS.min(clamped_w / 2).min(clamped_h / 2)
     };
 
     // Adwaita Dark headerbar palette.
@@ -192,14 +198,14 @@ pub fn render_adwaita_csd_argb8888(state: &CsdPaintState) -> Vec<u8> {
     }
 
     // Draw Adwaita circular window control buttons and crisp centered title.
-    if header_h >= 28 && state.width >= 120 {
-        draw_button(&mut pixels, w, h, state, CsdButton::Minimize);
-        draw_button(&mut pixels, w, h, state, CsdButton::Maximize);
-        draw_button(&mut pixels, w, h, state, CsdButton::Close);
+    if header_h >= 28 && clamped_w >= 120 {
+        draw_button(&mut pixels, w, h, state, clamped_w, CsdButton::Minimize);
+        draw_button(&mut pixels, w, h, state, clamped_w, CsdButton::Maximize);
+        draw_button(&mut pixels, w, h, state, clamped_w, CsdButton::Close);
 
         // Centered title clipped safely away from buttons.
         let right_reserved = BTN_RIGHT_MARGIN + BTN_SPACING * 3 + 8;
-        let max_title_w = (state.width - right_reserved * 2).max(0);
+        let max_title_w = (clamped_w - right_reserved * 2).max(0);
         if max_title_w >= 12 && !state.title.is_empty() {
             draw_centered_title(
                 &mut pixels,
@@ -236,9 +242,10 @@ fn draw_button(
     w: usize,
     h: usize,
     state: &CsdPaintState,
+    clamped_w: i32,
     btn: CsdButton,
 ) {
-    let (cx, cy) = button_center(state.width, btn);
+    let (cx, cy) = button_center(clamped_w, btn);
     let hovered = state.hovered == Some(btn);
     let circle_color: u32 = match (btn, hovered, state.focused) {
         (CsdButton::Close, true, _) => 0xFFC0_1C28, // Adwaita destructive red on hover
@@ -539,5 +546,31 @@ impl HostClipboardBackend for MacOsPasteboardBackend {
             let count: isize = msg_send![pb, changeCount];
             count as i64
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_test_csd_handles_huge_and_non_finite_coordinates_without_overflow() {
+        // Wayland fixed-point coords can reach +/-8.38M; squaring in i32 would overflow.
+        assert_eq!(
+            hit_test_csd(800, 600, 5_000_000.0, 19.0, true, false),
+            CsdHitZone::TitlebarDrag
+        );
+        assert_eq!(
+            hit_test_csd(800, 600, -5_000_000.0, 19.0, true, false),
+            CsdHitZone::TitlebarDrag
+        );
+        assert_eq!(
+            hit_test_csd(800, 600, f64::NAN, 19.0, false, false),
+            CsdHitZone::Content
+        );
+        assert_eq!(
+            hit_test_csd(800, 600, 10.0, f64::INFINITY, false, false),
+            CsdHitZone::Content
+        );
     }
 }

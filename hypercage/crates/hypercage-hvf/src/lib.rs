@@ -244,6 +244,7 @@ impl ExternalIpaAllocator {
             }
             merged.push((s, e));
         }
+        self.ro_slots.retain(|_, (slot_ipa, _)| *slot_ipa != ipa);
         self.free_ranges = merged;
     }
 
@@ -629,6 +630,7 @@ struct HvfVmShared {
     ext_shared_count: AtomicU32,
     vvar: Mutex<Option<HvfVvarState>>,
     next_vcpu_id: AtomicU32,
+    active_vcpus: Mutex<BTreeMap<u32, HvfVcpuKicker>>,
 }
 
 // SAFETY: Guest RAM (`SharedHvfMacosRam` / `SharedHvfRam`) is `Send + Sync`, and
@@ -1033,6 +1035,11 @@ impl HvfVcpuKicker {
         }
     }
 
+    /// Returns `true` if a kick has been requested on this vCPU and not yet consumed.
+    pub fn is_kick_requested(&self) -> bool {
+        self.kick_requested.load(Ordering::Acquire)
+    }
+
     /// Request the owning vCPU to exit guest execution so the VMM loop can inspect pending signals.
     pub fn kick(&self) {
         self.kick_requested.store(true, Ordering::Release);
@@ -1086,16 +1093,21 @@ pub struct HvfVcpu {
 // transferring ownership before `hv_vcpu_run`), and `Arc<HvfVmShared>` is `Send + Sync`.
 unsafe impl Send for HvfVcpu {}
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Drop for HvfVcpu {
     fn drop(&mut self) {
-        // Clear kicker slot first so no concurrent `hv_vcpus_exit` can race `hv_vcpu_destroy`.
-        if let Ok(mut g) = self.kicker.raw_vcpu.lock() {
-            *g = None;
+        if let Ok(mut active) = self.shared.active_vcpus.lock() {
+            active.remove(&self.vcpu_id);
         }
-        // SAFETY: `self.raw_vcpu` is uniquely owned by this `HvfVcpu` and destroyed before `HvfVmShared`.
-        unsafe {
-            let _ = hvf_sys::hv_vcpu_destroy(self.raw_vcpu);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // Clear kicker slot first so no concurrent `hv_vcpus_exit` can race `hv_vcpu_destroy`.
+            if let Ok(mut g) = self.kicker.raw_vcpu.lock() {
+                *g = None;
+            }
+            // SAFETY: `self.raw_vcpu` is uniquely owned by this `HvfVcpu` and destroyed before `HvfVmShared`.
+            unsafe {
+                let _ = hvf_sys::hv_vcpu_destroy(self.raw_vcpu);
+            }
         }
     }
 }
@@ -1249,6 +1261,7 @@ impl HvfVm {
                     ext_shared_count: AtomicU32::new(0),
                     vvar: Mutex::new(None),
                     next_vcpu_id: AtomicU32::new(0),
+                    active_vcpus: Mutex::new(BTreeMap::new()),
                 }),
             })
         }
@@ -1308,6 +1321,7 @@ impl HvfVm {
                     ext_shared_count: AtomicU32::new(0),
                     vvar: Mutex::new(None),
                     next_vcpu_id: AtomicU32::new(0),
+                    active_vcpus: Mutex::new(BTreeMap::new()),
                 }),
             })
         }
@@ -1317,13 +1331,40 @@ impl HvfVm {
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         pub fn spawn_in_memory_vcpu(&self) -> HvfVcpu {
             let vcpu_id = self.shared.next_vcpu_id.fetch_add(1, Ordering::SeqCst);
+            let kicker = HvfVcpuKicker::default();
+            self.shared
+                .active_vcpus
+                .lock()
+                .unwrap()
+                .insert(vcpu_id, kicker.clone());
             HvfVcpu {
                 vcpu_id,
                 tpidr_el0: 0,
-                kicker: HvfVcpuKicker::default(),
+                kicker,
                 shared: Arc::clone(&self.shared),
             }
         }
+
+    /// Asynchronously interrupt every live vCPU in this VM (e.g. on `exit_group`
+    /// so sibling vCPUs parked inside `hv_vcpu_run()` exit cleanly without deadlock).
+    pub fn kick_all_vcpus(&self) {
+        let kickers: Vec<HvfVcpuKicker> = self
+            .shared
+            .active_vcpus
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for k in kickers {
+            k.kick();
+        }
+    }
+
+    /// Number of currently live vCPUs registered in this VM.
+    pub fn active_vcpu_count(&self) -> usize {
+        self.shared.active_vcpus.lock().unwrap().len()
+    }
 
     /// Spawn a new AArch64 vCPU inside this HVF VM.
     pub fn spawn_vcpu(&self) -> Result<HvfVcpu, HvfError> {
@@ -1376,16 +1417,23 @@ impl HvfVm {
                 }
             }
 
+            let kicker = HvfVcpuKicker {
+                raw_vcpu: Arc::new(Mutex::new(Some(raw_vcpu))),
+                kick_requested: Arc::new(AtomicBool::new(false)),
+            };
+            self.shared
+                .active_vcpus
+                .lock()
+                .unwrap()
+                .insert(vcpu_id, kicker.clone());
+
             Ok(HvfVcpu {
                 vcpu_id,
                 raw_vcpu,
                 exit_ptr,
                 tpidr_el0: 0,
                 last_pt_gen: 0,
-                kicker: HvfVcpuKicker {
-                    raw_vcpu: Arc::new(Mutex::new(Some(raw_vcpu))),
-                    kick_requested: Arc::new(AtomicBool::new(false)),
-                },
+                kicker,
                 shared: Arc::clone(&self.shared),
             })
         }
@@ -1414,6 +1462,27 @@ impl HvfVcpu {
     /// Clone a thread-safe kicker handle to wake this vCPU out of `hv_vcpu_run()`.
     pub fn kicker(&self) -> HvfVcpuKicker {
         self.kicker.clone()
+    }
+
+    /// Asynchronously interrupt every live vCPU in the same VM via `hv_vcpus_exit`
+    /// (confining all HVF FFI calls strictly to Tier 1 `hypercage-hvf`).
+    pub fn kick_all_vcpus(&self) {
+        let kickers: Vec<HvfVcpuKicker> = self
+            .shared
+            .active_vcpus
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for k in kickers {
+            k.kick();
+        }
+    }
+
+    /// Number of currently live vCPUs registered in this vCPU's VM.
+    pub fn active_vcpu_count(&self) -> usize {
+        self.shared.active_vcpus.lock().unwrap().len()
     }
 
     /// Read live EL0 `Aarch64Regs` after a synchronous hardware fault so the
@@ -1876,10 +1945,25 @@ impl GuestMemory for HvfVcpu {
         if is_low {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
+                use crate::hvf_sys::{hv_vm_unmap, munmap};
                 // SAFETY: `pt_state` mutex serializes all writes to supervisor RAM `[0, USER_MIN_ADDR)`.
                 let sup = unsafe {
                     core::slice::from_raw_parts_mut(self.shared.ram.ptr, USER_MIN_ADDR as usize)
                 };
+                let freed = st.detach_external_range(addr, end, Some(sup));
+                for (old_ipa, old_len, old_ptr) in freed {
+                    // SAFETY: All Stage-1 PTEs referencing `old_ipa` were cleared by `detach_external_range`.
+                    unsafe {
+                        let _ = hv_vm_unmap(old_ipa, old_len as usize);
+                        if !old_ptr.is_null() && old_len > 0 {
+                            munmap(old_ptr, old_len as usize);
+                        }
+                    }
+                    st.ext_ipa_alloc.free(old_ipa, old_len);
+                }
+                self.shared
+                    .ext_shared_count
+                    .store(st.ext_slots.len() as u32, Ordering::Release);
                 let mut cur = addr;
                 while cur < end {
                     st.pt.unmap_page(sup, cur)?;
@@ -1888,6 +1972,10 @@ impl GuestMemory for HvfVcpu {
             }
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             {
+                let _ = st.detach_external_range(addr, end);
+                self.shared
+                    .ext_shared_count
+                    .store(st.ext_slots.len() as u32, Ordering::Release);
                 let HvfPtState {
                     pt,
                     supervisor_ram,
@@ -1902,39 +1990,45 @@ impl GuestMemory for HvfVcpu {
             self.shared.pt_gen.fetch_add(1, Ordering::Release);
         } else {
             // O(log N) for unbacked PROT_NONE sparse reservations: only touch actually backed pages.
-            let ext_backed: Vec<u64> = st
-                .ext_va_pages
-                .range(addr..end)
-                .map(|(&va, _)| va)
-                .collect();
+            let has_ext = st.ext_va_pages.range(addr..end).next().is_some();
+            if has_ext {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    use crate::hvf_sys::{hv_vm_unmap, munmap};
+                    // SAFETY: `pt_state` mutex serializes supervisor RAM `[0, USER_MIN_ADDR)`.
+                    let sup = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            self.shared.ram.ptr,
+                            USER_MIN_ADDR as usize,
+                        )
+                    };
+                    let freed = st.detach_external_range(addr, end, Some(sup));
+                    for (old_ipa, old_len, old_ptr) in freed {
+                        // SAFETY: All Stage-1 PTEs referencing `old_ipa` were cleared by `detach_external_range`.
+                        unsafe {
+                            let _ = hv_vm_unmap(old_ipa, old_len as usize);
+                            if !old_ptr.is_null() && old_len > 0 {
+                                munmap(old_ptr, old_len as usize);
+                            }
+                        }
+                        st.ext_ipa_alloc.free(old_ipa, old_len);
+                    }
+                }
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                {
+                    let _ = st.detach_external_range(addr, end);
+                }
+                self.shared
+                    .ext_shared_count
+                    .store(st.ext_slots.len() as u32, Ordering::Release);
+                self.shared.pt_gen.fetch_add(1, Ordering::Release);
+            }
             let backed: Vec<(u64, u64)> = st
                 .sparse_va_to_pa
                 .range(addr..end)
                 .map(|(&va, &pa)| (va, pa))
                 .collect();
-            if !backed.is_empty() || !ext_backed.is_empty() {
-                for va in ext_backed {
-                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                    {
-                        // SAFETY: `pt_state` mutex serializes supervisor RAM `[0, USER_MIN_ADDR)`.
-                        let sup = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                self.shared.ram.ptr,
-                                USER_MIN_ADDR as usize,
-                            )
-                        };
-                        st.pt.unmap_page(sup, va)?;
-                    }
-                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-                    {
-                        let HvfPtState {
-                            pt,
-                            supervisor_ram,
-                            ..
-                        } = &mut *st;
-                        pt.unmap_page(supervisor_ram, va)?;
-                    }
-                }
+            if !backed.is_empty() {
                 for (va, pa) in backed {
                     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                     {
@@ -2155,10 +2249,30 @@ impl GuestMemory for HvfVcpu {
             } else {
                 PagePerms::USER_RO
             };
+            let mut mapped_pages = 0u64;
             for i in 0..(len / ps) {
                 let page_va = addr + i * ps;
                 let slot_offset = layout.in_window_offset + i * ps;
                 let ext_pa = ext_ipa + slot_offset;
+                if let Err(err) = st.pt.map_page(sup, page_va, ext_pa, init_perms) {
+                    // Roll back partial Stage-1 mappings and Stage-2 slot cleanly so no leak occurs.
+                    for j in 0..mapped_pages {
+                        let rb_va = addr + j * ps;
+                        let _ = st.pt.unmap_page(sup, rb_va);
+                        st.ext_va_pages.remove(&rb_va);
+                    }
+                    st.ext_slots.remove(&slot_id);
+                    // SAFETY: All Stage-1 PTEs referencing `ext_ipa` were rolled back above.
+                    unsafe {
+                        let _ = hv_vm_unmap(ext_ipa, layout.host_map_len as usize);
+                        munmap(host_ptr, layout.host_map_len as usize);
+                    }
+                    st.ext_ipa_alloc.free(ext_ipa, layout.host_map_len);
+                    self.shared
+                        .ext_shared_count
+                        .store(st.ext_slots.len() as u32, Ordering::Release);
+                    return Err(err);
+                }
                 st.ext_va_pages.insert(
                     page_va,
                     ExternalPageMapping {
@@ -2167,7 +2281,7 @@ impl GuestMemory for HvfVcpu {
                         slot_offset,
                     },
                 );
-                st.pt.map_page(sup, page_va, ext_pa, init_perms)?;
+                mapped_pages += 1;
             }
             if is_low {
                 st.record_mapped(addr, end);
@@ -3492,5 +3606,41 @@ mod tests {
             shared.atomic_load_u32(futex_va, Ordering::Acquire),
             Err(MemoryError::OutOfBounds { .. })
         ));
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[test]
+    fn active_vcpu_registry_kicks_all_siblings_and_cleans_up_on_drop() {
+        let vm = HvfVm::new_in_memory(HvfConfig {
+            ram_size: 16 * 1024 * 1024,
+            ..HvfConfig::default()
+        })
+        .unwrap();
+        assert_eq!(vm.active_vcpu_count(), 0);
+        let v0 = vm.spawn_in_memory_vcpu();
+        let v1 = vm.spawn_in_memory_vcpu();
+        let v2 = vm.spawn_in_memory_vcpu();
+        assert_eq!(vm.active_vcpu_count(), 3);
+        assert_eq!(v1.active_vcpu_count(), 3);
+
+        let k0 = v0.kicker();
+        let k1 = v1.kicker();
+        let k2 = v2.kicker();
+        assert!(!k0.is_kick_requested());
+        assert!(!k1.is_kick_requested());
+        assert!(!k2.is_kick_requested());
+
+        // Worker vCPU 1 triggering exit_group kicks main vCPU 0 and sibling vCPU 2.
+        v1.kick_all_vcpus();
+        assert!(k0.is_kick_requested());
+        assert!(k1.is_kick_requested());
+        assert!(k2.is_kick_requested());
+
+        drop(v1);
+        assert_eq!(vm.active_vcpu_count(), 2);
+        drop(v2);
+        assert_eq!(vm.active_vcpu_count(), 1);
+        drop(v0);
+        assert_eq!(vm.active_vcpu_count(), 0);
     }
 }

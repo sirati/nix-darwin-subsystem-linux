@@ -25,9 +25,7 @@ use std::path::Path;
 use hypercage_abi::errno;
 #[cfg(any(target_os = "linux", test))]
 use hypercage_abi::errno::EACCES;
-use hypercage_abi::errno::{EINVAL, EPERM};
-#[cfg(not(target_os = "linux"))]
-use hypercage_abi::errno::ENOSYS;
+use hypercage_abi::errno::{EINVAL, ENOSYS, EPERM};
 use hypercage_abi::ratchet::{
     FsPathRule, OuterSeccompTightening, PrivilegeRatchet, RatchetEvent, RatchetSnapshot,
 };
@@ -456,36 +454,23 @@ impl LandlockRuleset {
     /// host process (using `LANDLOCK_RESTRICT_SELF_TSYNC` when supported, falling
     /// back to current-thread restriction on older kernels).
     pub fn restrict_self(self) -> Result<(), i32> {
-        self.restrict_self_inner(true)
-    }
-
-    /// Irrevocably enforce this Landlock ruleset on the calling host thread ONLY
-    /// (without `LANDLOCK_RESTRICT_SELF_TSYNC`), used by `hypercaged` confined
-    /// request worker threads so the daemon's own accept/pool threads stay unconfined.
-    pub fn restrict_self_thread_only(self) -> Result<(), i32> {
-        self.restrict_self_inner(false)
-    }
-
-    fn restrict_self_inner(self, tsync: bool) -> Result<(), i32> {
         apply_no_new_privs()?;
-        if tsync {
-            const LANDLOCK_RESTRICT_SELF_TSYNC: u64 = 1 << 3;
-            // SAFETY: `self.fd` is a valid Landlock ruleset fd and `PR_SET_NO_NEW_PRIVS`
-            // was just confirmed active.
-            let rc = unsafe {
-                syscall(
-                    SYS_LANDLOCK_RESTRICT_SELF as i64,
-                    i64::from(self.fd),
-                    LANDLOCK_RESTRICT_SELF_TSYNC,
-                )
-            };
-            if rc == 0 {
-                return Ok(());
-            }
-            let err = last_errno();
-            if err != EINVAL {
-                return Err(err);
-            }
+        const LANDLOCK_RESTRICT_SELF_TSYNC: u64 = 1 << 3;
+        // SAFETY: `self.fd` is a valid Landlock ruleset fd and `PR_SET_NO_NEW_PRIVS`
+        // was just confirmed active.
+        let rc = unsafe {
+            syscall(
+                SYS_LANDLOCK_RESTRICT_SELF as i64,
+                i64::from(self.fd),
+                LANDLOCK_RESTRICT_SELF_TSYNC,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = last_errno();
+        if err != EINVAL {
+            return Err(err);
         }
         // SAFETY: `self.fd` is a valid Landlock ruleset fd and `PR_SET_NO_NEW_PRIVS` is active.
         let rc2 = unsafe {
@@ -544,10 +529,6 @@ impl LandlockRuleset {
     pub fn restrict_self(self) -> Result<(), i32> {
         Err(ENOSYS)
     }
-
-    pub fn restrict_self_thread_only(self) -> Result<(), i32> {
-        Err(ENOSYS)
-    }
 }
 
 // Classic BPF constants for seccomp-bpf on Linux x86_64.
@@ -562,7 +543,10 @@ const BPF_JSET: u16 = 0x40;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 
-const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+const AUDIT_ARCH_NATIVE: u32 = 0xC000_003E; // AUDIT_ARCH_X86_64
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const AUDIT_ARCH_NATIVE: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
@@ -608,12 +592,12 @@ impl SeccompFilter {
                 jf: 0,
                 k: OFFSET_ARCH,
             },
-            // if A == AUDIT_ARCH_X86_64 skip kill
+            // if A == AUDIT_ARCH_NATIVE skip kill
             SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: 1,
                 jf: 0,
-                k: AUDIT_ARCH_X86_64,
+                k: AUDIT_ARCH_NATIVE,
             },
             SockFilter {
                 code: BPF_RET | BPF_K,
@@ -821,17 +805,44 @@ impl SeccompFilter {
 
     /// Build a seccomp-bpf filter denying filesystem write/mutation syscalls,
     /// including `openat`/`open` calls carrying write/create/truncate flags.
+    ///
+    /// Returns `ENOSYS` for `SYS_openat2` (classic seccomp-bpf cannot inspect
+    /// `struct open_how` behind a user-space pointer) so Tier 1
+    /// `hypercage_sys::fs::open_beneath_root` transparently falls back to
+    /// `SYS_openat(..., O_NOFOLLOW)` where the write-flag rule below enforces
+    /// read-only confinement in the kernel.
     pub fn deny_fs_writes(errno_val: u16) -> Self {
         let mut insns = Self::arch_prologue();
         let ret_deny = SECCOMP_RET_ERRNO | u32::from(errno_val);
+        let ret_enosys = SECCOMP_RET_ERRNO | (ENOSYS as u32);
         let write_flags = (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) as u32;
 
-        // Check `openat` (nr=257): arg2 is flags.
+        // `openat2` (nr=437): return `ENOSYS` so `open_beneath_root` falls back to
+        // `openat`, which is inspected by the write-flag rule immediately below.
+        insns.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: syscall::SYS_OPENAT2 as u32,
+        });
+        insns.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: ret_enosys,
+        });
+
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let sys_openat = syscall::SYS_OPENAT as u32;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let sys_openat: u32 = 56; // aarch64 __NR_openat
+
+        // Check `openat`: arg2 is flags.
         insns.push(SockFilter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 0,
             jf: 4,
-            k: syscall::SYS_OPENAT as u32,
+            k: sys_openat,
         });
         insns.push(SockFilter {
             code: BPF_LD | BPF_W | BPF_ABS,
@@ -858,39 +869,43 @@ impl SeccompFilter {
             k: SECCOMP_RET_ALLOW,
         });
 
-        // Check `open` (nr=2): arg1 is flags.
-        insns.push(SockFilter {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 0,
-            jf: 4,
-            k: syscall::SYS_OPEN as u32,
-        });
-        insns.push(SockFilter {
-            code: BPF_LD | BPF_W | BPF_ABS,
-            jt: 0,
-            jf: 0,
-            k: OFFSET_ARG1_LO,
-        });
-        insns.push(SockFilter {
-            code: BPF_JMP | BPF_JSET | BPF_K,
-            jt: 0,
-            jf: 1,
-            k: write_flags,
-        });
-        insns.push(SockFilter {
-            code: BPF_RET | BPF_K,
-            jt: 0,
-            jf: 0,
-            k: ret_deny,
-        });
-        insns.push(SockFilter {
-            code: BPF_RET | BPF_K,
-            jt: 0,
-            jf: 0,
-            k: SECCOMP_RET_ALLOW,
-        });
+        // Check legacy `open` (nr=2 on x86_64; absent on aarch64 Linux): arg1 is flags.
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            insns.push(SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 4,
+                k: syscall::SYS_OPEN as u32,
+            });
+            insns.push(SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARG1_LO,
+            });
+            insns.push(SockFilter {
+                code: BPF_JMP | BPF_JSET | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: write_flags,
+            });
+            insns.push(SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: ret_deny,
+            });
+            insns.push(SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            });
+        }
 
-        let denied_mutations = [
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let denied_mutations: &[u32] = &[
             syscall::SYS_CREAT as u32,
             syscall::SYS_MKDIR as u32,
             syscall::SYS_MKDIRAT as u32,
@@ -904,10 +919,64 @@ impl SeccompFilter {
             syscall::SYS_RENAMEAT2 as u32,
             syscall::SYS_TRUNCATE as u32,
             syscall::SYS_FTRUNCATE as u32,
+            syscall::SYS_FALLOCATE as u32,
             syscall::SYS_CHMOD as u32,
             syscall::SYS_FCHMOD as u32,
+            syscall::SYS_FCHMODAT as u32,
+            syscall::SYS_FCHMODAT2 as u32,
+            syscall::SYS_CHOWN as u32,
+            syscall::SYS_FCHOWN as u32,
+            syscall::SYS_LCHOWN as u32,
+            syscall::SYS_FCHOWNAT as u32,
+            syscall::SYS_SYMLINK as u32,
+            syscall::SYS_SYMLINKAT as u32,
+            syscall::SYS_LINK as u32,
+            syscall::SYS_LINKAT as u32,
+            syscall::SYS_UTIME as u32,
+            syscall::SYS_UTIMES as u32,
+            syscall::SYS_FUTIMESAT as u32,
+            syscall::SYS_UTIMENSAT as u32,
+            syscall::SYS_SETXATTR as u32,
+            syscall::SYS_LSETXATTR as u32,
+            syscall::SYS_FSETXATTR as u32,
+            syscall::SYS_REMOVEXATTR as u32,
+            syscall::SYS_LREMOVEXATTR as u32,
+            syscall::SYS_FREMOVEXATTR as u32,
+            syscall::SYS_COPY_FILE_RANGE as u32,
+            syscall::SYS_IO_URING_SETUP as u32,
+            syscall::SYS_IO_URING_ENTER as u32,
+            syscall::SYS_IO_URING_REGISTER as u32,
         ];
-        for nr in denied_mutations {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let denied_mutations: &[u32] = &[
+            34,  // mkdirat
+            33,  // mknodat
+            35,  // unlinkat
+            38,  // renameat
+            276, // renameat2
+            45,  // truncate
+            46,  // ftruncate
+            47,  // fallocate
+            52,  // fchmod
+            53,  // fchmodat
+            452, // fchmodat2
+            55,  // fchown
+            54,  // fchownat
+            36,  // symlinkat
+            37,  // linkat
+            88,  // utimensat
+            5,   // setxattr
+            6,   // lsetxattr
+            7,   // fsetxattr
+            14,  // removexattr
+            15,  // lremovexattr
+            16,  // fremovexattr
+            285, // copy_file_range
+            425, // io_uring_setup
+            426, // io_uring_enter
+            427, // io_uring_register
+        ];
+        for &nr in denied_mutations {
             insns.push(SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: 0,
@@ -1036,6 +1105,7 @@ impl SeccompFilter {
             syscall::SYS_STATX as u32,
             syscall::SYS_RSEQ as u32,
             syscall::SYS_CLONE3 as u32,
+            syscall::SYS_OPENAT2 as u32,
             syscall::SYS_LANDLOCK_CREATE_RULESET as u32,
             syscall::SYS_LANDLOCK_ADD_RULE as u32,
             syscall::SYS_LANDLOCK_RESTRICT_SELF as u32,
@@ -1043,6 +1113,10 @@ impl SeccompFilter {
         if allow_unix_portals {
             allowed.extend_from_slice(&[
                 syscall::SYS_CONNECT as u32,
+                syscall::SYS_BIND as u32,
+                syscall::SYS_LISTEN as u32,
+                syscall::SYS_ACCEPT as u32,
+                syscall::SYS_ACCEPT4 as u32,
                 syscall::SYS_SENDMSG as u32,
                 syscall::SYS_RECVMSG as u32,
                 syscall::SYS_SETSOCKOPT as u32,
@@ -1267,18 +1341,8 @@ impl SeccompFilter {
     /// Irrevocably install this BPF filter across all threads of the current host
     /// process via `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC)`.
     pub fn install(&self) -> Result<(), i32> {
-        self.install_inner(true)
-    }
-
-    /// Irrevocably install this BPF filter on the calling host thread ONLY (flags = 0),
-    /// used by `hypercaged` confined request worker threads so the daemon's own
-    /// accept/pool threads stay unconfined.
-    pub fn install_thread_only(&self) -> Result<(), i32> {
-        self.install_inner(false)
-    }
-
-    fn install_inner(&self, tsync: bool) -> Result<(), i32> {
-        if self.insns.is_empty() || self.insns.len() > usize::from(u16::MAX) {
+        const BPF_MAXINSNS: usize = 4096;
+        if self.insns.is_empty() || self.insns.len() > BPF_MAXINSNS {
             return Err(EINVAL);
         }
         #[cfg(target_os = "linux")]
@@ -1289,14 +1353,13 @@ impl SeccompFilter {
                 filter: self.insns.as_ptr(),
             };
             const SECCOMP_FILTER_FLAG_TSYNC: u64 = 1 << 0;
-            let flags = if tsync { SECCOMP_FILTER_FLAG_TSYNC } else { 0 };
             // SAFETY: `prog` points to `self.insns` which stays alive for the syscall duration,
             // and `PR_SET_NO_NEW_PRIVS` was enabled immediately before installation.
             let rc = unsafe {
                 syscall(
                     SYS_SECCOMP as i64,
                     SECCOMP_SET_MODE_FILTER,
-                    flags,
+                    SECCOMP_FILTER_FLAG_TSYNC,
                     &prog as *const SockFprog,
                 )
             };
@@ -1308,20 +1371,26 @@ impl SeccompFilter {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = tsync;
             Err(ENOSYS)
         }
     }
 }
 
+#[derive(Debug, Clone)]
+struct SeatbeltRatchetState {
+    desired_policy: SeatbeltPolicy,
+    applied_policy: Option<SeatbeltPolicy>,
+    staged: bool,
+    dirty: bool,
+}
+
 /// Live host implementation of `PrivilegeRatchet` enforcing every guest privilege drop
-/// irrevocably on the outer HyperCage VMM process via Linux LSMs/seccomp or macOS Seatbelt.
+/// irrevocably on the outer HyperCage VMM process via Linux LSMs/seccomp (`TSYNC`)
+/// or macOS Seatbelt (single-commit staged startup + deferred tightening tracking).
 #[derive(Debug, Clone)]
 pub struct HostPrivilegeRatchet {
     state: std::sync::Arc<std::sync::Mutex<RatchetSnapshot>>,
-    #[cfg(target_os = "macos")]
-    seatbelt_policy: std::sync::Arc<std::sync::Mutex<SeatbeltPolicy>>,
-    thread_scoped: bool,
+    seatbelt: std::sync::Arc<std::sync::Mutex<SeatbeltRatchetState>>,
 }
 
 impl Default for HostPrivilegeRatchet {
@@ -1331,70 +1400,147 @@ impl Default for HostPrivilegeRatchet {
 }
 
 impl HostPrivilegeRatchet {
+    fn default_seatbelt_policy() -> SeatbeltPolicy {
+        let mut pol = SeatbeltPolicy::vmm_baseline(false);
+        pol.self_fork_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)));
+        pol
+    }
+
     pub fn new() -> Self {
-        #[cfg(target_os = "macos")]
-        let seatbelt_policy = {
-            let mut pol = SeatbeltPolicy::vmm_baseline(false);
-            pol.self_fork_exe = std::env::current_exe()
-                .ok()
-                .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)));
-            std::sync::Arc::new(std::sync::Mutex::new(pol))
-        };
         Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(RatchetSnapshot::default())),
-            #[cfg(target_os = "macos")]
-            seatbelt_policy,
-            thread_scoped: false,
+            seatbelt: std::sync::Arc::new(std::sync::Mutex::new(SeatbeltRatchetState {
+                desired_policy: Self::default_seatbelt_policy(),
+                applied_policy: None,
+                staged: false,
+                dirty: false,
+            })),
         }
     }
 
-    /// Create a thread-scoped ratchet (disabling `TSYNC`) for `hypercaged` isolated
-    /// worker threads so per-request Landlock/seccomp filters never confine the
-    /// daemon's accept or pool threads.
-    pub fn new_thread_scoped() -> Self {
+    /// Create a ratchet in staged initial-policy mode: startup confinement calls
+    /// accumulate into one combined `SeatbeltPolicy` on macOS and invoke
+    /// `sandbox_init_with_parameters` once when `commit_initial_policy()` runs.
+    pub fn new_staged() -> Self {
         Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(RatchetSnapshot::default())),
-            #[cfg(target_os = "macos")]
-            seatbelt_policy: std::sync::Arc::new(std::sync::Mutex::new(
-                SeatbeltPolicy::vmm_baseline(false),
-            )),
-            thread_scoped: true,
+            seatbelt: std::sync::Arc::new(std::sync::Mutex::new(SeatbeltRatchetState {
+                desired_policy: Self::default_seatbelt_policy(),
+                applied_policy: None,
+                staged: true,
+                dirty: false,
+            })),
+        }
+    }
+
+    /// Construct a live host ratchet pre-populated with a propagated `SeatbeltPolicy`
+    /// (for example in a Darwin `posix_spawn("--fork-child")` worker).
+    pub fn from_seatbelt_policy(policy: SeatbeltPolicy) -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(RatchetSnapshot::default())),
+            seatbelt: std::sync::Arc::new(std::sync::Mutex::new(SeatbeltRatchetState {
+                desired_policy: policy,
+                applied_policy: None,
+                staged: false,
+                dirty: false,
+            })),
+        }
+    }
+
+    /// Export a snapshot of the current desired `SeatbeltPolicy`.
+    pub fn export_seatbelt_policy(&self) -> SeatbeltPolicy {
+        self.seatbelt.lock().unwrap().desired_policy.clone()
+    }
+
+    /// Compile the current desired `SeatbeltPolicy` into an SBPL v1 profile without
+    /// installing it (useful for auditing and cross-platform unit tests).
+    pub fn build_desired_seatbelt_profile(&self) -> Result<SeatbeltProfile, i32> {
+        self.seatbelt.lock().unwrap().desired_policy.build_profile()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_seatbelt_now(&self, sb: &mut SeatbeltRatchetState) -> Result<(), i32> {
+        let profile = sb.desired_policy.build_profile()?;
+        match profile.apply_report()? {
+            seatbelt::SeatbeltApplyOutcome::Applied => {
+                sb.applied_policy = Some(sb.desired_policy.clone());
+                sb.dirty = false;
+                Ok(())
+            }
+            seatbelt::SeatbeltApplyOutcome::AlreadySandboxedDeferred => {
+                if sb.applied_policy.as_ref() != Some(&sb.desired_policy) {
+                    self.state.lock().unwrap().deferred_tighten_count += 1;
+                }
+                sb.dirty = false;
+                Ok(())
+            }
         }
     }
 
     /// Install the outer VMM baseline seccomp-bpf allowlist (`--seccomp-vmm`) on Linux
     /// or Seatbelt SBPL v1 baseline profile on macOS.
     pub fn harden_vmm_baseline(&mut self) -> Result<(), i32> {
-        self.harden_vmm_baseline_with_portals(false)
+        <Self as PrivilegeRatchet>::harden_vmm_baseline_with_portals(self, false)
     }
 
     /// Install the outer VMM seccomp-bpf allowlist (Linux) or Seatbelt profile (macOS),
     /// optionally permitting `AF_UNIX`-only host portal sockets when explicitly requested
     /// (`--allow-vulkan-unsafe`, etc.).
     pub fn harden_vmm_baseline_with_portals(&mut self, allow_unix_portals: bool) -> Result<(), i32> {
+        <Self as PrivilegeRatchet>::harden_vmm_baseline_with_portals(self, allow_unix_portals)
+    }
+}
+
+impl PrivilegeRatchet for HostPrivilegeRatchet {
+    fn begin_initial_policy_staging(&mut self) {
+        let mut sb = self.seatbelt.lock().unwrap();
+        if sb.applied_policy.is_none() {
+            sb.staged = true;
+        }
+    }
+
+    fn add_unix_socket_connect_paths(&mut self, paths: &[std::path::PathBuf]) {
+        let mut sb = self.seatbelt.lock().unwrap();
+        for p in paths {
+            sb.desired_policy.allow_unix_socket_connect_path(p.clone());
+        }
+    }
+
+    fn add_unix_socket_bind_dirs(&mut self, dirs: &[std::path::PathBuf]) {
+        let mut sb = self.seatbelt.lock().unwrap();
+        for d in dirs {
+            sb.desired_policy.allow_unix_socket_bind_dir(d.clone());
+        }
+    }
+
+    fn harden_vmm_baseline_with_portals(&mut self, allow_unix_portals: bool) -> Result<(), i32> {
+        {
+            let mut sb = self.seatbelt.lock().unwrap();
+            sb.desired_policy.deny_exec();
+            let has_scoped = !sb.desired_policy.unix_socket_connect_paths.is_empty()
+                || !sb.desired_policy.unix_socket_bind_dirs.is_empty();
+            if allow_unix_portals && !has_scoped && !sb.desired_policy.strict_compute_only {
+                sb.desired_policy.allow_unix_portals = true;
+            } else if !allow_unix_portals && !has_scoped {
+                sb.desired_policy.deny_network();
+            } else {
+                sb.desired_policy.allow_network = false;
+            }
+            sb.dirty = true;
+            #[cfg(target_os = "macos")]
+            if !sb.staged {
+                self.apply_seatbelt_now(&mut sb)?;
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             let filter = SeccompFilter::vmm_baseline_allowlist_with_portals(allow_unix_portals);
-            if self.thread_scoped {
-                filter.install_thread_only()?;
-            } else {
-                filter.install()?;
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = self.thread_scoped;
-            let mut pol = self.seatbelt_policy.lock().unwrap();
-            pol.deny_exec();
-            if !allow_unix_portals {
-                pol.deny_network();
-            }
-            let profile = pol.build_profile()?;
-            profile.apply()?;
+            filter.install()?;
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (allow_unix_portals, self.thread_scoped);
             return Err(ENOSYS);
         }
         let mut st = self.state.lock().unwrap();
@@ -1402,9 +1548,25 @@ impl HostPrivilegeRatchet {
         st.seccomp_filters_applied += 1;
         Ok(())
     }
-}
 
-impl PrivilegeRatchet for HostPrivilegeRatchet {
+    fn commit_initial_policy(&mut self) -> Result<(), i32> {
+        let mut sb = self.seatbelt.lock().unwrap();
+        sb.staged = false;
+        #[cfg(target_os = "macos")]
+        if sb.dirty {
+            self.apply_seatbelt_now(&mut sb)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            sb.dirty = false;
+        }
+        Ok(())
+    }
+
+    fn export_policy_bytes(&self) -> Option<Vec<u8>> {
+        Some(self.export_seatbelt_policy().encode())
+    }
+
     fn set_no_new_privs(&mut self) -> Result<(), i32> {
         apply_no_new_privs()?;
         let mut st = self.state.lock().unwrap();
@@ -1432,28 +1594,26 @@ impl PrivilegeRatchet for HostPrivilegeRatchet {
     }
 
     fn restrict_filesystem(&mut self, rules: &[FsPathRule], handled_access: u64) -> Result<(), i32> {
+        {
+            let mut sb = self.seatbelt.lock().unwrap();
+            sb.desired_policy.restrict_filesystem(rules);
+            sb.dirty = true;
+            #[cfg(target_os = "macos")]
+            if !sb.staged {
+                self.apply_seatbelt_now(&mut sb)?;
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             let ruleset = LandlockRuleset::new(handled_access)?;
             for rule in rules {
                 ruleset.add_path_beneath(&rule.host_path, rule.allowed_access)?;
             }
-            if self.thread_scoped {
-                ruleset.restrict_self_thread_only()?;
-            } else {
-                ruleset.restrict_self()?;
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let mut pol = self.seatbelt_policy.lock().unwrap();
-            pol.restrict_filesystem(rules);
-            let profile = pol.build_profile()?;
-            profile.apply()?;
+            ruleset.restrict_self()?;
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (rules, handled_access);
+            let _ = handled_access;
             return Err(ENOSYS);
         }
         let mut st = self.state.lock().unwrap();
@@ -1467,6 +1627,15 @@ impl PrivilegeRatchet for HostPrivilegeRatchet {
     }
 
     fn tighten_seccomp(&mut self, policy: OuterSeccompTightening) -> Result<(), i32> {
+        {
+            let mut sb = self.seatbelt.lock().unwrap();
+            sb.desired_policy.tighten(policy);
+            sb.dirty = true;
+            #[cfg(target_os = "macos")]
+            if !sb.staged {
+                self.apply_seatbelt_now(&mut sb)?;
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             let filter = match policy {
@@ -1484,22 +1653,10 @@ impl PrivilegeRatchet for HostPrivilegeRatchet {
                     SeccompFilter::strict_compute_allowlist()
                 }
             };
-            if self.thread_scoped {
-                filter.install_thread_only()?;
-            } else {
-                filter.install()?;
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let mut pol = self.seatbelt_policy.lock().unwrap();
-            pol.tighten(policy);
-            let profile = pol.build_profile()?;
-            profile.apply()?;
+            filter.install()?;
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = policy;
             return Err(ENOSYS);
         }
         let mut st = self.state.lock().unwrap();
@@ -1538,5 +1695,69 @@ mod tests {
         let f2 = SeccompFilter::deny_fs_writes(EACCES as u16);
         assert!(!f2.insns.is_empty());
         let _ = (EPERM, EINVAL);
+    }
+
+    #[test]
+    fn deny_fs_writes_covers_all_mutation_and_io_uring_syscalls() {
+        let filter = SeccompFilter::deny_fs_writes(EACCES as u16);
+        let ret_deny = SECCOMP_RET_ERRNO | u32::from(EACCES as u16);
+
+        let has_deny_rule = |nr: u32| -> bool {
+            filter.insns.windows(2).any(|pair| {
+                pair[0].code == (BPF_JMP | BPF_JEQ | BPF_K)
+                    && pair[0].jt == 0
+                    && pair[0].jf == 1
+                    && pair[0].k == nr
+                    && pair[1].code == (BPF_RET | BPF_K)
+                    && pair[1].k == ret_deny
+            })
+        };
+
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let required: &[u32] = &[
+            syscall::SYS_FCHMODAT2 as u32,
+            syscall::SYS_FALLOCATE as u32,
+            syscall::SYS_UTIME as u32,
+            syscall::SYS_UTIMES as u32,
+            syscall::SYS_FUTIMESAT as u32,
+            syscall::SYS_SETXATTR as u32,
+            syscall::SYS_LSETXATTR as u32,
+            syscall::SYS_FSETXATTR as u32,
+            syscall::SYS_REMOVEXATTR as u32,
+            syscall::SYS_LREMOVEXATTR as u32,
+            syscall::SYS_FREMOVEXATTR as u32,
+            syscall::SYS_CHOWN as u32,
+            syscall::SYS_FCHOWN as u32,
+            syscall::SYS_LCHOWN as u32,
+            syscall::SYS_FCHOWNAT as u32,
+            syscall::SYS_COPY_FILE_RANGE as u32,
+            syscall::SYS_IO_URING_SETUP as u32,
+            syscall::SYS_IO_URING_ENTER as u32,
+            syscall::SYS_IO_URING_REGISTER as u32,
+        ];
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let required: &[u32] = &[
+            452, // fchmodat2
+            47,  // fallocate
+            5,   // setxattr
+            6,   // lsetxattr
+            7,   // fsetxattr
+            14,  // removexattr
+            15,  // lremovexattr
+            16,  // fremovexattr
+            55,  // fchown
+            54,  // fchownat
+            285, // copy_file_range
+            425, // io_uring_setup
+            426, // io_uring_enter
+            427, // io_uring_register
+        ];
+
+        for &nr in required {
+            assert!(
+                has_deny_rule(nr),
+                "SeccompFilter::deny_fs_writes must deny syscall nr={nr}"
+            );
+        }
     }
 }

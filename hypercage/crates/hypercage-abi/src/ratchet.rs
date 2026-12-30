@@ -53,11 +53,46 @@ pub struct RatchetSnapshot {
     pub landlock_domains_applied: usize,
     pub seccomp_filters_applied: usize,
     pub cap_drops_applied: usize,
+    /// Number of post-sandbox tightening transitions on one-shot outer sandboxes
+    /// (such as macOS Seatbelt) that could not be re-applied in-process and were
+    /// instead recorded for child propagation.
+    pub deferred_tighten_count: u32,
     pub events: Vec<RatchetEvent>,
 }
 
 /// Safe interface for propagating guest privilege drops onto the outer host VMM.
 pub trait PrivilegeRatchet {
+    /// Enter staged initial-policy mode so startup confinement steps can be merged
+    /// into a single kernel commit (required on one-shot sandboxes like macOS Seatbelt).
+    fn begin_initial_policy_staging(&mut self) {}
+
+    /// Register explicit host Unix-socket paths permitted for outbound `connect()`
+    /// before committing the initial outer sandbox policy.
+    fn add_unix_socket_connect_paths(&mut self, _paths: &[PathBuf]) {}
+
+    /// Register explicit host directories permitted for `AF_UNIX` `bind()` and
+    /// `connect()` before committing the initial outer sandbox policy.
+    fn add_unix_socket_bind_dirs(&mut self, _dirs: &[PathBuf]) {}
+
+    /// Install the outer VMM baseline seccomp-bpf allowlist (Linux) or Seatbelt
+    /// baseline profile (macOS), optionally permitting broad outbound `AF_UNIX`
+    /// host portal sockets.
+    fn harden_vmm_baseline_with_portals(&mut self, _allow_unix_portals: bool) -> Result<(), i32> {
+        Ok(())
+    }
+
+    /// Commit any staged initial confinement policy to the host kernel.
+    /// No-op on platforms that stack filters incrementally (e.g. Linux).
+    fn commit_initial_policy(&mut self) -> Result<(), i32> {
+        Ok(())
+    }
+
+    /// Export the serialized outer sandbox policy (e.g. `SeatbeltPolicy`) for
+    /// cross-process fork snapshot propagation.
+    fn export_policy_bytes(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Irrevocably enable `PR_SET_NO_NEW_PRIVS` on the outer host VMM process.
     fn set_no_new_privs(&mut self) -> Result<(), i32>;
 
@@ -95,6 +130,13 @@ pub struct NoopPrivilegeRatchet {
 }
 
 impl PrivilegeRatchet for NoopPrivilegeRatchet {
+    fn harden_vmm_baseline_with_portals(&mut self, _allow_unix_portals: bool) -> Result<(), i32> {
+        let mut st = self.state.lock().unwrap();
+        st.no_new_privs = true;
+        st.seccomp_filters_applied += 1;
+        Ok(())
+    }
+
     fn set_no_new_privs(&mut self) -> Result<(), i32> {
         let mut st = self.state.lock().unwrap();
         st.no_new_privs = true;

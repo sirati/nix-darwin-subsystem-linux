@@ -25,7 +25,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// `sizeof(struct logger_entry)` (v4 Android log entry header).
 pub const LOGGER_ENTRY_HDR_SIZE: u16 = 28;
@@ -43,7 +44,16 @@ pub const LOGGER_ENTRY_MAX_LEN: usize = 5 * 1024;
 const LOGDR_RING_CAPACITY: usize = 4096;
 const LOGDR_MAX_CLIENTS: usize = 64;
 const LOGDR_MAX_REQ_BYTES: usize = 1024;
-const LOGDR_MAX_CLIENT_QUEUE: usize = LOGDR_RING_CAPACITY;
+/// Maximum pending records queued for a single streaming `logdr` reader.
+const LOGDR_MAX_CLIENT_QUEUE: usize = 256;
+/// Maximum time a newly accepted `logdr` client may sit idle before sending its
+/// initial command (`dumpAndClose` / `stream`), preventing idle slot exhaustion.
+const LOGDR_REQ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time a `logdr` client with pending output may make zero write progress
+/// before being evicted so stalled `stream` readers cannot pin slots or memory.
+const LOGDR_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum on-disk size of `android.log` before rotating to `android.log.1`.
+const LOGDW_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 fn priority_char(prio: u8) -> char {
     match prio {
@@ -201,7 +211,8 @@ pub fn decode_logdw_packet(data: &[u8]) -> Option<String> {
         return None;
     }
     let tid = u16::from_le_bytes([data[1], data[2]]);
-    let rest = &data[11..];
+    let end = data.len().min(11 + LOGGER_ENTRY_MAX_PAYLOAD);
+    let rest = &data[11..end];
     if rest.is_empty() {
         return None;
     }
@@ -222,13 +233,55 @@ pub fn decode_logdw_packet(data: &[u8]) -> Option<String> {
     Some(format!("{prio}/{tag}({tid}): {msg}"))
 }
 
+fn rotated_log_path(log_path: &Path) -> PathBuf {
+    let mut name = log_path
+        .file_name()
+        .map_or_else(|| std::ffi::OsString::from("android.log"), ToOwned::to_owned);
+    name.push(".1");
+    log_path.with_file_name(name)
+}
+
+fn write_log_line_bounded(
+    out: &mut File,
+    log_path: &Path,
+    log_file_bytes: &mut u64,
+    max_file_bytes: u64,
+    line: &str,
+) {
+    let line_bytes = (line.len() as u64).saturating_add(1);
+    if max_file_bytes > 0 && log_file_bytes.saturating_add(line_bytes) > max_file_bytes {
+        let _ = out.flush();
+        let backup = rotated_log_path(log_path);
+        let rotated = std::fs::rename(log_path, &backup).is_ok()
+            && OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(log_path)
+                .map(|fresh| {
+                    *out = fresh;
+                })
+                .is_ok();
+        if !rotated {
+            let _ = out.set_len(0);
+            let _ = out.seek(SeekFrom::Start(0));
+        }
+        *log_file_bytes = 0;
+    }
+    if writeln!(out, "{line}").is_ok() {
+        *log_file_bytes = log_file_bytes.saturating_add(line_bytes);
+    }
+}
+
 struct LogdrClient {
     stream: UnixStream,
+    accepted_at: Instant,
     in_buf: Vec<u8>,
     peer_read_eof: bool,
     query: Option<LogdrQuery>,
-    out_queue: VecDeque<LogRecord>,
+    out_queue: VecDeque<Arc<LogRecord>>,
     cur_frame: Option<(Box<[u8; LOGGER_ENTRY_MAX_LEN]>, usize)>,
+    stalled_since: Option<Instant>,
     close_after_flush: bool,
 }
 
@@ -287,11 +340,13 @@ impl LogdrClient {
         }
         Ok(Self {
             stream,
+            accepted_at: Instant::now(),
             in_buf: Vec::with_capacity(128),
             peer_read_eof: false,
             query: None,
             out_queue: VecDeque::new(),
             cur_frame: None,
+            stalled_since: None,
             close_after_flush: false,
         })
     }
@@ -300,12 +355,13 @@ impl LogdrClient {
         self.cur_frame.is_some() || !self.out_queue.is_empty()
     }
 
-    fn flush_out(&mut self) -> bool {
+    fn flush_out(&mut self, now: Instant) -> bool {
         #[cfg(target_os = "linux")]
         let flags = libc::MSG_NOSIGNAL;
         #[cfg(not(target_os = "linux"))]
         let flags = 0;
 
+        let mut wrote_any = false;
         loop {
             if let Some((ref frame, ref mut off)) = self.cur_frame {
                 let rem = &frame[*off..];
@@ -319,6 +375,7 @@ impl LogdrClient {
                     )
                 };
                 if n > 0 {
+                    wrote_any = true;
                     *off += n as usize;
                     if *off >= LOGGER_ENTRY_MAX_LEN {
                         self.cur_frame = None;
@@ -329,7 +386,7 @@ impl LogdrClient {
                 } else {
                     let err = io::Error::last_os_error();
                     match err.kind() {
-                        io::ErrorKind::WouldBlock => return true,
+                        io::ErrorKind::WouldBlock => break,
                         io::ErrorKind::Interrupted => continue,
                         _ => return false,
                     }
@@ -337,6 +394,7 @@ impl LogdrClient {
             }
 
             let Some(rec) = self.out_queue.front() else {
+                self.stalled_since = None;
                 return true;
             };
             let frame = rec.encode_logger_entry_frame();
@@ -350,9 +408,11 @@ impl LogdrClient {
                 )
             };
             if n == LOGGER_ENTRY_MAX_LEN as isize {
+                wrote_any = true;
                 self.out_queue.pop_front();
             } else if n > 0 {
                 // Partial send fallback (e.g. non-macOS SOCK_STREAM without SO_SNDLOWAT).
+                wrote_any = true;
                 self.out_queue.pop_front();
                 self.cur_frame = Some((Box::new(frame), n as usize));
             } else if n == 0 {
@@ -360,19 +420,31 @@ impl LogdrClient {
             } else {
                 let err = io::Error::last_os_error();
                 match err.kind() {
-                    io::ErrorKind::WouldBlock => return true,
+                    io::ErrorKind::WouldBlock => break,
                     io::ErrorKind::Interrupted => continue,
                     _ => return false,
                 }
             }
         }
+
+        if !self.has_pending_out() {
+            self.stalled_since = None;
+        } else if wrote_any {
+            self.stalled_since = Some(now);
+        } else {
+            self.stalled_since.get_or_insert(now);
+        }
+        true
     }
 
-    fn enqueue_record(&mut self, rec: &LogRecord) {
-        if self.out_queue.len() >= LOGDR_MAX_CLIENT_QUEUE {
+    fn enqueue_record(&mut self, rec: &Arc<LogRecord>, max_queue: usize) {
+        if max_queue == 0 {
             return;
         }
-        self.out_queue.push_back(rec.clone());
+        while self.out_queue.len() >= max_queue {
+            self.out_queue.pop_front();
+        }
+        self.out_queue.push_back(Arc::clone(rec));
     }
 }
 
@@ -385,10 +457,28 @@ pub struct AndroidLogdwListener {
 }
 
 impl AndroidLogdwListener {
-    /// Bind `AF_UNIX` `SOCK_DGRAM` at `socket_path` (`logdw`), append decoded log lines
-    /// to `log_path`, and serve a bounded in-memory ring buffer on sibling `logdr`
-    /// (`AF_UNIX` `SOCK_STREAM`, `0666`) for Android `logcat`.
+    /// Bind `AF_UNIX` `SOCK_DGRAM` at `socket_path` (`logdw`, `0600`), append
+    /// decoded log lines to `log_path`, and serve a bounded in-memory ring buffer
+    /// on sibling `logdr` (`AF_UNIX` `SOCK_STREAM`, `0600`) for Android `logcat`.
     pub fn spawn(socket_path: PathBuf, log_path: PathBuf) -> io::Result<Self> {
+        Self::spawn_with_limits(
+            socket_path,
+            log_path,
+            LOGDR_REQ_TIMEOUT,
+            LOGDR_STALL_TIMEOUT,
+            LOGDW_MAX_FILE_BYTES,
+            LOGDR_MAX_CLIENTS,
+        )
+    }
+
+    fn spawn_with_limits(
+        socket_path: PathBuf,
+        log_path: PathBuf,
+        req_timeout: Duration,
+        stall_timeout: Duration,
+        max_file_bytes: u64,
+        max_clients: usize,
+    ) -> io::Result<Self> {
         if let Some(parent) = socket_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -400,19 +490,21 @@ impl AndroidLogdwListener {
         let _ = std::fs::remove_file(&logdr_socket_path);
 
         let sock = UnixDatagram::bind(&socket_path)?;
-        // Android daemons run under multiple virtual/mapped UIDs; allow write to logdw.
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666))?;
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
         sock.set_nonblocking(true)?;
 
         let logdr_listener = UnixListener::bind(&logdr_socket_path)?;
-        std::fs::set_permissions(&logdr_socket_path, std::fs::Permissions::from_mode(0o666))?;
+        std::fs::set_permissions(&logdr_socket_path, std::fs::Permissions::from_mode(0o600))?;
         logdr_listener.set_nonblocking(true)?;
+
+        let expected_uid = wc_unix_ipc::current_euid();
 
         let mut out: File = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&log_path)?;
+        let mut log_file_bytes: u64 = 0;
 
         let wake = Arc::new(wc_unix_ipc::WakePipe::new()?);
         let thread_wake = Arc::clone(&wake);
@@ -425,7 +517,7 @@ impl AndroidLogdwListener {
             .spawn(move || {
                 let mut buf = vec![0u8; 65536];
                 let mut read_tmp = [0u8; 512];
-                let mut ring: VecDeque<LogRecord> = VecDeque::with_capacity(256);
+                let mut ring: VecDeque<Arc<LogRecord>> = VecDeque::with_capacity(256);
                 let mut clients: Vec<LogdrClient> = Vec::new();
 
                 while !stop_bg.load(Ordering::Acquire) {
@@ -435,16 +527,23 @@ impl AndroidLogdwListener {
                         match sock.recv(&mut buf) {
                             Ok(n) => {
                                 if let Some(line) = decode_logdw_packet(&buf[..n]) {
-                                    let _ = writeln!(out, "{line}");
+                                    write_log_line_bounded(
+                                        &mut out,
+                                        &log_path,
+                                        &mut log_file_bytes,
+                                        max_file_bytes,
+                                        &line,
+                                    );
                                     wrote_any = true;
                                 }
                                 if let Some(rec) = LogRecord::from_logdw_packet(&buf[..n]) {
+                                    let rec = Arc::new(rec);
                                     for c in &mut clients {
                                         if let Some(q) = c.query
                                             && !q.dump_and_close
                                             && q.matches(&rec)
                                         {
-                                            c.enqueue_record(&rec);
+                                            c.enqueue_record(&rec, LOGDR_MAX_CLIENT_QUEUE);
                                         }
                                     }
                                     if ring.len() >= LOGDR_RING_CAPACITY {
@@ -464,11 +563,28 @@ impl AndroidLogdwListener {
                         let _ = out.flush();
                     }
 
-                    // 2. Accept pending logdr connections.
+                    // 2. Evict idle logdr clients that failed to send an initial query
+                    //    within `req_timeout` and stalled readers with zero write progress
+                    //    for `stall_timeout`, then accept pending same-UID connections.
+                    let now = Instant::now();
+                    clients.retain(|c| {
+                        let req_ok = c.query.is_some()
+                            || now.saturating_duration_since(c.accepted_at) < req_timeout;
+                        let stall_ok = c.stalled_since.is_none_or(|t| {
+                            now.saturating_duration_since(t) < stall_timeout
+                        });
+                        req_ok && stall_ok
+                    });
+
                     loop {
                         match logdr_listener.accept() {
                             Ok((stream, _)) => {
-                                if clients.len() < LOGDR_MAX_CLIENTS
+                                let uid_ok = crate::protocol::peer_cred(stream.as_raw_fd())
+                                    .is_ok_and(|cred| cred.uid == expected_uid);
+                                if !uid_ok {
+                                    continue;
+                                }
+                                if clients.len() < max_clients
                                     && let Ok(c) = LogdrClient::new(stream)
                                 {
                                     clients.push(c);
@@ -480,12 +596,16 @@ impl AndroidLogdwListener {
                         }
                     }
 
-                    // 3. Flush ready client writes and drop completed dumpAndClose / dead clients.
+                    // 3. Flush ready client writes and drop completed dumpAndClose / stalled / dead clients.
+                    let now = Instant::now();
                     let mut idx = 0;
                     while idx < clients.len() {
-                        let ok = clients[idx].flush_out();
+                        let ok = clients[idx].flush_out(now);
                         let done = clients[idx].close_after_flush && !clients[idx].has_pending_out();
-                        if !ok || done {
+                        let stalled = clients[idx]
+                            .stalled_since
+                            .is_some_and(|t| now.saturating_duration_since(t) >= stall_timeout);
+                        if !ok || done || stalled {
                             clients.swap_remove(idx);
                         } else {
                             idx += 1;
@@ -493,6 +613,30 @@ impl AndroidLogdwListener {
                     }
 
                     // 4. Block event-driven on [wake_rd, logdw, logdr_listener, ...clients].
+                    //    Only arm a finite poll timeout while at least one client has not yet
+                    //    sent its initial query or is currently write-stalled; healthy idle
+                    //    streaming readers and idle daemons sleep with -1.
+                    let now = Instant::now();
+                    let poll_timeout_ms: libc::c_int = clients
+                        .iter()
+                        .filter_map(|c| {
+                            if c.query.is_none() {
+                                Some(
+                                    req_timeout
+                                        .saturating_sub(now.saturating_duration_since(c.accepted_at)),
+                                )
+                            } else {
+                                c.stalled_since.map(|t| {
+                                    stall_timeout.saturating_sub(now.saturating_duration_since(t))
+                                })
+                            }
+                        })
+                        .min()
+                        .map_or(-1, |rem| {
+                            let ms = rem.as_millis().clamp(1, libc::c_int::MAX as u128);
+                            ms as libc::c_int
+                        });
+
                     let mut pfds = Vec::with_capacity(clients.len() + 3);
                     pfds.push(wc_unix_ipc::PollEntry::new(
                         thread_wake.read_fd(),
@@ -514,7 +658,7 @@ impl AndroidLogdwListener {
                         pfds.push(wc_unix_ipc::PollEntry::new(c.stream.as_fd(), ev));
                     }
 
-                    if wc_unix_ipc::poll_fds(&mut pfds, -1).is_err() {
+                    if wc_unix_ipc::poll_fds(&mut pfds, poll_timeout_ms).is_err() {
                         break;
                     }
                     let ready: Vec<_> = pfds.into_iter().map(|p| p.revents).collect();
@@ -524,6 +668,7 @@ impl AndroidLogdwListener {
                     }
 
                     // 5. Handle readable/writable/closed logdr clients.
+                    let now = Instant::now();
                     let mut remove_indices: Vec<usize> = Vec::new();
                     for (ci, c) in clients.iter_mut().enumerate() {
                         let rev = ready[3 + ci];
@@ -561,16 +706,21 @@ impl AndroidLogdwListener {
                                     let query = parse_logdr_request(&req_str);
                                     c.query = Some(query);
                                     c.close_after_flush = query.dump_and_close;
-                                    let matching: Vec<&LogRecord> =
+                                    let matching: Vec<&Arc<LogRecord>> =
                                         ring.iter().filter(|r| query.matches(r)).collect();
                                     let start = match query.tail {
                                         Some(t) if t < matching.len() => matching.len() - t,
                                         _ => 0,
                                     };
+                                    let max_q = if query.dump_and_close {
+                                        LOGDR_RING_CAPACITY
+                                    } else {
+                                        LOGDR_MAX_CLIENT_QUEUE
+                                    };
                                     for rec in &matching[start..] {
-                                        c.enqueue_record(rec);
+                                        c.enqueue_record(rec, max_q);
                                     }
-                                    if !c.flush_out() {
+                                    if !c.flush_out(now) {
                                         alive = false;
                                     }
                                 } else if c.peer_read_eof {
@@ -581,10 +731,13 @@ impl AndroidLogdwListener {
                                 alive = false;
                             }
                         }
-                        if alive && (rev & libc::POLLOUT) != 0 && !c.flush_out() {
+                        if alive && (rev & libc::POLLOUT) != 0 && !c.flush_out(now) {
                             alive = false;
                         }
-                        if !alive || (c.close_after_flush && !c.has_pending_out()) {
+                        let stalled = c
+                            .stalled_since
+                            .is_some_and(|t| now.saturating_duration_since(t) >= stall_timeout);
+                        if !alive || stalled || (c.close_after_flush && !c.has_pending_out()) {
                             remove_indices.push(ci);
                         }
                     }
@@ -901,6 +1054,174 @@ mod tests {
             assert_eq!(rec.sec, 5000 + i as u32);
         }
 
+        listener.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logdw_and_logdr_use_0600_mode_and_evict_idle_clients_after_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "wc-logdr-r7-sec-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sock_path = dir.join("logdw");
+        let log_path = dir.join("android.log");
+        let listener = AndroidLogdwListener::spawn_with_limits(
+            sock_path.clone(),
+            log_path.clone(),
+            Duration::from_millis(120),
+            LOGDR_STALL_TIMEOUT,
+            LOGDW_MAX_FILE_BYTES,
+            LOGDR_MAX_CLIENTS,
+        )
+        .unwrap();
+        let logdr_path = listener.logdr_socket_path().to_path_buf();
+
+        // Both sockets must be strictly 0600.
+        assert_eq!(
+            std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&logdr_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let writer = UnixDatagram::unbound().unwrap();
+        writer
+            .send_to(&make_logdw_pkt(0, 7, 100, 1, 4, "SecTag", "alive"), &sock_path)
+            .unwrap();
+
+        // One active streaming client + 63 idle clients fill all 64 logdr slots.
+        let mut streamer = UnixStream::connect(&logdr_path).unwrap();
+        streamer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        streamer.write_all(b"stream lids=0").unwrap();
+        let first = read_one_logcat_record(&mut streamer).expect("initial stream entry");
+        assert_eq!(first.tid, 7);
+
+        let mut idle_clients = Vec::new();
+        for _ in 0..(LOGDR_MAX_CLIENTS - 1) {
+            idle_clients.push(UnixStream::connect(&logdr_path).unwrap());
+        }
+
+        // Wait past the 120ms request timeout: all 63 idle clients must be evicted,
+        // freeing slots for a new dumpAndClose client while the streamer stays alive.
+        thread::sleep(Duration::from_millis(250));
+
+        let mut dump = UnixStream::connect(&logdr_path).unwrap();
+        dump.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        dump.write_all(b"dumpAndClose lids=0").unwrap();
+        let dumped = read_all_logcat_records(&mut dump);
+        assert_eq!(dumped.len(), 1);
+        assert_eq!(dumped[0].tid, 7);
+
+        // Streaming client must still receive new live entries.
+        writer
+            .send_to(&make_logdw_pkt(0, 8, 101, 2, 4, "SecTag", "still-live"), &sock_path)
+            .unwrap();
+        let second = read_one_logcat_record(&mut streamer).expect("live stream entry");
+        assert_eq!(second.tid, 8);
+
+        drop(idle_clients);
+        drop(streamer);
+        listener.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round8_logdw_clamps_and_rotates_and_evicts_stalled_stream_readers() {
+        let dir = std::env::temp_dir().join(format!(
+            "wc-logdr-r8-stall-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sock_path = dir.join("logdw");
+        let log_path = dir.join("android.log");
+        let max_file_bytes = 32 * 1024;
+        let max_clients = 8usize;
+        let listener = AndroidLogdwListener::spawn_with_limits(
+            sock_path.clone(),
+            log_path.clone(),
+            Duration::from_millis(120),
+            Duration::from_millis(180),
+            max_file_bytes,
+            max_clients,
+        )
+        .unwrap();
+        let logdr_path = listener.logdr_socket_path().to_path_buf();
+
+        // Oversized packet (> LOGGER_ENTRY_MAX_PAYLOAD) is clamped in decode_logdw_packet.
+        let huge_msg = "X".repeat(12_000);
+        let huge_pkt = make_logdw_pkt(0, 9, 100, 1, 4, "ClampTag", &huge_msg);
+        let decoded = decode_logdw_packet(&huge_pkt).unwrap();
+        assert!(decoded.len() <= LOGGER_ENTRY_MAX_PAYLOAD + 64);
+
+        // One active streaming client + (max_clients - 1) stalled non-reading stream clients saturate all slots.
+        let mut active = UnixStream::connect(&logdr_path).unwrap();
+        active.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        active.write_all(b"stream lids=0").unwrap();
+
+        let mut stalled = Vec::new();
+        for _ in 0..(max_clients - 1) {
+            let mut s = UnixStream::connect(&logdr_path).unwrap();
+            s.write_all(b"stream lids=0").unwrap();
+            stalled.push(s);
+        }
+        thread::sleep(Duration::from_millis(40));
+
+        // Flood 120x 4 KiB datagrams to overflow stalled clients' socket send buffers and
+        // trigger android.log rotation while draining the active reader continuously.
+        let writer = UnixDatagram::unbound().unwrap();
+        let big_msg = "A".repeat(3800);
+        let active_drain = thread::spawn(move || {
+            let mut count = 0usize;
+            while count < 120 {
+                if read_one_logcat_record(&mut active).is_some() {
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            (active, count)
+        });
+        for i in 0..120u16 {
+            let pkt = make_logdw_pkt(0, 200 + i, 1000 + u32::from(i), 0, 4, "Flood", &big_msg);
+            writer.send_to(&pkt, &sock_path).unwrap();
+        }
+        let (mut active, drained) = active_drain.join().unwrap();
+        assert_eq!(drained, 120, "active reader must receive all 120 flooded entries");
+
+        // Verify android.log stayed bounded by rotation.
+        let log_len = std::fs::metadata(&log_path).unwrap().len();
+        assert!(
+            log_len <= max_file_bytes + 4096,
+            "android.log exceeded cap: {log_len} > {max_file_bytes}"
+        );
+        assert!(
+            rotated_log_path(&log_path).exists(),
+            "expected rotated android.log.1 backup file"
+        );
+
+        // Wait past the 180ms stall timeout: all 63 stalled stream readers must be evicted,
+        // freeing slots for client 65 while the active reader remains alive.
+        thread::sleep(Duration::from_millis(320));
+
+        let mut client65 = UnixStream::connect(&logdr_path).unwrap();
+        client65.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client65.write_all(b"dumpAndClose lids=0 tail=2").unwrap();
+        let dumped = read_all_logcat_records(&mut client65);
+        assert_eq!(dumped.len(), 2);
+
+        // Active healthy stream reader must still receive new entries.
+        writer
+            .send_to(&make_logdw_pkt(0, 777, 9999, 1, 4, "StillAlive", "ok"), &sock_path)
+            .unwrap();
+        let live = read_one_logcat_record(&mut active).expect("active reader still alive");
+        assert_eq!(live.tid, 777);
+
+        drop(stalled);
+        drop(active);
         listener.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }

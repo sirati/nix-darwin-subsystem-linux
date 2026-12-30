@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use hypercage_abi::errno::{self, ECHILD, EFAULT, EINVAL, EIO, ENOSYS, EPERM, ESRCH};
 use hypercage_abi::hypervisor::{Aarch64Regs, Arch, HypervisorVcpu, VcpuRegs};
 use hypercage_abi::memory::{GuestMemory, PagePerms, SharedGuestMemory};
-use hypercage_abi::ratchet::NoopPrivilegeRatchet;
+use hypercage_host_security::{HostPrivilegeRatchet, SeatbeltPolicy};
 use hypercage_abi::structs::{GuestRegs, LinuxSigAction, LinuxSigInfo};
 use hypercage_abi::syscall::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, FUTEX_BITSET_MATCH_ANY,
@@ -37,8 +37,8 @@ use hypercage_hvf::{DarwinUserX86Vm, HvfConfig, HvfVcpuKicker, HvfVm};
 use hypercage_kernel::{
     EventBus, ForkBindMount, ForkFdKind, ForkFdSpec, ForkRequest, ForkTmpfsEntry, ForkTmpfsMount,
     FutexTable, GuestKernel, IdMapExtent, InitialMapping, KernelConfig, KillRequest, LoadedImage,
-    PendingSignal, ProcessControlHooks, SetgroupsState, SignalState, StdioMode, UserNsState,
-    VirtNetContext, Wait4Request, WaitIdRequest,
+    PendingSignal, ProcWritableKind, ProcessControlHooks, SetgroupsState, SignalState, StdioMode,
+    UserNsState, VirtNetContext, Wait4Request, WaitIdRequest,
 };
 use hypercage_kvm::process::LinuxHostFileLockBackend;
 use hypercage_sys::{
@@ -88,6 +88,17 @@ const CTRL_PTRACE_REPLY: u32 = 28;
 const CTRL_PIPE_WRITE: u32 = 29;
 const CTRL_EPOLL_CLAIM: u32 = 30;
 const CTRL_EPOLL_CLAIM_REPLY: u32 = 31;
+const CTRL_CHILD_USERNS: u32 = 32;
+
+fn sigchld_si_code_from_wstatus(wstatus: i32) -> i32 {
+    if (wstatus & 0x7F) == 0 {
+        CLD_EXITED
+    } else if (wstatus & 0x80) != 0 {
+        CLD_DUMPED
+    } else {
+        CLD_KILLED
+    }
+}
 
 fn guest_regs_to_linux_user_regs(r: &GuestRegs, fs_base: u64) -> [u8; 216] {
     let words: [u64; 27] = [
@@ -189,12 +200,16 @@ pub struct HvfLocalRuntime {
 
 impl HvfLocalRuntime {
     pub fn queue_incoming_signal(&self, signum: u32, sender_pid: i32) {
+        self.queue_incoming_signal_with_code(signum, sender_pid, SI_USER);
+    }
+
+    pub fn queue_incoming_signal_with_code(&self, signum: u32, sender_pid: i32, si_code: i32) {
         if signum == 0 || signum > 64 {
             return;
         }
         let _ = self.signals.queue_to_process(PendingSignal {
             signum,
-            si_code: SI_USER,
+            si_code,
             si_pid: sender_pid,
             si_uid: self.uid,
             si_value: None,
@@ -463,6 +478,17 @@ impl ParentCtrlLink {
                             if let Ok(mut g) = lock.lock() {
                                 *g = Some(a);
                                 cv.notify_all();
+                            }
+                        }
+                        CTRL_CHILD_USERNS => {
+                            let kind_code = a as u8;
+                            let len = (b as usize).min(4096);
+                            let mut payload = vec![0u8; len];
+                            if !payload.is_empty() && read_half.read_exact(&mut payload).is_err() {
+                                break;
+                            }
+                            if let Some(ref fs) = runtime.fs {
+                                fs.apply_forwarded_userns_write(kind_code, &payload);
                             }
                         }
                         _ => {}
@@ -939,6 +965,10 @@ impl ProcessControlHooks for HvfProcessHooks {
         }
     }
 
+    fn sync_shm_nattch(&self) {
+        let _ = self.children.child_proc_state(-1);
+    }
+
     fn on_exec_path(&self, path_hash: u64) {
         if let Some(ref p) = self.parent_ctrl {
             p.send_exec_path(path_hash);
@@ -1037,6 +1067,17 @@ impl ProcessControlHooks for HvfProcessHooks {
             Some(self.children.try_claim_epoll_exclusive(pipe_ino))
         }
     }
+
+    fn on_child_userns_write(&self, pid: u32, kind: ProcWritableKind, data: &[u8]) {
+        let kind_code: u8 = match kind {
+            ProcWritableKind::PidSetgroups(_) => 1,
+            ProcWritableKind::PidUidMap(_) => 2,
+            ProcWritableKind::PidGidMap(_) => 3,
+            _ => return,
+        };
+        self.children
+            .forward_child_userns_write(pid as i32, kind_code, data);
+    }
 }
 
 /// Container namespace, mount table, capability, and PID-namespace state
@@ -1053,6 +1094,16 @@ pub struct ForkSharedVma {
     pub file_offset: u64,
     pub writable: bool,
     pub host_path: String,
+}
+
+/// Serializable per-mount decentralized FUSE `DaemonSocket` descriptor propagated
+/// across `HvfForkSnapshot` so forked / multi-process children directly dial the
+/// daemon's `AF_UNIX` endpoint and receive passthrough FDs via `SCM_RIGHTS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkFuseDaemonMount {
+    pub mountpoint: String,
+    pub socket_path: String,
+    pub flags: u32,
 }
 
 /// `mount(MS_BIND)`, `mount("tmpfs")`, `pivot_root`, `chroot`, `capset`) achieve
@@ -1086,6 +1137,11 @@ pub struct HvfForkContainerState {
     pub sysvipc_fd_count: u32,
     pub growsdown_vmas: Vec<u64>,
     pub tsc_mode: u32,
+    pub has_fuse_broker: bool,
+    pub allow_wayland: bool,
+    pub ratchet_policy: Option<SeatbeltPolicy>,
+    pub fuse_daemon_socket_dir: String,
+    pub fuse_daemon_mounts: Vec<ForkFuseDaemonMount>,
 }
 
 impl Default for HvfForkContainerState {
@@ -1118,6 +1174,11 @@ impl Default for HvfForkContainerState {
             sysvipc_fd_count: 0,
             growsdown_vmas: Vec::new(),
             tsc_mode: 1,
+            has_fuse_broker: false,
+            allow_wayland: false,
+            ratchet_policy: None,
+            fuse_daemon_socket_dir: String::new(),
+            fuse_daemon_mounts: Vec::new(),
         }
     }
 }
@@ -1314,7 +1375,9 @@ impl HvfForkSnapshot {
             u8::from(c.in_user_ns)
                 | (u8::from(c.user_ns.active) << 1)
                 | (u8::from(c.guest_no_new_privs) << 2)
-                | (u8::from(c.user_ns.setgroups == SetgroupsState::Deny) << 3),
+                | (u8::from(c.user_ns.setgroups == SetgroupsState::Deny) << 3)
+                | (u8::from(c.has_fuse_broker) << 4)
+                | (u8::from(c.allow_wayland) << 5),
         );
         out.push(c.dumpable);
         out.extend_from_slice(&c.umask.to_le_bytes());
@@ -1408,6 +1471,22 @@ impl HvfForkSnapshot {
             out.extend_from_slice(&va.to_le_bytes());
         }
         out.extend_from_slice(&c.tsc_mode.to_le_bytes());
+        if let Some(ref pol) = c.ratchet_policy {
+            let blob = pol.encode();
+            out.extend_from_slice(b"M6B0");
+            out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            out.extend_from_slice(&blob);
+        }
+        if !c.fuse_daemon_socket_dir.is_empty() || !c.fuse_daemon_mounts.is_empty() {
+            out.extend_from_slice(b"M6E0");
+            write_str(&mut out, &c.fuse_daemon_socket_dir);
+            out.extend_from_slice(&(c.fuse_daemon_mounts.len() as u32).to_le_bytes());
+            for dm in &c.fuse_daemon_mounts {
+                write_str(&mut out, &dm.mountpoint);
+                write_str(&mut out, &dm.socket_path);
+                out.extend_from_slice(&dm.flags.to_le_bytes());
+            }
+        }
         out
     }
 
@@ -1625,7 +1704,7 @@ impl HvfForkSnapshot {
                     entries,
                 });
             }
-            HvfForkContainerState {
+            let mut container = HvfForkContainerState {
                 parent_view_pid,
                 in_user_ns: (cflags & 1) != 0,
                 user_ns: UserNsState {
@@ -1768,7 +1847,41 @@ impl HvfForkSnapshot {
                 } else {
                     1
                 },
+                has_fuse_broker: (cflags & 16) != 0,
+                allow_wayland: (cflags & 32) != 0,
+                ratchet_policy: if cur.len() >= 8 && &cur[..4] == b"M6B0" {
+                    cur = &cur[4..];
+                    let plen = read_u32(&mut cur)? as usize;
+                    if cur.len() < plen {
+                        return Err(EINVAL);
+                    }
+                    let pol = SeatbeltPolicy::decode(&cur[..plen])?;
+                    cur = &cur[plen..];
+                    Some(pol)
+                } else {
+                    None
+                },
+                fuse_daemon_socket_dir: String::new(),
+                fuse_daemon_mounts: Vec::new(),
+            };
+            if cur.len() >= 8 && &cur[..4] == b"M6E0" {
+                cur = &cur[4..];
+                container.fuse_daemon_socket_dir = read_str(&mut cur)?;
+                let n_dm = read_u32(&mut cur)? as usize;
+                let mut dms = Vec::with_capacity(n_dm);
+                for _ in 0..n_dm {
+                    let mountpoint = read_str(&mut cur)?;
+                    let socket_path = read_str(&mut cur)?;
+                    let flags = read_u32(&mut cur)?;
+                    dms.push(ForkFuseDaemonMount {
+                        mountpoint,
+                        socket_path,
+                        flags,
+                    });
+                }
+                container.fuse_daemon_mounts = dms;
             }
+            container
         } else {
             HvfForkContainerState {
                 parent_view_pid: child_pid,
@@ -1954,7 +2067,43 @@ impl HvfChildrenState {
             let ch = g.running.remove(pos);
             g.exited.push((ch.guest_pid, wstatus, ch.pgid));
         }
+        drop(g);
+        let rt = self.local_runtime.lock().unwrap().clone();
+        if let Some(ref r) = rt {
+            r.queue_incoming_signal_with_code(
+                SIGCHLD,
+                guest_pid,
+                sigchld_si_code_from_wstatus(wstatus),
+            );
+        }
         self.cvar.notify_all();
+    }
+
+    pub fn forward_child_userns_write(&self, guest_pid: i32, kind_code: u8, data: &[u8]) {
+        if data.len() > 4096 {
+            return;
+        }
+        let tx = {
+            let g = self.inner.lock().unwrap();
+            g.running
+                .iter()
+                .find(|c| c.guest_pid == guest_pid)
+                .and_then(|c| c.ctrl_tx.clone())
+        };
+        if let Some(tx_arc) = tx {
+            if let Ok(mut s) = tx_arc.lock() {
+                let hdr = encode_ctrl(
+                    CTRL_CHILD_USERNS,
+                    u32::from(kind_code),
+                    data.len() as u32,
+                    0,
+                );
+                let _ = s.write_all(&hdr);
+                if !data.is_empty() {
+                    let _ = s.write_all(data);
+                }
+            }
+        }
     }
 
     pub fn record_pipe_write(&self, pipe_ino: u64) {
@@ -2066,7 +2215,11 @@ impl HvfChildrenState {
                                 }
                             }
                             if let Some(ref r) = rt_exit {
-                                r.queue_incoming_signal(SIGCHLD, guest_pid);
+                                r.queue_incoming_signal_with_code(
+                                    SIGCHLD,
+                                    guest_pid,
+                                    sigchld_si_code_from_wstatus(b as i32),
+                                );
                             }
                             this.cvar.notify_all();
                             primary_reaped = true;
@@ -2090,7 +2243,11 @@ impl HvfChildrenState {
                                 if let Some(ref map) = r.child_wstatus {
                                     map.lock().unwrap().insert(a as i32, b as i32);
                                 }
-                                r.queue_incoming_signal(SIGCHLD, a as i32);
+                                r.queue_incoming_signal_with_code(
+                                    SIGCHLD,
+                                    a as i32,
+                                    sigchld_si_code_from_wstatus(b as i32),
+                                );
                             }
                             this.finish_inproc_child(a as i32, b as i32);
                             this.cvar.notify_all();
@@ -2415,7 +2572,7 @@ impl HvfChildrenState {
                             }
                             let rt = this.local_runtime.lock().unwrap().clone();
                             if let Some(ref r) = rt {
-                                r.queue_incoming_signal(SIGCHLD, guest_pid);
+                                r.queue_incoming_signal_with_code(SIGCHLD, guest_pid, CLD_STOPPED);
                             }
                             this.cvar.notify_all();
                         }
@@ -2432,7 +2589,11 @@ impl HvfChildrenState {
                             }
                             let rt = this.local_runtime.lock().unwrap().clone();
                             if let Some(ref r) = rt {
-                                r.queue_incoming_signal(SIGCHLD, guest_pid);
+                                r.queue_incoming_signal_with_code(
+                                    SIGCHLD,
+                                    guest_pid,
+                                    CLD_CONTINUED,
+                                );
                             }
                             this.cvar.notify_all();
                         }
@@ -2517,7 +2678,11 @@ impl HvfChildrenState {
                         if let Some(ref map) = r.child_wstatus {
                             map.lock().unwrap().insert(final_gp, final_ws);
                         }
-                        r.queue_incoming_signal(SIGCHLD, final_gp);
+                        r.queue_incoming_signal_with_code(
+                            SIGCHLD,
+                            final_gp,
+                            sigchld_si_code_from_wstatus(final_ws),
+                        );
                     }
                     exited_flag.store(true, Ordering::Release);
                     this.cvar.notify_all();
@@ -2809,6 +2974,10 @@ impl HvfChildrenState {
         }
         if ch.last_signal != 9 {
             ch.last_signal = signum;
+        }
+        let is_stop_sig = matches!(signum, 19 | 20 | 21 | 22);
+        if (!is_stop_sig && ch.proc_state == 'S') || matches!(signum, 9 | 18) {
+            ch.proc_state = 'R';
         }
         // SIGKILL (9) terminates the child process immediately on the host when targeting directly.
         if signum == 9 && target_pgid == 0 && ch.host_pid > 0 {
@@ -3507,6 +3676,32 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
             sysvipc_fd_count: sysvipc_shm_fds.len() as u32,
             growsdown_vmas: kernel.vma.growsdown_starts(),
             tsc_mode: kernel.tsc_mode.load(Ordering::Acquire),
+            has_fuse_broker: kernel.fs.fuse_broker().is_some(),
+            allow_wayland: kernel.fs.capability_policy().allow_wayland,
+            ratchet_policy: kernel
+                .ratchet
+                .export_policy_bytes()
+                .and_then(|b| SeatbeltPolicy::decode(&b).ok()),
+            fuse_daemon_socket_dir: kernel
+                .fs
+                .fuse_broker()
+                .and_then(|b| b.daemon_socket_dir())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            fuse_daemon_mounts: kernel
+                .fs
+                .fuse_broker()
+                .map(|b| {
+                    b.daemon_socket_mounts()
+                        .into_iter()
+                        .map(|m| ForkFuseDaemonMount {
+                            mountpoint: m.mountpoint,
+                            socket_path: m.socket_path.to_string_lossy().into_owned(),
+                            flags: m.flags,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         },
     };
 
@@ -3570,6 +3765,10 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
     drop(status_tx);
     drop(snap_rx);
     drop(boot_parent);
+    // Child has ACKed all SCM_RIGHTS FD batches; drop any parent-side `pending_slave`
+    // handles transferred to the child so closing the slave in the child immediately
+    // triggers master EOF / POLLHUP / -EIO.
+    kernel.fs.release_exported_pty_pending_slaves();
     // Now that the child has acknowledged `recvmsg` and is draining `snap_rx` via
     // `read_to_end`, stream the full snapshot synchronously before returning so a
     // parent that exits immediately after `fork()` (e.g. `prctl03` double-fork)
@@ -3592,6 +3791,13 @@ pub fn spawn_hvf_fork_child<M: GuestMemory, R: hypercage_abi::ratchet::Privilege
     }
     children.broadcast_pid_map(host_pid, req.child_guest_pid);
 
+    if req.clone_newuser {
+        kernel
+            .proc_pid_maps
+            .lock()
+            .unwrap()
+            .register_user_ns(req.child_guest_pid as u32);
+    }
     let exited_flag = Arc::new(AtomicBool::new(false));
     kernel
         .known_children
@@ -4056,6 +4262,24 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
         kcfg.exe_path = snap.exe_path.clone();
         kcfg.allow_io_uring = snap.allow_io_uring;
         kcfg.allow_container_bpf_keyring = snap.allow_container_bpf_keyring;
+        if snap.container.has_fuse_broker || !snap.container.fuse_daemon_mounts.is_empty() {
+            let broker = Arc::new(crate::FuseBroker::new());
+            if !snap.container.fuse_daemon_socket_dir.is_empty() {
+                broker.set_daemon_socket_dir(PathBuf::from(&snap.container.fuse_daemon_socket_dir));
+            }
+            for dm in &snap.container.fuse_daemon_mounts {
+                let _ = hypercage_kernel::attach_remote_fuse_mount(
+                    &broker,
+                    &dm.mountpoint,
+                    PathBuf::from(&dm.socket_path),
+                    dm.flags,
+                );
+            }
+            kcfg.fuse_broker = Some(broker);
+        }
+        if snap.container.allow_wayland {
+            kcfg.capability_policy.allow_wayland = true;
+        }
         if snap.allow_io_uring || snap.container.virt_net_enabled {
             kcfg.no_net = false;
             let vnet = VirtNetContext::default_isolated();
@@ -4086,12 +4310,12 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
             interp_base: None,
             initial_mappings: init_maps,
         };
-        let mut kernel = GuestKernel::new(
-            kcfg,
-            &loaded,
-            StdioMode::InheritHost,
-            NoopPrivilegeRatchet::default(),
-        )?;
+        let child_ratchet = match snap.container.ratchet_policy.clone() {
+            Some(pol) => HostPrivilegeRatchet::from_seatbelt_policy(pol),
+            None => HostPrivilegeRatchet::new(),
+        };
+        let mut kernel =
+            GuestKernel::new(kcfg, &loaded, StdioMode::InheritHost, child_ratchet)?;
         let pid_base = (((std::process::id() as i32) & 0x3FFF) * 64) + 100_000;
         kernel.next_child_pid.store(pid_base, Ordering::Release);
         if !snap.container.sysvipc_blob.is_empty() {
@@ -4323,6 +4547,24 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
     kcfg.exe_path = snap.exe_path.clone();
     kcfg.allow_io_uring = snap.allow_io_uring;
     kcfg.allow_container_bpf_keyring = snap.allow_container_bpf_keyring;
+    if snap.container.has_fuse_broker || !snap.container.fuse_daemon_mounts.is_empty() {
+        let broker = Arc::new(crate::FuseBroker::new());
+        if !snap.container.fuse_daemon_socket_dir.is_empty() {
+            broker.set_daemon_socket_dir(PathBuf::from(&snap.container.fuse_daemon_socket_dir));
+        }
+        for dm in &snap.container.fuse_daemon_mounts {
+            let _ = hypercage_kernel::attach_remote_fuse_mount(
+                &broker,
+                &dm.mountpoint,
+                PathBuf::from(&dm.socket_path),
+                dm.flags,
+            );
+        }
+        kcfg.fuse_broker = Some(broker);
+    }
+    if snap.container.allow_wayland {
+        kcfg.capability_policy.allow_wayland = true;
+    }
     if snap.allow_io_uring || snap.container.virt_net_enabled {
         kcfg.no_net = false;
         let vnet = VirtNetContext::default_isolated();
@@ -4353,8 +4595,12 @@ pub fn run_hvf_fork_child(bootstrap_fd: i32) -> Result<i32, SandboxError> {
         interp_base: None,
         initial_mappings: init_maps,
     };
+    let child_ratchet = match snap.container.ratchet_policy.clone() {
+        Some(pol) => HostPrivilegeRatchet::from_seatbelt_policy(pol),
+        None => HostPrivilegeRatchet::new(),
+    };
     let mut kernel =
-        GuestKernel::new(kcfg, &loaded, StdioMode::InheritHost, NoopPrivilegeRatchet::default())?;
+        GuestKernel::new(kcfg, &loaded, StdioMode::InheritHost, child_ratchet)?;
     // Give each forked HVF child a disjoint guest child-PID range seeded from its unique
     // host OS PID so sibling subprocesses (e.g. `kill10`) never allocate colliding guest PIDs.
     let pid_base = (((std::process::id() as i32) & 0x3FFF) * 64) + 100_000;
@@ -4846,6 +5092,100 @@ mod tests {
         let mut pipe_out = [0u8; 11];
         assert_eq!(child_fs.read(rfds[0], &mut pipe_out).unwrap(), 11);
         assert_eq!(&pipe_out, b"scm-pipe-ok");
+
+        // 5. H2-9: Closing all slave FDs causes parent PTY master read to return -EIO promptly.
+        assert_eq!(parent_fs.close(sfd), Ok(()));
+        assert_eq!(child_fs.close(sfd), Ok(()));
+        let mut eof_buf = [0u8; 8];
+        assert_eq!(parent_fs.read(mfd, &mut eof_buf), Err(EIO));
+
+        // 5b. H2-9: Forking AFTER `/dev/ptmx` open and BEFORE `/dev/pts/<n>` open transfers
+        //     `PtyPendingSlave` over SCM_RIGHTS and releases the parent copy cleanly so
+        //     closing the child's slave triggers master `-EIO` without hanging.
+        let mfd2 = parent_fs
+            .openat(hypercage_abi::syscall::AT_FDCWD, "/dev/ptmx", 2, &snap)
+            .unwrap();
+        let (pty2_idx, _) = parent_fs.pty_index(mfd2).unwrap();
+        let (specs2, raw_fds2) = parent_fs.export_fork_fd_specs();
+        assert!(specs2.iter().any(|s| s.kind == ForkFdKind::PtyPendingSlave));
+        let (tx_b2, rx_b2) = UnixStream::pair().unwrap();
+        hypercage_sys::unix_sendmsg_fds(tx_b2.as_raw_fd(), b"P", &raw_fds2, 0).unwrap();
+        let mut fbuf2 = [0u8; 4];
+        let (_, _, recv_files2, _) =
+            hypercage_sys::unix_recvmsg_ancillary(rx_b2.as_raw_fd(), &mut fbuf2, 0).unwrap();
+        parent_fs.release_exported_pty_pending_slaves();
+        let mut child2_fs = JailedFs::new(&tmp, true, &[], StdioMode::Capture).unwrap();
+        child2_fs.set_host_lock_backend(Arc::clone(&backend));
+        child2_fs.import_fork_fd_specs(&specs2, recv_files2);
+        let c2_sfd = child2_fs
+            .openat(
+                hypercage_abi::syscall::AT_FDCWD,
+                &format!("/dev/pts/{pty2_idx}"),
+                2,
+                &snap,
+            )
+            .unwrap();
+        assert_eq!(child2_fs.write(c2_sfd, b"CHILD!", 0).unwrap(), 6);
+        assert_eq!(child2_fs.close(c2_sfd), Ok(()));
+        drop(child2_fs);
+        let mut c2_buf = [0u8; 6];
+        assert_eq!(parent_fs.read(mfd2, &mut c2_buf).unwrap(), 6);
+        assert_eq!(&c2_buf, b"CHILD!");
+        assert_eq!(parent_fs.read(mfd2, &mut eof_buf), Err(EIO));
+
+        // 6. H2-9: SIGCHLD from child exit carries authentic CLD_EXITED / CLD_KILLED / CLD_DUMPED.
+        assert_eq!(sigchld_si_code_from_wstatus(0), CLD_EXITED);
+        assert_eq!(sigchld_si_code_from_wstatus(42 << 8), CLD_EXITED);
+        assert_eq!(sigchld_si_code_from_wstatus(9), CLD_KILLED);
+        assert_eq!(sigchld_si_code_from_wstatus(11 | 0x80), CLD_DUMPED);
+
+        // 7. H2-13: has_fuse_broker & allow_wayland roundtrip through HvfForkSnapshot.
+        let mut snap_obj = HvfForkSnapshot {
+            child_pid: 42,
+            parent_pid: 41,
+            pgid: 41,
+            sid: 41,
+            uid: 501,
+            gid: 20,
+            ram_size: 64 * 1024 * 1024,
+            brk_start: 0x50_0000,
+            brk_current: 0x50_0000,
+            mmap_top: 0x3f0_0000,
+            vvar_addr: 0,
+            vdso_rt_sigreturn_addr: 0,
+            regs: Aarch64Regs::default(),
+            x86_regs: None,
+            fs_base: 0,
+            root_dir: "/".to_string(),
+            cwd: "/".to_string(),
+            exe_path: "/bin/sh".to_string(),
+            transparent_root: true,
+            root_writable: true,
+            allow_io_uring: true,
+            allow_container_bpf_keyring: true,
+            parent_host_pid: 1,
+            set_child_tid: false,
+            clear_child_tid: false,
+            child_tid_ptr: 0,
+            fds: Vec::new(),
+            sigactions: Vec::new(),
+            vmas: Vec::new(),
+            pages: Vec::new(),
+            container: HvfForkContainerState {
+                has_fuse_broker: true,
+                allow_wayland: true,
+                ..HvfForkContainerState::default()
+            },
+        };
+        let enc = snap_obj.encode();
+        let dec = HvfForkSnapshot::decode(&enc).unwrap();
+        assert!(dec.container.has_fuse_broker);
+        assert!(dec.container.allow_wayland);
+        snap_obj.container.has_fuse_broker = false;
+        snap_obj.container.allow_wayland = false;
+        let dec2 = HvfForkSnapshot::decode(&snap_obj.encode()).unwrap();
+        assert!(!dec2.container.has_fuse_broker);
+        assert!(!dec2.container.allow_wayland);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

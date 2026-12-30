@@ -7,7 +7,7 @@
 
 #[cfg(unix)]
 mod imp {
-    use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
     const ENOMEM: i32 = 12;
     const EFAULT: i32 = 14;
@@ -15,6 +15,7 @@ mod imp {
 
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
+    const MAP_SHARED: i32 = 0x01;
     const MAP_PRIVATE: i32 = 0x02;
     #[cfg(target_os = "linux")]
     const MAP_ANONYMOUS: i32 = 0x20;
@@ -48,16 +49,26 @@ mod imp {
     unsafe impl Sync for MmapRegion {}
 
     impl MmapRegion {
-        /// Allocate a zeroed page-aligned anonymous `mmap` region of at least `size` bytes.
+        /// Allocate a zeroed page-aligned anonymous private `mmap` region of at least `size` bytes.
         pub fn new(size: usize) -> Result<Self, i32> {
-            let aligned = size.max(4096).next_multiple_of(4096);
-            // SAFETY: Anonymous private mapping with `fd = -1` allocates fresh zeroed pages.
+            Self::alloc_flags(size, MAP_PRIVATE | MAP_ANONYMOUS)
+        }
+
+        /// Allocate a zeroed page-aligned anonymous `MAP_SHARED` `mmap` region of at least
+        /// `size` bytes, coherent across `fork()` with `VmLck: 0 kB`.
+        pub fn new_shared(size: usize) -> Result<Self, i32> {
+            Self::alloc_flags(size, MAP_SHARED | MAP_ANONYMOUS)
+        }
+
+        fn alloc_flags(size: usize, flags: i32) -> Result<Self, i32> {
+            let aligned = size.max(4096).checked_next_multiple_of(4096).ok_or(ENOMEM)?;
+            // SAFETY: Anonymous mapping with `fd = -1` allocates fresh zeroed pages.
             let ptr = unsafe {
                 mmap(
                     std::ptr::null_mut(),
                     aligned,
                     PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    flags,
                     -1,
                     0,
                 )
@@ -99,6 +110,48 @@ mod imp {
             }
             // SAFETY: `self.ptr` is page-aligned, `start` is 4-byte aligned, and `start..end <= self.len`.
             Ok(unsafe { &*(self.ptr.add(start) as *const AtomicU32) })
+        }
+
+        fn atomic_u64(&self, addr: u64) -> Result<&AtomicU64, i32> {
+            if (addr & 7) != 0 {
+                return Err(EINVAL);
+            }
+            let start = usize::try_from(addr).map_err(|_| EFAULT)?;
+            let end = start.checked_add(8).ok_or(EFAULT)?;
+            if end > self.len {
+                return Err(EFAULT);
+            }
+            // SAFETY: `self.ptr` is page-aligned, `start` is 8-byte aligned, and `start..end <= self.len`.
+            Ok(unsafe { &*(self.ptr.add(start) as *const AtomicU64) })
+        }
+
+        pub fn atomic_compare_exchange_u32(
+            &self,
+            addr: u64,
+            current: u32,
+            new: u32,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<Result<u32, u32>, i32> {
+            Ok(self.atomic_u32(addr)?.compare_exchange(current, new, success, failure))
+        }
+
+        pub fn atomic_load_u64(&self, addr: u64, order: Ordering) -> Result<u64, i32> {
+            Ok(self.atomic_u64(addr)?.load(order))
+        }
+
+        pub fn atomic_store_u64(&self, addr: u64, val: u64, order: Ordering) -> Result<(), i32> {
+            self.atomic_u64(addr)?.store(val, order);
+            Ok(())
+        }
+
+        pub fn atomic_fetch_add_u64(
+            &self,
+            addr: u64,
+            val: u64,
+            order: Ordering,
+        ) -> Result<u64, i32> {
+            Ok(self.atomic_u64(addr)?.fetch_add(val, order))
         }
 
         pub fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), i32> {

@@ -197,7 +197,10 @@ impl ProcPidNamespaceMap {
     }
 
     pub fn register_user_ns(&mut self, pid: u32) {
-        self.entries.insert(pid, PidUserNsEntry::default());
+        const MAX_PID_MAP_ENTRIES: usize = 65_536;
+        if self.entries.len() < MAX_PID_MAP_ENTRIES || self.entries.contains_key(&pid) {
+            self.entries.insert(pid, PidUserNsEntry::default());
+        }
     }
 
     pub fn write_setgroups(&mut self, pid: u32, data: &[u8]) -> Result<usize, i32> {
@@ -313,12 +316,17 @@ impl NetnsRegistry {
 
     /// Bind-mount a network namespace inode onto `/run/netns/<name>` (or custom target).
     pub fn bind_netns(&mut self, target: &str, netns_ino: u64) -> Result<(), i32> {
+        const MAX_NETNS_MOUNTS: usize = 4096;
         let canon = ValidatedPath::canonicalize(target).map_err(|_| EINVAL)?;
         if !canon.as_str().starts_with("/run/netns/") && !canon.as_str().starts_with("/var/run/netns/")
         {
             return Err(EACCES);
         }
-        self.mounts.insert(PathBuf::from(canon.as_str()), netns_ino);
+        let pb = PathBuf::from(canon.as_str());
+        if !self.mounts.contains_key(&pb) && self.mounts.len() >= MAX_NETNS_MOUNTS {
+            return Err(hypercage_abi::errno::ENOMEM);
+        }
+        self.mounts.insert(pb, netns_ino);
         Ok(())
     }
 

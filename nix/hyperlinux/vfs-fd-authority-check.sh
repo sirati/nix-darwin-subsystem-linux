@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-src=$(realpath "$1")
-out=$(realpath -m "$2")
+src=$(realpath "${1:?usage: vfs-fd-authority-check.sh PATCHED_SOURCE OUT}")
+out=$(realpath -m "${2:?usage: vfs-fd-authority-check.sh PATCHED_SOURCE OUT}")
 here=$(cd "$(dirname "$0")" && pwd)
 "${PYTHON:-python3}" "$here/vfs-fd-authority-check.py" "$src" "$out"
 if [[ "${MODE:-portable}" == darwin ]]; then

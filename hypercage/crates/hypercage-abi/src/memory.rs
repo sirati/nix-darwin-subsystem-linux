@@ -155,8 +155,15 @@ pub trait SharedGuestMemory: Send + Sync {
         }
     }
 
+    /// Monotonic kick sequence incremented whenever a host vCPU/futex kick is issued,
+    /// closing the lost-wakeup window before entering `host_shared_futex_wait`.
+    fn host_shared_futex_kick_seq(&self) -> u64 {
+        0
+    }
+
     /// Optional host-kernel shared `FUTEX_WAIT_BITSET` on a `MAP_SHARED` guest RAM word
     /// (enables true cross-VM process-shared futexes such as LTP checkpoints & pthread_mutex).
+    /// `timeout_ns == None` performs an infinite wait interruptible by vCPU/futex kicks (`EINTR`).
     /// Returns `Some(Ok(()))` on wake, `Some(Err(errno))` on `EAGAIN`/`ETIMEDOUT`/`EINTR`/etc.,
     /// or `None` if host shared futexes are unavailable on this backend.
     fn host_shared_futex_wait(
@@ -164,7 +171,8 @@ pub trait SharedGuestMemory: Send + Sync {
         _addr: u64,
         _expected: u32,
         _bitset: u32,
-        _timeout_ns: u64,
+        _timeout_ns: Option<u64>,
+        _expected_kick_seq: u64,
     ) -> Option<Result<(), i32>> {
         None
     }
@@ -245,6 +253,13 @@ pub trait GuestMemory {
 
     /// Unmap pages in `[addr, addr + len)` (page-aligned).
     fn unmap_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError>;
+
+    /// Unmap hardware page-table entries for `[addr, addr + len)` (`PROT_NONE`)
+    /// without discarding or zeroing the underlying physical backing bytes, so a
+    /// subsequent `mprotect(PROT_READ|...)` restores the exact previous contents.
+    fn protect_none_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        self.unmap_pages(addr, len)
+    }
 
     /// Optionally overlay a host `MAP_SHARED` file directly onto guest RAM pages
     /// `[addr, addr + len)` so forked VMs share hardware physical pages coherently

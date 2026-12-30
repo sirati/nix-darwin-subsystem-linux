@@ -31,21 +31,44 @@ esac
 
 T=$(mktemp -d /tmp/wc-hl-gfx.XXXXXXXX)
 chmod 700 "$T"
-broker= compositor= face= client= watchdog=
+broker="" compositor="" face="" client="" watchdog=""
 cleanup() {
-  status=$?
-  for p in "$watchdog" "$client" "$face" "$compositor" "$broker"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
-  for p in "$watchdog" "$client" "$face" "$compositor" "$broker"; do [[ -n "$p" ]] && wait "$p" 2>/dev/null || true; done
+  local status=$?
+  set +e
+  trap - EXIT INT TERM
+  local p f leftover
+  for p in "$watchdog" "$client" "$face" "$compositor" "$broker"; do
+    [[ "$p" =~ ^[1-9][0-9]*$ ]] && kill -TERM -- "$p" 2>/dev/null || true
+  done
+  local _i alive
+  for (( _i = 0; _i < 15; _i++ )); do
+    alive=0
+    for p in "$watchdog" "$client" "$face" "$compositor" "$broker"; do
+      [[ "$p" =~ ^[1-9][0-9]*$ ]] && kill -0 -- "$p" 2>/dev/null && { alive=1; break; }
+    done
+    (( alive == 0 )) && break
+    sleep 0.1
+  done
+  for p in "$watchdog" "$client" "$face" "$compositor" "$broker"; do
+    [[ "$p" =~ ^[1-9][0-9]*$ ]] && kill -KILL -- "$p" 2>/dev/null || true
+  done
+  for p in "$watchdog" "$client" "$face" "$compositor" "$broker"; do
+    [[ "$p" =~ ^[1-9][0-9]*$ ]] && wait "$p" 2>/dev/null || true
+  done
   for f in broker compositor face client; do
     [[ -f "$T/$f.log" ]] && { echo "BEGIN $f"; cat "$T/$f.log"; echo "END $f"; }
   done
-  leftover=$(/bin/ps -axo pid=,command= | grep -F "$T" | grep -v grep || true)
+  leftover=$(/bin/ps -axo pid=,command= | awk -v t="$T" '$2 !~ /(^|\/)(ps|awk)$/ && index($0, t) > 0' || true)
   [[ -z "$leftover" ]] || echo "LEFTOVER $leftover"
-  rm -rf -- "$T"
+  if [[ -n "$T" && "$T" == /tmp/wc-hl-gfx.* && ! -L "$T" ]]; then
+    rm -rf -- "$T"
+  fi
   echo "fixture exit $status"
   exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 for b in "$HL" "$TOOLS/sv-guest" "$TOOLS/wc-broker" "$TOOLS/hl-headless-face"; do
   /usr/bin/codesign --verify --strict "$b"

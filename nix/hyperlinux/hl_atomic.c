@@ -116,15 +116,20 @@ static void *fault_worker(void *unused) {
 }
 static void initialize(void) {
     if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &fault_port) != KERN_SUCCESS) {
+        fault_port = MACH_PORT_NULL;
         init_error = 1; return;
     }
     if (mach_port_insert_right(mach_task_self(), fault_port, fault_port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) {
-        mach_port_mod_refs(mach_task_self(), fault_port, MACH_PORT_RIGHT_RECEIVE, -1); init_error = 1; return;
+        mach_port_mod_refs(mach_task_self(), fault_port, MACH_PORT_RIGHT_RECEIVE, -1);
+        fault_port = MACH_PORT_NULL;
+        init_error = 1; return;
     }
     pthread_t worker;
     if (pthread_create(&worker, NULL, fault_worker, NULL) != 0) {
         mach_port_deallocate(mach_task_self(), fault_port);
-        mach_port_mod_refs(mach_task_self(), fault_port, MACH_PORT_RIGHT_RECEIVE, -1); init_error = 1; return;
+        mach_port_mod_refs(mach_task_self(), fault_port, MACH_PORT_RIGHT_RECEIVE, -1);
+        fault_port = MACH_PORT_NULL;
+        init_error = 1; return;
     }
     if (pthread_detach(worker) != 0) abort();
 }
@@ -152,7 +157,7 @@ static kern_return_t restore_bad_access_port(thread_t thread, mach_port_t port,
     return kr;
 }
 void hl_wc_atomic_end(hl_wc_atomic_scope *scope) {
-    if (!scope->active) return;
+    if (!scope || !scope->active) return;
     if (current_scope != scope) abort();
     if (scope->count > EXC_TYPES_COUNT) abort();
     kern_return_t kr = KERN_SUCCESS;
@@ -196,7 +201,7 @@ void hl_wc_atomic_end(hl_wc_atomic_scope *scope) {
     scope->active = 0; current_scope = NULL;
 }
 int hl_wc_atomic_begin(hl_wc_atomic_scope *scope) {
-    if (current_scope) return -1; /* Never erase a live nested same-pointer scope. */
+    if (!scope || current_scope) return -1; /* Never erase a live nested same-pointer scope. */
     memset(scope, 0, sizeof(*scope));
     if (pthread_once(&once, initialize) != 0 || init_error) return -1;
     scope->thread = mach_thread_self();
@@ -206,6 +211,7 @@ int hl_wc_atomic_begin(hl_wc_atomic_scope *scope) {
             scope->ports, scope->behaviors, scope->flavors) != KERN_SUCCESS) {
         mach_port_deallocate(mach_task_self(), scope->thread); return -1;
     }
+    if (scope->count > EXC_TYPES_COUNT) abort();
     scope->active = 1; current_scope = scope;
     for (mach_msg_type_number_t i = 0; i < scope->count; i++)
         if (scope->ports[i] != MACH_PORT_NULL) {

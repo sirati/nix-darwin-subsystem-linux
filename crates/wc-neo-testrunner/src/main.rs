@@ -15,12 +15,14 @@
 //!                              [--report-min-pct 0.05] [--json] [--label NAME]
 //!                              [--pid PID]... [--match-name NAME]...
 
-use std::path::PathBuf;
-use std::time::Duration;
+#[cfg(unix)]
+mod cli {
+    use std::path::PathBuf;
+    use std::time::Duration;
 
-use wc_neo_testrunner::idle_cpu::{IdleCpuConfig, measure_idle_cpu};
-use wc_neo_testrunner::manifest::load_manifest;
-use wc_neo_testrunner::runner::{IdleCpuGate, RunConfig, execute_suite};
+    use wc_neo_testrunner::idle_cpu::{IdleCpuConfig, measure_idle_cpu};
+    use wc_neo_testrunner::manifest::load_manifest;
+    use wc_neo_testrunner::runner::{IdleCpuGate, RunConfig, execute_suite};
 
 fn parse_nonneg_f64(flag: &str, raw: Option<String>) -> f64 {
     let Some(s) = raw else {
@@ -162,7 +164,7 @@ fn run_idle_cpu_subcommand<I: Iterator<Item = String>>(mut args: I) {
     }
 }
 
-fn main() {
+pub fn run() {
     let mut args = std::env::args().skip(1).peekable();
 
     if matches!(args.peek().map(String::as_str), Some("idle-cpu")) {
@@ -183,10 +185,10 @@ fn main() {
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--manifest" => manifest = args.next().map(PathBuf::from),
-            "--log" => log_path = args.next().map(PathBuf::from),
-            "--ui" => ui_binary = args.next().map(PathBuf::from),
-            "--ui-app" => ui_app = args.next().map(PathBuf::from),
+            "--manifest" => manifest = Some(PathBuf::from(parse_string("--manifest", args.next()))),
+            "--log" => log_path = Some(PathBuf::from(parse_string("--log", args.next()))),
+            "--ui" => ui_binary = Some(PathBuf::from(parse_string("--ui", args.next()))),
+            "--ui-app" => ui_app = Some(PathBuf::from(parse_string("--ui-app", args.next()))),
             "--title" => {
                 suite_title = parse_string("--title", args.next());
             }
@@ -260,4 +262,16 @@ fn main() {
     if summary.failed > 0 {
         std::process::exit(1);
     }
+}
+}
+
+#[cfg(unix)]
+fn main() {
+    cli::run();
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("wc-neo-testrunner runs on Unix (macOS / Linux) only.");
+    std::process::exit(2);
 }

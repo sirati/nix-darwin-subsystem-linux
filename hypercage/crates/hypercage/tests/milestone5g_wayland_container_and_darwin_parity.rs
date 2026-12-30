@@ -446,12 +446,13 @@ fn test_live_kvm_milestone5g_podman_nix_container_subreaper_and_rlimit() {
     use hypercage::{run_elf_live, SandboxConfig};
     use std::process::Command;
 
-    let tmp = std::env::temp_dir().join(format!("hc_m5g_ctr_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp);
-    let src = tmp.join("ctr_m5g.c");
-    let bin = tmp.join("ctr_m5g");
-    let c_code = format!(
-        r#"
+    const CHILD_ENV: &str = "HYPERCAGE_M5G_CTR_TMPDIR";
+    if let Ok(tmp_str) = std::env::var(CHILD_ENV) {
+        let tmp = PathBuf::from(tmp_str);
+        let src = tmp.join("ctr_m5g.c");
+        let bin = tmp.join("ctr_m5g");
+        let c_code = format!(
+            r#"
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -551,29 +552,57 @@ int main(void) {{
     return 0;
 }}
 "#,
-        tmp.display(),
-        tmp.display()
-    );
-    std::fs::write(&src, c_code).expect("write ctr_m5g.c");
-    assert!(Command::new("gcc")
-        .args(["-O2", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
-        .status()
-        .expect("gcc")
-        .success());
-    let elf = std::fs::read(&bin).expect("read elf");
-    let mut cfg = SandboxConfig::transparent();
-    cfg.stdio = StdioMode::Capture;
-    cfg.guest_uid = Some(0);
-    cfg.guest_gid = Some(0);
-    let report = run_elf_live(&elf, &["/ctr_m5g".to_string()], &[], &cfg).expect("run_elf_live");
+            tmp.display(),
+            tmp.display()
+        );
+        std::fs::write(&src, c_code).expect("write ctr_m5g.c");
+        assert!(Command::new("gcc")
+            .args(["-O2", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .status()
+            .expect("gcc")
+            .success());
+        let elf = std::fs::read(&bin).expect("read elf");
+        let mut cfg = SandboxConfig::transparent();
+        cfg.stdio = StdioMode::Capture;
+        cfg.guest_uid = Some(0);
+        cfg.guest_gid = Some(0);
+        let report = run_elf_live(&elf, &["/ctr_m5g".to_string()], &[], &cfg).expect("run_elf_live");
+        assert_eq!(
+            report.exit_code,
+            0,
+            "ctr_m5g failed: stdout=[{}] stderr=[{}]",
+            String::from_utf8_lossy(&report.captured_stdout),
+            String::from_utf8_lossy(&report.captured_stderr)
+        );
+        assert!(String::from_utf8_lossy(&report.captured_stdout)
+            .contains("M5G-KVM-CONTAINER-SUBREAPER-RLIMIT-OK"));
+        assert!(
+            report.ratchet.landlock_domains_applied >= 1,
+            "pivot_root + umount2(/oldroot) must irrevocably apply outer host Landlock"
+        );
+        return;
+    }
+
+    // Isolate in a child test process because `pivot_root` + `umount2("/oldroot", MNT_DETACH)`
+    // irrevocably applies outer host Landlock to the VMM thread/process via `HostPrivilegeRatchet`,
+    // which would otherwise confine subsequent tests running in the same `--test-threads=1` binary.
+    let tmp = std::env::temp_dir().join(format!("hc_m5g_ctr_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = Command::new(exe)
+        .env(CHILD_ENV, &tmp)
+        .args([
+            "--exact",
+            "test_live_kvm_milestone5g_podman_nix_container_subreaper_and_rlimit",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn isolated milestone5g container subprocess");
     let _ = std::fs::remove_dir_all(&tmp);
-    assert_eq!(
-        report.exit_code,
-        0,
-        "ctr_m5g failed: stdout=[{}] stderr=[{}]",
-        String::from_utf8_lossy(&report.captured_stdout),
-        String::from_utf8_lossy(&report.captured_stderr)
+    assert!(
+        output.status.success(),
+        "isolated milestone5g container child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&report.captured_stdout)
-        .contains("M5G-KVM-CONTAINER-SUBREAPER-RLIMIT-OK"));
 }

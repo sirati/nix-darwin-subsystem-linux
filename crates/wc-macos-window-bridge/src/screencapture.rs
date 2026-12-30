@@ -670,7 +670,10 @@ impl WindowCaptureBackend for SidecarCaptureBackend {
                                         .get("format")
                                         .and_then(crate::kwin_ipc::JsonValue::as_u32)
                                         .unwrap_or(WL_SHM_FORMAT_ARGB8888);
-                                    if fw <= 0 || fh <= 0 || stride < fw.saturating_mul(4) {
+                                    let Some(min_stride) = fw.checked_mul(4) else {
+                                        continue;
+                                    };
+                                    if fw <= 0 || fh <= 0 || stride < min_stride {
                                         continue;
                                     }
                                     let Some(needed_bytes) = stride
@@ -1066,6 +1069,13 @@ mod capture_tests {
                 crate::kwin_ipc::json_escape(&shm_srv),
             )
             .unwrap();
+            // 2b. Overflowing width * 4 (saturating_mul bypass) -> must be ignored!
+            writeln!(
+                stream,
+                "{{\"event\":\"capture_frame\",\"window_id\":77,\"seq\":22,\"shm_path\":{},\"offset\":0,\"width\":600000000,\"height\":1,\"stride\":2147483647,\"format\":0}}",
+                crate::kwin_ipc::json_escape(&shm_srv),
+            )
+            .unwrap();
             // 3. Valid 4x4 frame (64 bytes <= 64 bytes) -> delivered with seq=3!
             writeln!(
                 stream,
@@ -1221,17 +1231,17 @@ mod macos_sck {
 
         fn width(&self) -> i32 {
             // SAFETY: The owned IOSurface remains live for this property query.
-            unsafe { IOSurfaceGetWidth(self.0.as_ptr()) as i32 }
+            i32::try_from(unsafe { IOSurfaceGetWidth(self.0.as_ptr()) }).unwrap_or(0)
         }
 
         fn height(&self) -> i32 {
             // SAFETY: The owned IOSurface remains live for this property query.
-            unsafe { IOSurfaceGetHeight(self.0.as_ptr()) as i32 }
+            i32::try_from(unsafe { IOSurfaceGetHeight(self.0.as_ptr()) }).unwrap_or(0)
         }
 
         fn bytes_per_row(&self) -> i32 {
             // SAFETY: The owned IOSurface remains live for this property query.
-            unsafe { IOSurfaceGetBytesPerRow(self.0.as_ptr()) as i32 }
+            i32::try_from(unsafe { IOSurfaceGetBytesPerRow(self.0.as_ptr()) }).unwrap_or(0)
         }
 
         fn pixel_format(&self) -> u32 {
@@ -1537,12 +1547,12 @@ mod macos_sck {
                 .ok_or(io::ErrorKind::InvalidInput)?;
             let mut bytes = vec![0u8; byte_size];
             // SAFETY: `surface` is retained for the duration of this lock/copy/unlock.
-            unsafe {
+            let copied = unsafe {
                 if IOSurfaceLock(surface.0.as_ptr(), 1, null_mut()) != 0 {
                     return Err(io::Error::other("IOSurfaceLock failed"));
                 }
                 let src = IOSurfaceGetBaseAddress(surface.0.as_ptr()).cast::<u8>();
-                if !src.is_null() {
+                let ok = if !src.is_null() {
                     let src_stride = stride as usize;
                     let row_bytes = dst_stride as usize;
                     for row in 0..(height as usize) {
@@ -1552,8 +1562,15 @@ mod macos_sck {
                             row_bytes,
                         );
                     }
-                }
+                    true
+                } else {
+                    false
+                };
                 let _ = IOSurfaceUnlock(surface.0.as_ptr(), 1, null_mut());
+                ok
+            };
+            if !copied {
+                return Err(io::Error::other("IOSurfaceGetBaseAddress returned null"));
             }
             let fd = crate::wayland_wire::create_shm_fd_with_bytes(&bytes)?;
             self.mailbox.send(Ok(Some(CapturedFrame {

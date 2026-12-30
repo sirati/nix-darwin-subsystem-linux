@@ -112,7 +112,9 @@ impl NetIface {
             .chain(self.v6.iter().map(|a| (a.addr.into(), a.prefix, a.flags)))
     }
     pub fn owns(&self, ip: IpAddr) -> bool {
-        self.addresses().any(|a| a.0 == ip) || self.kind == IfaceKind::Loopback && ip.is_loopback()
+        let ip = ip.to_canonical();
+        self.addresses().any(|a| a.0.to_canonical() == ip)
+            || (self.kind == IfaceKind::Loopback && ip.is_loopback())
     }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

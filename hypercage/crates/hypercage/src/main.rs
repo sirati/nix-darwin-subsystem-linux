@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use hypercage::{
-    default_daemon_socket_path, hl_usage, parse_hl_args, parse_tcp_unix_proxy_spec, run_elf_live,
-    run_macho_host_passthrough, should_auto_activate_hl_mode, DaemonClient, DaemonConfig,
-    DaemonRunRequest, HlInvocation, HlRunOptions, HyperCageDaemon, SandboxConfig, TcpUnixProxySpec,
+    default_daemon_socket_path, hl_usage, parse_hl_args, parse_tcp_unix_proxy_spec,
+    run_daemon_worker, run_elf_live, run_macho_host_passthrough, should_auto_activate_hl_mode,
+    DaemonClient, DaemonConfig, DaemonRunRequest, HlInvocation, HlRunOptions, HyperCageDaemon,
+    SandboxConfig, TcpUnixProxySpec,
 };
 use hypercage_abi::syscall::syscall_name;
 use hypercage_kernel::{detect_macho, HostExecDecision, MountSpec, VirtNetContext};
@@ -60,7 +61,7 @@ Daemon options:
 }
 
 fn main() -> ExitCode {
-    hypercage_sys::raise_nofile_limit(4096);
+    let _ = hypercage_sys::raise_nofile_limit(65_536);
     let raw_args: Vec<String> = std::env::args().collect();
     let argv0 = raw_args.first().map(String::as_str).unwrap_or("hypercage");
     let args = if raw_args.len() > 1 {
@@ -69,12 +70,16 @@ fn main() -> ExitCode {
         &[]
     };
 
+    if args.first().map(String::as_str) == Some("__daemon-worker") {
+        return run_daemon_worker_subcommand(&args[1..]);
+    }
+
     if should_auto_activate_hl_mode(argv0, args, |k| std::env::var(k).ok()) {
         return run_hl_subcommand(args);
     }
 
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        eprintln!("{}", usage());
+        println!("{}", usage());
         return ExitCode::SUCCESS;
     }
     match args[0].as_str() {
@@ -84,6 +89,30 @@ fn main() -> ExitCode {
         other => {
             eprintln!("hypercage: unknown subcommand '{other}'\n\n{}", usage());
             ExitCode::from(2)
+        }
+    }
+}
+
+fn run_daemon_worker_subcommand(args: &[String]) -> ExitCode {
+    let mut ram_bytes: u64 = 64 * 1024 * 1024;
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--ram-bytes" {
+            if let Some(val) = args.get(i + 1) {
+                if let Ok(parsed) = val.parse::<u64>() {
+                    ram_bytes = parsed;
+                }
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    match run_daemon_worker(ram_bytes) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hypercage __daemon-worker: {e}");
+            ExitCode::from(1)
         }
     }
 }
@@ -98,7 +127,7 @@ fn run_hl_subcommand(args: &[String]) -> ExitCode {
     };
     match inv {
         HlInvocation::Help => {
-            eprintln!("{}", hl_usage());
+            println!("{}", hl_usage());
             ExitCode::SUCCESS
         }
         HlInvocation::Version => {
@@ -228,7 +257,54 @@ fn execute_hl_options(opts: HlRunOptions) -> ExitCode {
         }
     };
 
-    let envp = opts.build_envp(std::env::vars());
+    let mut envp = opts.build_envp(std::env::vars());
+    // In rooted `--sysroot` mode, if `HOME` was inherited from the host (not set via
+    // `--guest-home` or `--env HOME=...`) and points to a directory absent from the
+    // sysroot and binds (e.g. macOS `/Users/<name>`), fall back to `/tmp` when `/tmp`
+    // is writable-bound so apps like Firefox (`--profile`) and Chromium Crashpad do not
+    // fail trying to create `$HOME/.config` inside a read-only Nix store sysroot.
+    if !cfg.transparent_root
+        && !opts.isolated
+        && opts.guest_home.is_none()
+        && !opts
+            .extra_env
+            .iter()
+            .any(|e| e.starts_with("HOME="))
+    {
+        let has_writable_tmp = cfg
+            .rw_binds
+            .iter()
+            .any(|b| b.guest_path == Path::new("/tmp"));
+        if has_writable_tmp {
+            if let Some(pos) = envp.iter().position(|e| e.starts_with("HOME=")) {
+                let home_val = &envp[pos]["HOME=".len()..];
+                let home_path = Path::new(home_val);
+                let exists_in_bind = cfg
+                    .rw_binds
+                    .iter()
+                    .chain(cfg.ro_binds.iter())
+                    .any(|b| {
+                        if let Ok(rel) = home_path.strip_prefix(&b.guest_path) {
+                            let cand = if rel.as_os_str().is_empty() {
+                                b.host_path.clone()
+                            } else {
+                                b.host_path.join(rel)
+                            };
+                            cand.is_dir()
+                        } else {
+                            false
+                        }
+                    });
+                let exists_in_root = home_path
+                    .strip_prefix("/")
+                    .ok()
+                    .is_some_and(|rel| !rel.as_os_str().is_empty() && cfg.root_dir.join(rel).is_dir());
+                if !exists_in_bind && !exists_in_root {
+                    envp[pos] = "HOME=/tmp".to_string();
+                }
+            }
+        }
+    }
 
     // Direct Mach-O host execution passthrough (wrapped in Seatbelt SBPL unless denied).
     if detect_macho(&bin_bytes).is_some() {
@@ -344,7 +420,7 @@ fn run_daemon_subcommand(args: &[String]) -> ExitCode {
                 }
             }
             "-h" | "--help" => {
-                eprintln!("{}", usage());
+                println!("{}", usage());
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -664,7 +740,7 @@ fn resolve_guest_path_in_mounts(
 fn run_exec_subcommand(args: &[String]) -> ExitCode {
     let cli = match parse_run_args(args) {
         Ok(RunCliAction::Help) => {
-            eprintln!("{}", usage());
+            println!("{}", usage());
             return ExitCode::SUCCESS;
         }
         Ok(RunCliAction::Run(parsed)) => parsed,
@@ -1115,5 +1191,35 @@ mod tests {
         };
         assert!(cli3.no_net);
         assert!(cli3.tcp_unix_proxies.is_empty());
+    }
+
+    #[test]
+    fn help_usage_preserves_t3_code_run_options_contract() {
+        let text = usage();
+        assert!(text.contains("Run options:"));
+        for flag in [
+            "--sandbox",
+            "--ro-root",
+            "--ro-bind",
+            "--rw-bind",
+            "--tmpfs",
+            "--cwd",
+            "--env",
+            "--no-net",
+            "--virt-net",
+            "--tcp-unix-proxy",
+            "--allow-jit",
+            "--seccomp-vmm",
+            "--ram-mb",
+        ] {
+            assert!(
+                text.contains(flag),
+                "usage() missing required T3 Code flag {flag}"
+            );
+        }
+        assert!(matches!(
+            parse_run_args(&strs(&["--help"])).unwrap(),
+            RunCliAction::Help
+        ));
     }
 }

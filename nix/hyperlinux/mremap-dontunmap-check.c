@@ -887,6 +887,30 @@ static void test_mremap_dontunmap_high_va_and_cross_boundary(void) {
     invalidate_icache_high_va_mapped(g, hi_text, hi_text + len);
     assert(icache_saw_range(p_hi_text, len));
 
+    /* 3. High-VA grow-in-place boundary: ext_va >= HL_SPARSE_VA_LIMIT must NOT
+     *    underflow (HL_SPARSE_VA_LIMIT - ext_va) and grow in place without MAYMOVE. */
+    uint64_t lim_va = HL_SPARSE_VA_LIMIT - len;
+    assert(guest_sparse_va_add(g, lim_va, HL_SPARSE_VA_LIMIT, LINUX_PROT_READ | LINUX_PROT_WRITE,
+                               LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS | HL_REGION_EVER_MAPPED,
+                               NULL) == 0);
+    assert(sys_mremap(g, lim_va, len, len + PAGE_SIZE, 0, 0) == -LINUX_ENOMEM);
+
+    uint64_t past_lim_va = HL_SPARSE_VA_LIMIT;
+    assert(guest_sparse_va_add(g, past_lim_va, past_lim_va + len, LINUX_PROT_READ | LINUX_PROT_WRITE,
+                               LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS | HL_REGION_EVER_MAPPED,
+                               NULL) == 0);
+    assert(sys_mremap(g, past_lim_va, len, len + PAGE_SIZE, 0, 0) == -LINUX_ENOMEM);
+
+    /* 4. Audit #4: guest_invalidate_ptes / guest_update_perms reject wrapping end
+     *    addresses instead of rounding end to 0 or spinning infinitely at top of VA. */
+    assert(guest_invalidate_ptes(g, 0x200000ULL, UINT64_MAX - 16ULL) == -1);
+    assert(guest_update_perms(g, 0x200000ULL, UINT64_MAX - 16ULL, MEM_PERM_RW) == -1);
+    assert(guest_invalidate_ptes(g, 0x400000ULL, 0x400000ULL) == 0);
+    assert(guest_update_perms(g, 0x400000ULL, 0x400000ULL, MEM_PERM_RW) == 0);
+    /* Top 2MB block near UINT64_MAX (end = UINT64_MAX - 4095) must terminate cleanly. */
+    assert(guest_invalidate_ptes(g, UINT64_MAX - BLOCK_2MB + 1ULL, UINT64_MAX - PAGE_SIZE + 1ULL) == 0);
+    assert(guest_update_perms(g, UINT64_MAX - BLOCK_2MB + 1ULL, UINT64_MAX - PAGE_SIZE + 1ULL, MEM_PERM_RW) == 0);
+
     free(anon_data);
     free(code_bytes);
     free_test_guest(g);

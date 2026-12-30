@@ -45,6 +45,9 @@ pub fn send_with_fds(
         // and every fd. Payload writes do not assume any additional alignment.
         unsafe {
             let hdr = libc::CMSG_FIRSTHDR(&msg);
+            if hdr.is_null() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
             (*hdr).cmsg_level = libc::SOL_SOCKET;
             (*hdr).cmsg_type = libc::SCM_RIGHTS;
             (*hdr).cmsg_len = libc::CMSG_LEN((fds.len() * size_of::<RawFd>()) as _) as _;
@@ -54,9 +57,13 @@ pub fn send_with_fds(
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    let send_flags = libc::MSG_NOSIGNAL;
+    #[cfg(target_os = "macos")]
+    let send_flags = 0;
     loop {
         // SAFETY: sendmsg only reads the live payload, iovec and control buffer.
-        let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
+        let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, send_flags) };
         if n >= 0 {
             return Ok(n as usize);
         }
@@ -111,7 +118,15 @@ pub fn recv_with_fds(
         }
     };
     let mut truncated = msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0;
-    let end = msg.msg_control.addr() + (msg.msg_controllen as usize).min(len);
+    let ctrl_len = msg.msg_controllen as usize;
+    if ctrl_len > len || (ctrl_len > 0 && msg.msg_control.is_null()) {
+        truncated = true;
+    }
+    let end = if msg.msg_control.is_null() {
+        0
+    } else {
+        msg.msg_control.addr().saturating_add(ctrl_len.min(len))
+    };
     // SAFETY: recvmsg supplies kernel-formed headers within the aligned buffer.
     // Only SOL_SOCKET rights (and Linux pidfds) contain freshly installed fds.
     // Adopt each exactly once, including rights fitting in alignment padding.

@@ -152,12 +152,19 @@ pub type FuseResult<T> = Result<T, FuseError>;
 
 pub use abi::{FuseAttr, FuseCapabilities, FuseEntryOut, FuseOpcode};
 pub use cache::FuseCache;
-pub use passthrough::{BackingFile, MemoryBackingFile, PassthroughTable, StdBackingFile};
+pub use passthrough::{
+    BackingFile, BackingLookup, MemoryBackingFile, PassthroughTable, StdBackingFile,
+    MAX_BACKING_IDS, MAX_META_BACKING_IDS, MAX_PROCESS_SCALED_BACKING_IDS,
+    MIN_PROCESS_SCALED_BACKING_IDS,
+};
 pub use transport::{
-    FuseBufPool, FuseNotification, FuseTransport, FuseUringCqe, FuseUringQueue, RoundTripMetrics,
-    RoundTripSnapshot,
+    FuseBufPool, FuseNotification, FuseTransport, FuseUringCqe, FuseUringQueue, RemoteFuseClient,
+    RemoteFuseServer, ReplyData, RoundTripMetrics, RoundTripSnapshot, UnixAncillaryConnector,
+    UnixAncillaryTransport, REMOTE_FUSE_REQ_FLAG_NO_REPLY, REMOTE_FUSE_REQ_MAGIC,
+    REMOTE_FUSE_RESP_FLAG_HAS_BACKING_FD, REMOTE_FUSE_RESP_MAGIC,
 };
 pub use vfs::{
-    compose_symlink_path, DirEntry, FuseBroker, FuseMountTable, FuseVfs, FuseVfsConfig,
-    LookupOutcome, NegotiatedSession, OpenDirHandle, OpenFileHandle, MAXSYMLINKS,
+    compose_symlink_path, DirEntry, FuseBroker, FuseDaemonMountMeta, FuseMountEndpoint,
+    FuseMountTable, FuseVfs, FuseVfsConfig, LookupOutcome, NegotiatedSession, OpenDirHandle,
+    OpenFileHandle, MAXSYMLINKS,
 };

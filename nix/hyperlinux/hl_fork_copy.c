@@ -77,6 +77,10 @@ static int copy_pages_mincore(uint8_t *dst, const uint8_t *src, uint64_t first,
      * issuing thousands of HVF-contended mincore() calls. */
     if (last - first > (16ULL * 1024 * 1024)) {
         uintptr_t base_addr = (uintptr_t)src;
+        if (last > UINTPTR_MAX - base_addr) {
+            errno = EINVAL;
+            return -1;
+        }
         mach_vm_address_t cur = (mach_vm_address_t)(base_addr + first);
         mach_vm_address_t end = (mach_vm_address_t)(base_addr + last);
         natural_t depth = 0;
@@ -104,6 +108,8 @@ static int copy_pages_mincore(uint8_t *dst, const uint8_t *src, uint64_t first,
             if (sub_end > end) sub_end = end;
             int is_empty = (!info.is_submap &&
                             info.external_pager == 0 &&
+                            info.shadow_depth == 0 &&
+                            info.share_mode != SM_COW &&
                             info.pages_resident == 0 &&
                             info.pages_swapped_out == 0 &&
                             info.pages_dirtied == 0 &&
@@ -130,7 +136,8 @@ static int copy_pages_mincore(uint8_t *dst, const uint8_t *src, uint64_t first,
 
 int hl_fork_copy_range(void *destination, const void *source, int fd,
                        uint64_t offset, uint64_t size, uint64_t capacity) {
-    if (offset > capacity || size > capacity - offset || capacity > SIZE_MAX) {
+    if (offset > capacity || size > capacity - offset || capacity > SIZE_MAX ||
+        (size && (!destination || !source))) {
         errno = EINVAL;
         return -1;
     }
@@ -167,6 +174,10 @@ int hl_fork_copy_range(void *destination, const void *source, int fd,
      * SEEK_DATA may conservatively report holes as data; that is safe. */
     uint64_t at = first;
     while (at < last) {
+        if (at > (uint64_t)INT64_MAX) {
+            copy_pages(dst, src, first, last, page);
+            return 0;
+        }
         off_t data = lseek(fd, (off_t)at, SEEK_DATA);
         if (data < 0) {
             if (errno == ENXIO) break;
@@ -191,8 +202,11 @@ int hl_fork_copy_range(void *destination, const void *source, int fd,
     while (at < last) {
         uint64_t bytes = last - at;
         if (bytes > sizeof(resident) * page) bytes = sizeof(resident) * page;
-        if (mincore((void *)(src + at), (size_t)bytes, (void *)resident) < 0)
-            return -1;
+        if (mincore((void *)(src + at), (size_t)bytes, (void *)resident) < 0) {
+            copy_pages(dst, src, at, at + bytes, page);
+            at += bytes;
+            continue;
+        }
         size_t count = (size_t)((bytes + page - 1) / page);
         for (size_t i = 0; i < count; i++) {
             if (resident[i] & 1) {
@@ -214,14 +228,17 @@ int hl_fork_copy_range(void *destination, const void *source, int fd,
 int hl_fork_free_list_copy(uint64_t *dst, size_t dst_capacity,
                            const uint64_t *src, size_t src_capacity,
                            size_t count, uint64_t pool_base, uint64_t pool_next) {
-    if (count > dst_capacity || count > src_capacity || pool_next < pool_base ||
+    if (count > dst_capacity || count > src_capacity ||
+        count > SIZE_MAX / sizeof(*src) ||
+        (count && (!dst || !src)) ||
+        pool_next < pool_base ||
         ((pool_base | pool_next) & 4095)) return -1;
     for (size_t i = 0; i < count; i++) {
         if ((src[i] & 4095) || src[i] < pool_base || src[i] >= pool_next)
             return -1;
         for (size_t j = 0; j < i; j++) if (src[j] == src[i]) return -1;
     }
-    if (count) memcpy(dst, src, count * sizeof(*src));
+    if (count) memmove(dst, src, count * sizeof(*src));
     return 0;
 }
 
@@ -231,9 +248,16 @@ int hl_fork_private_fd(int fd) {
     if (fd < 0) return -1;
     if (fd < 3) {
         int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        int saved = errno;
         close(fd);
+        if (moved < 0) errno = saved;
         return moved;
     }
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) { close(fd); return -1; }
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
     return fd;
 }

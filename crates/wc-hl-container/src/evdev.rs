@@ -13,7 +13,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use crate::drm::{
-    DevTransferKind, create_nonblock_pipe, create_transfer_fd, drain_wake_pipe, signal_wake_pipe,
+    DevTransferKind, create_nonblock_pipe, create_transfer_fd_with_nonce, drain_wake_pipe,
+    random_transfer_nonce, signal_wake_pipe, stat_transfer_fd, verify_transfer_fd,
 };
 
 // Linux character device major/minor numbers for /dev/input/event0..3.
@@ -97,6 +98,14 @@ pub const EVIOCGVERSION: u32 = ev_ioc(IOC_READ, 0x01, 4);
 pub const EVIOCGID: u32 = ev_ioc(IOC_READ, 0x02, 8);
 pub const EVIOCGREP: u32 = ev_ioc(IOC_READ, 0x03, 8);
 pub const EVIOCGRAB: u32 = ev_ioc(IOC_WRITE, 0x90, 4);
+
+/// Returns `true` if `cmd` encodes an `EVIOCGRAB` ioctl (matching the `(IOC_WRITE, 0x90)`
+/// dispatch arm in [`EvdevBroker::ioctl`]).
+pub fn is_eviocgrab_cmd(cmd: u32) -> bool {
+    let dir = (cmd >> 30) & 0x3;
+    let nr = cmd & 0xff;
+    dir == IOC_WRITE && nr == 0x90
+}
 pub const EVIOCREVOKE: u32 = ev_ioc(IOC_WRITE, 0x91, 4);
 pub const EVIOCSCLOCKID: u32 = ev_ioc(IOC_WRITE, 0xa0, 4);
 
@@ -359,12 +368,20 @@ impl EvdevKind {
 
 /// Maximum duration an unattached in-flight `SCM_RIGHTS` transfer keeps a
 /// closed evdev handle alive before reaping.
-const INFLIGHT_TTL: Duration = Duration::from_secs(30);
+const INFLIGHT_TTL: Duration = Duration::from_secs(5);
 
 /// Upper bound on concurrent in-flight transfer refs per evdev handle.
-const MAX_INFLIGHT_PER_HANDLE: usize = 1024;
+const MAX_INFLIGHT_PER_HANDLE: usize = 64;
+
+/// Upper bound on globally pinned (`refs == 0 && !in_flight.is_empty()`) handles.
+pub const MAX_PINNED_HANDLES: usize = 32;
+
+/// Upper bound on concurrent open evdev file descriptions per broker.
+const MAX_EVDEV_OPENS: usize = 1024;
 
 /// Per-open virtual evdev file description tracked across boxes by [`EvdevBroker`].
+/// Stores only `(transfer_dev, transfer_ino, transfer_nonce)` metadata rather
+/// than retaining a long-lived `transfer_fd` in `wc-hl-manager`.
 pub struct EvdevOpen {
     pub id: u64,
     pub kind: EvdevKind,
@@ -375,7 +392,9 @@ pub struct EvdevOpen {
     queue: VecDeque<LinuxInputEvent>,
     wake_rfd: OwnedFd,
     wake_wfd: Option<OwnedFd>,
-    transfer_fd: OwnedFd,
+    transfer_dev: u64,
+    transfer_ino: u64,
+    transfer_nonce: [u8; 16],
 }
 
 /// Container-wide virtual `/dev/input/event0` (keyboard),
@@ -608,6 +627,37 @@ impl EvdevBroker {
         self.opens.get(&id).map(|o| o.refs)
     }
 
+    pub fn kind_of(&self, id: u64) -> Option<EvdevKind> {
+        self.opens.get(&id).map(|o| o.kind)
+    }
+
+    pub fn pinned_count(&self) -> usize {
+        self.opens
+            .values()
+            .filter(|o| o.refs == 0 && !o.in_flight.is_empty())
+            .count()
+    }
+
+    fn evict_excess_pinned(&mut self, limit: usize) {
+        let mut pinned: Vec<(u64, Instant)> = self
+            .opens
+            .iter()
+            .filter(|(_, o)| o.refs == 0 && !o.in_flight.is_empty())
+            .map(|(&id, o)| {
+                let earliest = o.in_flight.iter().copied().min().unwrap_or_else(Instant::now);
+                (id, earliest)
+            })
+            .collect();
+        if pinned.len() <= limit {
+            return;
+        }
+        pinned.sort_by_key(|&(_, t)| t);
+        let to_evict = pinned.len() - limit;
+        for (id, _) in pinned.into_iter().take(to_evict) {
+            self.release_entry(id);
+        }
+    }
+
     pub fn is_revoked(&self, id: u64) -> Option<bool> {
         self.opens.get(&id).map(|o| o.revoked)
     }
@@ -648,6 +698,7 @@ impl EvdevBroker {
     pub fn begin_transfer(&mut self, id: u64) -> Result<(), i32> {
         let now = Instant::now();
         self.reap_expired_inflight_at(now);
+        self.evict_excess_pinned(MAX_PINNED_HANDLES);
         let open = self.opens.get_mut(&id).ok_or(-libc::EBADF)?;
         if open.in_flight.len() >= MAX_INFLIGHT_PER_HANDLE {
             return Err(-libc::ENOMEM);
@@ -657,15 +708,17 @@ impl EvdevBroker {
     }
 
     /// Cancel one uncommitted in-flight `SCM_RIGHTS` transfer for `id` (e.g.
-    /// when `sendmsg` fails). Releases `id` if both `refs` and `in_flight`
-    /// reach 0.
+    /// when `sendmsg` fails). Returns `-EINVAL` if no transfer is in flight.
+    /// Releases `id` if both `refs` and `in_flight` reach 0.
     pub fn cancel_transfer(&mut self, id: u64) -> Result<(), i32> {
         self.reap_expired_inflight();
         let should_release = {
             let Some(open) = self.opens.get_mut(&id) else {
                 return Err(-libc::EBADF);
             };
-            open.in_flight.pop();
+            if open.in_flight.pop().is_none() {
+                return Err(-libc::EINVAL);
+            }
             open.refs == 0 && open.in_flight.is_empty()
         };
         if should_release {
@@ -678,19 +731,30 @@ impl EvdevBroker {
     /// Returns `(id, wake_rfd, transfer_fd)`.
     pub fn open(&mut self, kind: EvdevKind) -> Result<(u64, OwnedFd, OwnedFd), i32> {
         self.reap_expired_inflight();
+        self.evict_excess_pinned(MAX_PINNED_HANDLES);
+        if self.opens.len() >= MAX_EVDEV_OPENS {
+            let pinned = self.pinned_count();
+            if pinned > 0 {
+                self.evict_excess_pinned(pinned - 1);
+            }
+        }
+        if self.opens.len() >= MAX_EVDEV_OPENS {
+            return Err(-libc::EMFILE);
+        }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
 
         let (wake_rfd, wake_wfd) =
             create_nonblock_pipe().map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
         let (transfer_kind, minor) = kind.transfer_meta();
-        let transfer_fd = create_transfer_fd(transfer_kind, EVDEV_MAJOR, minor, id)
-            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
+        let transfer_nonce = random_transfer_nonce();
+        let out_transfer =
+            create_transfer_fd_with_nonce(transfer_kind, EVDEV_MAJOR, minor, id, &transfer_nonce)
+                .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
+        let (transfer_dev, transfer_ino) = stat_transfer_fd(out_transfer.as_raw_fd())
+            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
 
         let out_wake = wake_rfd
-            .try_clone()
-            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
-        let out_transfer = transfer_fd
             .try_clone()
             .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
 
@@ -706,31 +770,59 @@ impl EvdevBroker {
                 queue: VecDeque::new(),
                 wake_rfd,
                 wake_wfd: Some(wake_wfd),
-                transfer_fd,
+                transfer_dev,
+                transfer_ino,
+                transfer_nonce,
             },
         );
         Ok((id, out_wake, out_transfer))
     }
 
-    /// Attach a second box to an existing evdev open `id` (incrementing `refs`,
-    /// consuming one in-flight transfer ref if present, and returning cloned
-    /// `wake_rfd` and `transfer_fd`).
-    pub fn attach(&mut self, id: u64) -> Result<(EvdevKind, OwnedFd, OwnedFd), i32> {
+    /// Attach a caller to an existing evdev open `id` after verifying
+    /// authorization:
+    /// - If `transfer_fd` is supplied, it MUST match `id`'s unlinked transfer
+    ///   token metadata `(transfer_dev, transfer_ino)` and 128-bit capability nonce.
+    /// - Otherwise, `already_owned` (same connection) MUST be true.
+    ///
+    /// Rejects unauthorized cross-client attaches with `-EPERM` even when
+    /// `in_flight` transfer lifetime pins are active, and returns only `[wake_fd]`
+    /// (the caller retains its own `transfer_fd`).
+    pub fn attach_authorized(
+        &mut self,
+        id: u64,
+        already_owned: bool,
+        transfer_fd: Option<&OwnedFd>,
+    ) -> Result<(EvdevKind, OwnedFd), i32> {
         self.reap_expired_inflight();
         let open = self.opens.get_mut(&id).ok_or(-libc::ENOENT)?;
+        if let Some(tfd) = transfer_fd {
+            if !verify_transfer_fd(
+                tfd.as_raw_fd(),
+                open.transfer_dev,
+                open.transfer_ino,
+                &open.transfer_nonce,
+            ) {
+                return Err(-libc::EPERM);
+            }
+        } else if !already_owned {
+            return Err(-libc::EPERM);
+        }
         let out_wake = open
             .wake_rfd
-            .try_clone()
-            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
-        let out_transfer = open
-            .transfer_fd
             .try_clone()
             .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
         if !open.in_flight.is_empty() {
             open.in_flight.remove(0);
         }
         open.refs = open.refs.saturating_add(1);
-        Ok((open.kind, out_wake, out_transfer))
+        Ok((open.kind, out_wake))
+    }
+
+    /// Attach a second box to an existing evdev open `id` (incrementing `refs`,
+    /// consuming one in-flight transfer ref if present, and returning cloned
+    /// `wake_rfd`).
+    pub fn attach(&mut self, id: u64) -> Result<(EvdevKind, OwnedFd), i32> {
+        self.attach_authorized(id, true, None)
     }
 
     /// Decrement `refs` for `id`; removes the open and releases any grab when
@@ -749,6 +841,8 @@ impl EvdevBroker {
         };
         if should_release {
             self.release_entry(id);
+        } else {
+            self.evict_excess_pinned(MAX_PINNED_HANDLES);
         }
         Ok(())
     }
@@ -1018,7 +1112,8 @@ impl EvdevBroker {
         if open.revoked {
             return Err(-libc::ENODEV);
         }
-        let max_events = (max_bytes as usize) / 24;
+        let clamped_bytes = (max_bytes as usize).min(crate::protocol::MAX_FRAME_LEN - 64);
+        let max_events = clamped_bytes / 24;
         if max_events == 0 {
             return Err(-libc::EINVAL);
         }
@@ -1638,7 +1733,7 @@ mod tests {
         assert_eq!(broker.close(id), Err(-libc::EBADF));
 
         // Receiver later attaches and inherits the handle (and grab state).
-        let (kind, _wake2, _xfer2) = broker.attach(id).unwrap();
+        let (kind, _wake2) = broker.attach(id).unwrap();
         assert_eq!(kind, EvdevKind::Keyboard);
         assert_eq!(broker.refs_for(id), Some(1));
         assert_eq!(broker.opens.get(&id).unwrap().in_flight.len(), 0);
@@ -1681,7 +1776,7 @@ mod tests {
         broker.close(id).unwrap();
         assert_eq!(broker.open_count(), 1);
 
-        let before = Instant::now() + Duration::from_secs(15);
+        let before = Instant::now() + INFLIGHT_TTL / 2;
         broker.reap_expired_inflight_at(before);
         assert_eq!(broker.open_count(), 1);
 
@@ -1910,5 +2005,40 @@ mod tests {
             evs.iter().map(|e| (e.type_, e.code, e.value)).collect::<Vec<_>>(),
             vec![(EV_SW, SW_LID, 0), (EV_SYN, SYN_REPORT, 0)]
         );
+    }
+
+    #[test]
+    fn p1_1_p1_2_evdev_transfer_proof_required_even_during_inflight_and_zero_broker_transfer_fd() {
+        let mut broker = EvdevBroker::new();
+        let (id, _wake1, xfer1) = broker.open(EvdevKind::Keyboard).unwrap();
+
+        // Active in_flight pin alone must NEVER authorize unauthenticated cross-client attach.
+        broker.begin_transfer(id).unwrap();
+        assert_eq!(
+            broker.attach_authorized(id, false, None).err(),
+            Some(-libc::EPERM)
+        );
+
+        // Forged transfer token (different inode/nonce) is rejected.
+        let fake = crate::drm::create_transfer_fd(
+            DevTransferKind::EvdevKeyboard,
+            EVDEV_MAJOR,
+            EVDEV_KBD_MINOR,
+            id,
+        )
+        .unwrap();
+        assert_eq!(
+            broker.attach_authorized(id, false, Some(&fake)).err(),
+            Some(-libc::EPERM)
+        );
+
+        // Genuine transfer_fd verifies against (transfer_dev, transfer_ino, transfer_nonce)
+        // metadata (zero broker-retained transfer_fd) and returns only [wake_fd].
+        let (kind, _wake2) = broker.attach_authorized(id, false, Some(&xfer1)).unwrap();
+        assert_eq!(kind, EvdevKind::Keyboard);
+        assert_eq!(broker.refs_for(id), Some(2));
+        broker.close(id).unwrap();
+        broker.close(id).unwrap();
+        assert_eq!(broker.open_count(), 0);
     }
 }

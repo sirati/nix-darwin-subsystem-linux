@@ -107,7 +107,10 @@ static _Atomic uint32_t cow_view_count;
 /* Sorted active-IPA array + coalescing free list + next-fit cursor for
  * O(1)/O(log M) find_ipa() and O(log M) hl_wc_ipa_busy(). */
 static ipa_range *ipa_used;
-static size_t ipa_used_len, ipa_used_cap;
+static size_t ipa_used_len;
+#ifndef HL_WC_SHARED_TEST
+static size_t ipa_used_cap;
+#endif
 static ipa_range *ipa_free;
 static size_t ipa_free_len, ipa_free_cap;
 static uint64_t ipa_free_max;
@@ -404,7 +407,7 @@ void hl_wc_access_end(hl_wc_access_scope *scope) {
 }
 void *hl_wc_resolve(uint64_t va, uint64_t *avail, int write, int *found) {
     void *p = NULL;
-    *found = 0;
+    if (found) *found = 0;
 #ifndef HL_WC_SHARED_TEST
     if (atomic_load_explicit(&view_count_atomic, memory_order_acquire) == 0)
         return NULL;
@@ -412,7 +415,7 @@ void *hl_wc_resolve(uint64_t va, uint64_t *avail, int write, int *found) {
     pthread_rwlock_rdlock(&lock);
     view *v = view_find_locked(va);
     if (v) {
-        *found = 1;
+        if (found) *found = 1;
         /* No fallback to the primary buffer on access denial. */
         if (access_scope && (v->prot & (write ? LINUX_PROT_WRITE : LINUX_PROT_READ)) &&
             !(write && (v->is_cow || !v->o->writable))) {
@@ -514,10 +517,11 @@ int hl_wc_ipa_busy(uint64_t lo, uint64_t span) {
     pthread_rwlock_rdlock(&lock);
     int busy = ipa_used_overlaps_locked(lo, span);
 #ifdef HL_WC_SHARED_TEST
+    uint64_t hi = (span > UINT64_MAX - lo) ? UINT64_MAX : lo + span;
     for (view *v = views; v && !busy; v = v->next)
-        if (overlap(lo, lo + span, v->o->ipa, v->o->ipa + v->o->span)) busy = 1;
+        if (overlap(lo, hi, v->o->ipa, v->o->ipa + v->o->span)) busy = 1;
     for (owner *o = retained; o && !busy; o = o->retained_next)
-        if (overlap(lo, lo + span, o->ipa, o->ipa + o->span)) busy = 1;
+        if (overlap(lo, hi, o->ipa, o->ipa + o->span)) busy = 1;
 #endif
     pthread_rwlock_unlock(&lock);
     return busy;
@@ -525,6 +529,7 @@ int hl_wc_ipa_busy(uint64_t lo, uint64_t span) {
 #ifndef HL_WC_SHARED_TEST
 static uint64_t find_ipa(guest_t *g, uint64_t span, uint64_t align, uint64_t phase) {
     uint64_t gran = ipa_granule();
+    if (g->mmap_limit > UINT64_MAX - (0x80000000ULL + BLOCK - 1)) return 0;
     uint64_t lo = (g->mmap_limit + 0x80000000ULL + BLOCK - 1) & ~(BLOCK - 1);
     uint64_t hi = g->interp_base & ~(gran - 1);
     if (lo >= hi || !span || span > hi - lo) return 0;
@@ -551,9 +556,9 @@ static uint64_t find_ipa(guest_t *g, uint64_t span, uint64_t align, uint64_t pha
         pthread_rwlock_rdlock(&lock);
         size_t start_idx = range_lower_bound_hi(ipa_free, ipa_free_len, skip_below);
         for (size_t i = start_idx; i < ipa_free_len; i++) {
-            uint64_t f_lo = ipa_free[i].lo > skip_below ? ipa_free[i].lo : skip_below;
-            f_lo = ipa_align(f_lo, align, phase);
-            if (f_lo <= ipa_free[i].hi) {
+            uint64_t f_orig = ipa_free[i].lo > skip_below ? ipa_free[i].lo : skip_below;
+            uint64_t f_lo = ipa_align(f_orig, align, phase);
+            if (f_lo >= f_orig && f_lo <= ipa_free[i].hi) {
                 uint64_t avail = ipa_free[i].hi - f_lo;
                 if (avail > seen_max) seen_max = avail;
                 if (span <= avail) {
@@ -636,9 +641,18 @@ static void release_owner(guest_t *g, owner *o) {
     /* Remove Stage-2 before dropping the Rust-owned host view. Restore only
      * the private primary reservation, never memset an external allocation. */
     o->stage2_removed = hv_vm_unmap(o->ipa, o->map.mapped_len) == HV_SUCCESS;
+#ifndef HL_WC_SHARED_TEST
+    if (o->stage2_removed &&
+        o->ipa >= g->ipa_base &&
+        o->ipa - g->ipa_base <= g->guest_size &&
+        o->span <= g->guest_size - (o->ipa - g->ipa_base))
+        hl_hv_map_guest_ram((char *)g->host_base + o->ipa - g->ipa_base,
+            o->ipa, o->span, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+#else
     if (o->stage2_removed)
         hl_hv_map_guest_ram((char *)g->host_base + o->ipa - g->ipa_base,
             o->ipa, o->span, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+#endif
     if (!o->stage2_removed || atomic_load_explicit(&o->pins, memory_order_acquire)) {
         /* A pin covers the complete native pointer use, including blocking IO.
          * Stage-2 removal precedes retirement. Failed removal remains held
@@ -736,8 +750,9 @@ static int cow_page_needs_exec_materialize(uint64_t page_va, int prot) {
 }
 #endif
 int hl_wc_protect(guest_t *g, uint64_t lo, uint64_t len, int prot) {
+    if (len > UINT64_MAX - lo) return -LINUX_EINVAL;
     uint64_t hi = lo + len;
-    if (hi < lo) return -LINUX_EINVAL;
+    if (hi > UINT64_MAX - 4095ULL) return -LINUX_EINVAL;
     if (!len) return 0;
 #ifndef HL_WC_SHARED_TEST
     if (atomic_load_explicit(&view_count_atomic, memory_order_acquire) == 0)
@@ -1104,6 +1119,16 @@ static int ro_cache_try_unlink(int dirfd, const char *name) {
         close(cfd);
         return -1;
     }
+    struct stat st, now_st;
+    if (fstat(cfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        fstatat(dirfd, name, &now_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+        now_st.st_dev != st.st_dev || now_st.st_ino != st.st_ino) {
+        int saved = errno;
+        close(cfd);
+        if (saved == ENOENT) return 0;
+        errno = saved ? saved : EAGAIN;
+        return -1;
+    }
     int urc = unlinkat(dirfd, name, 0);
     int saved = errno;
     close(cfd);
@@ -1153,7 +1178,7 @@ static void ro_cache_maybe_prune(int dirfd, const char *keep_name) {
     }
     atomic_store_explicit(&ro_cache_last_prune_sec, now, memory_order_relaxed);
 
-    int scan_fd = dup(dirfd);
+    int scan_fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (scan_fd < 0) {
         pthread_mutex_unlock(&ro_cache_prune_lock);
         return;
@@ -1433,8 +1458,10 @@ static int ro_cache_open(int hfd, const struct stat *identity) {
     /* Acquire LOCK_SH before publishing via linkat() so a concurrent pruner
      * can never unlink a newly created entry while this caller holds tfd. */
 #ifndef HL_WC_SHARED_TEST
-    if (tfd >= 0)
-        (void)flock(tfd, LOCK_SH | LOCK_NB);
+    if (tfd >= 0 && flock(tfd, LOCK_SH | LOCK_NB) != 0) {
+        close(tfd);
+        tfd = -1;
+    }
 #endif
 
     /* Publish without replacing an existing canonical inode: if linkat() fails
@@ -1449,7 +1476,7 @@ static int ro_cache_open(int hfd, const struct stat *identity) {
         ro_cache_maybe_prune(dirfd, cache_name);
         if (tfd >= 0) {
             struct stat cst;
-            if (fstat(tfd, &cst) == 0 && S_ISREG(cst.st_mode) &&
+            if (fstat(tfd, &cst) == 0 && cst.st_nlink > 0 && S_ISREG(cst.st_mode) &&
                 cst.st_uid == geteuid() && cst.st_size == identity->st_size) {
                 close(dirfd);
                 return tfd;
@@ -1646,7 +1673,9 @@ static int cow_materialize_page_locked(guest_t *g, uint64_t page_va, int require
     memcpy(saved_path, o->guest_path, sizeof(saved_path));
     const void *src = (const char *)o->map.base + o->map.data_offset +
                       v->offset + (page_va - v->va);
-    int is_low = (page_va >= g->ipa_base && (page_va - g->ipa_base) + 4096 <= g->guest_size);
+    int is_low = (page_va >= g->ipa_base &&
+                  (page_va - g->ipa_base) <= g->guest_size &&
+                  4096ULL <= g->guest_size - (page_va - g->ipa_base));
     if (!tracker_room(g, page_va, page_va + 4096, 1)) {
         pthread_rwlock_unlock(&lock);
         return -1;
@@ -1741,7 +1770,7 @@ int hl_wc_cow_fault(guest_t *g, uint64_t va) {
 }
 
 int hl_wc_materialize_cow_range(guest_t *g, uint64_t lo, uint64_t len) {
-    if (!len || len > UINT64_MAX - lo) return -1;
+    if (!len || len > UINT64_MAX - lo || lo + len > UINT64_MAX - 4095ULL) return -1;
     if (atomic_load_explicit(&view_count_atomic, memory_order_acquire) == 0)
         return 0;
     uint64_t hi = lo + len;
@@ -1757,7 +1786,7 @@ int hl_wc_materialize_cow_range(guest_t *g, uint64_t lo, uint64_t len) {
     if (!has_any) return 0;
     if (has_non_cow) return -1;
     uint64_t start = lo & ~4095ULL;
-    uint64_t end = (hi <= UINT64_MAX - 4095ULL) ? ((hi + 4095ULL) & ~4095ULL) : hi;
+    uint64_t end = (hi + 4095ULL) & ~4095ULL;
     for (uint64_t pva = start; pva < end; pva += 4096) {
         if (cow_materialize_page_locked(g, pva, 0, -1) < 0)
             return -1;
@@ -1767,7 +1796,7 @@ int hl_wc_materialize_cow_range(guest_t *g, uint64_t lo, uint64_t len) {
 
 int hl_wc_copy_cow_range(guest_t *g, uint64_t src_va, uint64_t len, void *dst) {
     if (!len) return 0;
-    if (len > UINT64_MAX - src_va) return -1;
+    if (!dst || len > UINT64_MAX - src_va) return -1;
     uint8_t *out = (uint8_t *)dst;
     uint64_t cur = src_va;
     uint64_t end = src_va + len;
@@ -1846,10 +1875,11 @@ int hl_wc_copy_cow_range(guest_t *g, uint64_t src_va, uint64_t len, void *dst) {
 }
 
 int hl_wc_cow_prepare_write(guest_t *g, uint64_t va, uint64_t len) {
-    if (!len || len - 1 > UINT64_MAX - va) return -1;
+    if (!len || len > UINT64_MAX - va) return -1;
+    uint64_t hi = va + len;
+    if (hi > UINT64_MAX - 4095ULL) return -1;
     uint64_t start = va & ~4095ULL;
-    uint64_t end = (va + len + 4095ULL) & ~4095ULL;
-    if (end < start) return -1;
+    uint64_t end = (hi + 4095ULL) & ~4095ULL;
     pthread_mutex_lock(&mmap_lock);
     int rc = 0;
     for (uint64_t pva = start; pva < end; pva += 4096) {
@@ -1927,6 +1957,11 @@ static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
     int fixed = flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE);
     int region_flags = is_cow ? LINUX_MAP_PRIVATE : LINUX_MAP_SHARED;
     if (shared_vm_import) {
+        if (!len || addr == UINT64_MAX || !addr || addr > GUEST_USER_VA_MAX ||
+            len > GUEST_USER_VA_MAX - addr) {
+            wc_hl_prime_release(prime);
+            return -LINUX_EINVAL;
+        }
         /* If an earlier split view already imported this parent owner at
          * fixed_ipa, share the same Stage-2 owner without remapping it or
          * touching the parent's shared Stage-1 page tables. */
@@ -1937,7 +1972,8 @@ static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
         }
         if (existing) {
             if (existing->map.len != owner_len ||
-                existing->map.file_offset != offset - view_offset) {
+                existing->map.file_offset != offset - view_offset ||
+                view_overlaps_locked(addr, addr + len)) {
                 pthread_rwlock_unlock(&lock);
                 wc_hl_prime_release(prime);
                 return -LINUX_EINVAL;
@@ -1946,18 +1982,20 @@ static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
             if (!v || view_reserve_locked(view_len + 1) < 0) {
                 free(v); pthread_rwlock_unlock(&lock); wc_hl_prime_release(prime); return -LINUX_ENOMEM;
             }
+            char rpath[64];
+            snprintf(rpath, sizeof(rpath), "%s",
+                     existing->guest_path[0] ? existing->guest_path : "[waycompose-shared]");
+            guest_region_remove(g, addr, addr + len);
+            if (guest_region_add(g, addr, addr + len, prot, region_flags, offset, rpath) < 0) {
+                free(v); pthread_rwlock_unlock(&lock); wc_hl_prime_release(prime); return -LINUX_ENOMEM;
+            }
             existing->refs++;
             *v = (view){ .va = addr, .end = addr + len, .offset = view_offset,
                          .prot = prot, .is_cow = is_cow, .o = existing };
             v->next = views; views = v;
             if (view_index_insert_locked(v) < 0) abort();
-            char rpath[64];
-            snprintf(rpath, sizeof(rpath), "%s",
-                     existing->guest_path[0] ? existing->guest_path : "[waycompose-shared]");
             pthread_rwlock_unlock(&lock);
             wc_hl_prime_release(prime);
-            guest_region_remove(g, addr, addr + len);
-            guest_region_add(g, addr, addr + len, prot, region_flags, offset, rpath);
             return (int64_t)addr;
         }
         pthread_rwlock_unlock(&lock);
@@ -2140,15 +2178,21 @@ static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
     uint64_t phase = (addr - data_off) & (BLOCK - 1);
     uint64_t head = (-addr) & (BLOCK - 1);
     if (shared_vm_import) {
+        if (!fixed_ipa || (fixed_ipa & (gran - 1)) ||
+            fixed_ipa < g->ipa_base ||
+            fixed_ipa - g->ipa_base > g->guest_size ||
+            o->span > g->guest_size - (fixed_ipa - g->ipa_base))
+            goto no_memory;
         o->ipa = fixed_ipa;
     } else {
         if (len >= head + BLOCK && !(phase & (gran - 1)))
             o->ipa = find_ipa(g, o->span, BLOCK, phase);
         if (!o->ipa) o->ipa = find_ipa(g, o->span, gran, 0);
     }
-    if (!o->ipa) goto no_memory;
+    if (!o->ipa || o->span > UINT64_MAX - o->ipa) goto no_memory;
     pthread_rwlock_wrlock(&lock);
-    if (ipa_insert_locked(o->ipa, o->ipa + o->span) < 0) {
+    if ((shared_vm_import && ipa_used_overlaps_locked(o->ipa, o->span)) ||
+        ipa_insert_locked(o->ipa, o->ipa + o->span) < 0) {
         pthread_rwlock_unlock(&lock);
         goto no_memory;
     }
@@ -2244,7 +2288,9 @@ int64_t hl_wc_mmap(guest_t *g, uint64_t addr, uint64_t len, int prot,
     int flags, int fd, int64_t offset) {
     if (!len || offset < 0 || (offset & 4095) || len > UINT64_MAX - 4095) return -LINUX_EINVAL;
     len = (len + 4095) & ~4095ULL;
-    if ((flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) && (addr & 4095)) return -LINUX_EINVAL;
+    if (len > (uint64_t)INT64_MAX - (uint64_t)offset) return -LINUX_EINVAL;
+    if ((flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
+        ((addr & 4095) || len > UINT64_MAX - addr)) return -LINUX_EINVAL;
     /* Pin via hl_fd_get_pinned so refcounted hl_descriptor_t entries (e.g.
      * writable files / POSIX fcntl(F_SETLK) holders like SQLite WAL -shm) are
      * retained without F_DUPFD_CLOEXEC+close(), while legacy unpromoted slots
@@ -2270,8 +2316,11 @@ static int64_t mmap_cow_common(guest_t *g, uint64_t addr, uint64_t len, int prot
         wc_hl_prime_release(prime); return -LINUX_ENODEV;
     }
     len = (len + 4095) & ~4095ULL;
+    if (len > (uint64_t)INT64_MAX - (uint64_t)offset) {
+        wc_hl_prime_release(prime); return -LINUX_EINVAL;
+    }
     int fixed = (flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) != 0;
-    if (fixed && (addr & 4095)) {
+    if (fixed && ((addr & 4095) || len > UINT64_MAX - addr)) {
         wc_hl_prime_release(prime); return -LINUX_EINVAL;
     }
     if (fixed && addr > GUEST_USER_VA_MAX) {
@@ -2603,7 +2652,9 @@ int hl_wc_fork_import_owner(guest_t *g, hl_wc_fork_import_ctx *ctx,
         return -1;
     }
     if (g->is_rosetta) { errno = EOPNOTSUPP; return -1; }
-    if (!in->owner_len || (in->file_offset & 4095ULL)) { errno = EINVAL; return -1; }
+    if (!in->owner_len || (in->file_offset & 4095ULL) ||
+        in->file_offset > (uint64_t)INT64_MAX ||
+        in->owner_len > (uint64_t)INT64_MAX - in->file_offset) { errno = EINVAL; return -1; }
     if ((in->is_cow && in->writable) || (in->writable && in->exec_stage2)) {
         errno = EACCES;
         return -1;
@@ -2677,7 +2728,10 @@ int hl_wc_fork_import_owner(guest_t *g, hl_wc_fork_import_ctx *ctx,
     o->span = (o->map.mapped_len + gran - 1) & ~(gran - 1);
 
     if (g->vm_shared) {
-        if (!in->ipa || (in->ipa & (gran - 1))) goto fail;
+        if (!in->ipa || (in->ipa & (gran - 1)) ||
+            in->ipa < g->ipa_base ||
+            in->ipa - g->ipa_base > g->guest_size ||
+            o->span > g->guest_size - (in->ipa - g->ipa_base)) goto fail;
         o->ipa = in->ipa;
         pthread_rwlock_wrlock(&lock);
         if (ipa_used_overlaps_locked(o->ipa, o->span) ||
@@ -2771,6 +2825,20 @@ int hl_wc_fork_import_view(guest_t *g, hl_wc_fork_import_ctx *ctx,
         errno = EINVAL;
         return -1;
     }
+    if ((in->prot & ~(LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC)) ||
+        ((in->prot & LINUX_PROT_WRITE) && (in->prot & LINUX_PROT_EXEC)) ||
+        (!in->is_cow && !o->writable && (in->prot & LINUX_PROT_WRITE)) ||
+        (!in->is_cow && (in->prot & LINUX_PROT_EXEC) && !o->exec_stage2)) {
+        errno = EACCES;
+        return -1;
+    }
+    pthread_rwlock_rdlock(&lock);
+    int dup_overlap = view_overlaps_locked(in->va, in->va + in->len);
+    pthread_rwlock_unlock(&lock);
+    if (dup_overlap) {
+        errno = EEXIST;
+        return -1;
+    }
 
     view *v = calloc(1, sizeof(*v));
     if (!v) { errno = ENOMEM; return -1; }
@@ -2808,13 +2876,15 @@ int hl_wc_fork_import_view(guest_t *g, hl_wc_fork_import_ctx *ctx,
     }
 
     pthread_rwlock_wrlock(&lock);
-    if (view_reserve_locked(view_len + 1) < 0) {
+    if (view_overlaps_locked(in->va, in->va + in->len) ||
+        view_reserve_locked(view_len + 1) < 0) {
+        int overlap_err = view_overlaps_locked(in->va, in->va + in->len);
         pthread_rwlock_unlock(&lock);
         if (!g->vm_shared && guest_map_shared_pages(g, in->va, in->len, g->ipa_base + in->va, 0) < 0)
             abort();
         guest_region_remove(g, in->va, in->va + in->len);
         free(v);
-        errno = ENOMEM;
+        errno = overlap_err ? EEXIST : ENOMEM;
         return -1;
     }
     o->refs++;
@@ -2849,6 +2919,7 @@ int hl_wc_fork_count(void) {
     return n;
 }
 int hl_wc_fork_export(int index, hl_wc_fork_record *out, int *fd) {
+    if (index < 0 || !out || !fd) return -1;
     view *v = views;
     while (v && index-- > 0) v = v->next;
     if (!v) return -1;
@@ -2878,6 +2949,7 @@ int hl_wc_fork_import(guest_t *g, const hl_wc_fork_record *in, int fd) {
 #include <sys/stat.h>
 #include <string.h>
 static const char *pulse_name(const char *path) {
+    if (!path) return NULL;
     const char *prefix = "/dev/shm/pulse-shm-";
     size_t n = strlen(prefix);
     if (strncmp(path, prefix, n) != 0 || !path[n]) return NULL;
@@ -2889,6 +2961,7 @@ int64_t hl_wc_shm_open(const char *path, int flags, int mode) {
     if (!name) return INT64_MIN;
     int hfd = shm_open(name, translate_open_flags(flags), (mode_t)mode);
     if (hfd < 0) return linux_errno();
+    (void)fcntl(hfd, F_SETFD, FD_CLOEXEC);
     struct stat st;
     if (fstat(hfd, &st) != 0 || st.st_uid != geteuid()) {
         close(hfd); return -LINUX_EACCES;
@@ -2947,6 +3020,7 @@ void hl_wc_vm_destroyed(void) {
 }
 
 void hl_wc_prime_attach(int fd, const void *prime) {
+    if (fd < 0 || !prime) return;
     struct stat st;
     if (fstat(fd, &st) != 0) return;
     if (st.st_dev == 0 && st.st_ino == 0) return;

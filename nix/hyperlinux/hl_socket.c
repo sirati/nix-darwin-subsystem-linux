@@ -52,7 +52,7 @@ typedef struct {
     uint32_t reserved;
     dgram_cred_slot slots[DGRAM_CRED_CAP];
 } dgram_cred_ring;
-typedef struct { uint64_t magic; _Atomic uint32_t refs; _Atomic uint32_t passcred; _Atomic uint32_t seqpacket; uint64_t endpoints[2]; uint64_t dgram_peer[2]; uint64_t dgram_ring_ino; _Atomic uint32_t recv_gen[2]; _Atomic uint8_t read_shutdown[2]; _Atomic uint8_t seq_passcred[2]; _Atomic uint8_t seq_nonblock[2]; _Atomic uint8_t peer_same_runtime; _Atomic uint8_t named_seqpacket; } shared_option;
+typedef struct { uint64_t magic; _Atomic uint32_t refs; _Atomic uint32_t passcred; _Atomic uint32_t seqpacket; uint64_t endpoints[2]; uint64_t dgram_peer[2]; uint64_t dgram_ring_ino; _Atomic uint32_t recv_gen[2]; _Atomic uint8_t read_shutdown[2]; _Atomic uint8_t seq_passcred[2]; _Atomic uint8_t seq_nonblock[2]; _Atomic uint8_t peer_same_runtime; _Atomic uint8_t named_seqpacket; _Atomic uint8_t recv_notify; } shared_option;
 typedef struct {
     int fd;
     shared_option *option;
@@ -129,6 +129,7 @@ static int unix_cred_socket(int fd) {
     return 0;
 }
 int hl_wc_socket_peer(int fd, hl_wc_ucred *cred) {
+    if (!cred) { errno = EINVAL; return -1; }
     uid_t uid; gid_t gid; pid_t pid; socklen_t n = sizeof(pid);
     if (stream_socket(fd) < 0 || getpeereid(fd, &uid, &gid) < 0 ||
         getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &n) < 0) return -1;
@@ -249,9 +250,32 @@ static void dgram_ring_attach_locked(socket_state *s, uint64_t dev, uint64_t ino
             atomic_init(&r->slots[i].seq, i);
         r->magic = DGRAM_CRED_MAGIC;
         atomic_thread_fence(memory_order_release);
-        if (rename(tmp, path) < 0) {
+        int linked = (link(tmp, path) == 0);
+        int link_err = linked ? 0 : errno;
+        unlink(tmp);
+        if (!linked) {
             munmap(r, sizeof(*r));
-            unlink(tmp);
+            if (link_err == EEXIST) {
+                int efd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+                if (efd >= 0) {
+                    struct stat est;
+                    if (fstat(efd, &est) == 0 && S_ISREG(est.st_mode) && est.st_uid == geteuid() &&
+                        (est.st_mode & 0777) == 0600 && est.st_size == (off_t)sizeof(dgram_cred_ring)) {
+                        dgram_cred_ring *er = mmap(NULL, sizeof(*er), PROT_READ | PROT_WRITE, MAP_SHARED, efd, 0);
+                        close(efd);
+                        if (er != MAP_FAILED) {
+                            if (er->magic == DGRAM_CRED_MAGIC) {
+                                s->dgram_ring = er;
+                                s->option->dgram_ring_ino = (uint64_t)est.st_ino;
+                                return;
+                            }
+                            munmap(er, sizeof(*er));
+                        }
+                    } else {
+                        close(efd);
+                    }
+                }
+            }
             return;
         }
         s->dgram_ring = r;
@@ -277,19 +301,23 @@ static void free_state(socket_state *s) {
         char path[128];
         dgram_cred_path(s->option->endpoints[0], s->option->endpoints[1], path, sizeof(path));
         struct stat st;
-        if (stat(path, &st) == 0 && (uint64_t)st.st_ino == s->option->dgram_ring_ino)
+        if (lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_uid == geteuid() && (uint64_t)st.st_ino == s->option->dgram_ring_ino)
             unlink(path);
     }
     pthread_mutex_destroy(&s->seq_tx_lock);
     pthread_mutex_destroy(&s->seq_rx_lock);
     munmap(s->option, sizeof(*s->option)); close(s->fd); free(s);
 }
+static void inflight_detach_option(const shared_option *opt);
 void hl_wc_socket_drop(hl_open_file_t *of) {
+    if (!of) return;
     pthread_mutex_lock(&state_lock);
     socket_state *s = of->socket_state;
     of->socket_state = NULL;
     atomic_store_explicit(&of->is_seqpacket, 0, memory_order_release);
     atomic_store_explicit(&of->is_named_seqpacket, 0, memory_order_release);
+    if (s && s->option) inflight_detach_option(s->option);
     pthread_mutex_unlock(&state_lock);
     free_state(s);
 }
@@ -311,9 +339,18 @@ int hl_wc_socket_set(int fd, int enabled) {
                 if (getsockopt(ref.host_fd, SOL_SOCKET, SO_TYPE, &stype, &tlen) == 0 &&
                     stype == SOCK_DGRAM) {
                     struct stat st;
+                    char spath[sizeof(sun.sun_path) + 1];
+                    spath[0] = '\0';
                     if (getsockname(ref.host_fd, (struct sockaddr *)&sun, &slen) == 0 &&
-                        sun.sun_family == AF_UNIX && sun.sun_path[0] == '/' &&
-                        stat(sun.sun_path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+                        sun.sun_family == AF_UNIX &&
+                        slen > (socklen_t)offsetof(struct sockaddr_un, sun_path)) {
+                        size_t plen = (size_t)slen - offsetof(struct sockaddr_un, sun_path);
+                        if (plen > sizeof(sun.sun_path)) plen = sizeof(sun.sun_path);
+                        memcpy(spath, sun.sun_path, plen);
+                        spath[plen] = '\0';
+                    }
+                    if (spath[0] == '/' &&
+                        stat(spath, &st) == 0 && S_ISSOCK(st.st_mode)) {
                         s->option->endpoints[0] = (uint64_t)st.st_dev;
                         s->option->endpoints[1] = (uint64_t)st.st_ino;
                     } else if (ref.of->guest_path_hint && ref.of->guest_path_hint[0]) {
@@ -442,7 +479,7 @@ void hl_wc_socket_dgram_cred_push(uint64_t dev, uint64_t ino, const hl_wc_ucred 
     munmap(r, sizeof(*r));
 }
 void hl_wc_socket_dgram_write_cred(hl_open_file_t *of, const hl_wc_ucred *cred) {
-    if (!of || !of->socket_state || !cred) return;
+    if (!of || !cred) return;
     pthread_mutex_lock(&state_lock);
     socket_state *s = of->socket_state;
     if (s && !atomic_load_explicit(&s->option->seqpacket, memory_order_acquire)) {
@@ -511,6 +548,7 @@ int hl_wc_socket_dgram_cred_pop(hl_open_file_t *of, hl_wc_ucred *cred_out) {
     return popped;
 }
 int hl_wc_socket_get(int fd, int *enabled) {
+    if (!enabled) { errno = EINVAL; return -1; }
     hl_fd_ref_t ref;
     if (hl_fd_get(fd, &ref) < 0) return -1;
     if (unix_cred_socket(ref.host_fd) < 0) { hl_fd_put(&ref); return -1; }
@@ -602,6 +640,7 @@ typedef struct {
     uint8_t chan_side;
     uint8_t used;
     uint64_t expire_ns;
+    uint64_t max_expire_ns;
 } inflight_pin;
 typedef struct {
     int dup_fd;
@@ -611,6 +650,18 @@ typedef struct {
 static pthread_mutex_t inflight_lock = PTHREAD_MUTEX_INITIALIZER;
 static inflight_pin inflight_slots[INFLIGHT_CAP];
 static _Atomic uint32_t inflight_active = 0;
+
+static void inflight_detach_option(const shared_option *opt) {
+    if (!opt || atomic_load_explicit(&inflight_active, memory_order_acquire) == 0)
+        return;
+    pthread_mutex_lock(&inflight_lock);
+    for (unsigned i = 0; i < INFLIGHT_CAP; i++) {
+        if (!inflight_slots[i].used) continue;
+        if (inflight_slots[i].opt == opt) inflight_slots[i].opt = NULL;
+        if (inflight_slots[i].chan_opt == opt) inflight_slots[i].chan_opt = NULL;
+    }
+    pthread_mutex_unlock(&inflight_lock);
+}
 
 static uint64_t monotonic_ns(void) {
     struct timespec ts;
@@ -680,7 +731,16 @@ void hl_wc_socket_reap_inflight(void) {
         uint32_t alive = 0;
         for (unsigned i = 0; i < INFLIGHT_CAP; i++) {
             if (!inflight_slots[i].used) continue;
-            int done = (now != 0 && now >= inflight_slots[i].expire_ns);
+            int done = 0;
+            if (now != 0 && now >= inflight_slots[i].expire_ns) {
+                if (inflight_slots[i].max_expire_ns > inflight_slots[i].expire_ns &&
+                    now < inflight_slots[i].max_expire_ns &&
+                    inflight_fd_has_queued_data(inflight_slots[i].dup_fd)) {
+                    inflight_slots[i].expire_ns = inflight_slots[i].max_expire_ns;
+                } else {
+                    done = 1;
+                }
+            }
             if (!done && inflight_slots[i].opt) {
                 uint32_t cur = atomic_load_explicit(
                     &inflight_slots[i].opt->recv_gen[inflight_slots[i].side],
@@ -837,7 +897,9 @@ void hl_wc_socket_transfer_commit(hl_wc_socket_transfers *t) {
 
         uint64_t ttl = !opt ? INFLIGHT_STATELESS_TTL_NS
             : (ref->short_ttl ? INFLIGHT_SEQ_EMPTY_TTL_NS : INFLIGHT_TTL_NS);
+        uint64_t max_ttl = !opt ? INFLIGHT_STATELESS_TTL_NS : INFLIGHT_TTL_NS;
         uint64_t expire = now ? now + ttl : 0;
+        uint64_t max_expire = now ? now + max_ttl : 0;
         int dup_fd = t->fds[idx];
         t->fds[idx] = -1;
         inflight_release evicted = { -1, NULL, NULL };
@@ -887,6 +949,7 @@ void hl_wc_socket_transfer_commit(hl_wc_socket_transfers *t) {
             .chan_side = ref->chan_side,
             .used = 1,
             .expire_ns = expire,
+            .max_expire_ns = max_expire,
         };
         pthread_mutex_unlock(&inflight_lock);
 
@@ -897,6 +960,7 @@ void hl_wc_socket_transfer_commit(hl_wc_socket_transfers *t) {
     errno = saved;
 }
 void hl_wc_socket_transfer_end(hl_wc_socket_transfers *t) {
+    if (!t) return;
     int saved = errno;
     for (unsigned i = 0; i < t->inflight_count; i++) {
         if (t->inflight[i].of) {
@@ -916,6 +980,89 @@ void hl_wc_socket_transfer_end(hl_wc_socket_transfers *t) {
         if (t->fds[i] >= 0) close(t->fds[i]);
     }
     t->count = 0;
+    errno = saved;
+}
+/* Prepare an in-flight pin for an AF_UNIX / SOCK_SEQPACKET socket transferred
+ * over Android Binder (wc-hl-manager). Without this pin, closing the sender's
+ * fd before the receiver installs it lets XNU unp_gc() see f_count == f_msgcount
+ * with queued SCM_RIGHTS records and call sorflush(). Commit after Binder send
+ * succeeds via hl_wc_socket_transfer_commit(), and always finalize/abort via
+ * hl_wc_socket_transfer_end(). */
+int hl_wc_socket_binder_prepare_send(hl_open_file_t *of, int host_fd,
+    hl_wc_socket_transfers *t) {
+    if (!t || host_fd < 0) return 0;
+    hl_wc_socket_reap_inflight();
+    if (t->count >= HL_WC_SCM_NATIVE_MAX || t->inflight_count >= HL_WC_SCM_MAX)
+        return 0;
+
+    int saved_err = errno;
+    shared_option *opt = NULL;
+    uint8_t side = 0;
+    uint32_t pre_gen = 0;
+    hl_open_file_t *pin_of = NULL;
+
+    if (of) {
+        pthread_mutex_lock(&state_lock);
+        socket_state *s = of->socket_state;
+        if (s && s->option) {
+            opt = s->option;
+            side = (uint8_t)(s->side & 1);
+            pre_gen = atomic_load_explicit(&opt->recv_gen[side], memory_order_acquire);
+            hl_open_file_retain(of);
+            pin_of = of;
+        }
+        pthread_mutex_unlock(&state_lock);
+    }
+
+    if (!pin_of) {
+        int is_unix = (unix_cred_socket(host_fd) == 0);
+        errno = saved_err;
+        if (!is_unix) return 0;
+    }
+
+    int pin_fd = fcntl(host_fd, F_DUPFD_CLOEXEC, 0);
+    if (pin_fd < 0) {
+        int err = errno;
+        if (pin_of) hl_open_file_release(pin_of);
+        errno = err;
+        return -1;
+    }
+
+    unsigned alias_idx = t->count;
+    t->fds[t->count++] = pin_fd;
+    uint32_t target = opt ? inflight_next_target(opt, side, pre_gen, t) : 0;
+    t->inflight[t->inflight_count++] = (hl_wc_socket_inflight_ref){
+        .of = pin_of,
+        .chan_of = NULL,
+        .target_gen = target,
+        .fd_index = (uint16_t)alias_idx,
+        .side = side,
+        .chan_side = 0,
+        .short_ttl = 0,
+    };
+    errno = saved_err;
+    return 0;
+}
+/* Publish receiver adoption for an imported socket (SCM_RIGHTS or Binder) so
+ * the sender's in-flight pin is released promptly and any sleeping poll/epoll
+ * vnode watcher wakes to reap it. */
+void hl_wc_socket_note_received(hl_open_file_t *of) {
+    if (!of) return;
+    int saved = errno;
+    pthread_mutex_lock(&state_lock);
+    socket_state *s = of->socket_state;
+    if (s && s->option) {
+        atomic_fetch_add_explicit(&s->option->recv_gen[s->side & 1], 1, memory_order_release);
+        if (atomic_load_explicit(&s->option->seqpacket, memory_order_acquire) && s->fd >= 0) {
+            uint8_t ping = 1;
+            ssize_t w;
+            do {
+                w = pwrite(s->fd, &ping, sizeof(ping), offsetof(shared_option, recv_notify));
+            } while (w < 0 && errno == EINTR);
+            (void)w;
+        }
+    }
+    pthread_mutex_unlock(&state_lock);
     errno = saved;
 }
 static int is_self_sent_socket(int channel, hl_open_file_t *channel_of,
@@ -940,9 +1087,18 @@ static int is_self_sent_socket(int channel, hl_open_file_t *channel_of,
     return match;
 }
 static int channel_allows_state_receive(int channel, int trusted);
+/* Keep native sendmsg FD count within host kernel SCM_MAX_FD limits
+ * (253 on Linux, 2*253=506 on XNU macOS). */
+#ifdef __linux__
+#define HL_WC_SCM_SEND_MAX HL_WC_SCM_MAX
+#else
+#define HL_WC_SCM_SEND_MAX HL_WC_SCM_NATIVE_MAX
+#endif
 int hl_wc_socket_transfer(int channel, hl_open_file_t *channel_of,
     const int *guest, unsigned count, int *native, unsigned *out,
     hl_wc_socket_transfers *t, int seqpacket, int same_runtime) {
+    if (!native || !out || !t || (count > 0 && !guest)) { errno = EINVAL; return -1; }
+    if (count > HL_WC_SCM_MAX) { errno = EMSGSIZE; return -1; }
     hl_wc_socket_reap_inflight();
     shared_option *chan_opt = NULL;
     uint8_t chan_side = 0;
@@ -970,14 +1126,49 @@ int hl_wc_socket_transfer(int channel, hl_open_file_t *channel_of,
         }
         hl_open_file_t *of = fd_table[gfd].of;
         if (of) hl_open_file_retain(of);
-        int dev_alias = hl_container_eventfd_send_fd(of);
+        int efd_fds[3] = { -1, -1, -1 };
+        int efd_rc = hl_container_eventfd_export_fds(of, efd_fds);
+        int dev_alias = (efd_rc == 0) ? hl_container_pidfd_send_fd(of) : -2;
         int fallback_alias = -1;
         int fallback_errno = 0;
-        if (dev_alias == -2) {
+        if (efd_rc == 0 && dev_alias == -2) {
             fallback_alias = fcntl(fd_table[gfd].host_fd, F_DUPFD_CLOEXEC, 0);
             if (fallback_alias < 0) fallback_errno = errno;
         }
         pthread_mutex_unlock(&fd_lock);
+
+        if (efd_rc < 0) {
+            int saved_err = errno;
+            if (of) hl_open_file_release(of);
+            errno = saved_err;
+            return -1;
+        }
+        if (efd_rc == 1) {
+            /* Peer-to-peer 3-FD CrossEventFd [backing, read, write]: only send to
+             * same-runtime hl peers and stay inside host kernel SCM_MAX_FD limits. */
+            if (!seqpacket && !same_runtime) {
+                if (!channel_allows_state_receive(channel, 0)) {
+                    close(efd_fds[0]); close(efd_fds[1]); close(efd_fds[2]);
+                    if (of) hl_open_file_release(of);
+                    errno = EOPNOTSUPP;
+                    return -1;
+                }
+                if (channel_of) hl_wc_socket_mark_same_runtime(channel_of);
+                same_runtime = 1;
+            }
+            if (t->count + 3U > HL_WC_SCM_SEND_MAX || n + 3U > HL_WC_SCM_SEND_MAX) {
+                close(efd_fds[0]); close(efd_fds[1]); close(efd_fds[2]);
+                if (of) hl_open_file_release(of);
+                errno = EMSGSIZE;
+                return -1;
+            }
+            for (int k = 0; k < 3; k++) {
+                native[n++] = efd_fds[k];
+                t->fds[t->count++] = efd_fds[k];
+            }
+            if (of) hl_open_file_release(of);
+            continue;
+        }
 
         uint8_t dev_xfer_kind = DEV_INFLIGHT_NONE;
         if (dev_alias == -2) {
@@ -1022,8 +1213,14 @@ int hl_wc_socket_transfer(int channel, hl_open_file_t *channel_of,
             }
             pthread_mutex_unlock(&state_lock);
         }
-        if (alias < 0) { if (fuse_owner >= 0) close(fuse_owner); if (of) hl_open_file_release(of); return -1; }
-        if (t->count == HL_WC_SCM_NATIVE_MAX || n == HL_WC_SCM_NATIVE_MAX ||
+        if (alias < 0) {
+            int saved_err = errno;
+            if (fuse_owner >= 0) close(fuse_owner);
+            if (of) hl_open_file_release(of);
+            errno = saved_err;
+            return -1;
+        }
+        if (t->count >= HL_WC_SCM_SEND_MAX || n >= HL_WC_SCM_SEND_MAX ||
             (dev_xfer_kind != DEV_INFLIGHT_NONE && t->inflight_count >= HL_WC_SCM_MAX)) {
             if (dev_xfer_kind != DEV_INFLIGHT_NONE) cancel_dev_transfer_ref(dev_xfer_kind, of);
             close(alias); if (state >= 0) close(state); if (of) hl_open_file_release(of);
@@ -1033,7 +1230,7 @@ int hl_wc_socket_transfer(int channel, hl_open_file_t *channel_of,
         native[n++] = alias; t->fds[t->count++] = alias;
 
         if (fuse_owner >= 0) {
-            if (t->count == HL_WC_SCM_NATIVE_MAX || n == HL_WC_SCM_NATIVE_MAX) {
+            if (t->count >= HL_WC_SCM_SEND_MAX || n >= HL_WC_SCM_SEND_MAX) {
                 close(state); if (of) hl_open_file_release(of);
                 errno = EMSGSIZE; return -1;
             }
@@ -1042,7 +1239,12 @@ int hl_wc_socket_transfer(int channel, hl_open_file_t *channel_of,
             continue;
         }
 
-        if (state == -2) { if (of) hl_open_file_release(of); return -1; }
+        if (state == -2) {
+            int saved_err = errno;
+            if (of) hl_open_file_release(of);
+            errno = saved_err;
+            return -1;
+        }
         if (state < 0) {
             if (dev_xfer_kind != DEV_INFLIGHT_NONE && of) {
                 t->inflight[t->inflight_count++] = (hl_wc_socket_inflight_ref){
@@ -1090,7 +1292,7 @@ int hl_wc_socket_transfer(int channel, hl_open_file_t *channel_of,
             if (channel_of) hl_wc_socket_mark_same_runtime(channel_of);
             same_runtime = 1;
         }
-        if (t->count == HL_WC_SCM_NATIVE_MAX || n == HL_WC_SCM_NATIVE_MAX) {
+        if (t->count >= HL_WC_SCM_SEND_MAX || n >= HL_WC_SCM_SEND_MAX) {
             close(state); if (of) hl_open_file_release(of);
             errno = EMSGSIZE; return -1;
         }
@@ -1146,29 +1348,35 @@ static int channel_allows_state_receive(int channel, int trusted) {
 static int alloc_socket(int, int, int, hl_descriptor_t **);
 int hl_wc_socket_receive(int channel, int *native, unsigned count, int *guest, unsigned *out,
     int cloexec, int trusted, hl_wc_socket_transfers *received) {
+    if (!guest || !out || !received || (count > 0 && !native)) { errno = EINVAL; return -1; }
+    if (count > HL_WC_SCM_NATIVE_MAX) {
+        for (unsigned i = 0; i < count; i++) if (native[i] >= 0) { close(native[i]); native[i] = -1; }
+        errno = EMSGSIZE; return -1;
+    }
     unsigned n = 0, start = received->count;
     for (unsigned i = 0; i < count; i++) {
         int fd = native[i]; native[i] = -1;
+        if (fd < 0) { errno = EBADF; goto fail; }
         if (hl_wc_socket_is_state(fd)) { close(fd); errno = EPROTO; goto fail; }
-        if (received->count == HL_WC_SCM_NATIVE_MAX) { close(fd); errno = EMSGSIZE; goto fail; }
+        if (received->count == HL_WC_SCM_NATIVE_MAX || n == HL_WC_SCM_NATIVE_MAX) { close(fd); errno = EMSGSIZE; goto fail; }
         int type; socklen_t len = sizeof(type);
         int is_socket = getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0;
         if (fcntl(fd, F_SETFD, cloexec ? FD_CLOEXEC : 0) < 0) { close(fd); goto fail; }
         int gfd; hl_descriptor_t *identity = NULL;
         if (is_socket) {
             int backing = -1;
-            if (i + 1 < count && hl_wc_socket_is_state(native[i + 1])) {
+            if (i + 1 < count && native[i + 1] >= 0 && hl_wc_socket_is_state(native[i + 1])) {
                 if (!channel_allows_state_receive(channel, trusted)) { close(fd); goto fail; }
                 backing = native[++i]; native[i] = -1;
             }
             gfd = alloc_socket(fd, 0, backing, &identity);
-            if (backing >= 0) close(backing);
+            if (backing >= 0) {
+                int saved_err = errno;
+                close(backing);
+                if (gfd < 0) errno = saved_err;
+            }
             if (gfd >= 0 && backing >= 0 && identity && identity->of) {
-                pthread_mutex_lock(&state_lock);
-                socket_state *s = identity->of->socket_state;
-                if (s && s->option)
-                    atomic_fetch_add_explicit(&s->option->recv_gen[s->side & 1], 1, memory_order_release);
-                pthread_mutex_unlock(&state_lock);
+                hl_wc_socket_note_received(identity->of);
             }
         } else {
             gfd = -2;
@@ -1185,7 +1393,30 @@ int hl_wc_socket_receive(int channel, int *native, unsigned count, int *guest, u
                     goto fail;
                 }
             }
-            if (gfd == -2) gfd = hl_container_eventfd_adopt_fd(fd, cloexec, &identity);
+            /* Probe 1-FD pidfd first, then 3-FD peer-to-peer CrossEventFd [backing, read, write]. */
+            if (gfd == -2) gfd = hl_container_pidfd_adopt_fd(fd, cloexec, &identity);
+            if (gfd == -2 && hl_container_eventfd_is_backing_fd(fd)) {
+                if (!channel_allows_state_receive(channel, trusted)) {
+                    close(fd);
+                    goto fail;
+                }
+                if (i + 2 >= count || native[i + 1] < 0 || native[i + 2] < 0) {
+                    close(fd);
+                    errno = EPROTO;
+                    goto fail;
+                }
+                int rfd = native[++i]; native[i] = -1;
+                int wfd = native[++i]; native[i] = -1;
+                gfd = hl_container_eventfd_adopt_fds(fd, rfd, wfd, cloexec, &identity);
+                if (gfd < 0) {
+                    int saved_err = errno;
+                    close(fd);
+                    close(rfd);
+                    close(wfd);
+                    errno = saved_err;
+                    goto fail;
+                }
+            }
             if (gfd == -2) gfd = hl_wc_drm_adopt_fd(fd, cloexec, &identity);
             if (gfd == -2) gfd = hl_container_evdev_adopt_fd(fd, cloexec, &identity);
             if (gfd == -2) {
@@ -1272,6 +1503,9 @@ int hl_wc_socket_pair_metadata(int pair[2]) {
     if (s->option->endpoints[0] == s->option->endpoints[1]) { free_state(s); errno = EOPNOTSUPP; return -1; }
     atomic_store_explicit(&s->option->seqpacket, 1, memory_order_release);
     int backing = s->fd;
+    atomic_fetch_sub_explicit(&s->option->refs, 1, memory_order_acq_rel);
+    pthread_mutex_destroy(&s->seq_tx_lock);
+    pthread_mutex_destroy(&s->seq_rx_lock);
     munmap(s->option, sizeof(*s->option)); free(s);
     return backing;
 }
@@ -1323,10 +1557,12 @@ void hl_wc_socket_received_close(hl_wc_socket_transfers *t, int fd) {
     }
 }
 void hl_wc_socket_received_end(hl_wc_socket_transfers *t) {
+    if (!t) return;
     for (unsigned i = 0; i < t->count; i++) hl_wc_socket_received_close(t, t->fds[i]);
     t->count = 0;
 }
 void hl_wc_socket_received_commit(hl_wc_socket_transfers *t) {
+    if (!t) return;
     for (unsigned i = 0; i < t->count; i++) if (t->descriptors[i]) hl_descriptor_release(t->descriptors[i]);
     t->count = 0;
 }
@@ -1482,7 +1718,8 @@ static void named_seqp_copy_into_iov(const struct iovec *iov, int iovlen,
 
 ssize_t hl_wc_named_seqpacket_send(hl_open_file_t *of, int host_fd,
                                    const struct msghdr *msg, int mac_flags) {
-    if (!msg) { errno = EINVAL; return -1; }
+    if (!msg || msg->msg_iovlen < 0 || msg->msg_iovlen > IOV_MAX ||
+        (msg->msg_iovlen > 0 && !msg->msg_iov)) { errno = EINVAL; return -1; }
     socket_state *s = named_seqp_state(of);
     if (!s) { errno = ENOMEM; return -1; }
 
@@ -1617,11 +1854,22 @@ ssize_t hl_wc_named_seqpacket_send(hl_open_file_t *of, int host_fd,
     return (ssize_t)total_len;
 }
 
+static void named_seqp_discard_ctrl(void *ctrl, socklen_t ctrllen) {
+    if (!ctrl || ctrllen == 0) return;
+    struct msghdr cleanup_msg = {
+        .msg_control = ctrl,
+        .msg_controllen = ctrllen,
+    };
+    hl_wc_socket_native_guard guard = { &cleanup_msg };
+    hl_wc_socket_native_end(&guard);
+}
+
 ssize_t hl_wc_named_seqpacket_recv(hl_open_file_t *of, int host_fd,
                                    struct msghdr *msg, int mac_flags,
                                    int full_length, int *got_record_out) {
     if (got_record_out) *got_record_out = 0;
-    if (!msg) { errno = EINVAL; return -1; }
+    if (!msg || msg->msg_iovlen < 0 || msg->msg_iovlen > IOV_MAX ||
+        (msg->msg_iovlen > 0 && !msg->msg_iov)) { errno = EINVAL; return -1; }
     socket_state *s = named_seqp_state(of);
     if (!s) { errno = ENOMEM; return -1; }
 
@@ -1630,13 +1878,34 @@ ssize_t hl_wc_named_seqpacket_recv(hl_open_file_t *of, int host_fd,
     msg->msg_flags = 0;
 
     size_t guest_cap = 0;
-    for (int i = 0; i < (int)msg->msg_iovlen; i++)
-        guest_cap += msg->msg_iov[i].iov_len;
+    for (int i = 0; i < (int)msg->msg_iovlen; i++) {
+        size_t l = msg->msg_iov[i].iov_len;
+        if (l > (size_t)SSIZE_MAX - guest_cap) {
+            msg->msg_controllen = 0;
+            errno = EINVAL;
+            return -1;
+        }
+        guest_cap += l;
+    }
 
     int may_block = named_seqp_may_block(host_fd, mac_flags);
 
     if (mac_flags & MSG_PEEK) {
         named_seqp_hdr_t hdr;
+        unsigned partial_backoff_us = 50;
+        int has_peek_deadline = 0;
+        uint64_t peek_deadline_ms = 0;
+        if (may_block) {
+            struct timeval tv = { 0, 0 };
+            socklen_t tvlen = sizeof(tv);
+            if (getsockopt(host_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &tvlen) == 0 &&
+                (tv.tv_sec > 0 || tv.tv_usec > 0)) {
+                uint64_t dur = (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)((tv.tv_usec + 999) / 1000);
+                if (dur == 0) dur = 1;
+                has_peek_deadline = 1;
+                peek_deadline_ms = named_seqp_now_ms() + dur;
+            }
+        }
         pthread_mutex_lock(&s->seq_rx_lock);
         for (;;) {
             ssize_t r = recv(host_fd, &hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
@@ -1649,29 +1918,69 @@ ssize_t hl_wc_named_seqpacket_recv(hl_open_file_t *of, int host_fd,
             if (r > 0) {
                 if (!may_block) {
                     pthread_mutex_unlock(&s->seq_rx_lock);
+                    msg->msg_controllen = 0;
                     errno = EAGAIN;
                     return -1;
                 }
+                /* Partial header already in recv buffer: poll(POLLIN) would return
+                 * immediately and busy-spin (or hang forever on peer EOF). Check
+                 * POLLHUP/POLLERR and back off briefly before re-peeking. */
+                struct pollfd hpfd = { .fd = host_fd, .events = POLLIN, .revents = 0 };
+                if (poll(&hpfd, 1, 0) > 0 && (hpfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                    ssize_t r2 = recv(host_fd, &hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
+                    if (r2 == (ssize_t)sizeof(hdr)) break;
+                    pthread_mutex_unlock(&s->seq_rx_lock);
+                    msg->msg_controllen = 0;
+                    errno = EPROTO;
+                    return -1;
+                }
+                if (atomic_load(&exit_group_requested) || thread_seccomp_terminated() ||
+                    signal_wait_interrupt_pending()) {
+                    pthread_mutex_unlock(&s->seq_rx_lock);
+                    msg->msg_controllen = 0;
+                    errno = EINTR;
+                    return -1;
+                }
+                if (has_peek_deadline && named_seqp_now_ms() >= peek_deadline_ms) {
+                    pthread_mutex_unlock(&s->seq_rx_lock);
+                    msg->msg_controllen = 0;
+                    errno = EAGAIN;
+                    return -1;
+                }
+                pthread_mutex_unlock(&s->seq_rx_lock);
+                struct timespec ts = { 0, (long)partial_backoff_us * 1000L };
+                thread_guest_leave();
+                nanosleep(&ts, NULL);
+                thread_guest_enter();
+                if (partial_backoff_us < 1000) partial_backoff_us *= 2;
+                pthread_mutex_lock(&s->seq_rx_lock);
+                continue;
             } else {
                 int err = errno;
                 if (err == EINTR) {
                     pthread_mutex_unlock(&s->seq_rx_lock);
+                    msg->msg_controllen = 0;
                     errno = EINTR;
                     return -1;
                 }
                 if (err != EAGAIN && err != EWOULDBLOCK) {
                     pthread_mutex_unlock(&s->seq_rx_lock);
+                    msg->msg_controllen = 0;
                     errno = err;
                     return -1;
                 }
                 if (!may_block) {
                     pthread_mutex_unlock(&s->seq_rx_lock);
+                    msg->msg_controllen = 0;
                     errno = EAGAIN;
                     return -1;
                 }
             }
             pthread_mutex_unlock(&s->seq_rx_lock);
-            if (named_seqp_poll_wait(host_fd, POLLIN, SO_RCVTIMEO) < 0) return -1;
+            if (named_seqp_poll_wait(host_fd, POLLIN, SO_RCVTIMEO) < 0) {
+                msg->msg_controllen = 0;
+                return -1;
+            }
             pthread_mutex_lock(&s->seq_rx_lock);
         }
         if (hdr.magic != NAMED_SEQP_MAGIC) {
@@ -1741,6 +2050,7 @@ ssize_t hl_wc_named_seqpacket_recv(hl_open_file_t *of, int host_fd,
             continue;
         }
         if (r == 0) {
+            named_seqp_discard_ctrl(orig_ctrl, out_ctrllen);
             pthread_mutex_unlock(&s->seq_rx_lock);
             msg->msg_controllen = 0;
             if (hdr_got == 0) return 0;
@@ -1756,6 +2066,7 @@ ssize_t hl_wc_named_seqpacket_recv(hl_open_file_t *of, int host_fd,
                 return -1;
             }
             if (atomic_load(&exit_group_requested) || thread_seccomp_terminated()) {
+                named_seqp_discard_ctrl(orig_ctrl, out_ctrllen);
                 pthread_mutex_unlock(&s->seq_rx_lock);
                 msg->msg_controllen = 0;
                 errno = EINTR;
@@ -1784,6 +2095,7 @@ ssize_t hl_wc_named_seqpacket_recv(hl_open_file_t *of, int host_fd,
                     !thread_seccomp_terminated())
                     continue;
                 int pe = errno;
+                named_seqp_discard_ctrl(orig_ctrl, out_ctrllen);
                 pthread_mutex_unlock(&s->seq_rx_lock);
                 msg->msg_controllen = 0;
                 errno = pe;
@@ -1791,6 +2103,7 @@ ssize_t hl_wc_named_seqpacket_recv(hl_open_file_t *of, int host_fd,
             }
             continue;
         }
+        named_seqp_discard_ctrl(orig_ctrl, out_ctrllen);
         pthread_mutex_unlock(&s->seq_rx_lock);
         msg->msg_controllen = 0;
         errno = err;
@@ -1798,14 +2111,7 @@ ssize_t hl_wc_named_seqpacket_recv(hl_open_file_t *of, int host_fd,
     }
 
     if (hdr.magic != NAMED_SEQP_MAGIC) {
-        if (orig_ctrl && out_ctrllen > 0) {
-            struct msghdr cleanup_msg = {
-                .msg_control = orig_ctrl,
-                .msg_controllen = out_ctrllen,
-            };
-            hl_wc_socket_native_guard guard = { &cleanup_msg };
-            hl_wc_socket_native_end(&guard);
-        }
+        named_seqp_discard_ctrl(orig_ctrl, out_ctrllen);
         pthread_mutex_unlock(&s->seq_rx_lock);
         msg->msg_controllen = 0;
         errno = EPROTO;
@@ -1940,7 +2246,7 @@ int hl_wc_socket_private_file(void) {
         uint64_t random[2]; arc4random_buf(random, sizeof(random));
         snprintf(path, sizeof(path), "/tmp/hl-private-%016llx%016llx",
             (unsigned long long)random[0], (unsigned long long)random[1]);
-        int fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0);
+        int fd = open(path, O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0);
         if (fd < 0) { if (errno == EEXIST) continue; return -1; }
         if (unlink(path) < 0) { int saved = errno; close(fd); errno = saved; return -1; }
         if (fchmod(fd, 0600) < 0) { int saved = errno; close(fd); errno = saved; return -1; }
@@ -1950,13 +2256,23 @@ int hl_wc_socket_private_file(void) {
 }
 
 void hl_wc_socket_native_end(hl_wc_socket_native_guard *guard) {
-    if (!guard->message) return;
+    if (!guard || !guard->message || !guard->message->msg_control ||
+        guard->message->msg_controllen == 0) return;
+    int saved = errno;
+    const unsigned char *ctrl_base = (const unsigned char *)guard->message->msg_control;
+    const unsigned char *ctrl_end = ctrl_base + guard->message->msg_controllen;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(guard->message); c; c = CMSG_NXTHDR(guard->message, c)) {
+        if ((const unsigned char *)c < ctrl_base ||
+            (size_t)(ctrl_end - (const unsigned char *)c) < sizeof(*c)) break;
         if (c->cmsg_len < CMSG_LEN(0)) break;
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-        unsigned count = (unsigned)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
         unsigned char *data = CMSG_DATA(c);
-        for (unsigned i = 0; i < count; i++) {
+        if (data > ctrl_end) break;
+        size_t avail = (size_t)(ctrl_end - data);
+        size_t claimed = (size_t)c->cmsg_len - CMSG_LEN(0);
+        size_t data_bytes = claimed < avail ? claimed : avail;
+        size_t count = data_bytes / sizeof(int);
+        for (size_t i = 0; i < count; i++) {
             int fd = -1;
             memcpy(&fd, data + i * sizeof(int), sizeof(fd));
             if (fd >= 0) {
@@ -1966,6 +2282,7 @@ void hl_wc_socket_native_end(hl_wc_socket_native_guard *guard) {
             }
         }
     }
+    errno = saved;
 }
 
 int hl_wc_socket_read_closed(hl_open_file_t *of, int peer) {
@@ -1980,10 +2297,19 @@ int hl_wc_socket_read_closed(hl_open_file_t *of, int peer) {
  * empty queue. Blocking callers release the lock before waiting for readiness. */
 ssize_t hl_wc_socket_record_attempt(hl_open_file_t *of, int native,
     struct msghdr *message, int flags, int writing) {
+    if (!of || !message) { errno = EINVAL; return -1; }
     pthread_mutex_lock(&state_lock);
     socket_state *s = pair_lock_acquire(of);
     if (!s) {
-        int saved = errno; pthread_mutex_unlock(&state_lock); errno = saved; return -1;
+        int saved = errno; pthread_mutex_unlock(&state_lock);
+        /* A connected SOCK_SEQPACKET pair whose shared state was dropped or
+         * torn down reports EPIPE on send (never EINVAL) and EOF (0) on recv. */
+        if (of->kind == FD_SOCKET &&
+            (saved == EINVAL || saved == ENOTCONN || saved == EBADF)) {
+            if (writing) { errno = EPIPE; return -1; }
+            return 0;
+        }
+        errno = saved; return -1;
     }
     ssize_t result;
     if (writing && atomic_load_explicit(&s->option->read_shutdown[s->side ^ 1], memory_order_acquire)) {
@@ -1991,7 +2317,10 @@ ssize_t hl_wc_socket_record_attempt(hl_open_file_t *of, int native,
     } else {
         result = writing ? sendmsg(native, message, flags | MSG_DONTWAIT)
                          : recvmsg(native, message, flags | MSG_DONTWAIT);
-        if (!writing && result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+        if (writing && result < 0 &&
+            (errno == ENOTCONN || errno == ECONNRESET)) {
+            errno = EPIPE;
+        } else if (!writing && result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
             atomic_load_explicit(&s->option->read_shutdown[s->side], memory_order_acquire)) {
             result = 0;
         }

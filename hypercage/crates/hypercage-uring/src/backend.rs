@@ -98,6 +98,22 @@ pub trait UringBackend: Send + Sync {
         Err(ENOSYS)
     }
 
+    /// Send a message on socket `fd` with optional destination `sockaddr` bytes (`IORING_OP_SENDMSG`).
+    fn sendmsg(
+        &self,
+        fd: i32,
+        data: &[u8],
+        dest_sockaddr: Option<&[u8]>,
+        msg_flags: u32,
+    ) -> Result<usize, i32> {
+        if dest_sockaddr.is_none() {
+            self.send(fd, data, msg_flags)
+        } else {
+            let _ = (fd, data, dest_sockaddr, msg_flags);
+            Err(ENOSYS)
+        }
+    }
+
     /// Receive up to `max_len` bytes on socket `fd` with `msg_flags`.
     fn recv(&self, fd: i32, max_len: usize, msg_flags: u32) -> Result<Vec<u8>, i32> {
         let _ = (fd, max_len, msg_flags);

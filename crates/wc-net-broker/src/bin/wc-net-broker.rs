@@ -9,7 +9,8 @@ fn main() -> std::io::Result<()> {
     use wc_net_broker::ipc::{recv, send};
     use wc_net_core::protocol::*;
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--bridge-policy") {
+    let first = args.next();
+    if first.as_deref() == Some("--bridge-policy") {
         let path = std::env::var_os("WC_NET_BROKER_SOCK").ok_or(io::ErrorKind::InvalidInput)?;
         let name = args.next().ok_or(io::ErrorKind::InvalidInput)?;
         let flag = match args.next().as_deref() {
@@ -38,5 +39,8 @@ fn main() -> std::io::Result<()> {
         }
         return Ok(());
     }
-    wc_net_broker::coordinator::run()
+    if first.as_deref() == Some("--coordinator") {
+        return wc_net_broker::coordinator::run_sandboxed();
+    }
+    wc_net_broker::spawner::run()
 }

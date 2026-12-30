@@ -10,7 +10,24 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use hypercage_abi::errno::{EBADF, EBUSY, EDEADLK, EINVAL, ENOENT, ENOTTY, EPIPE, ETIMEDOUT};
+use hypercage_abi::errno::{
+    EBADF, EBUSY, EDEADLK, EINVAL, ENOENT, ENOMEM, ENOTTY, EPIPE, ETIMEDOUT,
+};
+
+/// Maximum single transaction payload size (1 MiB, matching Android Binder mmap limit).
+pub const MAX_BINDER_PAYLOAD: usize = 1024 * 1024;
+/// Maximum object offsets per transaction/reply (`1024`).
+pub const MAX_BINDER_OFFSETS: usize = 1024;
+/// Maximum concurrent attached clients per Binder domain.
+pub const MAX_BINDER_CLIENTS: usize = 4096;
+/// Maximum queued return items per Binder client before backpressure (`-ENOMEM`).
+pub const MAX_BINDER_QUEUE_ITEMS: usize = 256;
+/// Maximum total payload bytes queued for a single Binder client (`4 MiB`).
+pub const MAX_BINDER_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum pending synchronous reply stack depth per client.
+pub const MAX_BINDER_REPLY_STACK: usize = 256;
+/// Maximum death notification subscriptions per client.
+pub const MAX_BINDER_DEATH_SUBS: usize = 1024;
 
 /// Linux/Android Binder protocol version (`BINDER_CURRENT_PROTOCOL_VERSION` for 64-bit ABI).
 pub const BINDER_CURRENT_PROTOCOL_VERSION: i32 = 8;
@@ -54,9 +71,6 @@ pub const BR_FAILED_REPLY: u32 = 0x0000_7211;
 
 /// One-way asynchronous transaction flag (`TF_ONE_WAY`).
 pub const TF_ONE_WAY: u32 = 0x01;
-
-/// Maximum single transaction payload size (1 MiB, matching Android Binder mmap limit).
-pub const MAX_BINDER_PAYLOAD: usize = 1024 * 1024;
 
 /// Unique broker-assigned client/process handle ID.
 pub type BinderNodeId = u32;
@@ -231,10 +245,16 @@ impl BinderBroker {
         self.state.lock().unwrap().context_mgr
     }
 
-    fn attach_client(&self, pid: u32, euid: u32) -> BinderNodeId {
+    fn attach_client(&self, pid: u32, euid: u32) -> Result<BinderNodeId, i32> {
         let mut st = self.state.lock().unwrap();
-        let id = st.next_id;
-        st.next_id = st.next_id.wrapping_add(1).max(1);
+        if st.clients.len() >= MAX_BINDER_CLIENTS {
+            return Err(ENOMEM);
+        }
+        let mut id = st.next_id.max(1);
+        while st.clients.contains_key(&id) || st.handles.contains_key(&id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        st.next_id = id.wrapping_add(1).max(1);
         st.handles.insert(id, id);
         st.clients.insert(
             id,
@@ -250,7 +270,7 @@ impl BinderBroker {
                 queue: VecDeque::new(),
             },
         );
-        id
+        Ok(id)
     }
 
     fn detach_client(&self, client_id: BinderNodeId) {
@@ -315,13 +335,17 @@ pub struct BinderClient {
 
 impl BinderClient {
     pub fn attach(broker: Arc<BinderBroker>, pid: u32, euid: u32) -> Self {
-        let client_id = broker.attach_client(pid, euid);
-        Self {
+        Self::try_attach(broker, pid, euid).expect("binder client table limit exceeded")
+    }
+
+    pub fn try_attach(broker: Arc<BinderBroker>, pid: u32, euid: u32) -> Result<Self, i32> {
+        let client_id = broker.attach_client(pid, euid)?;
+        Ok(Self {
             broker,
             client_id,
             owner_pid: pid,
             detached: false,
-        }
+        })
     }
 
     pub fn client_id(&self) -> BinderNodeId {
@@ -463,12 +487,42 @@ impl BinderClient {
         let is_live = st.handles.contains_key(&handle);
         let slot = st.clients.get_mut(&self.client_id).ok_or(EBADF)?;
         if is_live {
+            if slot.death_subs.len() >= MAX_BINDER_DEATH_SUBS {
+                return Err(ENOMEM);
+            }
             slot.death_subs.push((handle, cookie));
         } else {
+            if slot.queue.len() >= MAX_BINDER_QUEUE_ITEMS {
+                return Err(ENOMEM);
+            }
             slot.queue.push_back(BinderReturnItem::DeadBinder(cookie));
             self.broker.cvar.notify_all();
         }
         Ok(())
+    }
+
+    fn validate_tx_buffers(data: &[u8], offsets: &[u64]) -> Result<(), i32> {
+        if data.len() > MAX_BINDER_PAYLOAD || offsets.len() > MAX_BINDER_OFFSETS {
+            return Err(EINVAL);
+        }
+        for &off in offsets {
+            if (off & 7) != 0 || off as usize >= data.len() {
+                return Err(EINVAL);
+            }
+        }
+        Ok(())
+    }
+
+    fn queue_bytes(queue: &VecDeque<BinderReturnItem>) -> usize {
+        queue
+            .iter()
+            .map(|item| match item {
+                BinderReturnItem::Transaction(t) | BinderReturnItem::Reply(t) => {
+                    t.data.len().saturating_add(t.offsets.len().saturating_mul(8))
+                }
+                _ => 16,
+            })
+            .sum()
     }
 
     /// `BC_TRANSACTION`: route a synchronous or `TF_ONE_WAY` transaction to `target_handle`.
@@ -481,12 +535,14 @@ impl BinderClient {
         offsets: Vec<u64>,
     ) -> Result<(), i32> {
         self.check_attached()?;
-        if data.len() > MAX_BINDER_PAYLOAD {
-            return Err(EINVAL);
-        }
+        Self::validate_tx_buffers(&data, &offsets)?;
+        let add_bytes = data.len().saturating_add(offsets.len().saturating_mul(8));
         let mut st = self.broker.state.lock().unwrap();
         let (sender_pid, sender_euid) = {
             let me = st.clients.get(&self.client_id).ok_or(EBADF)?;
+            if me.queue.len() >= MAX_BINDER_QUEUE_ITEMS {
+                return Err(ENOMEM);
+            }
             (me.pid, me.euid)
         };
         let Some(&target_id) = st.handles.get(&target_handle) else {
@@ -499,24 +555,33 @@ impl BinderClient {
         if target_id == self.client_id && (flags & TF_ONE_WAY) == 0 {
             return Err(EDEADLK);
         }
-        let tx = BinderTransactionData {
-            target_handle,
-            cookie: 0,
-            code,
-            flags,
-            sender_pid,
-            sender_euid,
-            data,
-            offsets,
-        };
         let is_one_way = (flags & TF_ONE_WAY) != 0;
         if let Some(target) = st.clients.get_mut(&target_id) {
             if !target.alive {
                 return Err(EPIPE);
             }
+            if target.queue.len() >= MAX_BINDER_QUEUE_ITEMS
+                || Self::queue_bytes(&target.queue).saturating_add(add_bytes)
+                    > MAX_BINDER_QUEUE_BYTES
+            {
+                return Err(ENOMEM);
+            }
             if !is_one_way {
+                if target.reply_stack.len() >= MAX_BINDER_REPLY_STACK {
+                    return Err(ENOMEM);
+                }
                 target.reply_stack.push(self.client_id);
             }
+            let tx = BinderTransactionData {
+                target_handle,
+                cookie: 0,
+                code,
+                flags,
+                sender_pid,
+                sender_euid,
+                data,
+                offsets,
+            };
             target.queue.push_back(BinderReturnItem::Transaction(tx));
         } else {
             return Err(EPIPE);
@@ -537,15 +602,25 @@ impl BinderClient {
         offsets: Vec<u64>,
     ) -> Result<(), i32> {
         self.check_attached()?;
-        if data.len() > MAX_BINDER_PAYLOAD {
-            return Err(EINVAL);
-        }
+        Self::validate_tx_buffers(&data, &offsets)?;
+        let add_bytes = data.len().saturating_add(offsets.len().saturating_mul(8));
         let mut st = self.broker.state.lock().unwrap();
         let (caller_id, sender_pid, sender_euid) = {
-            let me = st.clients.get_mut(&self.client_id).ok_or(EBADF)?;
-            let caller = me.reply_stack.pop().ok_or(EINVAL)?;
+            let me = st.clients.get(&self.client_id).ok_or(EBADF)?;
+            let caller = *me.reply_stack.last().ok_or(EINVAL)?;
             (caller, me.pid, me.euid)
         };
+        if let Some(caller) = st.clients.get(&caller_id) {
+            if caller.queue.len() >= MAX_BINDER_QUEUE_ITEMS
+                || Self::queue_bytes(&caller.queue).saturating_add(add_bytes)
+                    > MAX_BINDER_QUEUE_BYTES
+            {
+                return Err(ENOMEM);
+            }
+        }
+        if let Some(me) = st.clients.get_mut(&self.client_id) {
+            me.reply_stack.pop();
+        }
         let reply = BinderTransactionData {
             target_handle: 0,
             cookie: 0,
@@ -560,7 +635,9 @@ impl BinderClient {
             caller.queue.push_back(BinderReturnItem::Reply(reply));
         }
         if let Some(me) = st.clients.get_mut(&self.client_id) {
-            me.queue.push_back(BinderReturnItem::TransactionComplete);
+            if me.queue.len() < MAX_BINDER_QUEUE_ITEMS {
+                me.queue.push_back(BinderReturnItem::TransactionComplete);
+            }
         }
         self.broker.cvar.notify_all();
         Ok(())

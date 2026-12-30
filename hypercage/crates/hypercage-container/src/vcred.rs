@@ -212,14 +212,20 @@ impl VcredXattrStore {
 
     /// Guest `setxattr`: rejects reserved `com.waycompose.hl.*` keys via `XattrName`.
     pub fn guest_setxattr(&mut self, path: &Path, name: &str, value: &[u8]) -> Result<(), i32> {
+        const MAX_XATTR_VALUE: usize = 65_536;
+        const MAX_XATTRS_PER_PATH: usize = 256;
+        if value.len() > MAX_XATTR_VALUE {
+            return Err(hypercage_abi::errno::E2BIG);
+        }
         let valid = XattrName::validate_guest(name).map_err(|e| match e {
             hypercage_safety::SafetyError::ReservedXattr => EPERM,
             _ => EINVAL,
         })?;
-        self.guest
-            .entry(path.to_path_buf())
-            .or_default()
-            .insert(valid.as_str().to_string(), value.to_vec());
+        let map = self.guest.entry(path.to_path_buf()).or_default();
+        if !map.contains_key(valid.as_str()) && map.len() >= MAX_XATTRS_PER_PATH {
+            return Err(hypercage_abi::errno::ENOSPC);
+        }
+        map.insert(valid.as_str().to_string(), value.to_vec());
         Ok(())
     }
 

@@ -3202,9 +3202,11 @@ mod macos_impl {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
+        fn CFArrayGetTypeID() -> usize;
         fn CFArrayGetCount(array: CFArrayRef) -> isize;
         fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: isize) -> CFTypeRef;
         fn CFDictionaryGetValue(dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFBooleanGetTypeID() -> usize;
         fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
         fn CFGetTypeID(cf: CFTypeRef) -> usize;
         fn CFNumberGetTypeID() -> usize;
@@ -3473,9 +3475,26 @@ mod macos_impl {
         cf_string_to_rust(val.as_ptr())
     }
 
+    fn cf_array_len(val: &CfRef<()>) -> Option<isize> {
+        // SAFETY: `val` is a retained non-null CFTypeRef; verify its runtime type
+        // before calling CFArrayGetCount so malformed/non-array AX attributes cannot UB.
+        let is_array = unsafe { CFGetTypeID(val.as_ptr()) == CFArrayGetTypeID() };
+        if !is_array {
+            return None;
+        }
+        // SAFETY: `val` was just verified to have CFArray type ID.
+        let count = unsafe { CFArrayGetCount(val.as_ptr()) };
+        (count >= 0).then_some(count)
+    }
+
     fn ax_copy_bool(elem: AXUIElementRef, attr: &str) -> Option<bool> {
         let val = ax_copy_attr(elem, attr)?;
-        // SAFETY: The requested AX attribute is boolean and val owns the returned reference.
+        // SAFETY: Verify runtime CFBoolean type ID before calling CFBooleanGetValue.
+        let is_bool = unsafe { CFGetTypeID(val.as_ptr()) == CFBooleanGetTypeID() };
+        if !is_bool {
+            return None;
+        }
+        // SAFETY: `val` was just verified to be a retained CFBoolean.
         let b = unsafe { CFBooleanGetValue(val.as_ptr()) };
         Some(b)
     }
@@ -3497,8 +3516,9 @@ mod macos_impl {
         let Some(arr) = (unsafe { CfRef::<()>::from_owned(arr_raw.cast_mut()) }) else {
             return false;
         };
-        // SAFETY: `arr` is a retained CFArray of CFString action names.
-        let count = unsafe { CFArrayGetCount(arr.as_ptr()) };
+        let Some(count) = cf_array_len(&arr) else {
+            return false;
+        };
         for i in 0..count {
             // SAFETY: `i` is in bounds and the element stays borrowed for this iteration.
             let item = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), i) };
@@ -3564,8 +3584,9 @@ mod macos_impl {
             return;
         };
         let bundle_id = bundle_id_for_pid(pid).unwrap_or_default();
-        // SAFETY: `AXWindows` is a retained CFArray of AXUIElement references.
-        let count = unsafe { CFArrayGetCount(windows.as_ptr()) };
+        let Some(count) = cf_array_len(&windows) else {
+            return;
+        };
         for i in 0..count {
             // SAFETY: `i` is in bounds and element stays borrowed for this iteration.
             let win = unsafe { CFArrayGetValueAtIndex(windows.as_ptr(), i) as AXUIElementRef };
@@ -3622,9 +3643,9 @@ mod macos_impl {
         });
 
         let mut content_y: Option<f64> = None;
-        if let Some(children) = ax_copy_attr(win, "AXChildren") {
-            // SAFETY: The retained AX attribute is an array and outlives this count query.
-            let count = unsafe { CFArrayGetCount(children.as_ptr()) };
+        if let Some(children) = ax_copy_attr(win, "AXChildren")
+            && let Some(count) = cf_array_len(&children)
+        {
             for i in 0..count {
                 // SAFETY: The index is below the retained array’s count and the element stays borrowed.
                 let child =
@@ -4503,8 +4524,11 @@ mod macos_impl {
             let value = ax_attribute(app.as_ptr(), "AXWindows").map_err(|err| io::Error::other(format!(
                 "AXUIElementCopyAttributeValue(AXWindows) failed for pid {host_pid} (AXError={err})"
             )))?;
-            // SAFETY: the AXWindows attribute is a retained array of AX elements.
-            let count = unsafe { CFArrayGetCount(value.as_ptr()) };
+            let count = cf_array_len(&value).ok_or_else(|| {
+                io::Error::other(format!(
+                    "AXWindows attribute for pid {host_pid} is not a CFArray"
+                ))
+            })?;
             let mut matched: Option<AXUIElementRef> = None;
             let mut first: Option<AXUIElementRef> = None;
             for i in 0..count {
@@ -4592,7 +4616,10 @@ mod macos_impl {
                 if layer != 0 {
                     continue;
                 }
-                let Some(wid) = dict_i32(&dict, "kCGWindowNumber") else {
+                let Some(wid) = dict_i32(&dict, "kCGWindowNumber")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                else {
                     continue;
                 };
                 let Some(pid) = dict_i32(&dict, "kCGWindowOwnerPID") else {
@@ -4649,12 +4676,10 @@ mod macos_impl {
                     .unwrap_or_default();
                 let on_screen = dict.boolean("kCGWindowIsOnscreen").unwrap_or(false);
 
-                let constraints = self
-                    .window_size_constraints(wid as u32, pid)
-                    .unwrap_or_default();
+                let constraints = self.window_size_constraints(wid, pid).unwrap_or_default();
 
                 out.push(NativeWindowInfo {
-                    cg_window_id: wid as u32,
+                    cg_window_id: wid,
                     host_pid: pid,
                     bundle_id,
                     title,
@@ -5069,7 +5094,10 @@ mod macos_impl {
                 if pid <= 0 || pid == own_pid {
                     continue;
                 }
-                let Some(wid) = dict_i32(&dict, "kCGWindowNumber") else {
+                let Some(wid) = dict_i32(&dict, "kCGWindowNumber")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                else {
                     continue;
                 };
                 let owner = dict.string("kCGWindowOwnerName").unwrap_or_default();
@@ -5108,12 +5136,12 @@ mod macos_impl {
                 };
                 if replace {
                     let ax_crop = if let Some(sidecar) = &self.sidecar
-                        && let Ok(crop) = sidecar.raw_window_crop_top(wid as u32, pid)
+                        && let Ok(crop) = sidecar.raw_window_crop_top(wid, pid)
                     {
                         Some(crop)
                     } else {
                         let mut crop = None;
-                        let _ = self.with_ax_window(pid, wid as u32, |win| {
+                        let _ = self.with_ax_window(pid, wid, |win| {
                             crop = Some(compute_ax_crop_top_raw(win));
                             Ok(())
                         });
@@ -5139,7 +5167,7 @@ mod macos_impl {
                         cg_rect.origin.y + titlebar,
                         area,
                         pid,
-                        wid as u32,
+                        wid,
                         exact_match,
                     ));
                 }
@@ -5879,7 +5907,10 @@ mod macos_impl {
                 crate::geometry::DEFAULT_MACOS_TITLEBAR_PT
             };
             let wn = window.windowNumber();
-            let cg_window_id = if wn > 0 { wn as u32 } else { 0x7fff_0001 };
+            let cg_window_id = u32::try_from(wn)
+                .ok()
+                .filter(|&n| n > 0)
+                .unwrap_or(0x7fff_0001);
             let raw_ptr = Retained::into_raw(window) as usize;
             let _ = NSScreen::mainScreen(mtm);
 

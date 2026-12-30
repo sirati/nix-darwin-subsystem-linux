@@ -310,6 +310,12 @@ pub const MAX_HEIGHT: u32 = 8192;
 pub const CURSOR_WIDTH: u64 = 64;
 pub const CURSOR_HEIGHT: u64 = 64;
 pub const MAX_BLOB_SIZE: usize = 65536;
+pub const MAX_USER_BLOBS_PER_FILE: usize = 64;
+pub const MAX_TOTAL_USER_BLOBS: usize = 256;
+pub const MAX_USER_BLOB_BYTES_PER_FILE: usize = 2 * 1024 * 1024;
+pub const MAX_TOTAL_USER_BLOB_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FBS_PER_FILE: usize = 256;
+pub const MAX_TOTAL_FBS: usize = 1024;
 const MAX_QUEUED_COMMITS: usize = 64;
 const MAX_QUEUED_MODESET_REQUESTS: usize = 64;
 const MAX_QUEUED_EVENTS_PER_FILE: usize = 256;
@@ -1196,6 +1202,12 @@ pub fn build_in_formats_blob(formats: &[u32]) -> Vec<u8> {
     b
 }
 
+/// Per-file and global virtual dumb-buffer allocation caps.
+pub const MAX_DUMB_PER_FILE: usize = 64;
+pub const MAX_TOTAL_DUMB: usize = 256;
+pub const MAX_DUMB_BYTES_PER_FILE: u64 = 512 * 1024 * 1024;
+pub const MAX_TOTAL_DUMB_BYTES: u64 = 1024 * 1024 * 1024;
+
 // ---- Shared GEM store ----
 
 struct GemEntry {
@@ -1209,6 +1221,8 @@ pub(crate) struct GemStore {
     gems: HashMap<u64, GemEntry>,
     prime_by_nonce: HashMap<[u8; 16], u64>,
     dumb_by_offset: HashMap<u64, u64>,
+    dumb_count: usize,
+    dumb_bytes: u64,
 }
 
 impl Default for GemStore {
@@ -1220,6 +1234,8 @@ impl Default for GemStore {
             gems: HashMap::new(),
             prime_by_nonce: HashMap::new(),
             dumb_by_offset: HashMap::new(),
+            dumb_count: 0,
+            dumb_bytes: 0,
         }
     }
 }
@@ -1243,8 +1259,16 @@ impl GemStore {
         gem_id
     }
 
-    /// Create a new dumb buffer GEM object with refcount = 1.
-    pub fn create_dumb(&mut self, width: u32, height: u32, bpp: u32) -> Result<DumbBufferInfo, i32> {
+    /// Create a new dumb buffer GEM object with refcount = 1, enforcing
+    /// per-file and global count/byte caps.
+    pub fn create_dumb_checked(
+        &mut self,
+        width: u32,
+        height: u32,
+        bpp: u32,
+        file_dumb_count: usize,
+        file_dumb_bytes: u64,
+    ) -> Result<DumbBufferInfo, i32> {
         if width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT {
             return Err(libc::EINVAL);
         }
@@ -1256,6 +1280,18 @@ impl GemStore {
         let pitch = (raw_pitch.checked_add(63).ok_or(libc::EINVAL)?) & !63;
         let raw_size = (pitch as u64).checked_mul(height as u64).ok_or(libc::EINVAL)?;
         let size = (raw_size.checked_add(4095).ok_or(libc::EINVAL)?) & !4095;
+        if file_dumb_count >= MAX_DUMB_PER_FILE
+            || file_dumb_bytes
+                .checked_add(size)
+                .is_none_or(|b| b > MAX_DUMB_BYTES_PER_FILE)
+            || self.dumb_count >= MAX_TOTAL_DUMB
+            || self
+                .dumb_bytes
+                .checked_add(size)
+                .is_none_or(|b| b > MAX_TOTAL_DUMB_BYTES)
+        {
+            return Err(libc::ENOMEM);
+        }
         let step = (size.checked_add(65535).ok_or(libc::EINVAL)?) & !65535;
         let mmap_offset = self.next_mmap_offset;
         self.next_mmap_offset = self.next_mmap_offset.checked_add(step).ok_or(libc::ENOMEM)?;
@@ -1266,7 +1302,14 @@ impl GemStore {
             gem_id,
             GemEntry { obj: GemObject { gem_id, backing: GemBacking::Dumb(info.clone()) }, refcount: 1 },
         );
+        self.dumb_count += 1;
+        self.dumb_bytes += size;
         Ok(info)
+    }
+
+    /// Create a new dumb buffer GEM object with refcount = 1.
+    pub fn create_dumb(&mut self, width: u32, height: u32, bpp: u32) -> Result<DumbBufferInfo, i32> {
+        self.create_dumb_checked(width, height, bpp, 0, 0)
     }
 
     pub fn add_ref(&mut self, gem_id: u64) -> bool {
@@ -1294,6 +1337,8 @@ impl GemStore {
                 }
                 GemBacking::Dumb(d) => {
                     self.dumb_by_offset.remove(&d.mmap_offset);
+                    self.dumb_count = self.dumb_count.saturating_sub(1);
+                    self.dumb_bytes = self.dumb_bytes.saturating_sub(d.size);
                 }
             }
         }
@@ -2217,6 +2262,27 @@ impl DrmCore {
         if data.is_empty() || data.len() > MAX_BLOB_SIZE {
             return Err(libc::EINVAL);
         }
+        let mut fh_count = 0usize;
+        let mut fh_bytes = 0usize;
+        let mut total_count = 0usize;
+        let mut total_bytes = 0usize;
+        for b in self.blobs.values() {
+            if !b.immutable {
+                total_count += 1;
+                total_bytes = total_bytes.saturating_add(b.data.len());
+                if b.owner_fh == Some(fh) {
+                    fh_count += 1;
+                    fh_bytes = fh_bytes.saturating_add(b.data.len());
+                }
+            }
+        }
+        if fh_count >= MAX_USER_BLOBS_PER_FILE
+            || total_count >= MAX_TOTAL_USER_BLOBS
+            || fh_bytes.saturating_add(data.len()) > MAX_USER_BLOB_BYTES_PER_FILE
+            || total_bytes.saturating_add(data.len()) > MAX_TOTAL_USER_BLOB_BYTES
+        {
+            return Err(libc::ENOMEM);
+        }
         let id = self.alloc_obj_id();
         self.blobs.insert(id, BlobEntry { data, immutable: false, owner_fh: Some(fh) });
         Ok(id)
@@ -2312,6 +2378,10 @@ impl DrmCore {
                     return Err(libc::EINVAL);
                 }
             }
+        }
+        let fh_fbs = self.fbs.values().filter(|f| f.owner_fh == fh && !f.closed).count();
+        if fh_fbs >= MAX_FBS_PER_FILE || self.fbs.len() >= MAX_TOTAL_FBS {
+            return Err(libc::ENOMEM);
         }
         // Add ref for each distinct non-zero plane gem_id.
         let mut refd = Vec::new();
@@ -3122,5 +3192,138 @@ mod tests {
             assert_eq!(out.connector_type_id, slot as u32);
             assert!(out.connected);
         }
+    }
+
+    #[test]
+    fn create_blob_enforces_per_file_and_global_caps() {
+        let mut core = DrmCore::new(KmsConfig::default());
+
+        // Per-file byte cap: 32 * 64 KiB = 2 MiB fits, 33rd fails with ENOMEM.
+        let mut ids = Vec::new();
+        for _ in 0..(MAX_USER_BLOB_BYTES_PER_FILE / MAX_BLOB_SIZE) {
+            ids.push(core.create_blob(1, vec![0xAB; MAX_BLOB_SIZE]).unwrap());
+        }
+        assert_eq!(core.create_blob(1, vec![0xCD; MAX_BLOB_SIZE]), Err(libc::ENOMEM));
+
+        // Destroying one frees space.
+        core.destroy_blob(1, ids.pop().unwrap()).unwrap();
+        let replacement = core.create_blob(1, vec![0xEF; MAX_BLOB_SIZE]).unwrap();
+        ids.push(replacement);
+
+        // Global byte cap (4 MiB) across multiple opens: fh 2 gets another 2 MiB, fh 3 is rejected.
+        for _ in 0..(MAX_USER_BLOB_BYTES_PER_FILE / MAX_BLOB_SIZE) {
+            core.create_blob(2, vec![0x11; MAX_BLOB_SIZE]).unwrap();
+        }
+        assert_eq!(core.create_blob(3, vec![0x22; 16]), Err(libc::ENOMEM));
+
+        // Closing fh 1 and fh 2 releases all their blobs.
+        core.release_file(1);
+        core.release_file(2);
+
+        // Per-file count cap (64 tiny blobs) and global count cap (256 tiny blobs across 4 files).
+        for fh in 10..14u64 {
+            for _ in 0..MAX_USER_BLOBS_PER_FILE {
+                core.create_blob(fh, vec![1u8; 8]).unwrap();
+            }
+            assert_eq!(core.create_blob(fh, vec![1u8; 8]), Err(libc::ENOMEM));
+        }
+        assert_eq!(core.create_blob(14, vec![1u8; 8]), Err(libc::ENOMEM));
+    }
+
+    #[test]
+    fn add_fb_enforces_per_file_cap_without_leaking_gem_refs() {
+        let mut core = DrmCore::new(KmsConfig::default());
+        let dumb = core.gems.create_dumb(16, 16, 32).unwrap();
+        let mut fb_ids = Vec::new();
+        for _ in 0..MAX_FBS_PER_FILE {
+            let id = core
+                .add_fb(
+                    7,
+                    16,
+                    16,
+                    DRM_FORMAT_XRGB8888,
+                    0,
+                    [dumb.gem_id, 0, 0, 0],
+                    1,
+                    [dumb.pitch, 0, 0, 0],
+                    [0; 4],
+                    [0; 4],
+                )
+                .unwrap();
+            fb_ids.push(id);
+        }
+        assert_eq!(
+            core.add_fb(
+                7,
+                16,
+                16,
+                DRM_FORMAT_XRGB8888,
+                0,
+                [dumb.gem_id, 0, 0, 0],
+                1,
+                [dumb.pitch, 0, 0, 0],
+                [0; 4],
+                [0; 4],
+            ),
+            Err(libc::ENOMEM)
+        );
+        core.remove_fb_for_file(7, fb_ids.pop().unwrap()).unwrap();
+        assert!(
+            core.add_fb(
+                7,
+                16,
+                16,
+                DRM_FORMAT_XRGB8888,
+                0,
+                [dumb.gem_id, 0, 0, 0],
+                1,
+                [dumb.pitch, 0, 0, 0],
+                [0; 4],
+                [0; 4],
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn create_dumb_enforces_per_file_and_global_count_and_byte_caps() {
+        let mut core = DrmCore::new(KmsConfig::default());
+
+        // 1. Per-file count cap (MAX_DUMB_PER_FILE = 64).
+        assert_eq!(
+            core.gems
+                .create_dumb_checked(64, 64, 32, MAX_DUMB_PER_FILE, 0),
+            Err(libc::ENOMEM)
+        );
+        // 2. Per-file byte cap (MAX_DUMB_BYTES_PER_FILE = 512 MiB).
+        assert_eq!(
+            core.gems
+                .create_dumb_checked(64, 64, 32, 1, MAX_DUMB_BYTES_PER_FILE),
+            Err(libc::ENOMEM)
+        );
+
+        // 3. Global count cap (MAX_TOTAL_DUMB = 256) and reclaim on release.
+        let mut ids = Vec::new();
+        for _ in 0..MAX_TOTAL_DUMB {
+            ids.push(core.gems.create_dumb(16, 16, 32).unwrap().gem_id);
+        }
+        assert_eq!(core.gems.create_dumb(16, 16, 32), Err(libc::ENOMEM));
+        core.gems.release(ids.pop().unwrap());
+        let extra = core.gems.create_dumb(16, 16, 32).unwrap().gem_id;
+        core.gems.release(extra);
+        for id in ids {
+            core.gems.release(id);
+        }
+
+        // 4. Global byte cap (MAX_TOTAL_DUMB_BYTES = 1 GiB): 4096x4096x32 = 64 MiB each -> 16 max.
+        let mut big_ids = Vec::new();
+        for _ in 0..16 {
+            big_ids.push(core.gems.create_dumb(4096, 4096, 32).unwrap().gem_id);
+        }
+        assert_eq!(core.gems.create_dumb(4096, 4096, 32), Err(libc::ENOMEM));
+        for id in big_ids {
+            core.gems.release(id);
+        }
+        assert!(core.gems.create_dumb(4096, 4096, 32).is_ok());
     }
 }

@@ -436,6 +436,7 @@ static int64_t drm_read(hl_open_file_t *of, int host, guest_t *g, uint64_t addr,
 
         if (n >= 0) {
             if (n == 0) return 0;
+            if ((size_t)n > cap) n = (int32_t)cap;
             pthread_mutex_lock(&mmap_lock);
             int ok = guest_range(g, addr, (uint64_t)n, LINUX_PROT_WRITE) &&
                      guest_write(g, addr, evbuf, (size_t)n) == 0;
@@ -655,7 +656,7 @@ int hl_wc_drm_adopt_fd(int host_fd, int cloexec, hl_descriptor_t **identity) {
     int32_t is_primary = 0;
     int32_t wake_rd = -1;
     int32_t xfer_fd = -1;
-    int32_t rc = wc_hl_drm_attach(handle_id, &drm, &is_primary, &wake_rd, &xfer_fd);
+    int32_t rc = wc_hl_drm_attach_fd(handle_id, host_fd, &drm, &is_primary, &wake_rd, &xfer_fd);
     if (rc < 0) {
         errno = -rc;
         return -1;
@@ -663,8 +664,8 @@ int hl_wc_drm_adopt_fd(int host_fd, int cloexec, hl_descriptor_t **identity) {
     drm_open *state = calloc(1, sizeof(*state));
     if (!state) {
         wc_hl_drm_release(drm);
-        close(wake_rd);
-        close(xfer_fd);
+        if (wake_rd >= 0) close(wake_rd);
+        if (xfer_fd >= 0) close(xfer_fd);
         errno = ENOMEM;
         return -1;
     }
@@ -743,7 +744,7 @@ static int64_t drm_open_node(const char *name, int flags, int mode) {
 
     int fd = drm_install_fd(state, wake_rd, flags & ~LINUX_O_CLOEXEC,
                             (flags & LINUX_O_CLOEXEC) != 0, NULL);
-    return fd < 0 ? -LINUX_EMFILE : fd;
+    return fd < 0 ? linux_errno() : fd;
 }
 
 static const hl_device_ops_t node_ops = { .open = drm_open_node };

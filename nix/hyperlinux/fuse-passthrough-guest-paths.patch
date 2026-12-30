@@ -301,13 +301,13 @@
 +                        : snprintf(joined, sizeof(joined), "%s%s%s/%s", parent, sep, target, rest);
 +                }
 +                if (n <= 0 || (size_t)n >= sizeof(joined)) {
-+                    snprintf(out, cap, "%s", cur);
-+                    return 1;
++                    int wn = snprintf(out, cap, "%s", cur);
++                    return (wn > 0 && (size_t)wn < cap) ? 1 : 0;
 +                }
 +                char next[LINUX_PATH_MAX];
 +                if (!fuse_normalize_abs_path(joined, next, sizeof(next))) {
-+                    snprintf(out, cap, "%s", cur);
-+                    return 1;
++                    int wn = snprintf(out, cap, "%s", cur);
++                    return (wn > 0 && (size_t)wn < cap) ? 1 : 0;
 +                }
 +                if (strcmp(next, cur) != 0) {
 +                    snprintf(cur, sizeof(cur), "%s", next);

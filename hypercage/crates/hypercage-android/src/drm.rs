@@ -70,6 +70,9 @@ pub const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
 pub const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
 
 const MAX_SCANOUT_QUEUE: usize = 64;
+pub const MAX_DRM_GEMS: usize = 8192;
+pub const MAX_DRM_FBS: usize = 4096;
+const MAX_TOTAL_DRM_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// DRM node role (`/dev/dri/card0` primary vs `/dev/dri/renderD128` render).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -732,6 +735,12 @@ impl DrmNodeSession {
         let size = u64::from(pitch).checked_mul(u64::from(height)).ok_or(EINVAL)?;
         let aligned_size = (size + 4095) & !4095;
         let mut st = self.shared.lock().unwrap();
+        let total_gem_bytes: u64 = st.gems.values().map(|g| g.size).sum();
+        if st.gems.len() >= MAX_DRM_GEMS
+            || total_gem_bytes.saturating_add(aligned_size) > MAX_TOTAL_DRM_BYTES
+        {
+            return Err(ENOMEM);
+        }
         let gem_id = st.next_gem_id;
         st.next_gem_id += 1;
         let mmap_offset = st.next_mmap_offset;
@@ -787,10 +796,16 @@ impl DrmNodeSession {
         fourcc: u32,
         modifier: u64,
     ) -> Result<u32, i32> {
+        if width == 0 || height == 0 || width > 8192 || height > 8192 || stride == 0 {
+            return Err(EINVAL);
+        }
         let gem_id = *self.handles.get(&handle).ok_or(ENOENT)?;
         let mut st = self.shared.lock().unwrap();
         if !st.gems.contains_key(&gem_id) {
             return Err(ENOENT);
+        }
+        if st.fbs.len() >= MAX_DRM_FBS {
+            return Err(ENOMEM);
         }
         let fb_id = st.next_fb_id;
         st.next_fb_id += 1;

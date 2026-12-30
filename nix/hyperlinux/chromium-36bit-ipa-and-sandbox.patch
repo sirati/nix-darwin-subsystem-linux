@@ -534,10 +534,10 @@ index e9da09b..a38626c 100644
 +
 +int guest_sparse_va_range_covered(const guest_t *g, uint64_t start, uint64_t len) {
 +    if (!len) return 1;
-+    if (len > UINT64_MAX - start) return 0;
++    if (len > UINT64_MAX - start || start + len > UINT64_MAX - 4095ULL) return 0;
 +    uint64_t cur = start & ~4095ULL;
 +    uint64_t end = (start + len + 4095ULL) & ~4095ULL;
-+    if (end < cur) return 0;
++    if (end <= cur) return 0;
 +
 +    int lo = 0, hi = g->nsparse_vas;
 +    while (lo < hi) {
@@ -1782,7 +1782,7 @@ diff --git a/src/syscall.c b/src/syscall.c
 +            }
 +            uint64_t ext_va = old_addr + old_size;
 +            uint64_t ext_len = new_size - old_size;
-+            if (ext_len <= HL_SPARSE_VA_LIMIT - ext_va &&
++            if (ext_va < HL_SPARSE_VA_LIMIT && ext_len <= HL_SPARSE_VA_LIMIT - ext_va &&
 +                !guest_sparse_va_overlaps(g, ext_va, ext_va + ext_len) &&
 +                !hl_wc_overlaps(ext_va, ext_len)) {
 +                if (prot != LINUX_PROT_NONE) {
@@ -2615,9 +2615,9 @@ index 9fe2392..25b6c94 100644
 +    pthread_mutex_lock(&fd_lock);
 +    if (fd_table[gfd].type != FD_CLOSED) {
 +        old_desc = fd_table[gfd].desc;
-+        if (!old_desc && fd_table[gfd].host_fd >= 0)
++        if (!old_desc && fd_table[gfd].type != FD_STDIO && fd_table[gfd].host_fd >= 0)
 +            old_host = fd_table[gfd].host_fd;
-+        if (fd_table[gfd].type == FD_VIRTUAL_DIR)
++        if (!old_desc && fd_table[gfd].type == FD_VIRTUAL_DIR)
 +            old_vdir = fd_table[gfd].dir;
 +    }
 +    fd_table[gfd].desc = NULL;

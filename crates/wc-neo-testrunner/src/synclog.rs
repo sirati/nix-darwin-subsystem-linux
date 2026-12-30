@@ -36,23 +36,46 @@ pub fn now_millis() -> u128 {
         .map_or(0, |d| d.as_millis())
 }
 
+fn fsync_fd(fd: i32) -> io::Result<()> {
+    loop {
+        if unsafe { libc::fsync(fd) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
 fn force_durable(fd: i32) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         // F_FULLFSYNC flushes both kernel buffers and drive write cache on macOS.
-        if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } != 0 {
-            if unsafe { libc::fsync(fd) } != 0 {
-                return Err(io::Error::last_os_error());
+        loop {
+            if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
+                return Ok(());
             }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return fsync_fd(fd);
         }
-        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if unsafe { libc::fdatasync(fd) } != 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            if unsafe { libc::fdatasync(fd) } == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
-        Ok(())
     }
 }
 
@@ -87,7 +110,7 @@ impl SyncLog {
             && !parent.as_os_str().is_empty()
             && let Ok(dir) = File::open(parent)
         {
-            let _ = unsafe { libc::fsync(dir.as_raw_fd()) };
+            let _ = fsync_fd(dir.as_raw_fd());
         }
         Ok(Self { file, echo_stdout })
     }
@@ -171,27 +194,36 @@ pub struct RecoveryState {
     pub interrupted_in_flight: Option<String>,
 }
 
-fn extract_json_str(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
-    let start = line.find(&needle)? + needle.len();
-    let rest = &line[start..];
+/// Parse a JSON string literal starting at `bytes[*pos]` (which must be `b'"'`).
+/// Advances `*pos` to the byte immediately after the closing `b'"'`.
+fn parse_json_string_at(s: &str, pos: &mut usize) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    *pos += 1;
     let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
+    let mut chars = s[*pos..].char_indices();
+    while let Some((rel, c)) = chars.next() {
         if c == '"' {
+            *pos += rel + 1;
             return Some(out);
         }
         if c == '\\' {
-            match chars.next()? {
+            let (_, esc) = chars.next()?;
+            match esc {
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
                 'u' => {
                     let mut hex = String::with_capacity(4);
                     for _ in 0..4 {
-                        hex.push(chars.next()?);
+                        hex.push(chars.next()?.1);
                     }
                     let code = u32::from_str_radix(&hex, 16).ok()?;
                     out.push(char::from_u32(code)?);
@@ -205,6 +237,98 @@ fn extract_json_str(line: &str, key: &str) -> Option<String> {
     None
 }
 
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while let Some(&b) = bytes.get(*pos) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            *pos += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Skip one JSON value at `pos` (string, nested object/array, number, bool, null).
+fn skip_json_value(s: &str, pos: &mut usize) -> Option<()> {
+    let bytes = s.as_bytes();
+    skip_json_ws(bytes, pos);
+    match *bytes.get(*pos)? {
+        b'"' => {
+            parse_json_string_at(s, pos)?;
+            Some(())
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while *pos < bytes.len() {
+                match bytes[*pos] {
+                    b'"' => {
+                        parse_json_string_at(s, pos)?;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *pos += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        *pos += 1;
+                        if depth == 0 {
+                            return Some(());
+                        }
+                    }
+                    _ => {
+                        *pos += 1;
+                    }
+                }
+            }
+            None
+        }
+        _ => {
+            while let Some(&b) = bytes.get(*pos) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                *pos += 1;
+            }
+            Some(())
+        }
+    }
+}
+
+/// Extract a top-level string field from a single-line JSON object without
+/// being fooled by matching substrings inside nested objects or string values.
+fn extract_json_str(line: &str, key: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    loop {
+        skip_json_ws(bytes, &mut pos);
+        match bytes.get(pos)? {
+            b'}' => return None,
+            b',' => {
+                pos += 1;
+                continue;
+            }
+            b'"' => {
+                let field = parse_json_string_at(line, &mut pos)?;
+                skip_json_ws(bytes, &mut pos);
+                if bytes.get(pos) != Some(&b':') {
+                    return None;
+                }
+                pos += 1;
+                skip_json_ws(bytes, &mut pos);
+                if field == key {
+                    return parse_json_string_at(line, &mut pos);
+                }
+                skip_json_value(line, &mut pos)?;
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Inspect a crash-safe log to determine which tests completed and whether one
 /// was mid-flight when the host crashed or lost power.
 pub fn inspect_recovery(path: &Path) -> io::Result<RecoveryState> {
@@ -213,17 +337,36 @@ pub fn inspect_recovery(path: &Path) -> io::Result<RecoveryState> {
         return Ok(state);
     }
     let file = File::open(path)?;
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        let Some(ev) = extract_json_str(&line, "event") else {
+    let mut reader = BufReader::new(file);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let n = loop {
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        // Tolerate a crash-torn trailing line containing NUL or invalid UTF-8 bytes
+        // by decoding lossily and requiring a structurally closed JSON object.
+        let line = String::from_utf8_lossy(&raw);
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            continue;
+        }
+        let Some(ev) = extract_json_str(trimmed, "event") else {
             continue;
         };
         match ev.as_str() {
             "test_start" => {
-                state.interrupted_in_flight = extract_json_str(&line, "name");
+                state.interrupted_in_flight = extract_json_str(trimmed, "name");
             }
             "test_end" => {
-                if let Some(name) = extract_json_str(&line, "name") {
+                if let Some(name) = extract_json_str(trimmed, "name") {
                     if state.interrupted_in_flight.as_deref() == Some(name.as_str()) {
                         state.interrupted_in_flight = None;
                     }
@@ -275,5 +418,41 @@ mod tests {
             extract_json_str(&line, "name").as_deref(),
             Some("probe\x07\x1bname")
         );
+    }
+
+    #[test]
+    fn extract_json_str_ignores_nested_objects_and_string_substrings() {
+        let line = "{\"detail\":\"fake \\\"name\\\":\\\"wrong\\\"\",\"nested\":{\"name\":\"inner\"},\"event\":\"test_end\",\"name\":\"real-test\"}";
+        assert_eq!(extract_json_str(line, "event").as_deref(), Some("test_end"));
+        assert_eq!(extract_json_str(line, "name").as_deref(), Some("real-test"));
+        // Nested-only key must not be returned as top-level.
+        let nested_only = "{\"nested\":{\"name\":\"inner\"},\"event\":\"idle_cpu\"}";
+        assert_eq!(extract_json_str(nested_only, "name"), None);
+    }
+
+    #[test]
+    fn inspect_recovery_survives_torn_non_utf8_trailing_line() {
+        let path = std::env::temp_dir().join(format!(
+            "wc-neo-log-torn-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(b"{\"ts_ms\":1,\"event\":\"test_start\",\"index\":0,\"total\":2,\"name\":\"done-test\"}\n")
+                .unwrap();
+            f.write_all(b"{\"ts_ms\":2,\"event\":\"test_end\",\"index\":0,\"total\":2,\"name\":\"done-test\",\"status\":\"pass\",\"rc\":0,\"duration_ms\":5,\"output_tail\":\"\"}\n")
+                .unwrap();
+            f.write_all(b"{\"ts_ms\":3,\"event\":\"test_start\",\"index\":1,\"total\":2,\"name\":\"crashed-test\"}\n")
+                .unwrap();
+            // Simulate power-loss torn write with invalid UTF-8 and NUL bytes.
+            f.write_all(b"{\"ts_ms\":4,\"event\":\"test_end\",\"name\":\"crashed\xff\xfe\x00")
+                .unwrap();
+        }
+        let rec = inspect_recovery(&path).unwrap();
+        assert!(rec.completed.contains("done-test"));
+        assert!(!rec.completed.contains("crashed-test"));
+        assert_eq!(rec.interrupted_in_flight.as_deref(), Some("crashed-test"));
+        let _ = std::fs::remove_file(&path);
     }
 }

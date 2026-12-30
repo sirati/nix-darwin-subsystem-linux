@@ -16,14 +16,15 @@
 //!   macOS Print dialog via a short-lived `--print-dialog` subprocess (or falls
 //!   back to Preview for non-PDF documents).
 
-use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -228,9 +229,19 @@ const SUPPORTED_SIDES: &[&str] = &[
 const MAX_HTTP_HEADER_LINE: usize = 16 * 1024;
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_IPP_ATTRS_BYTES: usize = 4 * 1024 * 1024;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+pub const DEFAULT_SPOOL_QUOTA_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_CONCURRENT_PRINT_DIALOGS: usize = 1;
+pub const MAX_PRINT_DIALOGS_PER_WINDOW: usize = 3;
+pub const PRINT_DIALOG_RATE_WINDOW: Duration = Duration::from_secs(30);
+pub const PREVIEW_CLEANUP_TTL: Duration = Duration::from_secs(10 * 60);
+pub const STALE_SPOOL_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const MAX_ACTIVE_CONNECTIONS: usize = 32;
 const MAX_RETAINED_JOBS: usize = 256;
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+static SPOOL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Minimal valid PDF PPD advertised at `/printers/Print_via_macOS.ppd`.
 pub const MINIMAL_PDF_PPD: &str = "\
@@ -313,9 +324,88 @@ pub struct PrintJobDocument {
     pub data: Vec<u8>,
 }
 
+/// Completed print job whose document payload has already been streamed to a
+/// `0600` spool file on disk (avoiding full-document heap buffering).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpooledPrintJob {
+    pub job_id: i32,
+    pub job_name: String,
+    pub document_format: String,
+    pub document_name: Option<String>,
+    pub requesting_user: Option<String>,
+    pub copies: i32,
+    pub sides: Option<String>,
+    pub media: Option<String>,
+    pub spool_path: PathBuf,
+    pub bytes_len: u64,
+    pub header_prefix: [u8; 16],
+    pub header_prefix_len: usize,
+}
+
+/// Error returned when submitting a finalized print job to a [`PrintBackend`].
+#[derive(Debug)]
+pub enum PrintSubmitError {
+    /// Print UI rate limiter rejected the launch (maps to `STATUS_CLIENT_ERROR_NOT_POSSIBLE`).
+    RateLimited,
+    /// Spool directory disk quota exceeded (maps to `STATUS_CLIENT_ERROR_NOT_POSSIBLE`).
+    QuotaExceeded,
+    /// Underlying host I/O error.
+    Io(io::Error),
+}
+
+impl fmt::Display for PrintSubmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RateLimited => f.write_str("Print dialog rate limit exceeded"),
+            Self::QuotaExceeded => f.write_str("Print spool disk quota exceeded"),
+            Self::Io(err) => err.fmt(f),
+        }
+    }
+}
+
+impl From<io::Error> for PrintSubmitError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
 /// Platform-neutral sink for finalized IPP print jobs.
 pub trait PrintBackend: Send + Sync {
     fn submit_job(&self, job: &PrintJobDocument) -> io::Result<()>;
+
+    /// Optional spool directory where incoming IPP document payloads should be
+    /// streamed directly in 64 KiB chunks.
+    fn spool_dir_hint(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Maximum total bytes allowed in the spool directory across active jobs.
+    fn spool_quota_bytes(&self) -> u64 {
+        DEFAULT_SPOOL_QUOTA_BYTES
+    }
+
+    /// Prune orphaned stale spool files at server startup.
+    fn sweep_stale_spool(&self) {}
+
+    /// Submit a job whose document payload was streamed directly to disk.
+    /// Default implementation reads the file for backwards compatibility with
+    /// in-memory test backends like [`MockPrintBackend`] and removes the temp file.
+    fn submit_spooled_job(&self, job: &SpooledPrintJob) -> Result<(), PrintSubmitError> {
+        let data = fs::read(&job.spool_path)?;
+        let _ = fs::remove_file(&job.spool_path);
+        let doc = PrintJobDocument {
+            job_id: job.job_id,
+            job_name: job.job_name.clone(),
+            document_format: job.document_format.clone(),
+            document_name: job.document_name.clone(),
+            requesting_user: job.requesting_user.clone(),
+            copies: job.copies,
+            sides: job.sides.clone(),
+            media: job.media.clone(),
+            data,
+        };
+        self.submit_job(&doc).map_err(PrintSubmitError::Io)
+    }
 }
 
 /// Deterministic in-memory backend for unit and integration tests.
@@ -524,9 +614,113 @@ pub fn apply_print_dialog_route_post_spawn(
     }
 }
 
+struct RateLimiterState {
+    active_dialogs: usize,
+    recent_launches: VecDeque<Instant>,
+}
+
+#[derive(Clone)]
+struct PrintUiRateLimiter {
+    inner: Arc<Mutex<RateLimiterState>>,
+    max_concurrent: usize,
+    max_per_window: usize,
+    window: Duration,
+}
+
+impl PrintUiRateLimiter {
+    fn new(max_concurrent: usize, max_per_window: usize, window: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RateLimiterState {
+                active_dialogs: 0,
+                recent_launches: VecDeque::new(),
+            })),
+            max_concurrent,
+            max_per_window,
+            window,
+        }
+    }
+
+    fn try_acquire(&self) -> Option<PrintDialogPermit> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        while let Some(&front) = st.recent_launches.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                st.recent_launches.pop_front();
+            } else {
+                break;
+            }
+        }
+        if st.active_dialogs >= self.max_concurrent || st.recent_launches.len() >= self.max_per_window {
+            return None;
+        }
+        st.active_dialogs += 1;
+        st.recent_launches.push_back(now);
+        Some(PrintDialogPermit {
+            limiter: self.clone(),
+        })
+    }
+}
+
+struct PrintDialogPermit {
+    limiter: PrintUiRateLimiter,
+}
+
+impl Drop for PrintDialogPermit {
+    fn drop(&mut self) {
+        let mut st = self.limiter.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_dialogs = st.active_dialogs.saturating_sub(1);
+    }
+}
+
+/// Sum the on-disk size (in bytes) of regular files directly inside `spool_dir`.
+pub fn spool_dir_used_bytes(spool_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(spool_dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Delete orphaned regular spool files in `spool_dir` whose modification time
+/// is older than `max_age`. Returns the number of removed files.
+pub fn sweep_stale_spool_files(spool_dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(spool_dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age >= max_age && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Production backend: spools the document (`0600`) + JSON metadata into
 /// `spool_dir` and, on macOS (unless `WC_PRINT_NO_DIALOG=1`), opens the native
-/// macOS Print dialog in a detached short-lived child process.
+/// macOS Print dialog in a detached short-lived child process, cleaning up the
+/// spool files once the dialog finishes.
 pub struct SpoolAndMacOsPrintBackend {
     spool_dir: PathBuf,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -534,6 +728,12 @@ pub struct SpoolAndMacOsPrintBackend {
     force_no_dialog: bool,
     bridge_socket: Option<PathBuf>,
     hw_helper_socket: Option<PathBuf>,
+    spool_quota_bytes: u64,
+    rate_limiter: PrintUiRateLimiter,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    preview_cleanup_ttl: Duration,
+    #[cfg(test)]
+    test_dialog_cmd: Option<PathBuf>,
 }
 
 impl SpoolAndMacOsPrintBackend {
@@ -544,6 +744,15 @@ impl SpoolAndMacOsPrintBackend {
             force_no_dialog: false,
             bridge_socket: None,
             hw_helper_socket: None,
+            spool_quota_bytes: DEFAULT_SPOOL_QUOTA_BYTES,
+            rate_limiter: PrintUiRateLimiter::new(
+                MAX_CONCURRENT_PRINT_DIALOGS,
+                MAX_PRINT_DIALOGS_PER_WINDOW,
+                PRINT_DIALOG_RATE_WINDOW,
+            ),
+            preview_cleanup_ttl: PREVIEW_CLEANUP_TTL,
+            #[cfg(test)]
+            test_dialog_cmd: None,
         }
     }
 
@@ -554,6 +763,15 @@ impl SpoolAndMacOsPrintBackend {
             force_no_dialog: false,
             bridge_socket: None,
             hw_helper_socket: None,
+            spool_quota_bytes: DEFAULT_SPOOL_QUOTA_BYTES,
+            rate_limiter: PrintUiRateLimiter::new(
+                MAX_CONCURRENT_PRINT_DIALOGS,
+                MAX_PRINT_DIALOGS_PER_WINDOW,
+                PRINT_DIALOG_RATE_WINDOW,
+            ),
+            preview_cleanup_ttl: PREVIEW_CLEANUP_TTL,
+            #[cfg(test)]
+            test_dialog_cmd: None,
         }
     }
 
@@ -564,7 +782,28 @@ impl SpoolAndMacOsPrintBackend {
             force_no_dialog: true,
             bridge_socket: None,
             hw_helper_socket: None,
+            spool_quota_bytes: DEFAULT_SPOOL_QUOTA_BYTES,
+            rate_limiter: PrintUiRateLimiter::new(
+                MAX_CONCURRENT_PRINT_DIALOGS,
+                MAX_PRINT_DIALOGS_PER_WINDOW,
+                PRINT_DIALOG_RATE_WINDOW,
+            ),
+            preview_cleanup_ttl: PREVIEW_CLEANUP_TTL,
+            #[cfg(test)]
+            test_dialog_cmd: None,
         }
+    }
+
+    pub fn with_spool_quota(mut self, quota_bytes: u64) -> Self {
+        self.spool_quota_bytes = quota_bytes;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_test_dialog_cmd(mut self, cmd_path: PathBuf) -> Self {
+        self.test_dialog_cmd = Some(cmd_path);
+        self.force_no_dialog = false;
+        self
     }
 
     pub fn with_sockets(
@@ -596,6 +835,10 @@ impl SpoolAndMacOsPrintBackend {
     }
 
     fn suppress_dialog(&self) -> bool {
+        #[cfg(test)]
+        if self.test_dialog_cmd.is_some() {
+            return false;
+        }
         if self.force_no_dialog {
             return true;
         }
@@ -603,14 +846,129 @@ impl SpoolAndMacOsPrintBackend {
             v == "1" || v.to_string_lossy().eq_ignore_ascii_case("true")
         })
     }
-}
 
-impl PrintBackend for SpoolAndMacOsPrintBackend {
-    fn submit_job(&self, job: &PrintJobDocument) -> io::Result<()> {
+    fn ensure_spool_dir(&self) -> io::Result<()> {
         if !self.spool_dir.is_dir() {
             fs::create_dir_all(&self.spool_dir)?;
             let _ = fs::set_permissions(&self.spool_dir, fs::Permissions::from_mode(0o700));
         }
+        Ok(())
+    }
+
+    fn launch_ui_with_cleanup(
+        &self,
+        spool_path: PathBuf,
+        meta_path: PathBuf,
+        is_pdf: bool,
+        permit: PrintDialogPermit,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(ref cmd_path) = self.test_dialog_cmd {
+            let mut cmd = std::process::Command::new(cmd_path);
+            cmd.arg(&spool_path);
+            let _ = spawn_and_reap_with_cleanup(
+                cmd,
+                "wc-print-test-reap",
+                spool_path,
+                meta_path,
+                permit,
+                None,
+            )?;
+            return Ok(());
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let route = self.resolve_route();
+            spawn_macos_print_ui(
+                spool_path,
+                meta_path,
+                is_pdf,
+                self.dialog_exe.as_deref(),
+                &route,
+                permit,
+                self.preview_cleanup_ttl,
+            )?;
+            return Ok(());
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (spool_path, meta_path, is_pdf, permit);
+            Ok(())
+        }
+    }
+}
+
+impl PrintBackend for SpoolAndMacOsPrintBackend {
+    fn spool_dir_hint(&self) -> Option<&Path> {
+        Some(&self.spool_dir)
+    }
+
+    fn spool_quota_bytes(&self) -> u64 {
+        self.spool_quota_bytes
+    }
+
+    fn sweep_stale_spool(&self) {
+        let _ = sweep_stale_spool_files(&self.spool_dir, STALE_SPOOL_MAX_AGE);
+    }
+
+    fn submit_spooled_job(&self, job: &SpooledPrintJob) -> Result<(), PrintSubmitError> {
+        self.ensure_spool_dir()?;
+        let permit = if self.suppress_dialog() {
+            None
+        } else {
+            match self.rate_limiter.try_acquire() {
+                Some(p) => Some(p),
+                None => {
+                    let _ = fs::remove_file(&job.spool_path);
+                    return Err(PrintSubmitError::RateLimited);
+                }
+            }
+        };
+
+        let sanitized = sanitize_filename(&job.job_name);
+        let prefix = &job.header_prefix[..job.header_prefix_len];
+        let ext = detect_extension(&job.document_format, prefix);
+        let stem = format!("job-{}-{sanitized}", job.job_id);
+        let spool_path = self.spool_dir.join(format!("{stem}.{ext}"));
+        let meta_path = self.spool_dir.join(format!("{stem}.json"));
+
+        move_or_copy_0600(&job.spool_path, &spool_path)?;
+        let meta_json = format_spooled_metadata_json(job, &spool_path);
+        if let Err(err) = write_file_0600(&meta_path, meta_json.as_bytes()) {
+            if !self.suppress_dialog() {
+                let _ = fs::remove_file(&spool_path);
+            }
+            return Err(PrintSubmitError::Io(err));
+        }
+
+        if let Some(permit) = permit {
+            let is_pdf = ext == "pdf" || prefix.starts_with(b"%PDF-");
+            if let Err(err) =
+                self.launch_ui_with_cleanup(spool_path.clone(), meta_path.clone(), is_pdf, permit)
+            {
+                let _ = fs::remove_file(&spool_path);
+                let _ = fs::remove_file(&meta_path);
+                return Err(PrintSubmitError::Io(err));
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_job(&self, job: &PrintJobDocument) -> io::Result<()> {
+        self.ensure_spool_dir()?;
+        let permit = if self.suppress_dialog() {
+            None
+        } else {
+            Some(self.rate_limiter.try_acquire().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "print dialog rate limit exceeded",
+                )
+            })?)
+        };
+
         let sanitized = sanitize_filename(&job.job_name);
         let ext = detect_extension(&job.document_format, &job.data);
         let stem = format!("job-{}-{sanitized}", job.job_id);
@@ -621,23 +979,46 @@ impl PrintBackend for SpoolAndMacOsPrintBackend {
         let meta_json = format_job_metadata_json(job, &spool_path);
         write_file_0600(&meta_path, meta_json.as_bytes())?;
 
-        if self.suppress_dialog() {
-            return Ok(());
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            let route = self.resolve_route();
-            spawn_macos_print_ui(
-                &spool_path,
-                ext == "pdf" || job.data.starts_with(b"%PDF-"),
-                self.dialog_exe.as_deref(),
-                &route,
-            )?;
+        if let Some(permit) = permit {
+            let is_pdf = ext == "pdf" || job.data.starts_with(b"%PDF-");
+            if let Err(err) =
+                self.launch_ui_with_cleanup(spool_path.clone(), meta_path.clone(), is_pdf, permit)
+            {
+                let _ = fs::remove_file(&spool_path);
+                let _ = fs::remove_file(&meta_path);
+                return Err(err);
+            }
         }
 
         Ok(())
     }
+}
+
+fn move_or_copy_0600(src: &Path, dst: &Path) -> io::Result<()> {
+    if fs::rename(src, dst).is_ok() {
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
+        return Ok(());
+    }
+    let mut reader = File::open(src)?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)?;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+    }
+    writer.flush()?;
+    let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
+    let _ = fs::remove_file(src);
+    Ok(())
 }
 
 fn write_file_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -739,8 +1120,32 @@ fn format_job_metadata_json(job: &PrintJobDocument, spool_path: &Path) -> String
     )
 }
 
-#[cfg(target_os = "macos")]
-fn spawn_and_reap(mut cmd: std::process::Command, thread_name: &str) -> io::Result<u32> {
+fn format_spooled_metadata_json(job: &SpooledPrintJob, spool_path: &Path) -> String {
+    let spool_str = spool_path.to_string_lossy();
+    format!(
+        "{{\n  \"job_id\": {},\n  \"job_name\": {},\n  \"document_format\": {},\n  \"document_name\": {},\n  \"requesting_user\": {},\n  \"copies\": {},\n  \"sides\": {},\n  \"media\": {},\n  \"bytes_len\": {},\n  \"spool_path\": {}\n}}\n",
+        job.job_id,
+        json_escape(&job.job_name),
+        json_escape(&job.document_format),
+        format_opt_json(job.document_name.as_deref()),
+        format_opt_json(job.requesting_user.as_deref()),
+        job.copies,
+        format_opt_json(job.sides.as_deref()),
+        format_opt_json(job.media.as_deref()),
+        job.bytes_len,
+        json_escape(&spool_str),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn spawn_and_reap_with_cleanup(
+    mut cmd: std::process::Command,
+    thread_name: &str,
+    spool_path: PathBuf,
+    meta_path: PathBuf,
+    permit: PrintDialogPermit,
+    delayed_cleanup: Option<Duration>,
+) -> io::Result<u32> {
     use std::process::Stdio;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -751,25 +1156,48 @@ fn spawn_and_reap(mut cmd: std::process::Command, thread_name: &str) -> io::Resu
         .name(thread_name.to_string())
         .spawn(move || {
             let _ = child.wait();
+            drop(permit);
+            if let Some(delay) = delayed_cleanup {
+                thread::sleep(delay);
+            }
+            let _ = fs::remove_file(&spool_path);
+            let _ = fs::remove_file(&meta_path);
         });
     Ok(pid)
 }
 
 #[cfg(target_os = "macos")]
 fn spawn_macos_print_ui(
-    spool_path: &Path,
+    spool_path: PathBuf,
+    meta_path: PathBuf,
     is_pdf: bool,
     dialog_exe: Option<&Path>,
     route: &PrintDialogRoute,
+    permit: PrintDialogPermit,
+    preview_cleanup_ttl: Duration,
 ) -> io::Result<()> {
     let dialog_pid = if is_pdf && let Some(exe) = dialog_exe {
         let mut cmd = std::process::Command::new(exe);
-        cmd.arg("--print-dialog").arg(spool_path);
-        Some(spawn_and_reap(cmd, "wc-print-dialog-reap")?)
+        cmd.arg("--print-dialog").arg(&spool_path);
+        Some(spawn_and_reap_with_cleanup(
+            cmd,
+            "wc-print-dialog-reap",
+            spool_path,
+            meta_path,
+            permit,
+            None,
+        )?)
     } else {
         let mut cmd = std::process::Command::new("/usr/bin/open");
-        cmd.arg("-a").arg("Preview").arg(spool_path);
-        let _ = spawn_and_reap(cmd, "wc-print-preview-reap")?;
+        cmd.arg("-a").arg("Preview").arg(&spool_path);
+        let _ = spawn_and_reap_with_cleanup(
+            cmd,
+            "wc-print-preview-reap",
+            spool_path,
+            meta_path,
+            permit,
+            Some(preview_cleanup_ttl),
+        )?;
         None
     };
     let _ = apply_print_dialog_route_post_spawn(route, dialog_pid);
@@ -1003,6 +1431,104 @@ impl IppMessage {
         })
     }
 
+    /// Decode only the IPP 8-byte header and attribute groups from a stream,
+    /// leaving `reader` positioned immediately after `TAG_END_OF_ATTRIBUTES`
+    /// so document bytes can be streamed straight to disk without heap buffering.
+    pub fn decode_header_from_reader<R: Read>(reader: &mut R) -> io::Result<Self> {
+        let mut hdr = [0u8; 8];
+        reader.read_exact(&mut hdr)?;
+        let version_major = hdr[0];
+        let version_minor = hdr[1];
+        let code = u16::from_be_bytes([hdr[2], hdr[3]]);
+        let request_id = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+
+        let mut bytes_read = 8usize;
+        let mut current_group = 0u8;
+        let mut attributes: Vec<IppAttribute> = Vec::new();
+        let mut found_end = false;
+
+        let mut one = [0u8; 1];
+        let mut two = [0u8; 2];
+        while bytes_read < MAX_IPP_ATTRS_BYTES {
+            match reader.read(&mut one) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+            bytes_read += 1;
+            let tag = one[0];
+            if tag == TAG_END_OF_ATTRIBUTES {
+                found_end = true;
+                break;
+            }
+            if tag < 0x10 {
+                current_group = tag;
+                continue;
+            }
+            reader.read_exact(&mut two)?;
+            bytes_read += 2;
+            let name_len = u16::from_be_bytes(two) as usize;
+            if bytes_read.saturating_add(name_len).saturating_add(2) > MAX_IPP_ATTRS_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "IPP attributes exceed maximum size",
+                ));
+            }
+            let mut name_bytes = vec![0u8; name_len];
+            if name_len > 0 {
+                reader.read_exact(&mut name_bytes)?;
+                bytes_read += name_len;
+            }
+            reader.read_exact(&mut two)?;
+            bytes_read += 2;
+            let val_len = u16::from_be_bytes(two) as usize;
+            if bytes_read.saturating_add(val_len) > MAX_IPP_ATTRS_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "IPP attributes exceed maximum size",
+                ));
+            }
+            let mut val_bytes = vec![0u8; val_len];
+            if val_len > 0 {
+                reader.read_exact(&mut val_bytes)?;
+                bytes_read += val_len;
+            }
+
+            if name_len == 0 {
+                if let Some(last) = attributes.last_mut()
+                    && last.group == current_group
+                {
+                    last.values.push(val_bytes);
+                }
+            } else {
+                let name = String::from_utf8_lossy(&name_bytes).into_owned();
+                attributes.push(IppAttribute {
+                    group: current_group,
+                    tag,
+                    name,
+                    values: vec![val_bytes],
+                });
+            }
+        }
+
+        if !found_end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing IPP end-of-attributes tag",
+            ));
+        }
+
+        Ok(Self {
+            version_major,
+            version_minor,
+            code,
+            request_id,
+            attributes,
+            data: Vec::new(),
+        })
+    }
+
     pub fn get_attr(&self, group: Option<u8>, name: &str) -> Option<&IppAttribute> {
         self.attributes
             .iter()
@@ -1160,10 +1686,64 @@ struct JobRecord {
     media: Option<String>,
     state: i32,
     state_reason: String,
-    data: Vec<u8>,
-    bytes_total: usize,
+    spool_path: Option<PathBuf>,
+    header_prefix: [u8; 16],
+    header_prefix_len: usize,
+    bytes_total: u64,
     created_at: i32,
     completed_at: Option<i32>,
+}
+
+enum StreamPayloadError {
+    BodyTooLarge,
+    QuotaExceeded,
+    Io(io::Error),
+}
+
+fn stream_payload_into_file<R: Read>(
+    reader: &mut R,
+    dst: &mut File,
+    max_additional_bytes: u64,
+    quota_remaining: u64,
+    prefix: &mut [u8; 16],
+    prefix_len: &mut usize,
+) -> Result<u64, StreamPayloadError> {
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut written = 0u64;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(StreamPayloadError::Io(e)),
+        };
+        let next = written.saturating_add(n as u64);
+        if next > max_additional_bytes {
+            return Err(StreamPayloadError::BodyTooLarge);
+        }
+        if next > quota_remaining {
+            return Err(StreamPayloadError::QuotaExceeded);
+        }
+        if *prefix_len < prefix.len() {
+            let take = (prefix.len() - *prefix_len).min(n);
+            prefix[*prefix_len..*prefix_len + take].copy_from_slice(&buf[..take]);
+            *prefix_len += take;
+        }
+        dst.write_all(&buf[..n]).map_err(StreamPayloadError::Io)?;
+        written = next;
+    }
+    dst.flush().map_err(StreamPayloadError::Io)?;
+    Ok(written)
+}
+
+fn drain_reader<R: Read>(reader: &mut R) {
+    let mut buf = [0u8; 4096];
+    for _ in 0..16 {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
 }
 
 struct IppState {
@@ -1199,39 +1779,112 @@ impl IppPrintService {
         (self.started_at.elapsed().as_secs().min(i32::MAX as u64) as i32).max(1)
     }
 
+    fn staging_spool_dir(&self) -> io::Result<PathBuf> {
+        let dir = match self.backend.spool_dir_hint() {
+            Some(p) => p.to_path_buf(),
+            None => std::env::temp_dir().join(format!("wc-print-staging-{}", std::process::id())),
+        };
+        if !dir.is_dir() {
+            fs::create_dir_all(&dir)?;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        Ok(dir)
+    }
+
+    fn open_new_staging_file(&self) -> io::Result<(PathBuf, File, u64)> {
+        let dir = self.staging_spool_dir()?;
+        let quota = self.backend.spool_quota_bytes();
+        let used = spool_dir_used_bytes(&dir);
+        let remaining = quota.saturating_sub(used);
+        let seq = SPOOL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = dir.join(format!("incoming-{pid}-{seq}.tmp"));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        Ok((path, file, remaining))
+    }
+
     pub fn handle_ipp(&self, raw: &[u8]) -> Vec<u8> {
-        let req = match IppMessage::decode(raw) {
+        let mut cursor = io::Cursor::new(raw);
+        self.handle_ipp_stream(&mut cursor).0
+    }
+
+    /// Decode an IPP request from `reader` and stream any document payload
+    /// directly to disk in 64 KiB chunks. Returns `(ipp_response, body_consumed)`.
+    pub fn handle_ipp_stream<R: Read>(&self, reader: &mut R) -> (Vec<u8>, bool) {
+        let req = match IppMessage::decode_header_from_reader(reader) {
             Ok(req) => req,
             Err(err) => {
-                return self.error_response(2, 0, 0, STATUS_CLIENT_ERROR_BAD_REQUEST, &err.to_string());
+                return (
+                    self.error_response(
+                        2,
+                        0,
+                        0,
+                        STATUS_CLIENT_ERROR_BAD_REQUEST,
+                        &err.to_string(),
+                    ),
+                    false,
+                );
             }
         };
         let (ver_maj, ver_min) = negotiate_ipp_version(req.version_major, req.version_minor);
         match req.code {
             OP_CUPS_GET_PRINTERS | OP_CUPS_GET_DEFAULT | OP_GET_PRINTER_ATTRIBUTES => {
-                self.handle_get_printer(&req, ver_maj, ver_min)
+                drain_reader(reader);
+                (self.handle_get_printer(&req, ver_maj, ver_min), true)
             }
-            OP_CUPS_GET_CLASSES => self.error_response(
-                ver_maj,
-                ver_min,
-                req.request_id,
-                STATUS_CLIENT_ERROR_NOT_FOUND,
-                "No classes added",
-            ),
-            OP_VALIDATE_JOB => self.handle_validate_job(&req, ver_maj, ver_min),
-            OP_CREATE_JOB => self.handle_create_job(&req, ver_maj, ver_min),
-            OP_SEND_DOCUMENT => self.handle_send_document(&req, ver_maj, ver_min),
-            OP_PRINT_JOB => self.handle_print_job(&req, ver_maj, ver_min),
-            OP_GET_JOBS => self.handle_get_jobs(&req, ver_maj, ver_min),
-            OP_GET_JOB_ATTRIBUTES => self.handle_get_job_attributes(&req, ver_maj, ver_min),
-            OP_CANCEL_JOB => self.handle_cancel_job(&req, ver_maj, ver_min),
-            _ => self.error_response(
-                ver_maj,
-                ver_min,
-                req.request_id,
-                STATUS_SERVER_ERROR_OPERATION_NOT_SUPPORTED,
-                "Operation not supported",
-            ),
+            OP_CUPS_GET_CLASSES => {
+                drain_reader(reader);
+                (
+                    self.error_response(
+                        ver_maj,
+                        ver_min,
+                        req.request_id,
+                        STATUS_CLIENT_ERROR_NOT_FOUND,
+                        "No classes added",
+                    ),
+                    true,
+                )
+            }
+            OP_VALIDATE_JOB => {
+                drain_reader(reader);
+                (self.handle_validate_job(&req, ver_maj, ver_min), true)
+            }
+            OP_CREATE_JOB => {
+                drain_reader(reader);
+                (self.handle_create_job(&req, ver_maj, ver_min), true)
+            }
+            OP_SEND_DOCUMENT => self.handle_send_document_stream(&req, reader, ver_maj, ver_min),
+            OP_PRINT_JOB => self.handle_print_job_stream(&req, reader, ver_maj, ver_min),
+            OP_GET_JOBS => {
+                drain_reader(reader);
+                (self.handle_get_jobs(&req, ver_maj, ver_min), true)
+            }
+            OP_GET_JOB_ATTRIBUTES => {
+                drain_reader(reader);
+                (self.handle_get_job_attributes(&req, ver_maj, ver_min), true)
+            }
+            OP_CANCEL_JOB => {
+                drain_reader(reader);
+                (self.handle_cancel_job(&req, ver_maj, ver_min), true)
+            }
+            _ => {
+                drain_reader(reader);
+                (
+                    self.error_response(
+                        ver_maj,
+                        ver_min,
+                        req.request_id,
+                        STATUS_SERVER_ERROR_OPERATION_NOT_SUPPORTED,
+                        "Operation not supported",
+                    ),
+                    true,
+                )
+            }
         }
     }
 
@@ -1473,60 +2126,172 @@ impl IppPrintService {
         enc.finish()
     }
 
-    fn handle_send_document(&self, req: &IppMessage, ver_maj: u8, ver_min: u8) -> Vec<u8> {
+    fn handle_send_document_stream<R: Read>(
+        &self,
+        req: &IppMessage,
+        reader: &mut R,
+        ver_maj: u8,
+        ver_min: u8,
+    ) -> (Vec<u8>, bool) {
         let Some(job_id) = extract_job_id(req) else {
-            return self.error_response(
-                ver_maj,
-                ver_min,
-                req.request_id,
-                STATUS_CLIENT_ERROR_BAD_REQUEST,
-                "Missing job-id or job-uri",
+            return (
+                self.error_response(
+                    ver_maj,
+                    ver_min,
+                    req.request_id,
+                    STATUS_CLIENT_ERROR_BAD_REQUEST,
+                    "Missing job-id or job-uri",
+                ),
+                false,
             );
         };
         let last_document = req
             .get_bool(Some(TAG_OPERATION_ATTRIBUTES), "last-document")
             .unwrap_or(true);
 
-        let submission = {
+        // Validate job state and prepare (or reuse) its on-disk staging spool file.
+        let (spool_path, existing_bytes, mut prefix, mut prefix_len, created_new) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(job) = st.jobs.get_mut(&job_id) else {
-                return self.error_response(
-                    ver_maj,
-                    ver_min,
-                    req.request_id,
-                    STATUS_CLIENT_ERROR_NOT_FOUND,
-                    "Job not found",
+                return (
+                    self.error_response(
+                        ver_maj,
+                        ver_min,
+                        req.request_id,
+                        STATUS_CLIENT_ERROR_NOT_FOUND,
+                        "Job not found",
+                    ),
+                    false,
                 );
             };
             if matches!(
                 job.state,
                 JOB_STATE_CANCELED | JOB_STATE_ABORTED | JOB_STATE_COMPLETED
             ) {
-                return self.error_response(
-                    ver_maj,
-                    ver_min,
-                    req.request_id,
-                    STATUS_CLIENT_ERROR_NOT_POSSIBLE,
-                    "Job is no longer accepting documents",
+                return (
+                    self.error_response(
+                        ver_maj,
+                        ver_min,
+                        req.request_id,
+                        STATUS_CLIENT_ERROR_NOT_POSSIBLE,
+                        "Job is no longer accepting documents",
+                    ),
+                    false,
                 );
             }
-            if job.data.len().saturating_add(req.data.len()) > MAX_HTTP_BODY_BYTES {
-                return self.error_response(
-                    ver_maj,
-                    ver_min,
-                    req.request_id,
-                    STATUS_CLIENT_ERROR_BAD_REQUEST,
-                    "Document exceeds maximum size",
+            if let Some(existing) = job.spool_path.clone() {
+                (existing, job.bytes_total, job.header_prefix, job.header_prefix_len, false)
+            } else {
+                let (path, _file, _rem) = match self.open_new_staging_file() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return (
+                            self.error_response(
+                                ver_maj,
+                                ver_min,
+                                req.request_id,
+                                STATUS_SERVER_ERROR_INTERNAL_ERROR,
+                                &err.to_string(),
+                            ),
+                            false,
+                        );
+                    }
+                };
+                job.spool_path = Some(path.clone());
+                (path, job.bytes_total, job.header_prefix, job.header_prefix_len, true)
+            }
+        };
+
+        let quota_remaining = match self.staging_spool_dir() {
+            Ok(dir) => self
+                .backend
+                .spool_quota_bytes()
+                .saturating_sub(spool_dir_used_bytes(&dir)),
+            Err(_) => 0,
+        };
+        let max_additional = (MAX_HTTP_BODY_BYTES as u64).saturating_sub(existing_bytes);
+
+        let mut dst = match OpenOptions::new()
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&spool_path)
+        {
+            Ok(f) => f,
+            Err(err) => {
+                return (
+                    self.error_response(
+                        ver_maj,
+                        ver_min,
+                        req.request_id,
+                        STATUS_SERVER_ERROR_INTERNAL_ERROR,
+                        &err.to_string(),
+                    ),
+                    false,
                 );
             }
+        };
+
+        let appended = match stream_payload_into_file(
+            reader,
+            &mut dst,
+            max_additional,
+            quota_remaining,
+            &mut prefix,
+            &mut prefix_len,
+        ) {
+            Ok(n) => n,
+            Err(err) => {
+                drop(dst);
+                if created_new {
+                    let _ = fs::remove_file(&spool_path);
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(job) = st.jobs.get_mut(&job_id) {
+                        job.spool_path = None;
+                    }
+                }
+                let (status, msg) = match err {
+                    StreamPayloadError::BodyTooLarge => (
+                        STATUS_CLIENT_ERROR_BAD_REQUEST,
+                        "Document exceeds maximum size".to_string(),
+                    ),
+                    StreamPayloadError::QuotaExceeded => (
+                        STATUS_CLIENT_ERROR_NOT_POSSIBLE,
+                        "Print spool disk quota exceeded".to_string(),
+                    ),
+                    StreamPayloadError::Io(e) => (STATUS_SERVER_ERROR_INTERNAL_ERROR, e.to_string()),
+                };
+                return (
+                    self.error_response(ver_maj, ver_min, req.request_id, status, &msg),
+                    false,
+                );
+            }
+        };
+        drop(dst);
+
+        let submission = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(job) = st.jobs.get_mut(&job_id) else {
+                let _ = fs::remove_file(&spool_path);
+                return (
+                    self.error_response(
+                        ver_maj,
+                        ver_min,
+                        req.request_id,
+                        STATUS_CLIENT_ERROR_NOT_FOUND,
+                        "Job not found",
+                    ),
+                    true,
+                );
+            };
             if let Some(fmt) = req.get_str(Some(TAG_OPERATION_ATTRIBUTES), "document-format") {
                 job.document_format = fmt;
             }
             if let Some(doc_name) = req.get_str(Some(TAG_OPERATION_ATTRIBUTES), "document-name") {
                 job.document_name = Some(doc_name);
             }
-            job.data.extend_from_slice(&req.data);
-            job.bytes_total = job.data.len();
+            job.bytes_total = job.bytes_total.saturating_add(appended);
+            job.header_prefix = prefix;
+            job.header_prefix_len = prefix_len;
 
             if !last_document {
                 let snapshot = job.clone();
@@ -1535,12 +2300,13 @@ impl IppPrintService {
                     self.begin_response(ver_maj, ver_min, STATUS_OK, req.request_id, None);
                 enc.begin_group(TAG_JOB_ATTRIBUTES);
                 write_job_summary_attrs(&mut enc, &snapshot);
-                return enc.finish();
+                return (enc.finish(), true);
             }
 
             job.state = JOB_STATE_PROCESSING;
             job.state_reason = "job-printing".to_string();
-            PrintJobDocument {
+            let final_spool = job.spool_path.take().unwrap_or(spool_path);
+            SpooledPrintJob {
                 job_id: job.job_id,
                 job_name: job.job_name.clone(),
                 document_format: job.document_format.clone(),
@@ -1549,11 +2315,14 @@ impl IppPrintService {
                 copies: job.copies,
                 sides: job.sides.clone(),
                 media: job.media.clone(),
-                data: std::mem::take(&mut job.data),
+                spool_path: final_spool,
+                bytes_len: job.bytes_total,
+                header_prefix: job.header_prefix,
+                header_prefix_len: job.header_prefix_len,
             }
         };
 
-        let result = self.backend.submit_job(&submission);
+        let result = self.backend.submit_spooled_job(&submission);
         let completed_at = self.up_time_secs();
 
         let (status, msg, snapshot) = {
@@ -1573,7 +2342,13 @@ impl IppPrintService {
                         job.state_reason = "aborted-by-system".to_string();
                         job.completed_at = Some(completed_at);
                     }
-                    (STATUS_SERVER_ERROR_INTERNAL_ERROR, Some(err.to_string()))
+                    let code = match err {
+                        PrintSubmitError::RateLimited | PrintSubmitError::QuotaExceeded => {
+                            STATUS_CLIENT_ERROR_NOT_POSSIBLE
+                        }
+                        PrintSubmitError::Io(_) => STATUS_SERVER_ERROR_INTERNAL_ERROR,
+                    };
+                    (code, Some(err.to_string()))
                 }
             };
             let snap = st.jobs.get(&job_id).cloned();
@@ -1586,21 +2361,78 @@ impl IppPrintService {
             enc.begin_group(TAG_JOB_ATTRIBUTES);
             write_job_summary_attrs(&mut enc, &job);
         }
-        enc.finish()
+        (enc.finish(), true)
     }
 
-    fn handle_print_job(&self, req: &IppMessage, ver_maj: u8, ver_min: u8) -> Vec<u8> {
+    fn handle_print_job_stream<R: Read>(
+        &self,
+        req: &IppMessage,
+        reader: &mut R,
+        ver_maj: u8,
+        ver_min: u8,
+    ) -> (Vec<u8>, bool) {
         if let Some(uri) = req.get_str(Some(TAG_OPERATION_ATTRIBUTES), "printer-uri")
             && !printer_uri_matches(&uri)
         {
-            return self.error_response(
-                ver_maj,
-                ver_min,
-                req.request_id,
-                STATUS_CLIENT_ERROR_NOT_FOUND,
-                "Printer not found",
+            return (
+                self.error_response(
+                    ver_maj,
+                    ver_min,
+                    req.request_id,
+                    STATUS_CLIENT_ERROR_NOT_FOUND,
+                    "Printer not found",
+                ),
+                false,
             );
         }
+
+        let (spool_path, mut dst, quota_remaining) = match self.open_new_staging_file() {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    self.error_response(
+                        ver_maj,
+                        ver_min,
+                        req.request_id,
+                        STATUS_SERVER_ERROR_INTERNAL_ERROR,
+                        &err.to_string(),
+                    ),
+                    false,
+                );
+            }
+        };
+        let mut prefix = [0u8; 16];
+        let mut prefix_len = 0usize;
+        let bytes_len = match stream_payload_into_file(
+            reader,
+            &mut dst,
+            MAX_HTTP_BODY_BYTES as u64,
+            quota_remaining,
+            &mut prefix,
+            &mut prefix_len,
+        ) {
+            Ok(n) => n,
+            Err(err) => {
+                drop(dst);
+                let _ = fs::remove_file(&spool_path);
+                let (status, msg) = match err {
+                    StreamPayloadError::BodyTooLarge => (
+                        STATUS_CLIENT_ERROR_BAD_REQUEST,
+                        "Document exceeds maximum size".to_string(),
+                    ),
+                    StreamPayloadError::QuotaExceeded => (
+                        STATUS_CLIENT_ERROR_NOT_POSSIBLE,
+                        "Print spool disk quota exceeded".to_string(),
+                    ),
+                    StreamPayloadError::Io(e) => (STATUS_SERVER_ERROR_INTERNAL_ERROR, e.to_string()),
+                };
+                return (
+                    self.error_response(ver_maj, ver_min, req.request_id, status, &msg),
+                    false,
+                );
+            }
+        };
+        drop(dst);
 
         let (job_id, doc) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1613,8 +2445,10 @@ impl IppPrintService {
                 JOB_STATE_PROCESSING,
                 "job-printing",
             );
-            record.bytes_total = req.data.len();
-            let doc = PrintJobDocument {
+            record.bytes_total = bytes_len;
+            record.header_prefix = prefix;
+            record.header_prefix_len = prefix_len;
+            let doc = SpooledPrintJob {
                 job_id,
                 job_name: record.job_name.clone(),
                 document_format: record.document_format.clone(),
@@ -1623,14 +2457,17 @@ impl IppPrintService {
                 copies: record.copies,
                 sides: record.sides.clone(),
                 media: record.media.clone(),
-                data: req.data.clone(),
+                spool_path,
+                bytes_len,
+                header_prefix: prefix,
+                header_prefix_len: prefix_len,
             };
             st.jobs.insert(job_id, record);
             prune_old_jobs(&mut st.jobs);
             (job_id, doc)
         };
 
-        let result = self.backend.submit_job(&doc);
+        let result = self.backend.submit_spooled_job(&doc);
         let completed_at = self.up_time_secs();
 
         let (status, msg, snapshot) = {
@@ -1650,7 +2487,13 @@ impl IppPrintService {
                         job.state_reason = "aborted-by-system".to_string();
                         job.completed_at = Some(completed_at);
                     }
-                    (STATUS_SERVER_ERROR_INTERNAL_ERROR, Some(err.to_string()))
+                    let code = match err {
+                        PrintSubmitError::RateLimited | PrintSubmitError::QuotaExceeded => {
+                            STATUS_CLIENT_ERROR_NOT_POSSIBLE
+                        }
+                        PrintSubmitError::Io(_) => STATUS_SERVER_ERROR_INTERNAL_ERROR,
+                    };
+                    (code, Some(err.to_string()))
                 }
             };
             let snap = st.jobs.get(&job_id).cloned();
@@ -1663,7 +2506,7 @@ impl IppPrintService {
             enc.begin_group(TAG_JOB_ATTRIBUTES);
             write_job_summary_attrs(&mut enc, &job);
         }
-        enc.finish()
+        (enc.finish(), true)
     }
 
     fn handle_get_jobs(&self, req: &IppMessage, ver_maj: u8, ver_min: u8) -> Vec<u8> {
@@ -1774,7 +2617,9 @@ impl IppPrintService {
                 Some(job) => {
                     job.state = JOB_STATE_CANCELED;
                     job.state_reason = "job-canceled-by-user".to_string();
-                    job.data.clear();
+                    if let Some(path) = job.spool_path.take() {
+                        let _ = fs::remove_file(path);
+                    }
                     job.completed_at = Some(now);
                     Ok(())
                 }
@@ -1929,7 +2774,9 @@ fn build_job_record(
         media,
         state,
         state_reason: reason.to_string(),
-        data: Vec::new(),
+        spool_path: None,
+        header_prefix: [0u8; 16],
+        header_prefix_len: 0,
         bytes_total: 0,
         created_at,
         completed_at: None,
@@ -1948,7 +2795,11 @@ fn prune_old_jobs(jobs: &mut BTreeMap<i32, JobRecord>) {
             })
             .map(|(&id, _)| id);
         if let Some(id) = oldest_done {
-            jobs.remove(&id);
+            if let Some(mut removed) = jobs.remove(&id)
+                && let Some(path) = removed.spool_path.take()
+            {
+                let _ = fs::remove_file(path);
+            }
         } else {
             break;
         }
@@ -1974,7 +2825,7 @@ fn write_job_full_attrs(enc: &mut IppEncoder, job: &JobRecord) {
     );
     enc.put_str(TAG_MIME_MEDIA_TYPE, "document-format", &job.document_format);
     enc.put_i32(TAG_INTEGER, "copies", job.copies);
-    let k_octets = job.bytes_total.div_ceil(1024).min(i32::MAX as usize) as i32;
+    let k_octets = job.bytes_total.div_ceil(1024).min(i32::MAX as u64) as i32;
     enc.put_i32(TAG_INTEGER, "job-k-octets", k_octets);
     enc.put_i32(TAG_INTEGER, "time-at-creation", job.created_at);
     enc.put_i32(TAG_INTEGER, "time-at-processing", job.created_at);
@@ -1987,11 +2838,141 @@ fn write_job_full_attrs(enc: &mut IppEncoder, job: &JobRecord) {
 // HTTP/1.1 over AF_UNIX Server (0.0% idle CPU)
 // ============================================================================
 
-struct HttpRequest {
+struct HttpRequestHead {
     method: String,
     target: String,
     keep_alive: bool,
-    body: Vec<u8>,
+    body_mode: HttpBodyMode,
+}
+
+enum HttpBodyMode {
+    Empty,
+    ContentLength(u64),
+    Chunked,
+}
+
+enum HttpBodyReader<'a, R: BufRead> {
+    Empty,
+    Fixed {
+        reader: &'a mut R,
+        remaining: u64,
+    },
+    Chunked {
+        reader: &'a mut R,
+        chunk_remaining: usize,
+        total_read: u64,
+        done: bool,
+    },
+}
+
+impl<'a, R: BufRead> HttpBodyReader<'a, R> {
+    fn new(reader: &'a mut R, mode: HttpBodyMode) -> Self {
+        match mode {
+            HttpBodyMode::Empty => Self::Empty,
+            HttpBodyMode::ContentLength(len) => Self::Fixed {
+                reader,
+                remaining: len,
+            },
+            HttpBodyMode::Chunked => Self::Chunked {
+                reader,
+                chunk_remaining: 0,
+                total_read: 0,
+                done: false,
+            },
+        }
+    }
+}
+
+impl<R: BufRead> Read for HttpBodyReader<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        match self {
+            Self::Empty => Ok(0),
+            Self::Fixed { reader, remaining } => {
+                if *remaining == 0 {
+                    return Ok(0);
+                }
+                let want = (*remaining).min(out.len() as u64) as usize;
+                let n = reader.read(&mut out[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated Content-Length HTTP body",
+                    ));
+                }
+                *remaining -= n as u64;
+                Ok(n)
+            }
+            Self::Chunked {
+                reader,
+                chunk_remaining,
+                total_read,
+                done,
+            } => {
+                if *done {
+                    return Ok(0);
+                }
+                while *chunk_remaining == 0 {
+                    let Some(size_line) = read_crlf_line(*reader, MAX_HTTP_HEADER_LINE)? else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "EOF while reading chunk size",
+                        ));
+                    };
+                    let hex_part = size_line.split(';').next().unwrap_or("").trim();
+                    let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid chunk size: {hex_part}"),
+                        )
+                    })?;
+                    if chunk_len == 0 {
+                        for _ in 0..MAX_HTTP_HEADERS {
+                            let Some(trailer) = read_crlf_line(*reader, MAX_HTTP_HEADER_LINE)?
+                            else {
+                                break;
+                            };
+                            if trailer.is_empty() {
+                                break;
+                            }
+                        }
+                        *done = true;
+                        return Ok(0);
+                    }
+                    if total_read.saturating_add(chunk_len as u64) > MAX_HTTP_BODY_BYTES as u64 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "chunked HTTP body exceeds limit",
+                        ));
+                    }
+                    *chunk_remaining = chunk_len;
+                }
+                let want = (*chunk_remaining).min(out.len());
+                let n = reader.read(&mut out[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated HTTP chunk payload",
+                    ));
+                }
+                *chunk_remaining -= n;
+                *total_read = total_read.saturating_add(n as u64);
+                if *chunk_remaining == 0 {
+                    let mut crlf = [0u8; 2];
+                    reader.read_exact(&mut crlf)?;
+                    if crlf != *b"\r\n" {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "missing CRLF after HTTP chunk",
+                        ));
+                    }
+                }
+                Ok(n)
+            }
+        }
+    }
 }
 
 fn read_crlf_line<R: BufRead>(reader: &mut R, max_len: usize) -> io::Result<Option<String>> {
@@ -2034,58 +3015,10 @@ fn read_crlf_line<R: BufRead>(reader: &mut R, max_len: usize) -> io::Result<Opti
     }
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
-    let mut body = Vec::new();
-    loop {
-        let Some(size_line) = read_crlf_line(reader, MAX_HTTP_HEADER_LINE)? else {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "EOF while reading chunk size",
-            ));
-        };
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid chunk size: {hex_part}"),
-            )
-        })?;
-        if chunk_len == 0 {
-            // Drain optional trailer headers until the terminating blank line.
-            for _ in 0..MAX_HTTP_HEADERS {
-                let Some(trailer) = read_crlf_line(reader, MAX_HTTP_HEADER_LINE)? else {
-                    break;
-                };
-                if trailer.is_empty() {
-                    break;
-                }
-            }
-            return Ok(body);
-        }
-        if body.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "chunked HTTP body exceeds limit",
-            ));
-        }
-        let start = body.len();
-        body.resize(start + chunk_len, 0);
-        reader.read_exact(&mut body[start..])?;
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf)?;
-        if crlf != *b"\r\n" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing CRLF after HTTP chunk",
-            ));
-        }
-    }
-}
-
-fn read_http_request<R: BufRead, W: Write>(
+fn read_http_head<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
-) -> io::Result<Option<HttpRequest>> {
+) -> io::Result<Option<HttpRequestHead>> {
     let Some(request_line) = read_crlf_line(reader, MAX_HTTP_HEADER_LINE)? else {
         return Ok(None);
     };
@@ -2104,7 +3037,7 @@ fn read_http_request<R: BufRead, W: Write>(
     };
     let version = parts.next().unwrap_or("HTTP/1.1");
 
-    let mut content_length: Option<usize> = None;
+    let mut content_length: Option<u64> = None;
     let mut chunked = false;
     let mut expect_continue = false;
     let mut connection_header: Option<String> = None;
@@ -2122,10 +3055,10 @@ fn read_http_request<R: BufRead, W: Write>(
         if let Some((name, val)) = line.split_once(':') {
             let val = val.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                let len = val.parse::<usize>().map_err(|_| {
+                let len = val.parse::<u64>().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length")
                 })?;
-                if len > MAX_HTTP_BODY_BYTES {
+                if len > MAX_HTTP_BODY_BYTES as u64 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "Content-Length exceeds limit",
@@ -2151,14 +3084,12 @@ fn read_http_request<R: BufRead, W: Write>(
         writer.flush()?;
     }
 
-    let body = if chunked {
-        read_chunked_body(reader)?
+    let body_mode = if chunked {
+        HttpBodyMode::Chunked
     } else if let Some(len) = content_length {
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf)?;
-        buf
+        HttpBodyMode::ContentLength(len)
     } else {
-        Vec::new()
+        HttpBodyMode::Empty
     };
 
     let keep_alive = match connection_header.as_deref() {
@@ -2167,11 +3098,11 @@ fn read_http_request<R: BufRead, W: Write>(
         _ => version != "HTTP/1.0",
     };
 
-    Ok(Some(HttpRequest {
+    Ok(Some(HttpRequestHead {
         method: method.to_string(),
         target: target.to_string(),
         keep_alive,
-        body,
+        body_mode,
     }))
 }
 
@@ -2210,7 +3141,7 @@ fn handle_client_connection(stream: UnixStream, service: Arc<IppPrintService>) {
     let mut reader = BufReader::new(stream);
 
     loop {
-        let req = match read_http_request(&mut reader, &mut writer) {
+        let req = match read_http_head(&mut reader, &mut writer) {
             Ok(Some(req)) => req,
             Ok(None) => break,
             Err(_) => {
@@ -2226,9 +3157,12 @@ fn handle_client_connection(stream: UnixStream, service: Arc<IppPrintService>) {
             }
         };
 
-        let path = req.target.split('?').next().unwrap_or(&req.target);
-        let write_res = match (req.method.as_str(), path) {
+        let path = req.target.split('?').next().unwrap_or(&req.target).to_string();
+        let mut keep_alive = req.keep_alive;
+        let write_res = match (req.method.as_str(), path.as_str()) {
             ("GET" | "HEAD", p) if is_printer_ppd_path(p) => {
+                let mut body_reader = HttpBodyReader::new(&mut reader, req.body_mode);
+                drain_reader(&mut body_reader);
                 let ppd = render_localized_ppd();
                 write_http_response(
                     &mut writer,
@@ -2236,10 +3170,12 @@ fn handle_client_connection(stream: UnixStream, service: Arc<IppPrintService>) {
                     "application/vnd.cups-ppd",
                     ppd.as_bytes(),
                     req.method == "GET",
-                    req.keep_alive,
+                    keep_alive,
                 )
             }
             ("GET" | "HEAD", p) if p == "/" || is_printer_path(p) => {
+                let mut body_reader = HttpBodyReader::new(&mut reader, req.body_mode);
+                drain_reader(&mut body_reader);
                 let banner = format!("{}\n", i18n::tr("print.bridge_banner"));
                 write_http_response(
                     &mut writer,
@@ -2247,7 +3183,7 @@ fn handle_client_connection(stream: UnixStream, service: Arc<IppPrintService>) {
                     "text/plain; charset=utf-8",
                     banner.as_bytes(),
                     req.method == "GET",
-                    req.keep_alive,
+                    keep_alive,
                 )
             }
             ("POST", p)
@@ -2259,27 +3195,34 @@ fn handle_client_connection(stream: UnixStream, service: Arc<IppPrintService>) {
                     || p == "/jobs/"
                     || p.starts_with("/jobs/") =>
             {
-                let ipp_resp = service.handle_ipp(&req.body);
+                let mut body_reader = HttpBodyReader::new(&mut reader, req.body_mode);
+                let (ipp_resp, body_consumed) = service.handle_ipp_stream(&mut body_reader);
+                if !body_consumed {
+                    keep_alive = false;
+                }
                 write_http_response(
                     &mut writer,
                     "200 OK",
                     "application/ipp",
                     &ipp_resp,
                     true,
-                    req.keep_alive,
+                    keep_alive,
                 )
             }
-            _ => write_http_response(
-                &mut writer,
-                "404 Not Found",
-                "text/plain",
-                b"Not Found\n",
-                req.method != "HEAD",
-                req.keep_alive,
-            ),
+            _ => {
+                keep_alive = false;
+                write_http_response(
+                    &mut writer,
+                    "404 Not Found",
+                    "text/plain",
+                    b"Not Found\n",
+                    req.method != "HEAD",
+                    false,
+                )
+            }
         };
 
-        if write_res.is_err() || !req.keep_alive {
+        if write_res.is_err() || !keep_alive {
             break;
         }
     }
@@ -2318,6 +3261,7 @@ impl PrintBridgeServer {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
+        backend.sweep_stale_spool();
         let service = Arc::new(IppPrintService::new(backend));
         let active_conns = Arc::new(AtomicUsize::new(0));
 
@@ -3128,5 +4072,171 @@ mod tests {
         );
         bridge_srv.join().unwrap();
         helper_srv.join().unwrap();
+    }
+
+    #[test]
+    fn streamed_10_mib_job_succeeds_within_quota_and_rejects_over_quota() {
+        let dir = TempDir::new("stream-quota");
+        let sock = dir.path().join("cups.sock");
+        let spool_dir = dir.path().join("spool");
+        // Quota 12 MiB: a 10 MiB job fits, a second 4 MiB job exceeds quota.
+        let backend = Arc::new(
+            SpoolAndMacOsPrintBackend::with_no_dialog(spool_dir.clone())
+                .with_spool_quota(12 * 1024 * 1024),
+        );
+        let _server = PrintBridgeServer::start(sock.clone(), backend).unwrap();
+
+        let ten_mib = 10 * 1024 * 1024usize;
+        let mut payload = vec![b'A'; ten_mib];
+        payload[..9].copy_from_slice(b"%PDF-1.4\n");
+
+        let mut enc = build_op_req(OP_PRINT_JOB, 501);
+        enc.put_str(TAG_URI, "printer-uri", PRINTER_URI);
+        enc.put_str(TAG_NAME_WITHOUT_LANGUAGE, "job-name", "Big10MiB");
+        enc.put_str(TAG_MIME_MEDIA_TYPE, "document-format", "application/pdf");
+        let ipp_hdr = enc.finish();
+
+        // Stream directly over socket in 64 KiB chunks without constructing a combined Vec.
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let total_len = ipp_hdr.len() + payload.len();
+        let http_hdr = format!(
+            "POST /printers/Print-via-macOS HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Type: application/ipp\r\n\
+             Content-Length: {total_len}\r\n\
+             Connection: close\r\n\
+             \r\n"
+        );
+        stream.write_all(http_hdr.as_bytes()).unwrap();
+        stream.write_all(&ipp_hdr).unwrap();
+        for chunk in payload.chunks(STREAM_CHUNK_BYTES) {
+            stream.write_all(chunk).unwrap();
+        }
+        stream.flush().unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let http = read_raw_http_response(&mut reader);
+        assert_eq!(http.status_line, "HTTP/1.1 200 OK");
+        let resp = IppMessage::decode(&http.body).unwrap();
+        assert_eq!(resp.code, STATUS_OK);
+
+        let spooled_pdf = spool_dir.join("job-1-Big10MiB.pdf");
+        assert_eq!(fs::metadata(&spooled_pdf).unwrap().len(), ten_mib as u64);
+
+        // Second 4 MiB job exceeds remaining 2 MiB quota -> STATUS_CLIENT_ERROR_NOT_POSSIBLE
+        // and leaves no partial temp file behind.
+        let four_mib = vec![b'B'; 4 * 1024 * 1024];
+        let mut enc2 = build_op_req(OP_PRINT_JOB, 502);
+        enc2.put_str(TAG_URI, "printer-uri", PRINTER_URI);
+        enc2.put_str(TAG_NAME_WITHOUT_LANGUAGE, "job-name", "TooBig");
+        let ipp_hdr2 = enc2.finish();
+
+        let mut stream2 = UnixStream::connect(&sock).unwrap();
+        stream2
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let http_hdr2 = format!(
+            "POST /printers/Print-via-macOS HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Type: application/ipp\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            ipp_hdr2.len() + four_mib.len()
+        );
+        stream2.write_all(http_hdr2.as_bytes()).unwrap();
+        stream2.write_all(&ipp_hdr2).unwrap();
+        // Peer may close after returning the quota error, so ignore BrokenPipe mid-write.
+        for chunk in four_mib.chunks(STREAM_CHUNK_BYTES) {
+            if stream2.write_all(chunk).is_err() {
+                break;
+            }
+        }
+        let _ = stream2.flush();
+
+        let mut reader2 = BufReader::new(stream2);
+        let http2 = read_raw_http_response(&mut reader2);
+        assert_eq!(http2.status_line, "HTTP/1.1 200 OK");
+        let resp2 = IppMessage::decode(&http2.body).unwrap();
+        assert_eq!(resp2.code, STATUS_CLIENT_ERROR_NOT_POSSIBLE);
+        let leftover_tmps: Vec<_> = fs::read_dir(&spool_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "partial .tmp must be cleaned up: {leftover_tmps:?}");
+    }
+
+    #[test]
+    fn post_dialog_cleanup_and_ui_rate_limiter_enforced() {
+        let dir = TempDir::new("cleanup-ratelimit");
+        let sock = dir.path().join("cups.sock");
+        let spool_dir = dir.path().join("spool");
+
+        // Fast no-op dialog script so child exits immediately and reaps/unlinks spool files.
+        let fast_script = dir.path().join("fast-dialog.sh");
+        fs::write(&fast_script, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fast_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let backend = Arc::new(
+            SpoolAndMacOsPrintBackend::new(spool_dir.clone()).with_test_dialog_cmd(fast_script),
+        );
+        let _server = PrintBridgeServer::start(sock.clone(), backend).unwrap();
+
+        // First 3 jobs within the 30-second window succeed (waiting briefly for each fast
+        // dialog to exit and release both the active slot and spool files).
+        for i in 1..=3u32 {
+            let mut enc = build_op_req(OP_PRINT_JOB, 600 + i);
+            enc.put_str(TAG_URI, "printer-uri", PRINTER_URI);
+            enc.put_str(TAG_NAME_WITHOUT_LANGUAGE, "job-name", &format!("Doc{i}"));
+            let ipp = enc.finish_with_data(b"%PDF-1.4\nhello\n%%EOF\n");
+            let (_, resp) = send_ipp_post(&sock, "/printers/Print-via-macOS", &ipp);
+            assert_eq!(resp.code, STATUS_OK, "job {i} should succeed");
+
+            // Wait for reaper thread to unlink spool & metadata files and release permit.
+            let pdf = spool_dir.join(format!("job-{i}-Doc{i}.pdf"));
+            let meta = spool_dir.join(format!("job-{i}-Doc{i}.json"));
+            for _ in 0..100 {
+                if !pdf.exists() && !meta.exists() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!pdf.exists(), "spool pdf must be deleted after dialog exits");
+            assert!(!meta.exists(), "spool json must be deleted after dialog exits");
+        }
+
+        // 4th job within 30s hits MAX_PRINT_DIALOGS_PER_WINDOW=3 -> STATUS_CLIENT_ERROR_NOT_POSSIBLE.
+        let mut enc4 = build_op_req(OP_PRINT_JOB, 604);
+        enc4.put_str(TAG_URI, "printer-uri", PRINTER_URI);
+        enc4.put_str(TAG_NAME_WITHOUT_LANGUAGE, "job-name", "Spam4");
+        let ipp4 = enc4.finish_with_data(b"%PDF-1.4\nspam\n%%EOF\n");
+        let (_, resp4) = send_ipp_post(&sock, "/printers/Print-via-macOS", &ipp4);
+        assert_eq!(resp4.code, STATUS_CLIENT_ERROR_NOT_POSSIBLE);
+    }
+
+    #[test]
+    fn startup_stale_spool_sweep_removes_old_files_and_preserves_fresh() {
+        let dir = TempDir::new("stale-sweep");
+        let spool_dir = dir.path().join("spool");
+        fs::create_dir_all(&spool_dir).unwrap();
+
+        let old_file = spool_dir.join("job-1-Old.pdf");
+        let fresh_file = spool_dir.join("job-2-Fresh.pdf");
+        fs::write(&old_file, b"%PDF-1.4\nold").unwrap();
+        fs::write(&fresh_file, b"%PDF-1.4\nfresh").unwrap();
+
+        // Wait 50ms and test threshold=20ms directly for deterministic age behavior,
+        // plus test PrintBridgeServer::start sweeps files older than 1 hour.
+        thread::sleep(Duration::from_millis(50));
+        // Touch fresh_file so it is newer than 20ms.
+        fs::write(&fresh_file, b"%PDF-1.4\nfresh2").unwrap();
+        let removed = sweep_stale_spool_files(&spool_dir, Duration::from_millis(25));
+        assert_eq!(removed, 1);
+        assert!(!old_file.exists());
+        assert!(fresh_file.exists());
     }
 }

@@ -15,6 +15,8 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 
+use crate::daemon::QuotaOwner;
+
 /// Netlink multicast group bit for raw kernel uevents (`UDEV_MONITOR_KERNEL`).
 pub const UEVENT_GROUP_KERNEL: u32 = 1;
 /// Netlink multicast group bit for `libudev` / `sd-device` uevents (`UDEV_MONITOR_UDEV`).
@@ -27,16 +29,22 @@ pub const UDEV_MONITOR_MAGIC: u32 = 0xfeed_cafe;
 pub const UDEV_MONITOR_HEADER_SIZE: usize = 40;
 
 const DRM_CARD0_DEVPATH: &str = "/devices/pci0000:00/0000:00:02.0/drm/card0";
+pub const MAX_UEVENT_SUBSCRIBERS: usize = 256;
+pub const ROOT_RESERVED_UEVENT_SUBS: usize = 32;
+pub const MAX_UNPRIV_UEVENT_SUBS_PER_OWNER: usize = 32;
 
 struct Subscriber {
+    id: u64,
     write_fd: OwnedFd,
     nl_groups: u32,
+    owner: QuotaOwner,
 }
 
 /// Broadcasts virtual kernel / `libudev` hotplug uevents to subscribed guest
 /// netlink sockets.
 pub struct UeventBroker {
     subscribers: Vec<Subscriber>,
+    next_id: u64,
     seqnum: u64,
 }
 
@@ -240,10 +248,19 @@ pub(crate) fn is_disconnected_errno(err: i32) -> bool {
     )
 }
 
+pub(crate) fn is_peer_closed(fd: &OwnedFd) -> bool {
+    let mut pfd = [wc_unix_ipc::PollEntry::new(fd.as_fd(), 0)];
+    match wc_unix_ipc::poll_fds(&mut pfd, 0) {
+        Ok(_) => (pfd[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0,
+        Err(_) => false,
+    }
+}
+
 impl UeventBroker {
     pub fn new() -> Self {
         Self {
             subscribers: Vec::new(),
+            next_id: 1,
             seqnum: 1,
         }
     }
@@ -253,11 +270,63 @@ impl UeventBroker {
         self.subscribers.len()
     }
 
-    /// Register a new `NETLINK_KOBJECT_UEVENT` subscriber for `nl_groups`.
-    ///
-    /// Returns the non-blocking `AF_UNIX` `SOCK_DGRAM` read end that receives
-    /// broadcast hotplug datagrams.
-    pub fn subscribe(&mut self, nl_groups: u32) -> Result<OwnedFd, i32> {
+    /// Drop subscribers whose peer read socket has already closed.
+    pub fn prune_closed(&mut self) {
+        self.subscribers.retain(|sub| !is_peer_closed(&sub.write_fd));
+    }
+
+    /// Active fallback probe used only when the subscriber table hits
+    /// `MAX_UEVENT_SUBSCRIBERS`: `AF_UNIX` `SOCK_DGRAM` socketpairs on Linux do
+    /// not report `POLLHUP`/`POLLERR` on peer close until a non-blocking send
+    /// is attempted.
+    fn prune_dead_by_probe(&mut self) {
+        self.subscribers.retain(|sub| {
+            !matches!(send_datagram(&sub.write_fd, &[]), Err(e) if is_disconnected_errno(e))
+        });
+    }
+
+    /// Unregister and close a subscriber by its assigned ID.
+    pub fn unsubscribe(&mut self, id: u64) {
+        if let Some(pos) = self.subscribers.iter().position(|s| s.id == id) {
+            self.subscribers.swap_remove(pos);
+        }
+    }
+
+    /// Register a new `NETLINK_KOBJECT_UEVENT` subscriber for `nl_groups`,
+    /// returning `(subscriber_id, read_fd)`.
+    pub fn subscribe_with_id(&mut self, nl_groups: u32) -> Result<(u64, OwnedFd), i32> {
+        self.subscribe_with_owner(nl_groups, QuotaOwner::Privileged)
+    }
+
+    /// Register a new `NETLINK_KOBJECT_UEVENT` subscriber for `nl_groups` under
+    /// `owner`, reserving `ROOT_RESERVED_UEVENT_SUBS` slots for privileged
+    /// callers and enforcing `MAX_UNPRIV_UEVENT_SUBS_PER_OWNER` per owner.
+    pub fn subscribe_with_owner(
+        &mut self,
+        nl_groups: u32,
+        owner: QuotaOwner,
+    ) -> Result<(u64, OwnedFd), i32> {
+        self.prune_closed();
+        let global_cap = if owner == QuotaOwner::Privileged {
+            MAX_UEVENT_SUBSCRIBERS
+        } else {
+            MAX_UEVENT_SUBSCRIBERS.saturating_sub(ROOT_RESERVED_UEVENT_SUBS)
+        };
+        let over_owner = owner != QuotaOwner::Privileged
+            && self.subscribers.iter().filter(|s| s.owner == owner).count()
+                >= MAX_UNPRIV_UEVENT_SUBS_PER_OWNER;
+        if self.subscribers.len() >= global_cap || over_owner {
+            self.prune_dead_by_probe();
+        }
+        if self.subscribers.len() >= global_cap {
+            return Err(-libc::EMFILE);
+        }
+        if owner != QuotaOwner::Privileged
+            && self.subscribers.iter().filter(|s| s.owner == owner).count()
+                >= MAX_UNPRIV_UEVENT_SUBS_PER_OWNER
+        {
+            return Err(-libc::EMFILE);
+        }
         let (read_fd, write_fd) =
             UnixDatagram::pair().map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
         for socket in [&read_fd, &write_fd] {
@@ -269,11 +338,23 @@ impl UeventBroker {
         crate::protocol::tune_datagram(&write_fd, true);
         crate::protocol::tune_datagram(&read_fd, false);
 
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
         self.subscribers.push(Subscriber {
+            id,
             write_fd: write_fd.into(),
             nl_groups,
+            owner,
         });
-        Ok(read_fd.into())
+        Ok((id, read_fd.into()))
+    }
+
+    /// Register a new `NETLINK_KOBJECT_UEVENT` subscriber for `nl_groups`.
+    ///
+    /// Returns the non-blocking `AF_UNIX` `SOCK_DGRAM` read end that receives
+    /// broadcast hotplug datagrams.
+    pub fn subscribe(&mut self, nl_groups: u32) -> Result<OwnedFd, i32> {
+        self.subscribe_with_id(nl_groups).map(|(_, fd)| fd)
     }
 
     /// Broadcast an arbitrary `action`/`devpath`/`subsystem` uevent with

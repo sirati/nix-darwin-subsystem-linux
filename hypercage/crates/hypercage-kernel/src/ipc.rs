@@ -8,12 +8,13 @@ use std::net::Shutdown;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hypercage_abi::errno::{
-    self, EAGAIN, EBADF, EBUSY, EEXIST, EINTR, EINVAL, ENOENT, ENOTCONN, EOPNOTSUPP, EPERM, EPIPE,
+    self, EADDRINUSE, EAGAIN, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINTR, EINVAL, ENOENT, ENOTCONN,
+    EOPNOTSUPP, EPERM, EPIPE,
 };
 use hypercage_abi::HostFileLockBackend;
 use hypercage_abi::structs::{LinuxItimerspec, LinuxSignalfdSiginfo, LinuxTimespec};
@@ -68,6 +69,7 @@ struct OsPipeReader {
     eof: AtomicBool,
     seq: Arc<AtomicU64>,
     bus: Arc<EventBus>,
+    host_backend: Option<Arc<dyn HostFileLockBackend>>,
 }
 
 impl OsPipeReader {
@@ -110,9 +112,27 @@ struct OsPipeWriter {
     pipe_size: Arc<AtomicU64>,
     cross_process: Arc<AtomicBool>,
     queued: Arc<AtomicU64>,
+    /// Approximate Linux `AF_UNIX` `sk_buff` slab overhead included in `TIOCOUTQ`
+    /// for writes currently queued on `stream` (reset whenever `TIOCOUTQ == 0`).
+    skb_overhead: Arc<AtomicU64>,
     seq: Arc<AtomicU64>,
     stream: UnixStream,
     bus: Arc<EventBus>,
+}
+
+/// Estimate the `struct sk_buff` overhead Linux `AF_UNIX` `SOCK_STREAM` adds to
+/// `TIOCOUTQ` (`sk_wmem_alloc`) for a single write of `n` bytes.
+#[inline]
+fn est_unix_skb_overhead(n: usize) -> u64 {
+    if n <= 64 {
+        (768 - n) as u64
+    } else if n <= 512 {
+        (1280 - n) as u64
+    } else if n <= 1536 {
+        (2304 - n) as u64
+    } else {
+        768
+    }
 }
 
 impl Drop for OsPipeWriter {
@@ -142,6 +162,13 @@ pub struct PipeWriter {
 }
 
 pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
+    create_pipe_pair_with_backend(bus, None)
+}
+
+pub fn create_pipe_pair_with_backend(
+    bus: Arc<EventBus>,
+    host_backend: Option<Arc<dyn HostFileLockBackend>>,
+) -> (PipeReader, PipeWriter) {
     let ino = alloc_ipc_ino();
     let pipe_size = Arc::new(AtomicU64::new(PIPE_CAPACITY as u64));
     let cross_process = Arc::new(AtomicBool::new(false));
@@ -160,6 +187,7 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
                     eof: AtomicBool::new(false),
                     seq: Arc::clone(&seq),
                     bus: Arc::clone(&bus),
+                    host_backend,
                 })),
             };
             let writer = PipeWriter {
@@ -168,6 +196,7 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
                     pipe_size,
                     cross_process,
                     queued,
+                    skb_overhead: Arc::new(AtomicU64::new(0)),
                     seq,
                     stream: w_sock,
                     bus,
@@ -256,6 +285,26 @@ impl PipeReader {
         }
     }
 
+    pub fn lock_identity_ptr(&self) -> usize {
+        match &self.kind {
+            PipeReaderKind::Os(r) => Arc::as_ptr(r) as usize,
+            PipeReaderKind::InMem(c) => Arc::as_ptr(c) as usize,
+        }
+    }
+
+    pub fn with_fork_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        match &self.kind {
+            PipeReaderKind::Os(r) => {
+                let _g = r.peek_buf.lock().unwrap();
+                f()
+            }
+            PipeReaderKind::InMem(c) => {
+                let _g = c.state.lock().unwrap();
+                f()
+            }
+        }
+    }
+
     pub fn raw_fd(&self) -> Option<i32> {
         match &self.kind {
             PipeReaderKind::Os(r) => Some(r.stream.as_raw_fd()),
@@ -290,6 +339,7 @@ impl PipeReader {
                 eof: AtomicBool::new(false),
                 seq: Arc::new(AtomicU64::new(0)),
                 bus,
+                host_backend: None,
             })),
         }
     }
@@ -392,6 +442,10 @@ impl PipeReader {
                             if spins < 16 {
                                 spins += 1;
                                 std::thread::yield_now();
+                            } else if let Some(ref bk) = r.host_backend {
+                                // Instant kernel wakeup on both cross-process and in-process
+                                // pipe writes (avoids 1ms polling sleep on forked child IPC).
+                                let _ = bk.poll_raw_fd_timeout(r.stream.as_raw_fd(), POLLIN, 2);
                             } else {
                                 r.bus
                                     .wait_until(gen, Some(Instant::now() + Duration::from_millis(1)));
@@ -623,6 +677,23 @@ impl PipeWriter {
         }
     }
 
+    pub fn lock_identity_ptr(&self) -> Option<usize> {
+        match &self.kind {
+            PipeWriterKind::Os(_) => None,
+            PipeWriterKind::InMem(c) => Some(Arc::as_ptr(c) as usize),
+        }
+    }
+
+    pub fn with_fork_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        match &self.kind {
+            PipeWriterKind::Os(_) => f(),
+            PipeWriterKind::InMem(c) => {
+                let _g = c.state.lock().unwrap();
+                f()
+            }
+        }
+    }
+
     pub fn raw_fd(&self) -> Option<i32> {
         match &self.kind {
             PipeWriterKind::Os(w) => Some(w.stream.as_raw_fd()),
@@ -652,6 +723,7 @@ impl PipeWriter {
                 pipe_size: Arc::new(AtomicU64::new(sz)),
                 cross_process: Arc::new(AtomicBool::new(true)),
                 queued: Arc::new(AtomicU64::new(0)),
+                skb_overhead: Arc::new(AtomicU64::new(0)),
                 seq: Arc::new(AtomicU64::new(0)),
                 stream,
                 bus,
@@ -720,8 +792,21 @@ impl PipeWriter {
                     let is_cross = w.cross_process.load(Ordering::Acquire);
                     let to_write = if !is_cross {
                         let cur = w.queued.load(Ordering::Acquire) as usize;
+                        if cur == 0 {
+                            w.skb_overhead.store(0, Ordering::Release);
+                        }
                         let avail = cap.saturating_sub(cur);
                         if avail == 0 {
+                            if backend
+                                .map(|bk| {
+                                    (bk.poll_raw_fd(w.stream.as_raw_fd(), 0)
+                                        & (POLLERR | POLLHUP))
+                                        != 0
+                                })
+                                .unwrap_or(false)
+                            {
+                                return Err(EPIPE);
+                            }
                             if nonblocking {
                                 return Err(EAGAIN);
                             }
@@ -741,7 +826,23 @@ impl PipeWriter {
                     } else if let Some(outq) =
                         backend.and_then(|bk| bk.unix_outq_bytes(w.stream.as_raw_fd()))
                     {
-                        if outq >= cap {
+                        let payload_outq = if outq == 0 {
+                            w.skb_overhead.store(0, Ordering::Release);
+                            0
+                        } else {
+                            outq.saturating_sub(w.skb_overhead.load(Ordering::Acquire) as usize)
+                        };
+                        if payload_outq >= cap {
+                            if backend
+                                .map(|bk| {
+                                    (bk.poll_raw_fd(w.stream.as_raw_fd(), 0)
+                                        & (POLLERR | POLLHUP))
+                                        != 0
+                                })
+                                .unwrap_or(false)
+                            {
+                                return Err(EPIPE);
+                            }
                             if nonblocking {
                                 return Err(EAGAIN);
                             }
@@ -763,6 +864,8 @@ impl PipeWriter {
                     };
                     match (&w.stream).write(to_write) {
                         Ok(n) => {
+                            w.skb_overhead
+                                .fetch_add(est_unix_skb_overhead(n), Ordering::AcqRel);
                             w.queued.fetch_add(n as u64, Ordering::AcqRel);
                             w.seq.fetch_add(1, Ordering::AcqRel);
                             w.bus.notify();
@@ -944,6 +1047,12 @@ impl EventFd {
 
     pub fn rebind_bus(&self, new_bus: Arc<EventBus>) {
         *self.bus.lock().unwrap() = new_bus;
+    }
+
+    pub fn with_fork_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _s = self.state.lock().unwrap();
+        let _b = self.bus.lock().unwrap();
+        f()
     }
 
     /// Prepare this `EventFd` for a cross-process `fork()`: flush any locally buffered
@@ -1213,39 +1322,50 @@ impl TimerFd {
         }))
     }
 
+    pub fn clock_id(&self) -> i32 {
+        self.state.lock().unwrap().clock_id
+    }
+
     pub fn rebind_bus(&self, new_bus: Arc<EventBus>) {
         *self.bus.lock().unwrap() = new_bus;
+    }
+
+    pub fn with_fork_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _s = self.state.lock().unwrap();
+        let _b = self.bus.lock().unwrap();
+        f()
     }
 
     pub fn settime(
         &self,
         flags: i32,
         new_spec: &LinuxItimerspec,
-        mono_now: Duration,
+        clock_now: Duration,
     ) -> Result<LinuxItimerspec, i32> {
         let interval = timespec_to_duration(&new_spec.it_interval)?;
         let value = timespec_to_duration(&new_spec.it_value)?;
-        let now = Instant::now();
         let mut st = self.state.lock().unwrap();
+        // Fast path: disarming an already-disarmed timerfd needs no clock read or bus wakeup
+        // (`timerfd_settime02` CVE-2017-10661 1M-iteration race loop).
+        if value.is_zero() && st.next_expiry.is_none() && st.expirations == 0 {
+            let old = LinuxItimerspec {
+                it_interval: duration_to_timespec(st.interval),
+                it_value: LinuxTimespec::default(),
+            };
+            st.interval = interval;
+            return Ok(old);
+        }
+        let now = Instant::now();
         let old = st.current_spec(now);
         st.expirations = 0;
         st.interval = interval;
         if value.is_zero() {
             st.next_expiry = None;
         } else if (flags & TFD_TIMER_ABSTIME) != 0 {
-            let target = if st.clock_id == CLOCK_REALTIME {
-                let sys_now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default();
-                if value <= sys_now {
-                    now
-                } else {
-                    now + (value - sys_now)
-                }
-            } else if value <= mono_now {
+            let target = if value <= clock_now {
                 now
             } else {
-                now + (value - mono_now)
+                now + (value - clock_now)
             };
             st.next_expiry = Some(target);
         } else {
@@ -1356,6 +1476,13 @@ impl SignalFd {
     pub fn rebind_after_fork(&self, new_signals: Arc<SignalState>, new_bus: Arc<EventBus>) {
         *self.signals.lock().unwrap() = new_signals;
         *self.bus.lock().unwrap() = new_bus;
+    }
+
+    pub fn with_fork_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _m = self.mask.lock().unwrap();
+        let _s = self.signals.lock().unwrap();
+        let _b = self.bus.lock().unwrap();
+        f()
     }
 
     pub fn set_mask(&self, mask: u64) {
@@ -1552,6 +1679,155 @@ struct UnixEndInner {
     refs: Mutex<usize>,
 }
 
+/// On Linux, when a host Unix socket path exceeds the 104/108-byte `sockaddr_un.sun_path`
+/// limit, open the parent directory with `O_PATH | O_DIRECTORY | O_CLOEXEC` and return
+/// `(dir_guard, "/proc/self/fd/<dirfd>/<basename>")` so `bind`/`connect` succeed regardless
+/// of `$TMPDIR` or sandbox path length (`getsockopt02`, `recvmsg01`).
+#[cfg(target_os = "linux")]
+fn shorten_long_unix_path(host_path: &Path) -> Option<(std::fs::File, PathBuf)> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    if host_path.as_os_str().as_bytes().len() < 104 {
+        return None;
+    }
+    let parent = host_path.parent()?;
+    let basename = host_path.file_name()?;
+    const O_DIRECTORY: i32 = 0o200000;
+    const O_PATH: i32 = 0o10000000;
+    let dir_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH | O_DIRECTORY)
+        .open(parent)
+        .ok()?;
+    let short_path =
+        PathBuf::from(format!("/proc/self/fd/{}", dir_file.as_raw_fd())).join(basename);
+    if short_path.as_os_str().as_bytes().len() < 108 {
+        Some((dir_file, short_path))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn shorten_long_unix_path(_host_path: &Path) -> Option<(std::fs::File, PathBuf)> {
+    None
+}
+
+/// Pure-Rust in-VMM listening endpoint for abstract `AF_UNIX` `SOCK_STREAM` sockets.
+/// Connects peers via `UnixStream::pair()` (`socketpair(AF_UNIX)`, allowed under
+/// `--seccomp-vmm`) with automatic fallback to in-memory channels, requiring zero host
+/// `SYS_BIND`/`SYS_LISTEN`/`SYS_ACCEPT`/`SYS_CONNECT` or `/tmp` access.
+pub struct AbstractStreamListener {
+    name: Vec<u8>,
+    listening: AtomicBool,
+    closed: AtomicBool,
+    accept_queue: Mutex<VecDeque<UnixSocketEnd>>,
+    bus: Arc<EventBus>,
+}
+
+/// Pure-Rust in-VMM datagram endpoint for abstract `AF_UNIX` `SOCK_DGRAM` sockets.
+pub struct AbstractDgramEndpoint {
+    name: Vec<u8>,
+    closed: AtomicBool,
+    queue: Mutex<VecDeque<(Vec<u8>, Option<Vec<u8>>)>>,
+    bus: Arc<EventBus>,
+}
+
+enum AbstractUnixEntry {
+    Stream(Arc<AbstractStreamListener>),
+    Dgram(Arc<AbstractDgramEndpoint>),
+}
+
+/// Per-sandbox in-VMM registry for Linux abstract `AF_UNIX` (`\0...`) sockets.
+#[derive(Default)]
+pub struct AbstractUnixRegistry {
+    entries: Mutex<BTreeMap<(bool, Vec<u8>), AbstractUnixEntry>>,
+}
+
+impl AbstractUnixRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn bind_stream(
+        &self,
+        name: &[u8],
+        bus: Arc<EventBus>,
+    ) -> Result<Arc<AbstractStreamListener>, i32> {
+        let mut g = self.entries.lock().unwrap();
+        let key = (false, name.to_vec());
+        if let Some(AbstractUnixEntry::Stream(existing)) = g.get(&key) {
+            if !existing.closed.load(Ordering::Acquire) {
+                return Err(EADDRINUSE);
+            }
+        }
+        let listener = Arc::new(AbstractStreamListener {
+            name: name.to_vec(),
+            listening: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            accept_queue: Mutex::new(VecDeque::new()),
+            bus,
+        });
+        g.insert(key, AbstractUnixEntry::Stream(Arc::clone(&listener)));
+        Ok(listener)
+    }
+
+    fn bind_dgram(
+        &self,
+        name: &[u8],
+        bus: Arc<EventBus>,
+    ) -> Result<Arc<AbstractDgramEndpoint>, i32> {
+        let mut g = self.entries.lock().unwrap();
+        let key = (true, name.to_vec());
+        if let Some(AbstractUnixEntry::Dgram(existing)) = g.get(&key) {
+            if !existing.closed.load(Ordering::Acquire) {
+                return Err(EADDRINUSE);
+            }
+        }
+        let ep = Arc::new(AbstractDgramEndpoint {
+            name: name.to_vec(),
+            closed: AtomicBool::new(false),
+            queue: Mutex::new(VecDeque::new()),
+            bus,
+        });
+        g.insert(key, AbstractUnixEntry::Dgram(Arc::clone(&ep)));
+        Ok(ep)
+    }
+
+    fn lookup_stream(&self, name: &[u8]) -> Option<Arc<AbstractStreamListener>> {
+        let g = self.entries.lock().unwrap();
+        match g.get(&(false, name.to_vec())) {
+            Some(AbstractUnixEntry::Stream(l)) if !l.closed.load(Ordering::Acquire) => {
+                Some(Arc::clone(l))
+            }
+            _ => None,
+        }
+    }
+
+    fn lookup_dgram(&self, name: &[u8]) -> Option<Arc<AbstractDgramEndpoint>> {
+        let g = self.entries.lock().unwrap();
+        match g.get(&(true, name.to_vec())) {
+            Some(AbstractUnixEntry::Dgram(ep)) if !ep.closed.load(Ordering::Acquire) => {
+                Some(Arc::clone(ep))
+            }
+            _ => None,
+        }
+    }
+
+    fn unbind(&self, is_dgram: bool, name: &[u8], ptr_id: usize) {
+        let mut g = self.entries.lock().unwrap();
+        let key = (is_dgram, name.to_vec());
+        let matches = match g.get(&key) {
+            Some(AbstractUnixEntry::Stream(l)) => Arc::as_ptr(l) as usize == ptr_id,
+            Some(AbstractUnixEntry::Dgram(d)) => Arc::as_ptr(d) as usize == ptr_id,
+            None => false,
+        };
+        if matches {
+            g.remove(&key);
+        }
+    }
+}
+
 struct HostUnixClient {
     is_dgram: bool,
     is_seqpacket: bool,
@@ -1563,9 +1839,37 @@ struct HostUnixClient {
     stream: Mutex<Option<UnixStream>>,
     listener: Mutex<Option<UnixListener>>,
     dgram: Mutex<Option<UnixDatagram>>,
+    vmm_listener: Mutex<Option<Arc<AbstractStreamListener>>>,
+    vmm_dgram_rx: Mutex<Option<Arc<AbstractDgramEndpoint>>>,
+    vmm_dgram_peer: Mutex<Option<Arc<AbstractDgramEndpoint>>>,
+    vmm_registry: Mutex<Option<Weak<AbstractUnixRegistry>>>,
     inet_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
     seq: AtomicU64,
     bus: Arc<EventBus>,
+}
+
+impl Drop for HostUnixClient {
+    fn drop(&mut self) {
+        let reg = self.vmm_registry.get_mut().ok().and_then(|r| r.take()).and_then(|w| w.upgrade());
+        if let Ok(mut l) = self.vmm_listener.lock() {
+            if let Some(listener) = l.take() {
+                listener.closed.store(true, Ordering::Release);
+                if let Some(ref r) = reg {
+                    r.unbind(false, &listener.name, Arc::as_ptr(&listener) as usize);
+                }
+                listener.bus.notify();
+            }
+        }
+        if let Ok(mut d) = self.vmm_dgram_rx.lock() {
+            if let Some(ep) = d.take() {
+                ep.closed.store(true, Ordering::Release);
+                if let Some(ref r) = reg {
+                    r.unbind(true, &ep.name, Arc::as_ptr(&ep) as usize);
+                }
+                ep.bus.notify();
+            }
+        }
+    }
 }
 
 enum UnixSocketKind {
@@ -1738,6 +2042,10 @@ impl UnixSocketEnd {
                 stream: Mutex::new(None),
                 listener: Mutex::new(None),
                 dgram: Mutex::new(None),
+                vmm_listener: Mutex::new(None),
+                vmm_dgram_rx: Mutex::new(None),
+                vmm_dgram_peer: Mutex::new(None),
+                vmm_registry: Mutex::new(None),
                 inet_addrs: None,
                 seq: AtomicU64::new(0),
                 bus,
@@ -1774,6 +2082,10 @@ impl UnixSocketEnd {
                 stream: Mutex::new(Some(stream)),
                 listener: Mutex::new(None),
                 dgram: Mutex::new(None),
+                vmm_listener: Mutex::new(None),
+                vmm_dgram_rx: Mutex::new(None),
+                vmm_dgram_peer: Mutex::new(None),
+                vmm_registry: Mutex::new(None),
                 inet_addrs: None,
                 seq: AtomicU64::new(0),
                 bus,
@@ -1802,6 +2114,10 @@ impl UnixSocketEnd {
                 stream: Mutex::new(None),
                 listener: Mutex::new(None),
                 dgram: Mutex::new(Some(dgram)),
+                vmm_listener: Mutex::new(None),
+                vmm_dgram_rx: Mutex::new(None),
+                vmm_dgram_peer: Mutex::new(None),
+                vmm_registry: Mutex::new(None),
                 inet_addrs: None,
                 seq: AtomicU64::new(0),
                 bus,
@@ -1825,24 +2141,120 @@ impl UnixSocketEnd {
             || c.listener.lock().unwrap().is_some()
             || c.dgram.lock().unwrap().is_some()
             || c.stream.lock().unwrap().is_some()
+            || c.vmm_listener.lock().unwrap().is_some()
+            || c.vmm_dgram_rx.lock().unwrap().is_some()
         {
             return Err(EINVAL);
         }
+        let shortened = shorten_long_unix_path(host_path);
         if c.is_dgram {
-            let sock = UnixDatagram::bind(host_path).map_err(|e| errno::from_io_error(&e))?;
+            let sock = match shortened.as_ref() {
+                Some((_, sp)) => UnixDatagram::bind(sp)
+                    .or_else(|_| UnixDatagram::bind(host_path))
+                    .map_err(|e| errno::from_io_error(&e))?,
+                None => UnixDatagram::bind(host_path).map_err(|e| errno::from_io_error(&e))?,
+            };
             let _ = sock.set_nonblocking(true);
             *c.dgram.lock().unwrap() = Some(sock);
         } else {
-            let listener = UnixListener::bind(host_path).map_err(|e| errno::from_io_error(&e))?;
+            let listener = match shortened.as_ref() {
+                Some((_, sp)) => UnixListener::bind(sp)
+                    .or_else(|_| UnixListener::bind(host_path))
+                    .map_err(|e| errno::from_io_error(&e))?,
+                None => UnixListener::bind(host_path).map_err(|e| errno::from_io_error(&e))?,
+            };
             let _ = listener.set_nonblocking(true);
             *c.listener.lock().unwrap() = Some(listener);
         }
+        drop(shortened);
         let mut sun_path = virtual_path.into_bytes();
         sun_path.truncate(107);
         sun_path.push(0);
         *c.bound_vpath.lock().unwrap() = Some(sun_path);
         c.bus.notify();
         Ok(())
+    }
+
+    /// Bind this `AF_UNIX` socket to an in-VMM abstract address `\0<name>` without
+    /// invoking host `SYS_BIND` or touching host `/tmp`.
+    pub fn bind_vmm_abstract(
+        &self,
+        registry: &Arc<AbstractUnixRegistry>,
+        name: &[u8],
+    ) -> Result<(), i32> {
+        let UnixSocketKind::HostClient(c) = &self.kind else {
+            return Err(EINVAL);
+        };
+        if c.bound_vpath.lock().unwrap().is_some()
+            || c.listener.lock().unwrap().is_some()
+            || c.dgram.lock().unwrap().is_some()
+            || c.stream.lock().unwrap().is_some()
+            || c.vmm_listener.lock().unwrap().is_some()
+            || c.vmm_dgram_rx.lock().unwrap().is_some()
+        {
+            return Err(EINVAL);
+        }
+        if c.is_dgram {
+            let ep = registry.bind_dgram(name, Arc::clone(&c.bus))?;
+            *c.vmm_dgram_rx.lock().unwrap() = Some(ep);
+        } else {
+            let listener = registry.bind_stream(name, Arc::clone(&c.bus))?;
+            *c.vmm_listener.lock().unwrap() = Some(listener);
+        }
+        *c.vmm_registry.lock().unwrap() = Some(Arc::downgrade(registry));
+        let mut sun_path = Vec::with_capacity(1 + name.len().min(107));
+        sun_path.push(0);
+        sun_path.extend_from_slice(&name[..name.len().min(107)]);
+        *c.bound_vpath.lock().unwrap() = Some(sun_path);
+        c.bus.notify();
+        Ok(())
+    }
+
+    /// Connect this `AF_UNIX` socket to an in-VMM abstract endpoint.
+    /// Returns:
+    /// - `Ok(Some(None))` when connected in place (`HostClient` stream or dgram peer attached)
+    /// - `Ok(Some(Some(end)))` when connected via an in-memory fallback socket pair
+    /// - `Ok(None)` when `name` is not registered in `registry`
+    /// - `Err(errno)` if registered but not listening / failed.
+    pub fn connect_vmm_abstract(
+        &self,
+        registry: &Arc<AbstractUnixRegistry>,
+        name: &[u8],
+    ) -> Result<Option<Option<UnixSocketEnd>>, i32> {
+        let UnixSocketKind::HostClient(c) = &self.kind else {
+            return Err(EINVAL);
+        };
+        if c.is_dgram {
+            let Some(ep) = registry.lookup_dgram(name) else {
+                return Ok(None);
+            };
+            *c.vmm_dgram_peer.lock().unwrap() = Some(ep);
+            c.bus.notify();
+            return Ok(Some(None));
+        }
+        let Some(listener) = registry.lookup_stream(name) else {
+            return Ok(None);
+        };
+        if !listener.listening.load(Ordering::Acquire) || listener.closed.load(Ordering::Acquire) {
+            return Err(ECONNREFUSED);
+        }
+        if let Ok((client_stream, server_stream)) = UnixStream::pair() {
+            let _ = client_stream.set_nonblocking(true);
+            let _ = server_stream.set_nonblocking(true);
+            let server_end =
+                UnixSocketEnd::from_host_stream(server_stream, Arc::clone(&listener.bus));
+            listener.accept_queue.lock().unwrap().push_back(server_end);
+            listener.bus.notify();
+            *c.stream.lock().unwrap() = Some(client_stream);
+            c.bus.notify();
+            return Ok(Some(None));
+        }
+        // Fallback to pure in-memory UnixChannel pair if even host socketpair is unavailable.
+        let (client_end, server_end) = create_unix_socketpair(false, Arc::clone(&listener.bus));
+        listener.accept_queue.lock().unwrap().push_back(server_end);
+        listener.bus.notify();
+        c.bus.notify();
+        Ok(Some(Some(client_end)))
     }
 
     /// Mark a bound `AF_UNIX` stream socket as listening.
@@ -1852,6 +2264,13 @@ impl UnixSocketEnd {
         };
         if c.is_dgram {
             return Err(EOPNOTSUPP);
+        }
+        if let Some(ref vl) = *c.vmm_listener.lock().unwrap() {
+            vl.listening.store(true, Ordering::Release);
+            c.listening.store(true, Ordering::Release);
+            vl.bus.notify();
+            c.bus.notify();
+            return Ok(());
         }
         if c.listener.lock().unwrap().is_none() {
             return Err(EINVAL);
@@ -1878,6 +2297,33 @@ impl UnixSocketEnd {
         }
         if !c.listening.load(Ordering::Acquire) {
             return Err(EINVAL);
+        }
+        if let Some(vl) = c.vmm_listener.lock().unwrap().clone() {
+            let mut spins = 0u32;
+            loop {
+                let gen = vl.bus.snapshot();
+                if let Some(end) = vl.accept_queue.lock().unwrap().pop_front() {
+                    c.seq.fetch_add(1, Ordering::Release);
+                    vl.bus.notify();
+                    return Ok(end);
+                }
+                if vl.closed.load(Ordering::Acquire) {
+                    return Err(EINVAL);
+                }
+                if nonblocking {
+                    return Err(EAGAIN);
+                }
+                if should_interrupt() {
+                    return Err(EINTR);
+                }
+                if spins < 16 {
+                    spins += 1;
+                    std::thread::yield_now();
+                } else {
+                    vl.bus
+                        .wait_until(gen, Some(Instant::now() + Duration::from_millis(2)));
+                }
+            }
         }
         let mut spins = 0u32;
         loop {
@@ -1962,20 +2408,40 @@ impl UnixSocketEnd {
         let UnixSocketKind::HostClient(c) = &self.kind else {
             return Err(EINVAL);
         };
+        let shortened = shorten_long_unix_path(host_path);
         if c.is_dgram {
             let mut g = c.dgram.lock().unwrap();
             if let Some(ref sock) = *g {
-                sock.connect(host_path).map_err(|e| errno::from_io_error(&e))?;
+                match shortened.as_ref() {
+                    Some((_, sp)) => sock
+                        .connect(sp)
+                        .or_else(|_| sock.connect(host_path))
+                        .map_err(|e| errno::from_io_error(&e))?,
+                    None => sock.connect(host_path).map_err(|e| errno::from_io_error(&e))?,
+                }
             } else {
                 let sock = UnixDatagram::unbound().map_err(|e| errno::from_io_error(&e))?;
                 let _ = sock.set_nonblocking(true);
-                sock.connect(host_path).map_err(|e| errno::from_io_error(&e))?;
+                match shortened.as_ref() {
+                    Some((_, sp)) => sock
+                        .connect(sp)
+                        .or_else(|_| sock.connect(host_path))
+                        .map_err(|e| errno::from_io_error(&e))?,
+                    None => sock.connect(host_path).map_err(|e| errno::from_io_error(&e))?,
+                }
                 *g = Some(sock);
             }
+            drop(shortened);
             c.bus.notify();
             return Ok(());
         }
-        let stream = UnixStream::connect(host_path).map_err(|e| errno::from_io_error(&e))?;
+        let stream = match shortened.as_ref() {
+            Some((_, sp)) => UnixStream::connect(sp)
+                .or_else(|_| UnixStream::connect(host_path))
+                .map_err(|e| errno::from_io_error(&e))?,
+            None => UnixStream::connect(host_path).map_err(|e| errno::from_io_error(&e))?,
+        };
+        drop(shortened);
         let _ = stream.set_nonblocking(true);
         *c.stream.lock().unwrap() = Some(stream);
         c.bus.notify();
@@ -1984,6 +2450,11 @@ impl UnixSocketEnd {
 
     #[cfg(target_os = "linux")]
     pub fn bind_abstract(&self, name: &[u8]) -> Result<(), i32> {
+        self.bind_abstract_as(name, name)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn bind_abstract_as(&self, host_name: &[u8], guest_name: &[u8]) -> Result<(), i32> {
         use std::os::linux::net::SocketAddrExt;
         use std::os::unix::net::SocketAddr;
         let UnixSocketKind::HostClient(c) = &self.kind else {
@@ -1993,10 +2464,13 @@ impl UnixSocketEnd {
             || c.listener.lock().unwrap().is_some()
             || c.dgram.lock().unwrap().is_some()
             || c.stream.lock().unwrap().is_some()
+            || c.vmm_listener.lock().unwrap().is_some()
+            || c.vmm_dgram_rx.lock().unwrap().is_some()
         {
             return Err(EINVAL);
         }
-        let addr = SocketAddr::from_abstract_name(name).map_err(|e| errno::from_io_error(&e))?;
+        let addr =
+            SocketAddr::from_abstract_name(host_name).map_err(|e| errno::from_io_error(&e))?;
         if c.is_dgram {
             let sock = UnixDatagram::bind_addr(&addr).map_err(|e| errno::from_io_error(&e))?;
             let _ = sock.set_nonblocking(true);
@@ -2006,9 +2480,9 @@ impl UnixSocketEnd {
             let _ = listener.set_nonblocking(true);
             *c.listener.lock().unwrap() = Some(listener);
         }
-        let mut sun_path = Vec::with_capacity(1 + name.len().min(107));
+        let mut sun_path = Vec::with_capacity(1 + guest_name.len().min(107));
         sun_path.push(0);
-        sun_path.extend_from_slice(&name[..name.len().min(107)]);
+        sun_path.extend_from_slice(&guest_name[..guest_name.len().min(107)]);
         *c.bound_vpath.lock().unwrap() = Some(sun_path);
         c.bus.notify();
         Ok(())
@@ -2016,6 +2490,11 @@ impl UnixSocketEnd {
 
     #[cfg(not(target_os = "linux"))]
     pub fn bind_abstract(&self, _name: &[u8]) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn bind_abstract_as(&self, _host_name: &[u8], _guest_name: &[u8]) -> Result<(), i32> {
         Err(EOPNOTSUPP)
     }
 
@@ -2216,6 +2695,10 @@ impl UnixSocketEnd {
                 stream: Mutex::new(None),
                 listener: Mutex::new(Some(listener)),
                 dgram: Mutex::new(None),
+                vmm_listener: Mutex::new(None),
+                vmm_dgram_rx: Mutex::new(None),
+                vmm_dgram_peer: Mutex::new(None),
+                vmm_registry: Mutex::new(None),
                 inet_addrs: None,
                 seq: AtomicU64::new(0),
                 bus,
@@ -2255,6 +2738,10 @@ impl UnixSocketEnd {
                 stream: Mutex::new(Some(stream)),
                 listener: Mutex::new(None),
                 dgram: Mutex::new(None),
+                vmm_listener: Mutex::new(None),
+                vmm_dgram_rx: Mutex::new(None),
+                vmm_dgram_peer: Mutex::new(None),
+                vmm_registry: Mutex::new(None),
                 inet_addrs: Some((local_addr, peer_addr)),
                 seq: AtomicU64::new(0),
                 bus,
@@ -2385,6 +2872,32 @@ impl UnixSocketEnd {
         if !c.is_dgram {
             return None;
         }
+        if let Some(ep) = c.vmm_dgram_rx.lock().unwrap().clone() {
+            let mut spins = 0u32;
+            loop {
+                let gen = ep.bus.snapshot();
+                if let Some((pkt, _peer_vpath)) = ep.queue.lock().unwrap().pop_front() {
+                    let n = out.len().min(pkt.len());
+                    out[..n].copy_from_slice(&pkt[..n]);
+                    c.seq.fetch_add(1, Ordering::Release);
+                    ep.bus.notify();
+                    return Some(Ok((n, None)));
+                }
+                if nonblocking {
+                    return Some(Err(EAGAIN));
+                }
+                if should_interrupt() {
+                    return Some(Err(EINTR));
+                }
+                if spins < 16 {
+                    spins += 1;
+                    std::thread::yield_now();
+                } else {
+                    ep.bus
+                        .wait_until(gen, Some(Instant::now() + Duration::from_millis(1)));
+                }
+            }
+        }
         let mut spins = 0u32;
         loop {
             let gen = c.bus.snapshot();
@@ -2469,6 +2982,46 @@ impl UnixSocketEnd {
     {
         match &self.kind {
             UnixSocketKind::HostClient(c) => {
+                if c.is_dgram {
+                    if let Some(ep) = c.vmm_dgram_rx.lock().unwrap().clone() {
+                        let mut spins = 0u32;
+                        loop {
+                            let gen = ep.bus.snapshot();
+                            {
+                                let mut q = ep.queue.lock().unwrap();
+                                if let Some((pkt, _)) = q.front() {
+                                    let pkt_len = pkt.len();
+                                    let n = out.len().min(pkt_len);
+                                    let was_trunc = pkt_len > out.len();
+                                    out[..n].copy_from_slice(&pkt[..n]);
+                                    if !peek {
+                                        q.pop_front();
+                                        drop(q);
+                                        c.seq.fetch_add(1, Ordering::Release);
+                                        ep.bus.notify();
+                                    }
+                                    let ret_n = if trunc { pkt_len } else { n };
+                                    return Ok((ret_n, was_trunc));
+                                }
+                            }
+                            if nonblocking {
+                                return Err(EAGAIN);
+                            }
+                            if should_interrupt() {
+                                return Err(EINTR);
+                            }
+                            if spins < 16 {
+                                spins += 1;
+                                std::thread::yield_now();
+                            } else {
+                                ep.bus.wait_until(
+                                    gen,
+                                    Some(Instant::now() + Duration::from_millis(1)),
+                                );
+                            }
+                        }
+                    }
+                }
                 if out.is_empty() && !c.is_dgram {
                     return Ok((0, false));
                 }
@@ -2490,6 +3043,9 @@ impl UnixSocketEnd {
                     };
                     match read_res {
                         Ok(n) => {
+                            if !c.is_dgram && n == 0 {
+                                c.rd_closed.store(true, Ordering::Release);
+                            }
                             if !peek {
                                 c.seq.fetch_add(1, Ordering::Release);
                                 c.bus.notify();
@@ -2789,6 +3345,19 @@ impl UnixSocketEnd {
     {
         match &self.kind {
             UnixSocketKind::HostClient(c) => {
+                if c.is_dgram {
+                    if let Some(peer) = c.vmm_dgram_peer.lock().unwrap().clone() {
+                        if peer.closed.load(Ordering::Acquire) {
+                            return Err(ECONNREFUSED);
+                        }
+                        let src = c.bound_vpath.lock().unwrap().clone();
+                        peer.queue.lock().unwrap().push_back((data.to_vec(), src));
+                        c.seq.fetch_add(1, Ordering::Release);
+                        peer.bus.notify();
+                        c.bus.notify();
+                        return Ok(data.len());
+                    }
+                }
                 if data.is_empty() && !c.is_dgram {
                     return Ok(0);
                 }
@@ -3060,7 +3629,17 @@ impl UnixSocketEnd {
                     }
                     c.seq.fetch_add(1, Ordering::AcqRel);
                     c.bus.notify();
-                } else if c.listener.lock().unwrap().is_some() {
+                } else if c.listener.lock().unwrap().is_some()
+                    || c.vmm_listener.lock().unwrap().is_some()
+                    || c.vmm_dgram_rx.lock().unwrap().is_some()
+                    || c.vmm_dgram_peer.lock().unwrap().is_some()
+                {
+                    if matches!(how, 0 | 2) {
+                        c.rd_closed.store(true, Ordering::Release);
+                    }
+                    if matches!(how, 1 | 2) {
+                        c.wr_closed.store(true, Ordering::Release);
+                    }
                     c.bus.notify();
                 } else {
                     return Err(ENOTCONN);
@@ -3143,7 +3722,7 @@ impl UnixSocketEnd {
                     POLLOUT
                 };
                 if rd_shut {
-                    mask |= POLLIN | POLLRDHUP;
+                    mask |= POLLIN | POLLHUP | POLLRDHUP;
                 }
                 return (mask, seq);
             }
@@ -3162,9 +3741,30 @@ impl UnixSocketEnd {
                     POLLOUT
                 };
                 if rd_shut {
-                    mask |= POLLIN | POLLRDHUP;
+                    mask |= POLLIN | POLLHUP | POLLRDHUP;
                 }
                 return (mask, seq);
+            }
+            if let Some(ref vl) = *c.vmm_listener.lock().unwrap() {
+                let mask = if !vl.accept_queue.lock().unwrap().is_empty() {
+                    POLLIN
+                } else {
+                    0
+                };
+                return (mask, seq);
+            }
+            if let Some(ref ep) = *c.vmm_dgram_rx.lock().unwrap() {
+                let mut mask = POLLOUT;
+                if !ep.queue.lock().unwrap().is_empty() {
+                    mask |= POLLIN;
+                }
+                if rd_shut {
+                    mask |= POLLIN | POLLHUP | POLLRDHUP;
+                }
+                return (mask, seq);
+            }
+            if c.vmm_dgram_peer.lock().unwrap().is_some() {
+                return (POLLOUT, seq);
             }
             return (POLLOUT | POLLHUP, seq);
         }
@@ -3175,10 +3775,28 @@ impl UnixSocketEnd {
         match &self.kind {
             UnixSocketKind::HostClient(c) => {
                 let rd_shut = c.rd_closed.load(Ordering::Acquire);
+                if let Some(ref vl) = *c.vmm_listener.lock().unwrap() {
+                    let mask = if !vl.accept_queue.lock().unwrap().is_empty() {
+                        POLLIN
+                    } else {
+                        0
+                    };
+                    return (mask, c.seq.load(Ordering::Acquire));
+                }
+                if let Some(ref ep) = *c.vmm_dgram_rx.lock().unwrap() {
+                    let mut mask = POLLOUT;
+                    if !ep.queue.lock().unwrap().is_empty() {
+                        mask |= POLLIN;
+                    }
+                    if rd_shut {
+                        mask |= POLLIN | POLLHUP | POLLRDHUP;
+                    }
+                    return (mask, c.seq.load(Ordering::Acquire));
+                }
                 if c.stream.lock().unwrap().is_some() {
                     let mut mask = POLLOUT;
                     if rd_shut {
-                        mask |= POLLIN | POLLRDHUP;
+                        mask |= POLLIN | POLLHUP | POLLRDHUP;
                     }
                     (mask, c.seq.load(Ordering::Acquire))
                 } else {
@@ -3314,9 +3932,13 @@ struct InotifyState {
 pub struct InotifyInstance {
     state: Mutex<InotifyState>,
     bus: Mutex<Arc<EventBus>>,
+    watch_count: AtomicUsize,
+    excl_unlink_count: AtomicUsize,
 }
 
 impl InotifyInstance {
+    const IN_EXCL_UNLINK_BIT: u32 = 0x0400_0000;
+
     pub fn new(bus: Arc<EventBus>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(InotifyState {
@@ -3325,11 +3947,37 @@ impl InotifyInstance {
                 events: VecDeque::new(),
             }),
             bus: Mutex::new(bus),
+            watch_count: AtomicUsize::new(0),
+            excl_unlink_count: AtomicUsize::new(0),
         })
+    }
+
+    pub fn has_watches(&self) -> bool {
+        self.watch_count.load(Ordering::Acquire) > 0
+    }
+
+    pub fn has_excl_unlink_watch(&self) -> bool {
+        self.excl_unlink_count.load(Ordering::Acquire) > 0
+    }
+
+    fn sync_watch_counters(&self, st: &InotifyState) {
+        self.watch_count.store(st.watches.len(), Ordering::Release);
+        let excl = st
+            .watches
+            .values()
+            .filter(|w| (w.mask & Self::IN_EXCL_UNLINK_BIT) != 0)
+            .count();
+        self.excl_unlink_count.store(excl, Ordering::Release);
     }
 
     pub fn rebind_bus(&self, new_bus: Arc<EventBus>) {
         *self.bus.lock().unwrap() = new_bus;
+    }
+
+    pub fn with_fork_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _s = self.state.lock().unwrap();
+        let _b = self.bus.lock().unwrap();
+        f()
     }
 
     fn notify_bus(&self) {
@@ -3355,6 +4003,7 @@ impl InotifyInstance {
                 } else {
                     w.mask = mask;
                 }
+                self.sync_watch_counters(&st);
                 return Ok(wd);
             }
         }
@@ -3367,20 +4016,27 @@ impl InotifyInstance {
                 mask: mask & !(IN_MASK_ADD | IN_MASK_CREATE),
             },
         );
+        self.sync_watch_counters(&st);
         Ok(wd)
     }
 
     pub fn rm_watch(&self, wd: i32) -> Result<(), i32> {
         let mut st = self.state.lock().unwrap();
         if st.watches.remove(&wd).is_some() {
-            st.events.push_back(InotifyEventRecord {
-                wd,
-                mask: IN_IGNORED,
-                cookie: 0,
-                name: String::new(),
-            });
+            self.sync_watch_counters(&st);
+            let pushed = Self::push_events_capped(
+                &mut st,
+                vec![InotifyEventRecord {
+                    wd,
+                    mask: IN_IGNORED,
+                    cookie: 0,
+                    name: String::new(),
+                }],
+            );
             drop(st);
-            self.notify_bus();
+            if pushed {
+                self.notify_bus();
+            }
             Ok(())
         } else {
             Err(EINVAL)
@@ -3412,6 +4068,11 @@ impl InotifyInstance {
                 max_wd = *wd;
             }
         }
+        let watch_len = map.len();
+        let excl_len = map
+            .values()
+            .filter(|w| (w.mask & Self::IN_EXCL_UNLINK_BIT) != 0)
+            .count();
         Arc::new(Self {
             state: Mutex::new(InotifyState {
                 next_wd: max_wd.saturating_add(1),
@@ -3419,6 +4080,8 @@ impl InotifyInstance {
                 events: VecDeque::new(),
             }),
             bus: Mutex::new(bus),
+            watch_count: AtomicUsize::new(watch_len),
+            excl_unlink_count: AtomicUsize::new(excl_len),
         })
     }
 
@@ -3439,8 +4102,9 @@ impl InotifyInstance {
         out
     }
 
-    fn push_events_capped(st: &mut InotifyState, new_events: Vec<InotifyEventRecord>) {
+    fn push_events_capped(st: &mut InotifyState, new_events: Vec<InotifyEventRecord>) -> bool {
         const MAX_QUEUED_EVENTS: usize = 16_384;
+        let mut pushed = false;
         for ev in new_events {
             // Linux coalesces consecutive identical inotify events at the queue tail (`inotify02`).
             if st.events.back().is_some_and(|prev| {
@@ -3453,6 +4117,7 @@ impl InotifyInstance {
             }
             if st.events.len() < MAX_QUEUED_EVENTS {
                 st.events.push_back(ev);
+                pushed = true;
             } else {
                 let already_overflow = st
                     .events
@@ -3465,10 +4130,12 @@ impl InotifyInstance {
                         cookie: 0,
                         name: String::new(),
                     });
+                    pushed = true;
                 }
                 break;
             }
         }
+        pushed
     }
 
     /// Update watched virtual paths when a watched directory (or ancestor) is renamed.
@@ -3546,10 +4213,13 @@ impl InotifyInstance {
                 });
             }
         }
+        self.sync_watch_counters(&st);
         if !new_events.is_empty() {
-            Self::push_events_capped(&mut st, new_events);
+            let pushed = Self::push_events_capped(&mut st, new_events);
             drop(st);
-            self.notify_bus();
+            if pushed {
+                self.notify_bus();
+            }
         }
     }
 
@@ -3585,10 +4255,13 @@ impl InotifyInstance {
                 });
             }
         }
+        self.sync_watch_counters(&st);
         if !new_events.is_empty() {
-            Self::push_events_capped(&mut st, new_events);
+            let pushed = Self::push_events_capped(&mut st, new_events);
             drop(st);
-            self.notify_bus();
+            if pushed {
+                self.notify_bus();
+            }
         }
     }
 
@@ -3738,6 +4411,18 @@ impl EpollInstance {
 
     pub fn remove_closed_fd(&self, fd: i32) {
         self.inner.lock().unwrap().interests.remove(&fd);
+    }
+
+    /// Acquire every `EpollInstance` mutex in `eps` (which must be sorted and deduplicated
+    /// by `Arc::as_ptr`) across a host `fork()` so no sibling thread running `epoll_pwait`
+    /// can leave an `EpollInstance` locked in the forked child.
+    pub fn with_all_locked<R>(eps: &[Arc<EpollInstance>], f: impl FnOnce() -> R) -> R {
+        if let Some((first, rest)) = eps.split_first() {
+            let _g = first.inner.lock().unwrap();
+            Self::with_all_locked(rest, f)
+        } else {
+            f()
+        }
     }
 
     /// Export all registered interests as `(fd, full_events_with_flags, data)` for `fork()`.
@@ -4046,6 +4731,7 @@ pub fn validate_epoll_fd(is_epoll: bool) -> Result<(), i32> {
 /// tracked child process exits.
 pub struct PidFd {
     pub pid: i32,
+    ino: u64,
     exited: Arc<AtomicBool>,
     unmapped_in_ns: AtomicBool,
     bus: Arc<EventBus>,
@@ -4055,6 +4741,7 @@ impl PidFd {
     pub fn new(pid: i32, exited: Arc<AtomicBool>, bus: Arc<EventBus>) -> Self {
         Self {
             pid,
+            ino: alloc_ipc_ino(),
             exited,
             unmapped_in_ns: AtomicBool::new(false),
             bus,
@@ -4069,10 +4756,15 @@ impl PidFd {
     ) -> Self {
         Self {
             pid,
+            ino: alloc_ipc_ino(),
             exited,
             unmapped_in_ns: AtomicBool::new(unmapped_in_ns),
             bus,
         }
+    }
+
+    pub fn ino(&self) -> u64 {
+        self.ino
     }
 
     pub fn is_exited(&self) -> bool {
@@ -4097,6 +4789,342 @@ impl PidFd {
             POLLIN
         } else {
             0
+        }
+    }
+}
+
+/// Pure-safe in-VMM Linux `userfaultfd(2)` engine.
+pub mod uffd {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    use hypercage_abi::errno::{EAGAIN, EINTR, EINVAL};
+    use hypercage_abi::syscall::{
+        POLLIN, UFFD_API, UFFD_API_IOCTLS, UFFD_EVENT_PAGEFAULT, UFFD_EVENT_REMAP,
+        UFFD_EVENT_UNMAP, UFFD_FEATURE_EVENT_REMAP, UFFD_FEATURE_EVENT_REMOVE,
+        UFFD_FEATURE_EVENT_UNMAP, UFFD_FEATURE_EXACT_ADDRESS, UFFD_FEATURE_MINOR_SHMEM,
+        UFFD_FEATURE_MISSING_SHMEM, UFFD_FEATURE_MOVE, UFFD_FEATURE_PAGEFAULT_FLAG_WP,
+        UFFD_FEATURE_POISON, UFFD_FEATURE_SIGBUS, UFFD_FEATURE_THREAD_ID,
+        UFFD_FEATURE_WP_HUGETLBFS_SHMEM, UFFD_FEATURE_WP_UNPOPULATED,
+    };
+
+    use crate::sync::EventBus;
+
+    /// Size of Linux `struct uffd_msg` in bytes (packed 32-byte UAPI message).
+    pub const UFFD_MSG_SIZE: usize = 32;
+
+    /// Feature bits advertised and accepted by HyperCage's in-VMM `userfaultfd`.
+    pub const SUPPORTED_UFFD_FEATURES: u64 = UFFD_FEATURE_PAGEFAULT_FLAG_WP
+        | UFFD_FEATURE_EVENT_REMAP
+        | UFFD_FEATURE_EVENT_REMOVE
+        | UFFD_FEATURE_EVENT_UNMAP
+        | UFFD_FEATURE_MISSING_SHMEM
+        | UFFD_FEATURE_SIGBUS
+        | UFFD_FEATURE_THREAD_ID
+        | UFFD_FEATURE_MINOR_SHMEM
+        | UFFD_FEATURE_EXACT_ADDRESS
+        | UFFD_FEATURE_WP_HUGETLBFS_SHMEM
+        | UFFD_FEATURE_WP_UNPOPULATED
+        | UFFD_FEATURE_POISON
+        | UFFD_FEATURE_MOVE;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum UffdFaultResolution {
+        /// Page was resolved (copied/zeroed/moved/continued/un-writeprotected/woken); retry instruction.
+        Resume,
+        /// Page was poisoned (`UFFDIO_POISON`), `UFFD_FEATURE_SIGBUS` was set, or uffd was closed.
+        Sigbus,
+        /// Fault wait was interrupted by pending signal, process exit, or sandbox timeout.
+        Interrupted,
+    }
+
+    #[derive(Debug, Clone)]
+    struct UffdWaiter {
+        id: u64,
+        page_va: u64,
+        woken: bool,
+        poisoned: bool,
+    }
+
+    #[derive(Debug)]
+    struct UffdInner {
+        api_initialized: bool,
+        features: u64,
+        closed: bool,
+        events: VecDeque<[u8; UFFD_MSG_SIZE]>,
+        event_seq: u64,
+        waiters: Vec<UffdWaiter>,
+        next_waiter_id: u64,
+    }
+
+    /// Pure-safe in-VMM `userfaultfd` object shared between the FD table and `MemoryManager`.
+    #[derive(Debug)]
+    pub struct UserfaultFd {
+        inner: Mutex<UffdInner>,
+        cvar: Condvar,
+        event_bus: Mutex<Arc<EventBus>>,
+        open_fds: AtomicUsize,
+    }
+
+    impl UserfaultFd {
+        pub fn new(event_bus: Arc<EventBus>) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Mutex::new(UffdInner {
+                    api_initialized: false,
+                    features: 0,
+                    closed: false,
+                    events: VecDeque::new(),
+                    event_seq: 0,
+                    waiters: Vec::new(),
+                    next_waiter_id: 1,
+                }),
+                cvar: Condvar::new(),
+                event_bus: Mutex::new(event_bus),
+                open_fds: AtomicUsize::new(1),
+            })
+        }
+
+        pub fn on_dup(&self) {
+            self.open_fds.fetch_add(1, Ordering::AcqRel);
+        }
+
+        pub fn on_close(&self) {
+            let prev = self.open_fds.fetch_sub(1, Ordering::AcqRel);
+            if prev <= 1 {
+                self.close_and_wake_all();
+            }
+        }
+
+        pub fn is_closed(&self) -> bool {
+            self.inner.lock().unwrap().closed
+        }
+
+        pub fn is_api_initialized(&self) -> bool {
+            self.inner.lock().unwrap().api_initialized
+        }
+
+        pub fn features(&self) -> u64 {
+            self.inner.lock().unwrap().features
+        }
+
+        pub fn rebind_bus(&self, new_bus: Arc<EventBus>) {
+            *self.event_bus.lock().unwrap() = new_bus;
+        }
+
+        pub fn with_fork_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+            let _i = self.inner.lock().unwrap();
+            let _b = self.event_bus.lock().unwrap();
+            f()
+        }
+
+        /// Perform `UFFDIO_API` handshake. Returns `(supported_features, supported_ioctls)`.
+        pub fn ioctl_api(&self, api: u64, requested_features: u64) -> Result<(u64, u64), i32> {
+            if api != UFFD_API {
+                return Err(EINVAL);
+            }
+            if (requested_features & !SUPPORTED_UFFD_FEATURES) != 0 {
+                return Err(EINVAL);
+            }
+            let mut g = self.inner.lock().unwrap();
+            if g.api_initialized {
+                return Err(EINVAL);
+            }
+            g.api_initialized = true;
+            g.features = requested_features;
+            Ok((SUPPORTED_UFFD_FEATURES, UFFD_API_IOCTLS))
+        }
+
+        pub fn poll_readiness_with_seq(&self) -> (u32, u64) {
+            let g = self.inner.lock().unwrap();
+            let mask = if !g.events.is_empty() { POLLIN } else { 0 };
+            (mask, g.event_seq)
+        }
+
+        pub fn wait_read(
+            &self,
+            dst: &mut [u8],
+            nonblock: bool,
+            should_interrupt: impl Fn() -> bool,
+        ) -> Result<usize, i32> {
+            if dst.len() < UFFD_MSG_SIZE {
+                return Err(EINVAL);
+            }
+            let mut g = self.inner.lock().unwrap();
+            loop {
+                if !g.events.is_empty() {
+                    let mut written = 0usize;
+                    while written + UFFD_MSG_SIZE <= dst.len() {
+                        let Some(msg) = g.events.pop_front() else {
+                            break;
+                        };
+                        dst[written..written + UFFD_MSG_SIZE].copy_from_slice(&msg);
+                        written += UFFD_MSG_SIZE;
+                    }
+                    return Ok(written);
+                }
+                if g.closed {
+                    return Ok(0);
+                }
+                if nonblock {
+                    return Err(EAGAIN);
+                }
+                if should_interrupt() {
+                    return Err(EINTR);
+                }
+                let (ng, _) = self
+                    .cvar
+                    .wait_timeout(g, Duration::from_millis(5))
+                    .unwrap();
+                g = ng;
+            }
+        }
+
+        pub fn wake_range(&self, start: u64, end: u64, poisoned: bool) {
+            let mut g = self.inner.lock().unwrap();
+            let mut woke_any = false;
+            for w in &mut g.waiters {
+                if w.page_va >= start && w.page_va < end {
+                    w.woken = true;
+                    if poisoned {
+                        w.poisoned = true;
+                    }
+                    woke_any = true;
+                }
+            }
+            if woke_any {
+                self.cvar.notify_all();
+            }
+        }
+
+        pub fn close_and_wake_all(&self) {
+            {
+                let mut g = self.inner.lock().unwrap();
+                g.closed = true;
+                self.cvar.notify_all();
+            }
+            self.event_bus.lock().unwrap().notify();
+        }
+
+        pub fn emit_remap_event(&self, from: u64, to: u64, len: u64) {
+            let should_notify = {
+                let mut g = self.inner.lock().unwrap();
+                if g.closed || (g.features & UFFD_FEATURE_EVENT_REMAP) == 0 {
+                    false
+                } else {
+                    let mut msg = [0u8; UFFD_MSG_SIZE];
+                    msg[0] = UFFD_EVENT_REMAP;
+                    msg[8..16].copy_from_slice(&from.to_le_bytes());
+                    msg[16..24].copy_from_slice(&to.to_le_bytes());
+                    msg[24..32].copy_from_slice(&len.to_le_bytes());
+                    g.events.push_back(msg);
+                    g.event_seq = g.event_seq.wrapping_add(1);
+                    self.cvar.notify_all();
+                    true
+                }
+            };
+            if should_notify {
+                self.event_bus.lock().unwrap().notify();
+            }
+        }
+
+        pub fn emit_unmap_event(&self, start: u64, end: u64) {
+            let should_notify = {
+                let mut g = self.inner.lock().unwrap();
+                if g.closed || (g.features & UFFD_FEATURE_EVENT_UNMAP) == 0 {
+                    false
+                } else {
+                    let mut msg = [0u8; UFFD_MSG_SIZE];
+                    msg[0] = UFFD_EVENT_UNMAP;
+                    msg[8..16].copy_from_slice(&start.to_le_bytes());
+                    msg[16..24].copy_from_slice(&end.to_le_bytes());
+                    g.events.push_back(msg);
+                    g.event_seq = g.event_seq.wrapping_add(1);
+                    self.cvar.notify_all();
+                    true
+                }
+            };
+            if should_notify {
+                self.event_bus.lock().unwrap().notify();
+            }
+        }
+
+        /// Enqueue a `UFFD_EVENT_PAGEFAULT` and suspend the faulting guest vCPU thread
+        /// until the handler resolves the page or closes the uffd.
+        pub fn wait_for_page_fault(
+            &self,
+            fault_addr: u64,
+            page_va: u64,
+            flags: u64,
+            ptid: u32,
+            should_abort: impl Fn() -> bool,
+        ) -> UffdFaultResolution {
+            let waiter_id = {
+                let mut g = self.inner.lock().unwrap();
+                if g.closed || (g.features & UFFD_FEATURE_SIGBUS) != 0 {
+                    return UffdFaultResolution::Sigbus;
+                }
+                let reported_addr = if (g.features & UFFD_FEATURE_EXACT_ADDRESS) != 0 {
+                    fault_addr
+                } else {
+                    page_va
+                };
+                let reported_ptid = if (g.features & UFFD_FEATURE_THREAD_ID) != 0 {
+                    ptid
+                } else {
+                    0
+                };
+                let mut msg = [0u8; UFFD_MSG_SIZE];
+                msg[0] = UFFD_EVENT_PAGEFAULT;
+                msg[8..16].copy_from_slice(&flags.to_le_bytes());
+                msg[16..24].copy_from_slice(&reported_addr.to_le_bytes());
+                msg[24..28].copy_from_slice(&reported_ptid.to_le_bytes());
+                g.events.push_back(msg);
+                g.event_seq = g.event_seq.wrapping_add(1);
+
+                let id = g.next_waiter_id;
+                g.next_waiter_id = g.next_waiter_id.wrapping_add(1);
+                g.waiters.push(UffdWaiter {
+                    id,
+                    page_va,
+                    woken: false,
+                    poisoned: false,
+                });
+                self.cvar.notify_all();
+                id
+            };
+            self.event_bus.lock().unwrap().notify();
+
+            let mut g = self.inner.lock().unwrap();
+            loop {
+                if let Some(pos) = g.waiters.iter().position(|w| w.id == waiter_id) {
+                    let w = &g.waiters[pos];
+                    if w.poisoned {
+                        g.waiters.remove(pos);
+                        return UffdFaultResolution::Sigbus;
+                    }
+                    if w.woken {
+                        g.waiters.remove(pos);
+                        return UffdFaultResolution::Resume;
+                    }
+                    if g.closed {
+                        g.waiters.remove(pos);
+                        return UffdFaultResolution::Sigbus;
+                    }
+                    if should_abort() {
+                        g.waiters.remove(pos);
+                        return UffdFaultResolution::Interrupted;
+                    }
+                } else {
+                    return UffdFaultResolution::Resume;
+                }
+                let (ng, _) = self
+                    .cvar
+                    .wait_timeout(g, Duration::from_millis(5))
+                    .unwrap();
+                g = ng;
+            }
         }
     }
 }

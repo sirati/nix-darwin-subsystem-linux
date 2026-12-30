@@ -974,14 +974,18 @@ let
     uid=$(id -u)
     for holes in "''${WC_HOLES_SOCKET:-}" "/run/waycompose-host/wayland-0.holes" "$HOME/Library/Caches/waycompose/session-$uid/wayland-0.holes"; do
       if [[ -n "$holes" && -S "$holes" ]]; then
+        holes_esc="''${holes//\\/\\\\}"
+        holes_esc="''${holes_esc//,/\\,}"
         printf '{"cmd":"set_sole_wm","target":"gnome","mode":"%s"}\n' "$mode" \
-          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$holes"
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$holes_esc"
         exit 0
       fi
     done
     for ctrl in "''${WC_CONTROL_SOCKET:-}" "/run/waycompose-host/wayland-0.control" "$HOME/Library/Caches/waycompose/session-$uid/wayland-0.control"; do
       if [[ -n "$ctrl" && -S "$ctrl" ]]; then
-        printf 'set-sole-wm %s\n' "$mode" | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$ctrl"
+        ctrl_esc="''${ctrl//\\/\\\\}"
+        ctrl_esc="''${ctrl_esc//,/\\,}"
+        printf 'set-sole-wm %s\n' "$mode" | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$ctrl_esc"
         exit 0
       fi
     done
@@ -1007,8 +1011,10 @@ let
       "''${XDG_RUNTIME_DIR:-/run/user/$uid}/gnome-window-bridge.sock" \
       "$HOME/Library/Caches/waycompose/session-$uid/gnome/gnome-window-bridge.sock"; do
       if [[ -n "$sock" && -S "$sock" ]]; then
+        sock_esc="''${sock//\\/\\\\}"
+        sock_esc="''${sock_esc//,/\\,}"
         printf '{"cmd":"set_macos_decorations","mode":"%s"}\n' "$mode" \
-          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$sock"
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$sock_esc"
         exit 0
       fi
     done
@@ -1048,13 +1054,25 @@ let
     PW_METADATA = "${guestApps.pipewire}/bin/pw-metadata"
 
     stop_requested = False
+    current_proc = None
 
     def _on_term(_sig, _frame):
         global stop_requested
         stop_requested = True
+        p = current_proc
+        if p is not None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
 
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
+
+    def sanitize_meta_str(val):
+        if not isinstance(val, str):
+            return ""
+        return val.replace("\x00", "").replace("\r", " ").replace("\n", " ").strip()
 
     def run_cmd(args, timeout=5):
         try:
@@ -1066,10 +1084,12 @@ let
         return ""
 
     def infer_meta(kind, props, fallback_desc):
-        icon = (props.get("device.icon_name") or props.get("device.icon-name") or "").strip()
-        ff = (props.get("device.form_factor") or props.get("device.form-factor") or "").strip()
-        desc = (props.get("device.description") or fallback_desc or "").strip()
-        bus = (props.get("device.bus") or "").strip()
+        if not isinstance(props, dict):
+            props = {}
+        icon = sanitize_meta_str(props.get("device.icon_name") or props.get("device.icon-name") or "")
+        ff = sanitize_meta_str(props.get("device.form_factor") or props.get("device.form-factor") or "")
+        desc = sanitize_meta_str(props.get("device.description") or fallback_desc or "")
+        bus = sanitize_meta_str(props.get("device.bus") or "")
         low = desc.lower()
         if not ff:
             if kind == "source":
@@ -1109,8 +1129,9 @@ let
         if info_txt:
             try:
                 info = json.loads(info_txt)
-                def_sink = info.get("default_sink_name") or ""
-                def_source = info.get("default_source_name") or ""
+                if isinstance(info, dict):
+                    def_sink = info.get("default_sink_name") or ""
+                    def_source = info.get("default_source_name") or ""
             except Exception:
                 pass
         if not def_sink and not def_source:
@@ -1131,13 +1152,16 @@ let
                 items = json.loads(raw)
             except Exception:
                 continue
+            if not isinstance(items, list):
+                continue
+            dict_items = [it for it in items if isinstance(it, dict)]
             chosen = None
-            for it in items:
+            for it in dict_items:
                 if it.get("name") == default_name:
                     chosen = it
                     break
-            if chosen is None and items:
-                chosen = items[0]
+            if chosen is None and dict_items:
+                chosen = dict_items[0]
             if chosen is not None:
                 result[node_name] = infer_meta(kind, chosen.get("properties") or {}, chosen.get("description") or "")
         return result
@@ -1150,14 +1174,20 @@ let
             objs = json.loads(raw)
         except Exception:
             return {}
+        if not isinstance(objs, list):
+            return {}
         ids = {}
         for obj in objs:
-            if obj.get("type") != "PipeWire:Interface:Node":
+            if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Node":
                 continue
-            props = (obj.get("info") or {}).get("props") or {}
+            info = obj.get("info")
+            props = info.get("props") if isinstance(info, dict) else None
+            if not isinstance(props, dict):
+                continue
             name = props.get("node.name")
-            if name in ("macos-coreaudio-sink", "macos-coreaudio-source"):
-                ids[name] = obj.get("id")
+            nid = obj.get("id")
+            if name in ("macos-coreaudio-sink", "macos-coreaudio-source") and isinstance(nid, int) and not isinstance(nid, bool) and nid >= 0:
+                ids[name] = nid
         return ids
 
     last_applied = {}
@@ -1175,10 +1205,11 @@ let
             if last_applied.get(node_name) == sig:
                 continue
             for k, v in meta.items():
-                run_cmd([PW_METADATA, "-n", "default", str(nid), k, v])
+                run_cmd([PW_METADATA, "-n", "default", "--", str(nid), k, v])
             last_applied[node_name] = sig
 
     def main():
+        global current_proc
         for _ in range(40):
             if stop_requested:
                 return 0
@@ -1198,14 +1229,16 @@ let
             except Exception:
                 time.sleep(2.0)
                 continue
+            current_proc = proc
             try:
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    if stop_requested:
-                        break
-                    if any(tok in line for tok in ("on server", "on sink", "on source")):
-                        sync_once()
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        if stop_requested:
+                            break
+                        if any(tok in line for tok in ("on server", "on sink", "on source")):
+                            sync_once()
             finally:
+                current_proc = None
                 try:
                     proc.terminate()
                     proc.wait(timeout=1)
@@ -1235,7 +1268,7 @@ let
       local title="Logout cancelled — unsaved changes"
       local body="Save or close unsaved macOS applications before logging out: $apps"
       if command -v notify-send >/dev/null 2>&1; then
-        notify-send -u critical -i dialog-warning "$title" "$body" >/dev/null 2>&1 || true
+        notify-send -u critical -i dialog-warning -- "$title" "$body" >/dev/null 2>&1 || true
       else
         ${guestApps.dbus}/bin/dbus-send --session --type=method_call \
           --dest=org.freedesktop.Notifications \
@@ -1253,12 +1286,14 @@ let
       "$runtime/gnome-window-bridge.sock" \
       "$HOME/Library/Caches/waycompose/session-$uid/gnome/gnome-window-bridge.sock"; do
       if [[ -n "$bridge_sock" && -S "$bridge_sock" ]]; then
-        if [[ -n "''${WC_SESSION_ID:-}" ]]; then
+        if [[ "''${WC_SESSION_ID:-}" =~ ^[A-Za-z0-9._-]+$ ]]; then
           payload=$(printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID")
         else
           payload='{"cmd":"session_logout"}'
         fi
-        reply="$(printf '%s\n' "$payload" | ${guestApps.socat}/bin/socat -T 5 -t 5 - "UNIX-CONNECT:$bridge_sock" 2>/dev/null || true)"
+        bridge_esc="''${bridge_sock//\\/\\\\}"
+        bridge_esc="''${bridge_esc//,/\\,}"
+        reply="$(printf '%s\n' "$payload" | ${guestApps.socat}/bin/socat -T 5 -t 5 - "UNIX-CONNECT:$bridge_esc" 2>/dev/null || true)"
         if [[ -n "$reply" ]]; then
           blocked_apps="$(${guestApps.python3}/bin/python3 -c '
     import json, sys
@@ -1270,7 +1305,7 @@ let
         data = json.loads(line)
     except Exception:
         sys.exit(0)
-    if data.get("blocked") is True:
+    if isinstance(data, dict) and data.get("blocked") is True:
         apps = []
         for item in data.get("blocking_apps") or []:
             if isinstance(item, dict):
@@ -1365,130 +1400,7 @@ let
     const HW_DBUS_SERVICE = 'org.waycompose.Hardware';
     const HW_DBUS_PATH = '/org/waycompose/Hardware';
     const HW_DBUS_IFACE = 'org.waycompose.Hardware.Display';
-
-    const WaycomposeHardwareToggle = GObject.registerClass(
-    class WaycomposeHardwareToggle extends QuickSettings.QuickMenuToggle {
-        _init(openPrefsCb) {
-            super._init({
-                title: 'macOS Hardware',
-                iconName: 'preferences-desktop-display-symbolic',
-                toggleMode: false,
-            });
-            this._syncing = false;
-            this._caps = {};
-            this.menu.setHeader('preferences-desktop-display-symbolic', 'macOS Hardware');
-
-            this._trueToneItem = new PopupMenu.PopupSwitchMenuItem('True Tone', false);
-            this._trueToneItem.connect('toggled', (_item, state) => {
-                if (!this._syncing)
-                    this._callHw('SetTrueTone', new GLib.Variant('(b)', [!!state]));
-            });
-            this.menu.addMenuItem(this._trueToneItem);
-
-            this._nightShiftItem = new PopupMenu.PopupSwitchMenuItem('Night Shift', false);
-            this._nightShiftItem.connect('toggled', (_item, state) => {
-                if (!this._syncing) {
-                    const strength = typeof this._caps.night_shift_strength === 'number'
-                        ? this._caps.night_shift_strength
-                        : 0.5;
-                    this._callHw('SetNightShift', new GLib.Variant('(bd)', [!!state, strength]));
-                }
-            });
-            this.menu.addMenuItem(this._nightShiftItem);
-
-            this._autoBrightnessItem = new PopupMenu.PopupSwitchMenuItem('Auto-Brightness', false);
-            this._autoBrightnessItem.connect('toggled', (_item, state) => {
-                if (!this._syncing)
-                    this._callHw('SetAutoBrightness', new GLib.Variant('(b)', [!!state]));
-            });
-            this.menu.addMenuItem(this._autoBrightnessItem);
-
-            this._kbdSubMenu = new PopupMenu.PopupSubMenuMenuItem('Keyboard Backlight');
-            for (const [label, level] of [['Off (0%)', 0.0], ['Low (25%)', 0.25], ['Medium (50%)', 0.5], ['High (75%)', 0.75], ['Max (100%)', 1.0]]) {
-                this._kbdSubMenu.menu.addAction(label, () => {
-                    this._callHw('SetKeyboardBacklight', new GLib.Variant('(d)', [level]));
-                });
-            }
-            this.menu.addMenuItem(this._kbdSubMenu);
-
-            this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-            this.menu.addAction('Hardware Settings…', () => {
-                try {
-                    Gio.Subprocess.new(['/usr/bin/waycompose-macos-hw-settings'], Gio.SubprocessFlags.NONE);
-                } catch (_err) {
-                    if (openPrefsCb)
-                        openPrefsCb();
-                }
-            });
-
-            this.connect('clicked', () => this.menu.open());
-            this.menu.connect('open-state-changed', (_menu, isOpen) => {
-                if (isOpen)
-                    this.refresh();
-            });
-            this.refresh();
-        }
-
-        _callHw(method, params, onOk) {
-            Gio.DBus.system.call(
-                HW_DBUS_SERVICE,
-                HW_DBUS_PATH,
-                HW_DBUS_IFACE,
-                method,
-                params,
-                null,
-                Gio.DBusCallFlags.NONE,
-                2000,
-                null,
-                (conn, res) => {
-                    try {
-                        const reply = conn.call_finish(res);
-                        if (onOk)
-                            onOk(reply ? reply.deepUnpack() : []);
-                    } catch (_err) {
-                        // Service may not be ready yet; keep toggle non-fatal.
-                    }
-                },
-            );
-        }
-
-        refresh() {
-            this._callHw('GetHardwareCapabilities', null, ([rawJson]) => {
-                try {
-                    this._caps = JSON.parse(rawJson || '{}');
-                } catch (_err) {
-                    this._caps = {};
-                }
-                this._syncing = true;
-                try {
-                    this._trueToneItem.setSensitive(!!this._caps.true_tone_supported);
-                    this._trueToneItem.setToggleState(!!this._caps.true_tone_enabled);
-                    this._nightShiftItem.setSensitive(!!this._caps.night_shift_supported);
-                    this._nightShiftItem.setToggleState(!!this._caps.night_shift_enabled);
-                    this._autoBrightnessItem.setSensitive(!!this._caps.auto_brightness_supported);
-                    this._autoBrightnessItem.setToggleState(!!this._caps.auto_brightness_enabled);
-                    this._kbdSubMenu.setSensitive(!!this._caps.kbd_backlight_supported);
-                    this.checked = !!(this._caps.true_tone_enabled || this._caps.night_shift_enabled);
-                } finally {
-                    this._syncing = false;
-                }
-            });
-        }
-    });
-
-    const WaycomposeHardwareIndicator = GObject.registerClass(
-    class WaycomposeHardwareIndicator extends QuickSettings.SystemIndicator {
-        _init(openPrefsCb) {
-            super._init();
-            this._toggle = new WaycomposeHardwareToggle(openPrefsCb);
-            this.quickSettingsItems.push(this._toggle);
-        }
-
-        destroy() {
-            this.quickSettingsItems.forEach(item => item.destroy());
-            super.destroy();
-        }
-    });
+    const MAX_HW_JSON_BYTES = 65536;
 
     const WM_DBUS_NAME = 'org.waycompose.MacWindowBridge.WM';
     const WM_DBUS_PATH = '/org/waycompose/MacWindowBridge/WM';
@@ -1503,6 +1415,41 @@ let
     </node>`;
 
     const PROXY_PREFIXES = ['macos-', 'macos.'];
+    const MAX_TRACKED_WINDOWS = 256;
+    const MAX_OCCLUDERS = 256;
+    const INT32_MIN = -2147483648;
+    const INT32_MAX = 2147483647;
+
+    function clampInt32(value) {
+        if (typeof value !== 'number' || !Number.isFinite(value))
+            return null;
+        const rounded = Math.round(value);
+        if (rounded < INT32_MIN)
+            return INT32_MIN;
+        if (rounded > INT32_MAX)
+            return INT32_MAX;
+        return rounded;
+    }
+
+    function clampUnitFloat(value, fallback) {
+        if (typeof value !== 'number' || !Number.isFinite(value))
+            return fallback;
+        if (value < 0.0)
+            return 0.0;
+        if (value > 1.0)
+            return 1.0;
+        return value;
+    }
+
+    function safeDisconnect(obj, id) {
+        if (!obj || !id)
+            return;
+        try {
+            obj.disconnect(id);
+        } catch (_e) {
+            // Object may already be disposed during Shell teardown.
+        }
+    }
 
     function normalizeProxyId(id) {
         if (typeof id !== 'string')
@@ -1515,36 +1462,281 @@ let
     function resolveProxyAppId(win) {
         if (!win)
             return null;
-        const candidates = [
-            win.get_gtk_application_id?.(),
-            win.get_wm_class?.(),
-            win.get_wm_class_instance?.(),
-        ];
-        for (const id of candidates) {
-            if (typeof id !== 'string' || id.length === 0)
-                continue;
-            for (const prefix of PROXY_PREFIXES) {
-                if (id.startsWith(prefix))
-                    return id;
+        try {
+            const candidates = [
+                win.get_gtk_application_id?.(),
+                win.get_wm_class?.(),
+                win.get_wm_class_instance?.(),
+            ];
+            for (const id of candidates) {
+                if (typeof id !== 'string' || id.length === 0)
+                    continue;
+                for (const prefix of PROXY_PREFIXES) {
+                    if (id.startsWith(prefix))
+                        return id;
+                }
             }
+        } catch (_e) {
+            return null;
         }
         return null;
     }
 
     function intersectRect(a, b) {
+        if (!a || !b)
+            return null;
+        if (!Number.isFinite(a.x) || !Number.isFinite(a.y)
+            || !Number.isFinite(a.width) || !Number.isFinite(a.height)
+            || !Number.isFinite(b.x) || !Number.isFinite(b.y)
+            || !Number.isFinite(b.width) || !Number.isFinite(b.height)) {
+            return null;
+        }
         const x1 = Math.max(a.x, b.x);
         const y1 = Math.max(a.y, b.y);
         const x2 = Math.min(a.x + a.width, b.x + b.width);
         const y2 = Math.min(a.y + a.height, b.y + b.height);
-        const w = Math.round(x2 - x1);
-        const h = Math.round(y2 - y1);
-        if (w <= 0 || h <= 0)
+        const rx = clampInt32(x1);
+        const ry = clampInt32(y1);
+        const rw = clampInt32(x2 - x1);
+        const rh = clampInt32(y2 - y1);
+        if (rx === null || ry === null || rw === null || rh === null || rw <= 0 || rh <= 0)
             return null;
-        return [Math.round(x1), Math.round(y1), w, h];
+        return [rx, ry, rw, rh];
     }
+
+    function parseCapsJson(rawJson) {
+        if (typeof rawJson !== 'string' || rawJson.length === 0 || rawJson.length > MAX_HW_JSON_BYTES)
+            return {};
+        try {
+            const parsed = JSON.parse(rawJson);
+            if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed))
+                return parsed;
+        } catch (_e) {
+            // Ignore malformed JSON payloads from hardware daemon.
+        }
+        return {};
+    }
+
+    const WaycomposeHardwareToggle = GObject.registerClass(
+    class WaycomposeHardwareToggle extends QuickSettings.QuickMenuToggle {
+        _init(openPrefsCb) {
+            super._init({
+                title: 'macOS Hardware',
+                iconName: 'preferences-desktop-display-symbolic',
+                toggleMode: false,
+            });
+            this._destroyed = false;
+            this._syncing = false;
+            this._refreshSeq = 0;
+            this._caps = {};
+            this._signals = [];
+            this._cancellable = new Gio.Cancellable();
+            this.menu.setHeader('preferences-desktop-display-symbolic', 'macOS Hardware');
+
+            this._trueToneItem = new PopupMenu.PopupSwitchMenuItem('True Tone', false);
+            this._signals.push([
+                this._trueToneItem,
+                this._trueToneItem.connect('toggled', (_item, state) => {
+                    if (!this._destroyed && !this._syncing)
+                        this._callHw('SetTrueTone', new GLib.Variant('(b)', [!!state]));
+                }),
+            ]);
+            this.menu.addMenuItem(this._trueToneItem);
+
+            this._nightShiftItem = new PopupMenu.PopupSwitchMenuItem('Night Shift', false);
+            this._signals.push([
+                this._nightShiftItem,
+                this._nightShiftItem.connect('toggled', (_item, state) => {
+                    if (!this._destroyed && !this._syncing) {
+                        const strength = clampUnitFloat(this._caps?.night_shift_strength, 0.5);
+                        this._callHw('SetNightShift', new GLib.Variant('(bd)', [!!state, strength]));
+                    }
+                }),
+            ]);
+            this.menu.addMenuItem(this._nightShiftItem);
+
+            this._autoBrightnessItem = new PopupMenu.PopupSwitchMenuItem('Auto-Brightness', false);
+            this._signals.push([
+                this._autoBrightnessItem,
+                this._autoBrightnessItem.connect('toggled', (_item, state) => {
+                    if (!this._destroyed && !this._syncing)
+                        this._callHw('SetAutoBrightness', new GLib.Variant('(b)', [!!state]));
+                }),
+            ]);
+            this.menu.addMenuItem(this._autoBrightnessItem);
+
+            this._kbdSubMenu = new PopupMenu.PopupSubMenuMenuItem('Keyboard Backlight');
+            for (const [label, level] of [['Off (0%)', 0.0], ['Low (25%)', 0.25], ['Medium (50%)', 0.5], ['High (75%)', 0.75], ['Max (100%)', 1.0]]) {
+                this._kbdSubMenu.menu.addAction(label, () => {
+                    if (!this._destroyed)
+                        this._callHw('SetKeyboardBacklight', new GLib.Variant('(d)', [level]));
+                });
+            }
+            this.menu.addMenuItem(this._kbdSubMenu);
+
+            this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            this.menu.addAction('Hardware Settings…', () => {
+                if (this._destroyed)
+                    return;
+                try {
+                    Gio.Subprocess.new(['/usr/bin/waycompose-macos-hw-settings'], Gio.SubprocessFlags.NONE);
+                } catch (_err) {
+                    if (typeof openPrefsCb === 'function') {
+                        try {
+                            openPrefsCb();
+                        } catch (_prefErr) {
+                            // Never allow preferences launch failure to crash GNOME Shell.
+                        }
+                    }
+                }
+            });
+
+            this._signals.push(
+                [this, this.connect('clicked', () => {
+                    if (!this._destroyed) {
+                        try {
+                            this.menu?.open();
+                        } catch (_e) {
+                            // Ignore menu open errors during teardown.
+                        }
+                    }
+                })],
+                [this.menu, this.menu.connect('open-state-changed', (_menu, isOpen) => {
+                    if (!this._destroyed && isOpen)
+                        this.refresh();
+                })],
+            );
+            this.refresh();
+        }
+
+        _callHw(method, params, onOk) {
+            if (this._destroyed || !Gio.DBus?.system)
+                return;
+            try {
+                Gio.DBus.system.call(
+                    HW_DBUS_SERVICE,
+                    HW_DBUS_PATH,
+                    HW_DBUS_IFACE,
+                    method,
+                    params,
+                    null,
+                    Gio.DBusCallFlags.NO_AUTO_START,
+                    2000,
+                    this._cancellable,
+                    (conn, res) => {
+                        try {
+                            const reply = conn.call_finish(res);
+                            if (this._destroyed)
+                                return;
+                            if (typeof onOk === 'function') {
+                                const unpacked = reply ? reply.deepUnpack() : [];
+                                onOk(Array.isArray(unpacked) ? unpacked : []);
+                            }
+                        } catch (_err) {
+                            // Service may not be ready or call cancelled; keep toggle non-fatal.
+                        }
+                    },
+                );
+            } catch (_err) {
+                // System bus may be unavailable during startup or shutdown.
+            }
+        }
+
+        refresh() {
+            if (this._destroyed)
+                return;
+            const seq = ++this._refreshSeq;
+            this._callHw('GetHardwareCapabilities', null, unpacked => {
+                if (this._destroyed || seq !== this._refreshSeq)
+                    return;
+                const rawJson = Array.isArray(unpacked) && typeof unpacked[0] === 'string'
+                    ? unpacked[0]
+                    : "";
+                this._caps = parseCapsJson(rawJson);
+                this._syncing = true;
+                try {
+                    this._trueToneItem?.setSensitive(!!this._caps.true_tone_supported);
+                    this._trueToneItem?.setToggleState(!!this._caps.true_tone_enabled);
+                    this._nightShiftItem?.setSensitive(!!this._caps.night_shift_supported);
+                    this._nightShiftItem?.setToggleState(!!this._caps.night_shift_enabled);
+                    this._autoBrightnessItem?.setSensitive(!!this._caps.auto_brightness_supported);
+                    this._autoBrightnessItem?.setToggleState(!!this._caps.auto_brightness_enabled);
+                    this._kbdSubMenu?.setSensitive(!!this._caps.kbd_backlight_supported);
+                    this.checked = !!(this._caps.true_tone_enabled || this._caps.night_shift_enabled);
+                } catch (_err) {
+                    // Guard against widget disposal racing with async reply.
+                } finally {
+                    this._syncing = false;
+                }
+            });
+        }
+
+        destroy() {
+            if (this._destroyed)
+                return;
+            this._destroyed = true;
+            this._refreshSeq++;
+            if (this._cancellable) {
+                try {
+                    this._cancellable.cancel();
+                } catch (_e) {
+                    // Ignore cancel error on teardown.
+                }
+                this._cancellable = null;
+            }
+            if (this._signals) {
+                for (const [obj, id] of this._signals)
+                    safeDisconnect(obj, id);
+                this._signals = [];
+            }
+            this._trueToneItem = null;
+            this._nightShiftItem = null;
+            this._autoBrightnessItem = null;
+            this._kbdSubMenu = null;
+            this._caps = {};
+            try {
+                super.destroy();
+            } catch (_e) {
+                // Ignore double-dispose during Shell shutdown.
+            }
+        }
+    });
+
+    const WaycomposeHardwareIndicator = GObject.registerClass(
+    class WaycomposeHardwareIndicator extends QuickSettings.SystemIndicator {
+        _init(openPrefsCb) {
+            super._init();
+            this._destroyed = false;
+            this._toggle = new WaycomposeHardwareToggle(openPrefsCb);
+            this.quickSettingsItems.push(this._toggle);
+        }
+
+        destroy() {
+            if (this._destroyed)
+                return;
+            this._destroyed = true;
+            if (Array.isArray(this.quickSettingsItems)) {
+                for (const item of Array.from(this.quickSettingsItems)) {
+                    try {
+                        item?.destroy();
+                    } catch (_e) {
+                        // Ignore teardown error.
+                    }
+                }
+                this.quickSettingsItems.length = 0;
+            }
+            this._toggle = null;
+            try {
+                super.destroy();
+            } catch (_e) {
+                // Ignore teardown error.
+            }
+        }
+    });
 
     export default class WaycomposeMacWindowBridgeExtension extends Extension {
         enable() {
+            this._enabled = true;
             this._tracked = new Map(); // Meta.Window -> { appId, signalIds: number[] }
             this._displaySignals = [];
             this._wsSignals = [];
@@ -1552,275 +1744,439 @@ let
             this._dbusSubId = 0;
             this._wmExport = null;
             this._wmNameId = 0;
-
-            this._displaySignals.push(
-                global.display.connect('window-created', (_display, win) => {
-                    if (resolveProxyAppId(win))
-                        this._attachWindow(win);
-                    else
-                        this._pushAllTracked();
-                }),
-                global.display.connect('restacked', () => this._pushAllTracked()),
-                global.display.connect('grab-op-end', (_display, win) => {
-                    const entry = win ? this._tracked.get(win) : null;
-                    if (entry)
-                        this._sendWindowState(win, entry.appId);
-                    else
-                        this._pushAllTracked();
-                }),
-            );
-
-            this._wsSignals.push(
-                global.workspace_manager.connect('active-workspace-changed', () => {
-                    this._pushAllTracked();
-                }),
-            );
-
-            this._overviewSignals.push(
-                Main.overview.connect('showing', () => this._pushAllTracked()),
-                Main.overview.connect('hiding', () => this._pushAllTracked()),
-                Main.overview.connect('hidden', () => this._pushAllTracked()),
-            );
-
-            this._wmExport = Gio.DBusExportedObject.wrapJSObject(WM_DBUS_XML, {
-                ActivateWindow: appId => this._activateWindow(appId),
-            });
-            this._wmExport.export(Gio.DBus.session, WM_DBUS_PATH);
-            this._wmNameId = Gio.bus_own_name_on_connection(
-                Gio.DBus.session,
-                WM_DBUS_NAME,
-                Gio.BusNameOwnerFlags.NONE,
-                null,
-                null,
-            );
-
-            this._dbusSubId = Gio.DBus.session.signal_subscribe(
-                DBUS_SERVICE,
-                DBUS_INTERFACE,
-                'ActivateWindow',
-                DBUS_PATH,
-                null,
-                Gio.DBusSignalFlags.NONE,
-                (_conn, _sender, _path, _iface, _signal, params) => {
-                    const [appId] = params.deepUnpack();
-                    this._activateWindow(appId);
-                },
-            );
-
-            for (const actor of global.get_window_actors()) {
-                const win = actor.meta_window;
-                if (win)
-                    this._attachWindow(win);
-            }
-
             this._hwIndicator = null;
+
             try {
-                if (Main.panel?.statusArea?.quickSettings) {
-                    this._hwIndicator = new WaycomposeHardwareIndicator(() => this.openPreferences());
-                    Main.panel.statusArea.quickSettings.addExternalIndicator(this._hwIndicator);
+                this._displaySignals.push(
+                    global.display.connect('window-created', (_display, win) => {
+                        if (!this._enabled || !win)
+                            return;
+                        try {
+                            if (resolveProxyAppId(win))
+                                this._attachWindow(win);
+                            else
+                                this._pushAllTracked();
+                        } catch (_e) {
+                            // Never allow extension errors to crash GNOME Shell.
+                        }
+                    }),
+                    global.display.connect('restacked', () => {
+                        if (this._enabled)
+                            this._pushAllTracked();
+                    }),
+                    global.display.connect('grab-op-end', (_display, win) => {
+                        if (!this._enabled)
+                            return;
+                        try {
+                            const entry = win && this._tracked ? this._tracked.get(win) : null;
+                            if (entry)
+                                this._sendWindowState(win, entry.appId);
+                            else
+                                this._pushAllTracked();
+                        } catch (_e) {
+                            // Never allow extension errors to crash GNOME Shell.
+                        }
+                    }),
+                );
+
+                this._wsSignals.push(
+                    global.workspace_manager.connect('active-workspace-changed', () => {
+                        if (this._enabled)
+                            this._pushAllTracked();
+                    }),
+                );
+
+                this._overviewSignals.push(
+                    Main.overview.connect('showing', () => {
+                        if (this._enabled)
+                            this._pushAllTracked();
+                    }),
+                    Main.overview.connect('hiding', () => {
+                        if (this._enabled)
+                            this._pushAllTracked();
+                    }),
+                    Main.overview.connect('hidden', () => {
+                        if (this._enabled)
+                            this._pushAllTracked();
+                    }),
+                );
+
+                this._wmExport = Gio.DBusExportedObject.wrapJSObject(WM_DBUS_XML, {
+                    ActivateWindow: appId => {
+                        try {
+                            return this._activateWindow(appId);
+                        } catch (_e) {
+                            return false;
+                        }
+                    },
+                });
+                this._wmExport.export(Gio.DBus.session, WM_DBUS_PATH);
+                this._wmNameId = Gio.bus_own_name_on_connection(
+                    Gio.DBus.session,
+                    WM_DBUS_NAME,
+                    Gio.BusNameOwnerFlags.NONE,
+                    null,
+                    null,
+                );
+
+                this._dbusSubId = Gio.DBus.session.signal_subscribe(
+                    DBUS_SERVICE,
+                    DBUS_INTERFACE,
+                    'ActivateWindow',
+                    DBUS_PATH,
+                    null,
+                    Gio.DBusSignalFlags.NONE,
+                    (_conn, _sender, _path, _iface, _signal, params) => {
+                        if (!this._enabled || !params)
+                            return;
+                        try {
+                            const unpacked = params.deepUnpack();
+                            if (Array.isArray(unpacked) && typeof unpacked[0] === 'string')
+                                this._activateWindow(unpacked[0]);
+                        } catch (_e) {
+                            // Ignore malformed D-Bus signal payloads.
+                        }
+                    },
+                );
+
+                for (const actor of global.get_window_actors()) {
+                    const win = actor?.meta_window;
+                    if (win)
+                        this._attachWindow(win);
                 }
-            } catch (_err) {
-                this._hwIndicator = null;
+
+                try {
+                    if (Main.panel?.statusArea?.quickSettings) {
+                        this._hwIndicator = new WaycomposeHardwareIndicator(() => this.openPreferences());
+                        Main.panel.statusArea.quickSettings.addExternalIndicator(this._hwIndicator);
+                    }
+                } catch (_err) {
+                    if (this._hwIndicator) {
+                        try {
+                            this._hwIndicator.destroy();
+                        } catch (_destroyErr) {
+                            // Ignore cleanup error.
+                        }
+                        this._hwIndicator = null;
+                    }
+                }
+            } catch (e) {
+                this.disable();
+                throw e;
             }
         }
 
         disable() {
+            this._enabled = false;
+
             if (this._hwIndicator) {
-                this._hwIndicator.destroy();
+                try {
+                    this._hwIndicator.destroy();
+                } catch (_e) {
+                    // Ignore teardown error.
+                }
                 this._hwIndicator = null;
             }
-            for (const [win, entry] of this._tracked.entries()) {
-                for (const id of entry.signalIds)
-                    win.disconnect(id);
+
+            if (this._tracked) {
+                for (const [win, entry] of Array.from(this._tracked.entries())) {
+                    for (const id of entry.signalIds)
+                        safeDisconnect(win, id);
+                }
+                this._tracked.clear();
             }
-            this._tracked.clear();
 
-            for (const id of this._displaySignals)
-                global.display.disconnect(id);
-            this._displaySignals = [];
+            if (this._displaySignals) {
+                for (const id of this._displaySignals)
+                    safeDisconnect(global.display, id);
+                this._displaySignals = [];
+            }
 
-            for (const id of this._wsSignals)
-                global.workspace_manager.disconnect(id);
-            this._wsSignals = [];
+            if (this._wsSignals) {
+                for (const id of this._wsSignals)
+                    safeDisconnect(global.workspace_manager, id);
+                this._wsSignals = [];
+            }
 
-            for (const id of this._overviewSignals)
-                Main.overview.disconnect(id);
-            this._overviewSignals = [];
+            if (this._overviewSignals) {
+                for (const id of this._overviewSignals)
+                    safeDisconnect(Main.overview, id);
+                this._overviewSignals = [];
+            }
 
             if (this._dbusSubId) {
-                Gio.DBus.session.signal_unsubscribe(this._dbusSubId);
+                try {
+                    Gio.DBus.session.signal_unsubscribe(this._dbusSubId);
+                } catch (_e) {
+                    // Ignore teardown error.
+                }
                 this._dbusSubId = 0;
             }
             if (this._wmNameId) {
-                Gio.bus_unown_name(this._wmNameId);
+                try {
+                    Gio.bus_unown_name(this._wmNameId);
+                } catch (_e) {
+                    // Ignore teardown error.
+                }
                 this._wmNameId = 0;
             }
             if (this._wmExport) {
-                this._wmExport.unexport();
+                try {
+                    this._wmExport.unexport();
+                } catch (_e) {
+                    // Ignore teardown error.
+                }
                 this._wmExport = null;
             }
         }
 
         _attachWindow(win) {
+            if (!this._enabled || !this._tracked || !win)
+                return;
             const appId = resolveProxyAppId(win);
             if (!appId || this._tracked.has(win))
                 return;
+            if (this._tracked.size >= MAX_TRACKED_WINDOWS)
+                return;
 
-            const push = () => this._sendWindowState(win, appId);
-            const signalIds = [
-                win.connect('position-changed', push),
-                win.connect('size-changed', push),
-                win.connect('notify::minimized', push),
-                win.connect('notify::appears-focused', push),
-                win.connect('workspace-changed', push),
-                win.connect('unmanaged', () => {
-                    this._detachWindow(win);
-                    this._sendClosed(appId);
-                }),
-            ];
+            const push = () => {
+                if (this._enabled)
+                    this._sendWindowState(win, appId);
+            };
+            const signalIds = [];
+            try {
+                signalIds.push(
+                    win.connect('position-changed', push),
+                    win.connect('size-changed', push),
+                    win.connect('notify::minimized', push),
+                    win.connect('notify::appears-focused', push),
+                    win.connect('workspace-changed', push),
+                    win.connect('unmanaged', () => {
+                        this._detachWindow(win);
+                        if (this._enabled)
+                            this._sendClosed(appId);
+                    }),
+                );
+            } catch (_e) {
+                for (const id of signalIds)
+                    safeDisconnect(win, id);
+                return;
+            }
 
             this._tracked.set(win, { appId, signalIds });
             push();
         }
 
         _detachWindow(win) {
+            if (!this._tracked)
+                return;
             const entry = this._tracked.get(win);
             if (!entry)
                 return;
-            for (const id of entry.signalIds)
-                win.disconnect(id);
             this._tracked.delete(win);
+            for (const id of entry.signalIds)
+                safeDisconnect(win, id);
         }
 
         _isWorkspaceVisible(win) {
-            if (!win || win.minimized)
+            if (!win)
                 return false;
-            if (win.is_on_all_workspaces())
-                return true;
-            const activeWs = global.workspace_manager.get_active_workspace();
-            return activeWs ? win.located_on_workspace(activeWs) : true;
+            try {
+                if (win.minimized)
+                    return false;
+                if (win.is_on_all_workspaces())
+                    return true;
+                const activeWs = global.workspace_manager.get_active_workspace();
+                return activeWs ? win.located_on_workspace(activeWs) : true;
+            } catch (_e) {
+                return false;
+            }
         }
 
         _computeOccluders(win, clipRect) {
             const occluders = [];
-            const activeWs = global.workspace_manager.get_active_workspace();
-            const allWindows = global.display.list_all_windows();
-            const ordered = global.display.sort_windows_by_stacking(allWindows);
+            let ordered = [];
+            let activeWs = null;
+            try {
+                activeWs = global.workspace_manager.get_active_workspace();
+                const allWindows = global.display.list_all_windows();
+                ordered = global.display.sort_windows_by_stacking(allWindows);
+            } catch (_e) {
+                return occluders;
+            }
 
             let foundSelf = false;
             for (const other of ordered) {
+                if (!other)
+                    continue;
                 if (other === win) {
                     foundSelf = true;
                     continue;
                 }
-                if (!foundSelf || other.minimized || other.is_hidden?.())
+                if (!foundSelf)
                     continue;
-                const wt = other.get_window_type();
-                if (wt === Meta.WindowType.DESKTOP)
-                    continue;
-                if (!other.is_on_all_workspaces() && activeWs && !other.located_on_workspace(activeWs))
-                    continue;
-                const rect = other.get_frame_rect();
-                const hit = intersectRect(clipRect, rect);
-                if (hit)
-                    occluders.push(hit);
+                if (occluders.length >= MAX_OCCLUDERS)
+                    break;
+                try {
+                    if (other.minimized || other.is_hidden?.())
+                        continue;
+                    const wt = other.get_window_type();
+                    if (wt === Meta.WindowType.DESKTOP)
+                        continue;
+                    if (!other.is_on_all_workspaces() && activeWs && !other.located_on_workspace(activeWs))
+                        continue;
+                    const rect = other.get_frame_rect();
+                    const hit = intersectRect(clipRect, rect);
+                    if (hit)
+                        occluders.push(hit);
+                } catch (_e) {
+                    // Skip disposed or transient windows.
+                }
             }
 
-            if (Main.panel?.visible) {
-                const [px, py] = Main.panel.get_transformed_position();
-                const [pw, ph] = Main.panel.get_transformed_size();
-                const hit = intersectRect(clipRect, { x: px, y: py, width: pw, height: ph });
-                if (hit)
-                    occluders.push(hit);
+            if (occluders.length < MAX_OCCLUDERS && Main.panel?.visible) {
+                try {
+                    const [px, py] = Main.panel.get_transformed_position();
+                    const [pw, ph] = Main.panel.get_transformed_size();
+                    const hit = intersectRect(clipRect, { x: px, y: py, width: pw, height: ph });
+                    if (hit)
+                        occluders.push(hit);
+                } catch (_e) {
+                    // Panel may be unallocated during lock/unlock or teardown.
+                }
             }
 
             return occluders;
         }
 
         _sendWindowState(win, appId) {
-            if (!win || !appId)
+            if (!this._enabled || !win || typeof appId !== 'string' || appId.length === 0)
                 return;
-            const frame = win.get_frame_rect();
-            if (!frame || frame.width <= 0 || frame.height <= 0)
-                return;
-            const client = typeof win.frame_rect_to_client_rect === 'function'
-                ? (win.frame_rect_to_client_rect(frame) || frame)
-                : frame;
 
-            const fx = Math.round(frame.x);
-            const fy = Math.round(frame.y);
-            const fw = Math.max(1, Math.round(frame.width));
-            const fh = Math.max(1, Math.round(frame.height));
-            const cx = Math.round(client.x);
-            const cy = Math.round(client.y);
-            const cw = Math.max(1, Math.round(client.width));
-            const ch = Math.max(1, Math.round(client.height));
-            const active = !!win.appears_focused;
-            const minimized = !!win.minimized;
+            let frame;
+            let client;
+            let active;
+            let minimized;
+            try {
+                frame = win.get_frame_rect();
+                if (!frame)
+                    return;
+                client = typeof win.frame_rect_to_client_rect === 'function'
+                    ? (win.frame_rect_to_client_rect(frame) || frame)
+                    : frame;
+                active = !!win.appears_focused;
+                minimized = !!win.minimized;
+            } catch (_e) {
+                this._detachWindow(win);
+                return;
+            }
+
+            const fx = clampInt32(frame.x);
+            const fy = clampInt32(frame.y);
+            const rawFw = clampInt32(frame.width);
+            const rawFh = clampInt32(frame.height);
+            if (fx === null || fy === null || rawFw === null || rawFh === null || rawFw <= 0 || rawFh <= 0)
+                return;
+
+            const fw = Math.max(1, rawFw);
+            const fh = Math.max(1, rawFh);
+
+            const rawCx = client ? clampInt32(client.x) : null;
+            const rawCy = client ? clampInt32(client.y) : null;
+            const rawCw = client ? clampInt32(client.width) : null;
+            const rawCh = client ? clampInt32(client.height) : null;
+            const validClient = rawCx !== null && rawCy !== null
+                && rawCw !== null && rawCh !== null && rawCw > 0 && rawCh > 0;
+            const cx = validClient ? rawCx : fx;
+            const cy = validClient ? rawCy : fy;
+            const cw = validClient ? Math.max(1, rawCw) : fw;
+            const ch = validClient ? Math.max(1, rawCh) : fh;
+
             const workspaceVisible = this._isWorkspaceVisible(win);
-            const overviewActive = !!Main.overview.visible;
+            const overviewActive = !!(Main.overview?.visible);
             const occluders = workspaceVisible && !overviewActive
                 ? this._computeOccluders(win, { x: cx, y: cy, width: cw, height: ch })
                 : [];
 
-            Gio.DBus.session.call(
-                DBUS_SERVICE,
-                DBUS_PATH,
-                DBUS_INTERFACE,
-                'WindowState',
-                new GLib.Variant('(siiiiiiiibbbbs)', [
-                    appId,
-                    fx, fy, fw, fh,
-                    cx, cy, cw, ch,
-                    active,
-                    minimized,
-                    workspaceVisible,
-                    overviewActive,
-                    JSON.stringify(occluders),
-                ]),
-                null,
-                Gio.DBusCallFlags.NO_AUTO_START,
-                -1,
-                null,
-                null,
-            );
+            try {
+                Gio.DBus.session.call(
+                    DBUS_SERVICE,
+                    DBUS_PATH,
+                    DBUS_INTERFACE,
+                    'WindowState',
+                    new GLib.Variant('(siiiiiiiibbbbs)', [
+                        appId,
+                        fx, fy, fw, fh,
+                        cx, cy, cw, ch,
+                        active,
+                        minimized,
+                        workspaceVisible,
+                        overviewActive,
+                        JSON.stringify(occluders),
+                    ]),
+                    null,
+                    Gio.DBusCallFlags.NO_AUTO_START,
+                    -1,
+                    null,
+                    null,
+                );
+            } catch (_e) {
+                // Session bus may be unavailable during shutdown.
+            }
         }
 
         _sendClosed(appId) {
-            Gio.DBus.session.call(
-                DBUS_SERVICE,
-                DBUS_PATH,
-                DBUS_INTERFACE,
-                'WindowClosed',
-                new GLib.Variant('(s)', [appId]),
-                null,
-                Gio.DBusCallFlags.NO_AUTO_START,
-                -1,
-                null,
-                null,
-            );
+            if (typeof appId !== 'string' || appId.length === 0)
+                return;
+            try {
+                Gio.DBus.session.call(
+                    DBUS_SERVICE,
+                    DBUS_PATH,
+                    DBUS_INTERFACE,
+                    'WindowClosed',
+                    new GLib.Variant('(s)', [appId]),
+                    null,
+                    Gio.DBusCallFlags.NO_AUTO_START,
+                    -1,
+                    null,
+                    null,
+                );
+            } catch (_e) {
+                // Session bus may be unavailable during shutdown.
+            }
         }
 
         _pushAllTracked() {
-            for (const [win, entry] of this._tracked.entries())
-                this._sendWindowState(win, entry.appId);
+            if (!this._enabled || !this._tracked)
+                return;
+            for (const [win, entry] of Array.from(this._tracked.entries())) {
+                try {
+                    this._sendWindowState(win, entry.appId);
+                } catch (_e) {
+                    this._detachWindow(win);
+                }
+            }
         }
 
         _activateWindow(appId) {
-            if (typeof appId !== 'string' || appId.length === 0)
+            if (!this._enabled || !this._tracked || typeof appId !== 'string' || appId.length === 0)
                 return false;
             const targetNorm = normalizeProxyId(appId);
-            for (const [win, entry] of this._tracked.entries()) {
+            for (const [win, entry] of Array.from(this._tracked.entries())) {
                 if (entry.appId === appId || normalizeProxyId(entry.appId) === targetNorm) {
-                    const now = global.get_current_time();
-                    if (win.minimized)
-                        win.unminimize();
-                    const ws = win.get_workspace();
-                    if (ws)
-                        ws.activate(now);
-                    Main.activateWindow(win, now);
-                    this._sendWindowState(win, entry.appId);
-                    return true;
+                    try {
+                        const now = global.get_current_time();
+                        if (win.minimized)
+                            win.unminimize();
+                        const ws = win.get_workspace();
+                        if (ws)
+                            ws.activate(now);
+                        Main.activateWindow(win, now);
+                        this._sendWindowState(win, entry.appId);
+                        return true;
+                    } catch (_e) {
+                        this._detachWindow(win);
+                    }
                 }
             }
             return false;
@@ -1941,7 +2297,7 @@ let
     # Zero-window click-to-launch latency probe + AT-SPI2 automated UI test suite.
     cat > "$out/usr/bin/waycompose-launch-probe" <<'EOF'
     #!${guestApps.python3}/bin/python3 -S
-    import json, os, sys, time
+    import json, os, sys, tempfile, time
     out = os.environ.get("WC_LAUNCH_PROBE_OUT") or "/tmp/wc-launch-probe.json"
     payload = {
         "clock_monotonic_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC),
@@ -1949,10 +2305,20 @@ let
         "pid": os.getpid(),
         "argv": sys.argv,
     }
-    tmp = out + ".tmp." + str(os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f)
-    os.replace(tmp, out)
+    out_dir = os.path.dirname(os.path.abspath(out))
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out_dir, prefix=".wc-launch-probe.", delete=False) as f:
+            tmp = f.name
+            json.dump(payload, f)
+        os.replace(tmp, out)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     EOF
     chmod +x "$out/usr/bin/waycompose-launch-probe"
     cat > "$out/usr/share/applications/waycompose-launch-probe.desktop" <<'EOF'
@@ -2131,9 +2497,10 @@ let
     const waylandDisplay = waylandOverride ?? (GLib.getenv("WAYLAND_DISPLAY") || "");
     const envVpid = Number.parseInt(GLib.getenv("HL_CALLER_VPID") || "", 10);
     const selfVpid = new Gio.Credentials().get_unix_pid();
-    const callerVpid = Number.isFinite(callerVpidOverride)
+    const isValidVpid = v => Number.isInteger(v) && v >= 0 && v <= 0x7fffffff;
+    const callerVpid = isValidVpid(callerVpidOverride)
       ? callerVpidOverride
-      : (Number.isFinite(envVpid) && envVpid > 0 ? envVpid : selfVpid);
+      : (isValidVpid(envVpid) && envVpid > 0 ? envVpid : (isValidVpid(selfVpid) ? selfVpid : 0));
     const enc = new TextEncoder();
     const parts = [];
     const pushU16 = v => { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, v, true); parts.push(b); };
@@ -2152,14 +2519,24 @@ let
     new DataView(frame.buffer).setUint32(0, bodyLen, true);
     let off = 4;
     for (const p of parts) { frame.set(p, off); off += p.length; }
+    const MAX_REPLY_BYTES = 1048576;
+    function readExact(ins, total) {
+      const out = new Uint8Array(total);
+      let got = 0;
+      while (got < total) {
+        const chunk = ins.read_bytes(total - got, null).toArray();
+        if (chunk.length === 0) return null;
+        out.set(chunk, got);
+        got += chunk.length;
+      }
+      return out;
+    }
     const client = new Gio.SocketClient();
     let conn = null;
     let lastErr = null;
-    let connectedPath = tryPaths[0];
     for (const p of tryPaths) {
       try {
         conn = client.connect(Gio.UnixSocketAddress.new(p), null);
-        connectedPath = p;
         break;
       } catch (e) {
         lastErr = e;
@@ -2169,24 +2546,34 @@ let
       printerr("wc-macos-app-launch: failed to connect to " + tryPaths.join(", ") + ": " + (lastErr ? lastErr.message : "no socket"));
       imports.system.exit(1);
     }
-    void connectedPath;
-    conn.get_output_stream().write_all(frame, null);
-    const ins = conn.get_input_stream();
-    const hdr = ins.read_bytes(4, null).toArray();
-    if (hdr.length < 4) { printerr("wc-macos-app-launch: truncated reply"); imports.system.exit(1); }
-    const replyLen = new DataView(hdr.buffer, hdr.byteOffset, 4).getUint32(0, true);
-    const reply = ins.read_bytes(replyLen, null).toArray();
-    const dv = new DataView(reply.buffer, reply.byteOffset, reply.byteLength);
-    const status = dv.getInt32(0, true);
-    if (status !== 0) {
-      printerr("wc-macos-app-launch: failed to launch " + appPath + ": errno=" + status);
+    try {
+      conn.get_output_stream().write_all(frame, null);
+      const ins = conn.get_input_stream();
+      const hdr = readExact(ins, 4);
+      if (!hdr) { printerr("wc-macos-app-launch: truncated reply header"); imports.system.exit(1); }
+      const replyLen = new DataView(hdr.buffer, hdr.byteOffset, 4).getUint32(0, true);
+      if (replyLen < 4 || replyLen > MAX_REPLY_BYTES) {
+        printerr("wc-macos-app-launch: invalid reply length " + replyLen);
+        imports.system.exit(1);
+      }
+      const reply = readExact(ins, replyLen);
+      if (!reply) { printerr("wc-macos-app-launch: truncated reply body"); imports.system.exit(1); }
+      const dv = new DataView(reply.buffer, reply.byteOffset, reply.byteLength);
+      const status = dv.getInt32(0, true);
+      if (status !== 0) {
+        printerr("wc-macos-app-launch: failed to launch " + appPath + ": errno=" + status);
+        imports.system.exit(1);
+      }
+      if (verbose && reply.byteLength >= 12) {
+        const hostPid = dv.getInt32(8, true);
+        print("launched pid=" + hostPid);
+      }
+    } catch (e) {
+      printerr("wc-macos-app-launch: IPC error: " + (e && e.message ? e.message : e));
       imports.system.exit(1);
+    } finally {
+      try { conn.close(null); } catch (_e) {}
     }
-    if (verbose && reply.byteLength >= 12) {
-      const hostPid = dv.getInt32(8, true);
-      print("launched pid=" + hostPid);
-    }
-    conn.close(null);
     EOF
     cat > "$out/usr/bin/wc-macos-app-launch" <<'EOF'
     #!${guestApps.bashInteractive}/bin/bash
@@ -2527,7 +2914,11 @@ let
     import GLibUnix from 'gi://GLibUnix';
 
     const [uidStr, outPath] = ARGV;
-    const uid = Number.parseInt(uidStr, 10);
+    const uid = Number.parseInt(uidStr || "", 10);
+    if (!/^[0-9]+$/.test(uidStr || "") || !Number.isInteger(uid) || uid < 0 || uid > 0xffffffff || !outPath) {
+      printerr("wc-logind-session: usage: wc-logind-session.mjs <uid> <out-path>");
+      imports.system.exit(2);
+    }
     const bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, null);
     const params = new GLib.Variant('(uusssssussbssa(sv))', [
       uid, 0, "waycompose", "wayland", "user", "gnome", "seat0",
@@ -2647,12 +3038,21 @@ let
       </interface>
     </node>`;
 
+    const MAX_UNIT_NAME_LEN = 256;
+    const MAX_UNITS = 1024;
+    const utf8Enc = new TextEncoder();
+
+    function isValidUnitName(name) {
+      return typeof name === "string" && name.length > 0 && name.length <= MAX_UNIT_NAME_LEN && !name.includes("\0");
+    }
+
     function unitPathFromName(name) {
       let out = "/org/freedesktop/systemd1/unit/";
-      for (let i = 0; i < name.length; i++) {
-        const c = name.charCodeAt(i);
+      const bytes = utf8Enc.encode(name);
+      for (let i = 0; i < bytes.length; i++) {
+        const c = bytes[i];
         const isAlnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
-        if (isAlnum) out += name[i];
+        if (isAlnum) out += String.fromCharCode(c);
         else out += "_" + c.toString(16).padStart(2, "0");
       }
       return out;
@@ -2660,7 +3060,28 @@ let
 
     const bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, null);
     let nextJobId = 1;
+    function allocJobId() {
+      const id = nextJobId;
+      nextJobId = nextJobId >= 0xffffffff ? 1 : nextJobId + 1;
+      return id;
+    }
     const units = new Map();
+    const STATIC_UNITS = new Set([
+      "poweroff.target",
+      "reboot.target",
+      "halt.target",
+      "kexec.target",
+      "soft-reboot.target",
+      "suspend.target",
+      "hibernate.target",
+      "hybrid-sleep.target",
+      "suspend-then-hibernate.target",
+      "sleep.target",
+      "shutdown.target",
+      "exit.target",
+      "graphical.target",
+      "multi-user.target",
+    ]);
     let mgrExported = null;
 
     const HOST_POWER_DISABLED_MSG =
@@ -2691,11 +3112,32 @@ let
       return parseEnvBool(GLib.getenv("WC_MAC_SOLE_WM")) === true;
     }
 
+    function removeUnit(name) {
+      if (STATIC_UNITS.has(name)) return;
+      const u = units.get(name);
+      if (!u) return;
+      units.delete(name);
+      for (const exp of u.exports) {
+        try { exp.unexport(); } catch (_e) {}
+      }
+      u.exports.length = 0;
+    }
+
     function ensureUnit(name, active) {
+      if (!isValidUnitName(name)) return null;
       let u = units.get(name);
       if (u) {
         u.active = active;
         return u;
+      }
+      if (units.size >= MAX_UNITS) {
+        for (const [k, v] of Array.from(units.entries())) {
+          if (!v.active && !STATIC_UNITS.has(k)) {
+            removeUnit(k);
+            if (units.size < MAX_UNITS) break;
+          }
+        }
+        if (units.size >= MAX_UNITS) return null;
       }
       const path = unitPathFromName(name);
       u = { name, path, active, exports: [] };
@@ -2721,16 +3163,18 @@ let
 
     function emitJobDone(jobId, jobPath, unitName, removedPath) {
       GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-        mgrExported.emit_signal(
-          "JobRemoved",
-          new GLib.Variant("(uoss)", [jobId, jobPath, unitName, "done"]),
-        );
-        if (removedPath) {
+        try {
           mgrExported.emit_signal(
-            "UnitRemoved",
-            new GLib.Variant("(so)", [unitName, removedPath]),
+            "JobRemoved",
+            new GLib.Variant("(uoss)", [jobId, jobPath, unitName, "done"]),
           );
-        }
+          if (removedPath) {
+            mgrExported.emit_signal(
+              "UnitRemoved",
+              new GLib.Variant("(so)", [unitName, removedPath]),
+            );
+          }
+        } catch (_e) {}
         return GLib.SOURCE_REMOVE;
       });
     }
@@ -2746,6 +3190,10 @@ let
       ResetFailed() {},
       ResetFailedUnit(_name) {},
       StartUnitAsync([name, _mode], invocation) {
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
         if (POWER_TARGETS.has(name)) {
           bus.call(
             "org.waycompose.Hardware",
@@ -2761,7 +3209,7 @@ let
               try {
                 conn.call_finish(res);
                 ensureUnit(name, true);
-                const jobId = nextJobId++;
+                const jobId = allocJobId();
                 const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
                 invocation.return_value(new GLib.Variant("(o)", [jobPath]));
                 emitJobDone(jobId, jobPath, name, null);
@@ -2788,27 +3236,52 @@ let
           );
           return;
         }
-        ensureUnit(name, true);
-        const jobId = nextJobId++;
+        const u = ensureUnit(name, true);
+        if (!u) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.Failed", "Unit table limit reached.");
+          return;
+        }
+        const jobId = allocJobId();
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
         invocation.return_value(new GLib.Variant("(o)", [jobPath]));
         emitJobDone(jobId, jobPath, name, null);
       },
       StartTransientUnitAsync([name, _mode, _props, _aux], invocation) {
-        ensureUnit(name, true);
-        const jobId = nextJobId++;
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
+        const u = ensureUnit(name, true);
+        if (!u) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.Failed", "Unit table limit reached.");
+          return;
+        }
+        const jobId = allocJobId();
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
         invocation.return_value(new GLib.Variant("(o)", [jobPath]));
         emitJobDone(jobId, jobPath, name, null);
       },
       StopUnitAsync([name, _mode], invocation) {
-        const u = ensureUnit(name, false);
-        const jobId = nextJobId++;
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
+        const u = units.get(name);
+        const removedPath = u ? u.path : unitPathFromName(name);
+        if (u) {
+          u.active = false;
+          removeUnit(name);
+        }
+        const jobId = allocJobId();
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
         invocation.return_value(new GLib.Variant("(o)", [jobPath]));
-        emitJobDone(jobId, jobPath, name, u.path);
+        emitJobDone(jobId, jobPath, name, removedPath);
       },
       GetUnitAsync([name], invocation) {
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
         const u = units.get(name);
         if (!u || !u.active) {
           invocation.return_dbus_error(
@@ -2820,8 +3293,16 @@ let
         invocation.return_value(new GLib.Variant("(o)", [u.path]));
       },
       LoadUnitAsync([name], invocation) {
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
         const u = units.get(name);
         const ensured = ensureUnit(name, u ? u.active : false);
+        if (!ensured) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.Failed", "Unit table limit reached.");
+          return;
+        }
         invocation.return_value(new GLib.Variant("(o)", [ensured.path]));
       },
       ListUnitsAsync(_params, invocation) {
@@ -2874,6 +3355,10 @@ let
       }
       if (sessionUidStr && sessionOutPath) {
         const uid = Number.parseInt(sessionUidStr, 10);
+        if (!/^[0-9]+$/.test(sessionUidStr) || !Number.isInteger(uid) || uid < 0 || uid > 0xffffffff) {
+          printerr("wc-systemd1-shim: invalid session uid: " + sessionUidStr);
+          return;
+        }
         const params = new GLib.Variant("(uusssssussbssa(sv))", [
           uid, 0, "waycompose", "wayland", "user", sessionDesktop, "seat0",
           0, "", "", false, "", "", [],
@@ -3045,6 +3530,22 @@ let
       perl_bin=/usr/bin/perl
       [[ -x "$perl_bin" ]] || perl_bin=$(command -v perl 2>/dev/null || true)
 
+      ere_escape() {
+        printf '%s' "$1" | sed 's/[][\.^$*+?{}|()\\]/\\&/g'
+      }
+
+      atomic_write_line() {
+        local dest="$1" val="$2" dir tmp
+        dir=$(dirname -- "$dest")
+        tmp=$(mktemp "$dir/.wc-tmp.XXXXXX") || return 1
+        if printf '%s\n' "$val" > "$tmp"; then
+          mv -f -- "$tmp" "$dest"
+        else
+          rm -f -- "$tmp"
+          return 1
+        fi
+      }
+
       probe_unix_sockets() {
         [[ -n "$perl_bin" ]] || return 1
         "$perl_bin" -MIO::Socket::UNIX -e '
@@ -3105,6 +3606,13 @@ let
       wc_session_id="waycompose-gnome-$$"
       export WC_SESSION_ID="$wc_session_id"
       gnome_res="''${HL_GNOME_RES:-1280x800}"
+      if [[ ! "$gnome_res" =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]]; then
+        echo "darwin-subsystem-linux-gnome: invalid HL_GNOME_RES='$gnome_res' (expected WxH)" >&2
+        exit 2
+      fi
+      gnome_root_re="$(ere_escape "$gnome_root")"
+      mgr_sock_re="$(ere_escape "$mgr_sock")"
+      bridge_sock_re="$(ere_escape "$bridge_sock")"
       # Tear down any stale GNOME-scoped processes left by an interrupted prior run
       # before starting a fresh session (strictly scoped to $gnome_root).
       if [[ -d "$gnome_root" && ( -s "$gnome_root/wc-hl-gnome.mgr.pid" || -S "$mgr_sock" || -S "$bridge_sock" || -S "$gnome_root/run/dbus/system_bus_socket" ) ]]; then
@@ -3112,28 +3620,28 @@ let
         stale_pids=()
         if [[ -s "$gnome_root/wc-hl-gnome.mgr.pid" ]]; then
           old_mgr="$(tr -d '\r\n' < "$gnome_root/wc-hl-gnome.mgr.pid" 2>/dev/null || true)"
-          [[ "$old_mgr" =~ ^[0-9]+$ ]] && kill -0 "$old_mgr" 2>/dev/null && stale_pids+=("$old_mgr")
+          [[ "$old_mgr" =~ ^[1-9][0-9]*$ && "$old_mgr" != "1" && "$old_mgr" != "$$" ]] && kill -0 -- "$old_mgr" 2>/dev/null && stale_pids+=("$old_mgr")
         fi
-        stale_pat="^/[^ ]*/bin/hl(-c|-rust)? .*$gnome_root/|wc-hl-manager.*$mgr_sock|wc-macos-window-bridge.*$bridge_sock|wc-macos-hw-dbus.*$gnome_root/run/dbus/system_bus_socket|wc-macos-hw-helper.*$gnome_root/run/hw-sidecar.sock"
+        stale_pat="^/[^ ]*/bin/hl(-c|-rust)? .*''${gnome_root_re}/|wc-hl-manager.*''${mgr_sock_re}|wc-macos-window-bridge.*''${bridge_sock_re}|wc-macos-hw-dbus.*''${gnome_root_re}/run/dbus/system_bus_socket|wc-macos-hw-helper.*''${gnome_root_re}/run/hw-sidecar\\.sock"
         while IFS= read -r spid; do
-          [[ -n "$spid" && "$spid" != "$$" ]] && stale_pids+=("$spid")
+          [[ "$spid" =~ ^[1-9][0-9]*$ && "$spid" != "1" && "$spid" != "$$" ]] && stale_pids+=("$spid")
         done < <(
           {
-            pgrep -f "$stale_pat" 2>/dev/null || true
+            pgrep -u "$uid" -f "$stale_pat" 2>/dev/null || true
             find_container_env_pids "$mgr_sock"
           } | sort -u
         )
         if (( ''${#stale_pids[@]} )); then
-          kill -TERM "''${stale_pids[@]}" 2>/dev/null || true
+          kill -TERM -- "''${stale_pids[@]}" 2>/dev/null || true
           for _ in $(seq 1 15); do
             still=0
             for spid in "''${stale_pids[@]}"; do
-              kill -0 "$spid" 2>/dev/null && { still=1; break; }
+              kill -0 -- "$spid" 2>/dev/null && { still=1; break; }
             done
             [[ "$still" == "0" ]] && break
             sleep 0.05
           done
-          kill -KILL "''${stale_pids[@]}" 2>/dev/null || true
+          kill -KILL -- "''${stale_pids[@]}" 2>/dev/null || true
         fi
       fi
       mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME/.config"
@@ -3231,9 +3739,12 @@ let
         unset HL_CONTAINER_SOCKET
         # Notify wc-macos-window-bridge of session logout so session-launched
         # macOS apps tagged with WC_SESSION_ID are cleaned up before teardown.
-        if [[ -S "$bridge_sock" ]]; then
-          /usr/bin/perl -MIO::Socket::UNIX -e '
+        if [[ -S "$bridge_sock" && -n "$perl_bin" ]]; then
+          "$perl_bin" -MIO::Socket::UNIX -e '
             my ($sock, $sid) = @ARGV;
+            $sid =~ s/[\r\n]//g;
+            $sid =~ s/\\/\\\\/g;
+            $sid =~ s/"/\\"/g;
             alarm 2;
             my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $sock, Timeout => 2) or exit 0;
             print $s qq({"cmd":"session_logout","session_id":"$sid"}\n);
@@ -3281,41 +3792,43 @@ let
         local -a leftovers=()
         local pat lpid
         while IFS= read -r lpid; do
-          [[ -n "$lpid" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
+          [[ "$lpid" =~ ^[1-9][0-9]*$ && "$lpid" != "1" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
         done < <(
           {
             for pat in \
-              "^/[^ ]*/bin/hl(-c|-rust)? .*$gnome_root/" \
-              "wc-hl-manager.*$mgr_sock" \
-              "wc-macos-window-bridge.*$bridge_sock" \
-              "wc-macos-hw-dbus.*$gnome_root/run/dbus/system_bus_socket"; do
-              pgrep -f "$pat" 2>/dev/null || true
+              "^/[^ ]*/bin/hl(-c|-rust)? .*''${gnome_root_re}/" \
+              "wc-hl-manager.*''${mgr_sock_re}" \
+              "wc-macos-window-bridge.*''${bridge_sock_re}" \
+              "wc-macos-hw-dbus.*''${gnome_root_re}/run/dbus/system_bus_socket"; do
+              pgrep -u "$uid" -f -- "$pat" 2>/dev/null || true
             done
             find_container_env_pids "$mgr_sock"
           } | sort -u
         )
         if (( ''${#leftovers[@]} )); then
-          kill -TERM "''${leftovers[@]}" 2>/dev/null || true
+          kill -TERM -- "''${leftovers[@]}" 2>/dev/null || true
           sleep 0.2
-          kill -KILL "''${leftovers[@]}" 2>/dev/null || true
+          kill -KILL -- "''${leftovers[@]}" 2>/dev/null || true
         fi
         if [[ "$(uname -s)" == "Darwin" ]]; then
           for _ in $(seq 1 10); do
-            pgrep -f "wc-macos-hw-helper.*$gnome_root/run/hw-sidecar.sock" >/dev/null 2>&1 || break
+            pgrep -u "$uid" -f -- "wc-macos-hw-helper.*''${gnome_root_re}/run/hw-sidecar\\.sock" >/dev/null 2>&1 || break
             sleep 0.05
           done
-          if pgrep -f "wc-macos-hw-helper.*$gnome_root/run/hw-sidecar.sock" >/dev/null 2>&1; then
-            pkill -TERM -f "wc-macos-hw-helper.*$gnome_root/run/hw-sidecar.sock" 2>/dev/null || true
+          if pgrep -u "$uid" -f -- "wc-macos-hw-helper.*''${gnome_root_re}/run/hw-sidecar\\.sock" >/dev/null 2>&1; then
+            pkill -u "$uid" -TERM -f -- "wc-macos-hw-helper.*''${gnome_root_re}/run/hw-sidecar\\.sock" 2>/dev/null || true
             sleep 0.2
-            pkill -KILL -f "wc-macos-hw-helper.*$gnome_root/run/hw-sidecar.sock" 2>/dev/null || true
+            pkill -u "$uid" -KILL -f -- "wc-macos-hw-helper.*''${gnome_root_re}/run/hw-sidecar\\.sock" 2>/dev/null || true
           fi
         fi
         # Clean ONLY GNOME's isolated container subdir, leaving host $session and $session/kde intact.
-        chmod -R u+rwx -- "$gnome_root" 2>/dev/null || true
-        rm -rf -- "$gnome_root/run" "$gnome_root/tmp" "$gnome_root/shm" "$gnome_root/runtime" "$gnome_root/binfmt"
-        rm -f "$gnome_root/wc-hl-gnome.mgr.pid" "$mgr_sock" "$bridge_sock"
-        if [[ "$status" == "0" ]]; then
-          rm -rf -- "$gnome_root"
+        if [[ -d "$gnome_root" && ! -L "$gnome_root" ]]; then
+          chmod -R u+rwx -- "$gnome_root" 2>/dev/null || true
+          rm -rf -- "$gnome_root/run" "$gnome_root/tmp" "$gnome_root/shm" "$gnome_root/runtime" "$gnome_root/binfmt"
+          rm -f -- "$gnome_root/wc-hl-gnome.mgr.pid" "$mgr_sock" "$bridge_sock"
+          if [[ "$status" == "0" ]]; then
+            rm -rf -- "$gnome_root"
+          fi
         fi
         exit "$status"
       }
@@ -3406,6 +3919,7 @@ let
           mkdir -p "$hw_helper_dir"
           if [[ ! -s "$hw_helper_pem" ]]; then
             hw_helper_tmp_dir=$(mktemp -d "$hw_helper_dir/.signing.XXXXXX")
+            trap 'if [[ -n "''${hw_helper_tmp_dir:-}" ]]; then rm -rf -- "$hw_helper_tmp_dir" || true; fi' EXIT
             chmod 700 "$hw_helper_tmp_dir"
             cat > "$hw_helper_tmp_dir/openssl.cnf" <<'OPENSSL_EOF'
       [req]
@@ -3433,7 +3947,9 @@ let
             else
               echo "darwin-subsystem-linux-gnome: warning: failed to generate persistent signing certificate at $hw_helper_pem" >&2
             fi
-            rm -rf "$hw_helper_tmp_dir"
+            rm -rf -- "$hw_helper_tmp_dir"
+            hw_helper_tmp_dir=""
+            trap - EXIT
           fi
           hw_helper_needs_install=0
           if [[ ! -x "$hw_helper_bin" ]]; then
@@ -3451,14 +3967,14 @@ let
                 if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
                   hw_helper_needs_install=1
                 else
-                  printf '%s\n' "$hw_helper_stamp" > "$hw_helper_verified_file"
+                  atomic_write_line "$hw_helper_verified_file" "$hw_helper_stamp"
                 fi
               fi
             fi
           fi
           if [[ "$hw_helper_needs_install" == "1" ]]; then
             if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
-              chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+              [[ ! -L "$hw_helper_app" ]] && chmod -R u+w -- "$hw_helper_app" 2>/dev/null || true
               find "$hw_helper_app" -depth -delete
             fi
             cp -R "$hw_helper_src" "$hw_helper_app"
@@ -3469,12 +3985,12 @@ let
               if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
                 echo "darwin-subsystem-linux-gnome: warning: unexpected designated requirement on $hw_helper_app: $hw_helper_dr" >&2
               else
-                printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+                atomic_write_line "$hw_helper_rev_file" "$hw_helper_rev"
                 hw_helper_mtime="$(stat -f '%m:%z' "$hw_helper_bin" "$hw_helper_plist" 2>/dev/null | tr '\n' ':' || echo 0)"
-                printf '%s\n' "''${hw_helper_rev}:''${hw_helper_mtime}" > "$hw_helper_verified_file"
+                atomic_write_line "$hw_helper_verified_file" "''${hw_helper_rev}:''${hw_helper_mtime}"
               fi
             else
-              printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+              atomic_write_line "$hw_helper_rev_file" "$hw_helper_rev"
             fi
           fi
           hw_dbus_env+=(
@@ -3693,8 +4209,8 @@ let
                 if [ -n "$a11y_addr" ]; then
                   extra_a11y=("AT_SPI_BUS_ADDRESS=$a11y_addr")
                 fi
-                ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/'"$uid"'/bus" "''${extra_a11y[@]}" >/dev/null 2>&1 || true
-              ' || true
+                ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY=wayland-0 "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$1/bus" "''${extra_a11y[@]}" >/dev/null 2>&1 || true
+              ' -- "$uid" || true
             bridge_extra_args=()
             if ${hlContainerTools}/bin/wc-macos-window-bridge --help 2>&1 | grep -q -- '--dictation-focus-socket'; then
               bridge_extra_args+=(--dictation-focus-socket "$gnome_root/run/dictation-focus.sock")
@@ -3753,11 +4269,17 @@ let
         if [[ "$settle_secs" =~ ^[0-9]+$ ]] && (( settle_secs > 3 )); then
           sleep $((settle_secs - 3))
         fi
-        local req_tmp="''${WC_IDLE_CPU_REQUEST_FILE}.tmp.$$"
-        rm -f "$WC_IDLE_CPU_RESULT_FILE" "$req_tmp"
-        printf '%s\n' "$label" > "$req_tmp"
-        mv -f "$req_tmp" "$WC_IDLE_CPU_REQUEST_FILE"
+        local req_dir req_tmp
+        req_dir=$(dirname -- "$WC_IDLE_CPU_REQUEST_FILE")
+        rm -f -- "$WC_IDLE_CPU_RESULT_FILE"
+        req_tmp=$(mktemp "$req_dir/.idle-cpu-req.XXXXXX")
+        printf '%s\n' "$label" > "$req_tmp" || { rm -f -- "$req_tmp"; return 1; }
+        mv -f -- "$req_tmp" "$WC_IDLE_CPU_REQUEST_FILE"
         local wait_secs="''${WC_IDLE_CPU_WAIT_SECS:-60}"
+        if [[ ! "$wait_secs" =~ ^[0-9]+$ ]]; then
+          echo "[live-idle-cpu] ERROR: invalid WC_IDLE_CPU_WAIT_SECS='$wait_secs'" >&2
+          return 1
+        fi
         local deadline=$((SECONDS + wait_secs))
         while [[ ! -f "$WC_IDLE_CPU_RESULT_FILE" ]]; do
           if (( SECONDS >= deadline )); then
@@ -3828,13 +4350,14 @@ let
         done
         # Verify no wc-macos-hw-helper for $T/run/hw-sidecar.sock lingers after unlink.
         if [[ "$(uname -s)" == "Darwin" ]]; then
+          local t_re="''${T//./\\.}"
           for _ in $(seq 1 20); do
-            pgrep -f "wc-macos-hw-helper.*$T/run/hw-sidecar.sock" >/dev/null 2>&1 || break
+            pgrep -u "$uid" -f -- "wc-macos-hw-helper.*''${t_re}/run/hw-sidecar\\.sock" >/dev/null 2>&1 || break
             sleep 0.05
           done
-          if pgrep -f "wc-macos-hw-helper.*$T/run/hw-sidecar.sock" >/dev/null 2>&1; then
+          if pgrep -u "$uid" -f -- "wc-macos-hw-helper.*''${t_re}/run/hw-sidecar\\.sock" >/dev/null 2>&1; then
             echo "WARNING: lingering wc-macos-hw-helper for $T/run/hw-sidecar.sock" >&2
-            pkill -TERM -f "wc-macos-hw-helper.*$T/run/hw-sidecar.sock" 2>/dev/null || true
+            pkill -u "$uid" -TERM -f -- "wc-macos-hw-helper.*''${t_re}/run/hw-sidecar\\.sock" 2>/dev/null || true
           fi
         fi
         if [[ $status -ne 0 ]]; then
@@ -3844,8 +4367,10 @@ let
         fi
         # systemd --user creates inaccessible/{reg,dir,fifo} inside a 0555 dir
         # (and inaccessible/dir as 0000); restore owner permissions before rm.
-        chmod -R u+rwx -- "$T" 2>/dev/null || true
-        rm -rf -- "$T"
+        if [[ -n "$T" && "$T" == /tmp/hl-gnome-test.* && ! -L "$T" ]]; then
+          chmod -R u+rwx -- "$T" 2>/dev/null || true
+          rm -rf -- "$T"
+        fi
         exit "$status"
       }
       trap cleanup EXIT
@@ -4011,8 +4536,8 @@ let
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.bashInteractive}/bin/bash -c '
           ${guestApps.systemd}/bin/systemctl --user import-environment DBUS_SESSION_BUS_ADDRESS >/dev/null 2>&1 || true
-          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/'"$uid"'/bus" >/dev/null 2>&1 || true
-        ' || true
+          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$1/bus" >/dev/null 2>&1 || true
+        ' -- "$uid" || true
 
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.coreutils}/bin/env \

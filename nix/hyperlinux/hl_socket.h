@@ -46,6 +46,8 @@ typedef struct {
 void hl_wc_socket_received_end(hl_wc_socket_transfers *);
 void hl_wc_socket_transfer_end(hl_wc_socket_transfers *);
 void hl_wc_socket_transfer_commit(hl_wc_socket_transfers *);
+int hl_wc_socket_binder_prepare_send(hl_open_file_t *, int, hl_wc_socket_transfers *);
+void hl_wc_socket_note_received(hl_open_file_t *);
 void hl_wc_socket_reap_inflight(void);
 int hl_wc_socket_has_self_inflight(hl_open_file_t *);
 int hl_wc_socket_transfer(int, hl_open_file_t *, const int *, unsigned, int *, unsigned *, hl_wc_socket_transfers *, int, int);

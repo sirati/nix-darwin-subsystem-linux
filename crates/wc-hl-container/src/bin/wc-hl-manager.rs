@@ -13,13 +13,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use wc_hl_container::android_lmkd::AndroidLmkdListener;
 use wc_hl_container::android_logdw::AndroidLogdwListener;
-use wc_hl_container::daemon::ContainerDaemon;
+use wc_hl_container::daemon::{ContainerDaemon, ContainerProcAuth};
 use wc_hl_container::fuse_manager::FuseBrokerServer;
 use wc_hl_container::host_exec::{HostExecConfig, HostExecPolicy, HostExecRlimits};
 use wc_hl_container::hw_display::{full_shell_mode_from_env, sole_wm_mode_from_env};
@@ -38,6 +38,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static SIG_WAKE_WR: AtomicI32 = AtomicI32::new(-1);
 
 const USAGE: &str = "usage: wc-hl-manager --socket <path> [--name <container-id>] [--reserve-vpid1] \
+    [--allow-bind-root <path>] \
     [--sync-macos-apps <xdg_data_dir>] [--launcher-bin <path>] \
     [--host-exec-policy <denied|sandboxed|unrestricted>] \
     [--host-exec-rlimit-nofile <N>] [--host-exec-rlimit-nproc <N>] \
@@ -57,6 +58,7 @@ struct ManagerArgs {
     socket: Option<PathBuf>,
     name: String,
     reserve_vpid1: bool,
+    allow_bind_roots: Vec<PathBuf>,
     sync_macos_apps: Option<PathBuf>,
     launcher_bin: String,
     host_exec_policy: Option<HostExecPolicy>,
@@ -124,6 +126,7 @@ where
     let mut socket: Option<PathBuf> = None;
     let mut name = String::from("default");
     let mut reserve_vpid1 = false;
+    let mut allow_bind_roots: Vec<PathBuf> = Vec::new();
     let mut sync_macos_apps: Option<PathBuf> = None;
     let mut launcher_bin = String::from("wc-macos-app-launch");
     let mut host_exec_policy: Option<HostExecPolicy> = None;
@@ -155,6 +158,15 @@ where
             }
             "--reserve-vpid1" => {
                 reserve_vpid1 = true;
+            }
+            "--allow-bind-root" => {
+                let Some(root) = args.next() else {
+                    return Err("--allow-bind-root requires a <path> argument".into());
+                };
+                if root.trim().is_empty() {
+                    return Err("--allow-bind-root requires a non-empty <path> argument".into());
+                }
+                allow_bind_roots.push(PathBuf::from(root));
             }
             "--sync-macos-apps" => sync_macos_apps = args.next().map(PathBuf::from),
             "--launcher-bin" => {
@@ -346,6 +358,7 @@ where
         socket,
         name,
         reserve_vpid1,
+        allow_bind_roots,
         sync_macos_apps,
         launcher_bin,
         host_exec_policy,
@@ -523,13 +536,18 @@ fn main() {
             rlim_max: 0,
         };
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
-            let mut want: libc::rlim_t = 8192;
+            // Backing FDs live in each FUSE daemon process rather than wc-hl-manager,
+            // so only raise the soft limit to a modest 4096 floor for sockets/pipes.
+            let mut want = 4096 as libc::rlim_t;
             if rl.rlim_max != libc::RLIM_INFINITY && rl.rlim_max < want {
                 want = rl.rlim_max;
             }
             if rl.rlim_cur < want {
-                rl.rlim_cur = want;
-                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+                let next = libc::rlimit {
+                    rlim_cur: want,
+                    rlim_max: rl.rlim_max,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &next);
             }
         }
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
@@ -552,19 +570,30 @@ fn main() {
         }
     };
 
-    let _network = wc_hl_container::net::start(&socket_path).unwrap_or_else(|e| {
-        eprintln!("wc-hl-manager: network broker startup failed: {e}");
-        std::process::exit(1);
-    });
-    let fuse_broker = FuseBrokerServer::start(&socket_path).unwrap_or_else(|e| {
-        eprintln!("wc-hl-manager: FUSE broker startup failed: {e}");
-        std::process::exit(1);
-    });
-    let daemon = match ContainerDaemon::spawn_with_options(
+    // Construct shared ContainerProcAuth BEFORE starting the network and FUSE
+    // brokers so `$mgr_sock.net` and `$mgr_sock.fuse` still bind before
+    // `$mgr_sock` (preserving launcher readiness ordering) while sharing live
+    // container credential and namespace state.
+    let proc_auth = Arc::new(RwLock::new(ContainerProcAuth::default()));
+    let _network =
+        wc_hl_container::net::start_with_auth(&socket_path, Some(Arc::clone(&proc_auth)))
+            .unwrap_or_else(|e| {
+                eprintln!("wc-hl-manager: network broker startup failed: {e}");
+                std::process::exit(1);
+            });
+    let fuse_broker =
+        FuseBrokerServer::start_with_auth(&socket_path, Some(Arc::clone(&proc_auth)))
+            .unwrap_or_else(|e| {
+                eprintln!("wc-hl-manager: FUSE broker startup failed: {e}");
+                std::process::exit(1);
+            });
+    let daemon = match ContainerDaemon::spawn_with_options_and_auth(
         parsed.name.clone(),
         socket_path.clone(),
         host_exec_cfg,
         parsed.reserve_vpid1,
+        parsed.allow_bind_roots.clone(),
+        proc_auth,
     ) {
         Ok(d) => d,
         Err(e) => {
@@ -1303,5 +1332,37 @@ mod tests {
         rebinder.join().unwrap();
         let _ = std::fs::remove_file(&wl_sock);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn parse_args_accepts_repeatable_allow_bind_root() {
+        let parsed = parse_args(
+            [
+                "--socket",
+                "/tmp/test.mgr.sock",
+                "--allow-bind-root",
+                "/nix/store",
+                "--allow-bind-root",
+                "/var/lib/containers",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.allow_bind_roots,
+            vec![
+                PathBuf::from("/nix/store"),
+                PathBuf::from("/var/lib/containers"),
+            ]
+        );
+        assert!(
+            parse_args(
+                ["--socket", "/tmp/test.mgr.sock", "--allow-bind-root"]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .is_err()
+        );
     }
 }

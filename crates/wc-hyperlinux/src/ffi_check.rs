@@ -57,13 +57,16 @@ pub unsafe fn slice_in<'a, T>(
     if ptr.is_null() || !ptr.is_aligned() || len > max_len {
         return Err(-libc::EINVAL);
     }
-    match len.checked_mul(std::mem::size_of::<T>()) {
-        Some(bytes) if bytes <= isize::MAX as usize => {}
+    let bytes = match len.checked_mul(std::mem::size_of::<T>()) {
+        Some(bytes) if bytes <= isize::MAX as usize => bytes,
         _ => return Err(-libc::EINVAL),
+    };
+    if (ptr as usize).checked_add(bytes).is_none() {
+        return Err(-libc::EINVAL);
     }
     // SAFETY: `len > 0`, `ptr` is non-null and aligned for `T`, total byte
-    // length fits in `isize::MAX`, and caller guarantees `len` initialized
-    // readable elements for `'a`.
+    // length fits in `isize::MAX` without wrapping address space, and caller
+    // guarantees `len` initialized readable elements for `'a`.
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
@@ -87,13 +90,16 @@ pub unsafe fn slice_out<'a, T>(
     if ptr.is_null() || !ptr.is_aligned() || len > max_len {
         return Err(-libc::EINVAL);
     }
-    match len.checked_mul(std::mem::size_of::<T>()) {
-        Some(bytes) if bytes <= isize::MAX as usize => {}
+    let bytes = match len.checked_mul(std::mem::size_of::<T>()) {
+        Some(bytes) if bytes <= isize::MAX as usize => bytes,
         _ => return Err(-libc::EINVAL),
+    };
+    if (ptr as usize).checked_add(bytes).is_none() {
+        return Err(-libc::EINVAL);
     }
     // SAFETY: `len > 0`, `ptr` is non-null and aligned for `T`, total byte
-    // length fits in `isize::MAX`, and caller guarantees exclusive writable
-    // access to `len` elements for `'a`.
+    // length fits in `isize::MAX` without wrapping address space, and caller
+    // guarantees exclusive writable access to `len` elements for `'a`.
     Ok(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
 }
 
@@ -121,6 +127,9 @@ pub fn non_overlapping<T, U>(
         .ok_or(-libc::EINVAL)?;
     if abytes == 0 || bbytes == 0 {
         return Ok(());
+    }
+    if a.is_null() || b.is_null() {
+        return Err(-libc::EINVAL);
     }
     let a_start = a as usize;
     let b_start = b as usize;
@@ -196,15 +205,17 @@ pub unsafe fn cstr_in<'a>(ptr: *const c_char, max_len: usize) -> Result<&'a str,
     if ptr.is_null() {
         return Err(-libc::EINVAL);
     }
-    let scan_limit = max_len.min((isize::MAX as usize) - 1);
-    // SAFETY: `ptr` is non-null; `strnlen` scans at most `scan_limit + 1`
-    // bytes and stops at the first NUL byte.
-    let len = unsafe { libc::strnlen(ptr, scan_limit + 1) };
-    if len > scan_limit {
+    let avail = usize::MAX - (ptr as usize);
+    let scan_limit = max_len.min((isize::MAX as usize) - 1).min(avail);
+    let scan_bytes = scan_limit.saturating_add(1);
+    // SAFETY: `ptr` is non-null; `strnlen` scans at most `scan_bytes` bytes
+    // (bounded to stay within the address space) and stops at the first NUL.
+    let len = unsafe { libc::strnlen(ptr, scan_bytes) };
+    if len > scan_limit || len == scan_bytes {
         return Err(-libc::EINVAL);
     }
     // SAFETY: `ptr` is non-null and we just observed `len <= scan_limit < isize::MAX`
-    // valid readable bytes before the NUL terminator.
+    // valid readable bytes before the NUL terminator without address wraparound.
     let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
     std::str::from_utf8(bytes).map_err(|_| -libc::EINVAL)
 }
@@ -234,11 +245,14 @@ pub unsafe fn opt_cstr_in<'a>(
 /// # Safety
 /// `ptr` must point to writable, exclusively accessible storage for `T` for `'a`.
 pub unsafe fn out_mut<'a, T>(ptr: *mut T) -> Result<&'a mut T, c_int> {
-    if ptr.is_null() || !ptr.is_aligned() {
+    if ptr.is_null()
+        || !ptr.is_aligned()
+        || (ptr as usize).checked_add(std::mem::size_of::<T>()).is_none()
+    {
         return Err(-libc::EINVAL);
     }
-    // SAFETY: `ptr` is non-null and aligned for `T`; caller guarantees valid
-    // exclusive writable storage for `'a`.
+    // SAFETY: `ptr` is non-null, aligned for `T`, and does not wrap address space;
+    // caller guarantees valid exclusive writable storage for `'a`.
     Ok(unsafe { &mut *ptr })
 }
 
@@ -275,11 +289,14 @@ pub unsafe fn in_ref<'a, T>(ptr: *const T) -> Result<&'a T, c_int> {
 /// # Safety
 /// `ptr` must point to a valid, initialized `T` that is not mutated for `'a`.
 pub unsafe fn in_ref_with_err<'a, T>(ptr: *const T, err: c_int) -> Result<&'a T, c_int> {
-    if ptr.is_null() || !ptr.is_aligned() {
+    if ptr.is_null()
+        || !ptr.is_aligned()
+        || (ptr as usize).checked_add(std::mem::size_of::<T>()).is_none()
+    {
         return Err(err);
     }
-    // SAFETY: `ptr` is non-null and aligned for `T`; caller guarantees valid
-    // readable storage for `'a`.
+    // SAFETY: `ptr` is non-null, aligned for `T`, and does not wrap address space;
+    // caller guarantees valid readable storage for `'a`.
     Ok(unsafe { &*ptr })
 }
 
@@ -418,6 +435,29 @@ mod tests {
         // Address overflow -> -EINVAL.
         let top = std::ptr::without_provenance::<u8>(usize::MAX - 2);
         assert_eq!(non_overlapping(top, 8, base, 4), Err(-libc::EINVAL));
+        // Null pointer with non-zero length -> -EINVAL.
+        assert_eq!(
+            non_overlapping(std::ptr::null::<u8>(), 4, base, 4),
+            Err(-libc::EINVAL)
+        );
+        assert_eq!(
+            non_overlapping(base, 4, std::ptr::null::<u8>(), 4),
+            Err(-libc::EINVAL)
+        );
+
+        // Address-space wraparound in slice_in, slice_out, out_mut, in_ref -> -EINVAL.
+        let wrap_u64 = std::ptr::without_provenance::<u64>(usize::MAX - 7);
+        let wrap_u64_mut = std::ptr::without_provenance_mut::<u64>(usize::MAX - 7);
+        // SAFETY: wrapping pointers are rejected before dereference.
+        assert_eq!(unsafe { slice_in(wrap_u64, 2, 16) }, Err(-libc::EINVAL));
+        // SAFETY: wrapping pointers are rejected before dereference.
+        assert_eq!(unsafe { slice_out(wrap_u64_mut, 2, 16) }, Err(-libc::EINVAL));
+        let wrap_u128 = std::ptr::without_provenance::<u128>(usize::MAX - 15);
+        let wrap_u128_mut = std::ptr::without_provenance_mut::<u128>(usize::MAX - 15);
+        // SAFETY: wrapping pointers are rejected before dereference.
+        assert_eq!(unsafe { in_ref(wrap_u128) }, Err(-libc::EINVAL));
+        // SAFETY: wrapping pointers are rejected before dereference.
+        assert_eq!(unsafe { out_mut(wrap_u128_mut) }, Err(-libc::EINVAL));
 
         // Multi-range check catches overlap in later pairs and accepts disjoint set.
         let r0 = byte_range(base, 8).unwrap();

@@ -30,17 +30,51 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use crate::relay_api::*;
+
+/// Maximum concurrent connections waiting to finish the `register` handshake.
+pub const MAX_HANDSHAKE_CONNS: usize = 16;
+/// Maximum concurrent live registered service connections.
+pub const MAX_SERVICE_CONNS: usize = 128;
+
+struct SlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl SlotGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct Entry {
     id: u64,
     /// The registration connection, written with `conn UID PID`.
-    sock: UnixStream,
+    sock: Arc<UnixStream>,
 }
 
 /// The live registrations of one `sv-drm serve`.
@@ -48,6 +82,8 @@ struct Entry {
 pub struct Services {
     regs: Mutex<HashMap<(String, Scope), Entry>>,
     next: AtomicU64,
+    handshake_conns: Arc<AtomicUsize>,
+    service_conns: Arc<AtomicUsize>,
 }
 
 impl Services {
@@ -55,17 +91,24 @@ impl Services {
         Arc::new(Services::default())
     }
 
-    /// Add a registration; refused while `(name, scope)` is registered by a
-    /// live connection.
-    pub fn add(&self, name: &str, scope: Scope, sock: UnixStream) -> Result<u64, String> {
+    fn add_shared(&self, name: &str, scope: Scope, sock: Arc<UnixStream>) -> Result<u64, String> {
         let mut r = self.regs.lock().unwrap_or_else(|e| e.into_inner());
         let key = (name.to_string(), scope);
         if r.contains_key(&key) {
             return Err(format!("{name} ({scope:?}) is registered already"));
         }
+        if r.len() >= MAX_SERVICE_CONNS {
+            return Err(format!("service registration limit reached ({MAX_SERVICE_CONNS})"));
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         r.insert(key, Entry { id, sock });
         Ok(id)
+    }
+
+    /// Add a registration; refused while `(name, scope)` is registered by a
+    /// live connection or when [`MAX_SERVICE_CONNS`] is reached.
+    pub fn add(&self, name: &str, scope: Scope, sock: UnixStream) -> Result<u64, String> {
+        self.add_shared(name, scope, Arc::new(sock))
     }
 
     /// Drop registration `id` (its connection closed).
@@ -82,15 +125,33 @@ impl Services {
         self.len() == 0
     }
 
-    /// Serve the control socket: one thread accepting, one per registration.
+    /// Number of connections currently in the `register` handshake phase.
+    pub fn handshake_conns(&self) -> usize {
+        self.handshake_conns.load(Ordering::Acquire)
+    }
+
+    /// Number of active service-connection slots currently held by `admit`.
+    pub fn service_conns(&self) -> usize {
+        self.service_conns.load(Ordering::Acquire)
+    }
+
+    /// Serve the control socket: one thread accepting, bounded worker threads
+    /// per handshake/registration. Excess connections beyond
+    /// [`MAX_HANDSHAKE_CONNS`] are dropped immediately without spawning threads.
     pub fn listen(self: &Arc<Self>, listener: UnixListener) -> io::Result<()> {
         let me = Arc::clone(self);
         std::thread::Builder::new().name("sv-drm-services".into()).spawn(move || {
             for c in listener.incoming() {
                 match c {
                     Ok(s) => {
+                        let Some(handshake_guard) = SlotGuard::try_acquire(&me.handshake_conns, MAX_HANDSHAKE_CONNS) else {
+                            drop(s);
+                            continue;
+                        };
                         let me = Arc::clone(&me);
-                        let _ = std::thread::Builder::new().name("sv-drm-reg".into()).spawn(move || me.admit(s));
+                        let _ = std::thread::Builder::new()
+                            .name("sv-drm-reg".into())
+                            .spawn(move || me.admit_guarded(s, Some(handshake_guard)));
                     }
                     Err(e) => {
                         eprintln!("sv-drm: services: accept: {e}");
@@ -104,6 +165,19 @@ impl Services {
 
     /// One control connection: its `register` line, then its life.
     pub fn admit(&self, s: UnixStream) {
+        self.admit_guarded(s, None);
+    }
+
+    fn admit_guarded(&self, s: UnixStream, handshake_guard: Option<SlotGuard>) {
+        self.admit_guarded_with_timeout(s, handshake_guard, REGISTER_TIMEOUT);
+    }
+
+    fn admit_guarded_with_timeout(
+        &self,
+        s: UnixStream,
+        handshake_guard: Option<SlotGuard>,
+        timeout: Duration,
+    ) {
         let uid = match peer_cred(&s) {
             Ok(c) => c.uid,
             Err(e) => {
@@ -111,8 +185,8 @@ impl Services {
                 return;
             }
         };
-        let _ = s.set_read_timeout(Some(REGISTER_TIMEOUT));
-        let line = match read_line(&s) {
+        let deadline = Instant::now() + timeout;
+        let line = match read_line_deadline(&s, deadline) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("sv-drm: services: uid {uid}: no registration line: {e}");
@@ -126,22 +200,30 @@ impl Services {
                 return;
             }
         };
-        let Ok(w) = s.try_clone() else { return };
-        let id = match self.add(&name, scope, w) {
+        let Some(service_guard) = SlotGuard::try_acquire(&self.service_conns, MAX_SERVICE_CONNS) else {
+            eprintln!("sv-drm: services: uid {uid}: refused: service connection limit reached ({MAX_SERVICE_CONNS})");
+            return;
+        };
+        let s = Arc::new(s);
+        let id = match self.add_shared(&name, scope, Arc::clone(&s)) {
             Ok(id) => id,
             Err(e) => {
                 eprintln!("sv-drm: services: uid {uid}: refused: {e}");
                 return;
             }
         };
+        // Handshake is complete; release the handshake slot while keeping the
+        // service slot until this connection closes.
+        drop(handshake_guard);
         eprintln!("sv-drm: services: {name} registered by uid {uid} ({scope:?})");
         // The registration lives as long as the connection. The registrant
         // sends nothing more; anything it sends ends the registration too.
         let _ = s.set_read_timeout(None);
         let mut buf = [0u8; 1];
-        let _ = (&s).read(&mut buf);
+        let _ = (&*s).read(&mut buf);
         self.remove(id);
         let _ = s.shutdown(std::net::Shutdown::Both);
+        drop(service_guard);
         eprintln!("sv-drm: services: {name} (uid {uid}) gone");
     }
 }
@@ -154,7 +236,7 @@ impl Relay for Services {
             let r = self.regs.lock().unwrap_or_else(|e| e.into_inner());
             let scope = decide(r.keys().map(|(n, s)| (n.as_str(), *s)), uid, service)?;
             let e = &r[&(service.to_string(), scope)];
-            (e.id, e.sock.try_clone().map_err(|_| libc::EIO)?)
+            (e.id, Arc::clone(&e.sock))
         };
         let (got, tgid) = take_caller_fd(pid, fd)?;
         check_client_socket(got.as_fd(), uid)?;
@@ -171,12 +253,37 @@ impl Relay for Services {
 }
 
 /// One `\n`-terminated line of at most [`LINE_MAX`] bytes, read a byte at a
-/// time so that nothing after it is consumed.
-fn read_line(s: &UnixStream) -> io::Result<String> {
+/// time so that nothing after it is consumed, bounded by a single monotonic
+/// total `deadline` (immune to 1-byte-per-interval slowloris resets).
+fn read_line_deadline(s: &UnixStream, deadline: Instant) -> io::Result<String> {
     let mut v = Vec::new();
     let mut b = [0u8; 1];
     loop {
-        let n = (&*s).read(&mut b)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "registration line deadline exceeded",
+            ));
+        }
+        // Clamp to >= 1us so SO_RCVTIMEO timeval is never rounded down to 0 (infinite).
+        s.set_read_timeout(Some(remaining.max(Duration::from_micros(1))))?;
+        let n = match (&*s).read(&mut b) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "registration line deadline exceeded",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -710,5 +817,172 @@ mod tests {
         // SAFETY: waiting for our child.
         unsafe { libc::waitpid(child, &mut st, 0) };
         assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);
+    }
+
+    #[test]
+    fn handshake_cap_drops_excess_silent_connections_and_recovers() {
+        let dir = std::env::temp_dir().join(format!("sv-drm-relay-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("services.sock");
+        let s = Services::new();
+        s.listen(bind_services(&path).unwrap()).unwrap();
+
+        // Fill all MAX_HANDSHAKE_CONNS slots with silent connections.
+        let mut silent = Vec::with_capacity(MAX_HANDSHAKE_CONNS);
+        for _ in 0..MAX_HANDSHAKE_CONNS {
+            silent.push(UnixStream::connect(&path).unwrap());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while s.handshake_conns() < MAX_HANDSHAKE_CONNS {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out filling handshake slots: got {}",
+                s.handshake_conns()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Excess silent connections beyond MAX_HANDSHAKE_CONNS must be dropped
+        // immediately without spawning threads.
+        for _ in 0..10 {
+            let mut excess = UnixStream::connect(&path).unwrap();
+            excess.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut b = [0u8; 1];
+            let n = excess.read(&mut b).unwrap();
+            assert_eq!(n, 0, "excess connection past MAX_HANDSHAKE_CONNS must hit immediate EOF");
+        }
+        assert!(s.handshake_conns() <= MAX_HANDSHAKE_CONNS);
+
+        // Closing the silent peers frees all handshake slots so a real
+        // registration succeeds and releases its handshake slot once live.
+        drop(silent);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while s.handshake_conns() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "handshake slots did not drain: {}",
+                s.handshake_conns()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let reg = Registration::register(&path, "recovered-svc", false).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while s.len() != 1 || s.handshake_conns() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "service did not register cleanly: len={}, handshakes={}",
+                s.len(),
+                s.handshake_conns()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.service_conns(), 1);
+        drop(reg);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while s.service_conns() != 0 || !s.is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_registration_cap_enforces_max_service_conns() {
+        let s = Services::new();
+        let mut keep = Vec::with_capacity(MAX_SERVICE_CONNS);
+        for i in 0..MAX_SERVICE_CONNS {
+            let (a, b) = UnixStream::pair().unwrap();
+            s.add(&format!("svc-{i}"), Scope::Uid(1000), a).unwrap();
+            keep.push(b);
+        }
+        assert_eq!(s.len(), MAX_SERVICE_CONNS);
+        let (extra, _extra_peer) = UnixStream::pair().unwrap();
+        let err = s.add("svc-overflow", Scope::Uid(1000), extra).unwrap_err();
+        assert!(err.contains("limit"), "unexpected error: {err}");
+        assert_eq!(s.len(), MAX_SERVICE_CONNS);
+    }
+
+    #[test]
+    fn read_line_deadline_rejects_slowloris_dribbler_within_total_deadline() {
+        let (mut writer_end, reader_end) = UnixStream::pair().unwrap();
+        let dribbler = std::thread::spawn(move || {
+            for _ in 0..20 {
+                if writer_end.write_all(b"r").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        });
+        let total = Duration::from_millis(350);
+        let t0 = Instant::now();
+        let err = read_line_deadline(&reader_end, t0 + total).unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "slowloris dribbler extended handshake past total deadline: {elapsed:?}"
+        );
+        drop(reader_end);
+        let _ = dribbler.join();
+    }
+
+    #[test]
+    fn slowloris_dribblers_free_all_handshake_slots_within_total_deadline() {
+        let s = Services::new();
+        let mut threads = Vec::with_capacity(MAX_HANDSHAKE_CONNS);
+        let mut peers = Vec::with_capacity(MAX_HANDSHAKE_CONNS);
+        let timeout = Duration::from_millis(350);
+        let t0 = Instant::now();
+
+        for _ in 0..MAX_HANDSHAKE_CONNS {
+            let (server_end, mut client_end) = UnixStream::pair().unwrap();
+            let guard = SlotGuard::try_acquire(&s.handshake_conns, MAX_HANDSHAKE_CONNS)
+                .expect("must acquire handshake slot");
+            let svc = Arc::clone(&s);
+            threads.push(std::thread::spawn(move || {
+                svc.admit_guarded_with_timeout(server_end, Some(guard), timeout);
+            }));
+            peers.push(std::thread::spawn(move || {
+                for _ in 0..15 {
+                    if client_end.write_all(b"x").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }));
+        }
+
+        for t in threads {
+            t.join().unwrap();
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "dribbling handshake slots took too long to drain: {elapsed:?}"
+        );
+        assert_eq!(s.handshake_conns(), 0, "all handshake slots must be reclaimed");
+        for p in peers {
+            let _ = p.join();
+        }
+
+        // A legitimate registration succeeds cleanly right after dribblers time out.
+        let (server_end, mut client_end) = UnixStream::pair().unwrap();
+        let svc = Arc::clone(&s);
+        let reg_thread = std::thread::spawn(move || {
+            let guard = SlotGuard::try_acquire(&svc.handshake_conns, MAX_HANDSHAKE_CONNS);
+            svc.admit_guarded_with_timeout(server_end, guard, timeout);
+        });
+        client_end.write_all(b"register post-slowloris\n").unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while s.len() != 1 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.handshake_conns(), 0);
+        drop(client_end);
+        reg_thread.join().unwrap();
+        assert!(s.is_empty());
     }
 }

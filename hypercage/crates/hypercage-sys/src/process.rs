@@ -13,11 +13,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 const EINTR: i32 = 4;
+const EBADF: i32 = 9;
 const ECHILD: i32 = 10;
 const EAGAIN: i32 = 11;
 const EINVAL: i32 = 22;
 const EPIPE: i32 = 32;
 const ESRCH: i32 = 3;
+/// Linux `SCM_MAX_FD` cap on `SCM_RIGHTS` file descriptors per message.
+const SCM_MAX_FD: usize = 253;
 
 const POLLIN: i16 = 0x0001;
 const POLLERR: i16 = 0x0008;
@@ -26,6 +29,10 @@ const WNOHANG: i32 = 1;
 const CLOCK_REALTIME: i32 = 0;
 #[cfg(target_os = "linux")]
 const CLOCK_MONOTONIC: i32 = 1;
+#[cfg(target_os = "linux")]
+const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+#[cfg(target_os = "linux")]
+const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
 #[cfg(target_os = "macos")]
 const CLOCK_MONOTONIC: i32 = 6;
 
@@ -58,6 +65,8 @@ const SCM_CREDENTIALS: i32 = 2;
 #[cfg(target_os = "linux")]
 const MSG_PEEK: i32 = 0x02;
 #[cfg(target_os = "linux")]
+const MSG_CTRUNC: i32 = 0x08;
+#[cfg(target_os = "linux")]
 const MSG_TRUNC: i32 = 0x20;
 #[cfg(target_os = "linux")]
 const MSG_DONTWAIT: i32 = 0x40;
@@ -79,8 +88,14 @@ const MSG_PEEK: i32 = 0x02;
 #[cfg(target_os = "macos")]
 const MSG_TRUNC: i32 = 0x10;
 #[cfg(target_os = "macos")]
+const MSG_CTRUNC: i32 = 0x20;
+#[cfg(target_os = "macos")]
 const MSG_DONTWAIT: i32 = 0x80;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SYS_GETTID: i64 = 186;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const SYS_GETTID: i64 = 178;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SYS_MEMFD_CREATE: i64 = 319;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -185,6 +200,7 @@ extern "C" {
     fn getegid() -> u32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn flock(fd: i32, operation: i32) -> i32;
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     fn clock_gettime(clk_id: i32, tp: *mut RawTimespec) -> i32;
     fn fork() -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
@@ -215,6 +231,8 @@ extern "C" {
     fn pipe2(fds: *mut i32, flags: i32) -> i32;
     #[cfg(target_os = "linux")]
     fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;
+    #[cfg(target_os = "linux")]
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
     #[cfg(target_os = "linux")]
     fn syscall(number: i64, ...) -> i64;
     #[cfg(target_os = "linux")]
@@ -426,17 +444,27 @@ impl ChildStatusReader {
         self.fd.as_raw_fd()
     }
 
+    pub fn parent_sig_raw_fd(&self) -> i32 {
+        self.parent_sig_read_fd.as_raw_fd()
+    }
+
     /// Non-blocking drain of one signal sent by this child toward its parent
     /// (`(signum, si_code, si_pid, Option<si_value>)`).
     pub fn try_read_parent_signal(&self) -> Option<(u32, i32, i32, Option<u64>)> {
         let mut pkt = [0u8; 24];
-        // SAFETY: `self.parent_sig_read_fd` is a valid nonblocking pipe read end and `pkt` is 24 bytes.
-        let n = unsafe {
-            read(
-                self.parent_sig_read_fd.as_raw_fd(),
-                pkt.as_mut_ptr().cast(),
-                pkt.len(),
-            )
+        let n = loop {
+            // SAFETY: `self.parent_sig_read_fd` is a valid nonblocking pipe read end and `pkt` is 24 bytes.
+            let r = unsafe {
+                read(
+                    self.parent_sig_read_fd.as_raw_fd(),
+                    pkt.as_mut_ptr().cast(),
+                    pkt.len(),
+                )
+            };
+            if r < 0 && last_errno() == EINTR {
+                continue;
+            }
+            break r;
         };
         if n != 24 {
             return None;
@@ -458,51 +486,101 @@ impl ChildStatusReader {
     /// nonblocking parent->child signal pipe (works under `--seccomp-vmm`).
     pub fn send_signal(&self, signum: u32) -> Result<(), i32> {
         let pkt = signum.to_le_bytes();
-        // SAFETY: `self.sig_write_fd` is a valid nonblocking pipe write end and `pkt` is 4 bytes.
-        let n = unsafe {
-            write(
-                self.sig_write_fd.as_raw_fd(),
-                pkt.as_ptr().cast(),
-                pkt.len(),
-            )
-        };
-        if n == 4 {
-            Ok(())
-        } else if n < 0 {
-            let err = last_errno();
-            if err == EPIPE {
-                Err(ESRCH)
-            } else if err == EAGAIN {
-                Ok(())
+        loop {
+            // SAFETY: `self.sig_write_fd` is a valid nonblocking pipe write end and `pkt` is 4 bytes.
+            let n = unsafe {
+                write(
+                    self.sig_write_fd.as_raw_fd(),
+                    pkt.as_ptr().cast(),
+                    pkt.len(),
+                )
+            };
+            if n == 4 {
+                return Ok(());
+            } else if n < 0 {
+                let err = last_errno();
+                if err == EINTR {
+                    continue;
+                }
+                if err == EPIPE {
+                    return Err(ESRCH);
+                } else if err == EAGAIN {
+                    return Ok(());
+                } else {
+                    return Err(err);
+                }
             } else {
-                Err(err)
+                return Ok(());
             }
-        } else {
-            Ok(())
         }
     }
 
     /// Blocking wait for `(guest_pid, wstatus)` from this child.
     pub fn wait_status(&mut self) -> Result<(i32, i32), i32> {
-        read_status_packet(self.fd.as_raw_fd())
-    }
-
-    /// Non-blocking poll for `(guest_pid, wstatus)` (`WNOHANG`).
-    pub fn try_read_status(&mut self) -> Result<Option<(i32, i32)>, i32> {
         let mut pfd = PollFd {
             fd: self.fd.as_raw_fd(),
             events: POLLIN,
             revents: 0,
         };
-        // SAFETY: `pfd` points to a single valid `PollFd` struct.
-        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, 0) };
-        if rc < 0 {
-            return Err(last_errno());
+        loop {
+            // SAFETY: `pfd` points to a single valid `PollFd` struct.
+            let r = unsafe { poll(&mut pfd as *mut PollFd, 1, -1) };
+            if r < 0 {
+                let err = last_errno();
+                if err == EINTR {
+                    continue;
+                }
+                return Err(err);
+            }
+            if r > 0 {
+                break;
+            }
         }
-        if rc == 0 {
-            return Ok(None);
+        read_status_packet(self.fd.as_raw_fd())
+    }
+
+    /// Non-blocking poll for `(guest_pid, wstatus)` (`WNOHANG`), using a single
+    /// non-blocking `read()` without an extra `poll()` syscall.
+    pub fn try_read_status(&mut self) -> Result<Option<(i32, i32)>, i32> {
+        let mut pkt = [0u8; 8];
+        let mut got = 0usize;
+        while got < pkt.len() {
+            // SAFETY: `self.fd` is a valid non-blocking pipe read end and `pkt[got..]` is writable.
+            let n = unsafe {
+                read(
+                    self.fd.as_raw_fd(),
+                    pkt.as_mut_ptr().add(got).cast(),
+                    pkt.len() - got,
+                )
+            };
+            if n < 0 {
+                let err = last_errno();
+                if err == EINTR {
+                    continue;
+                }
+                if err == EAGAIN {
+                    if got == 0 {
+                        return Ok(None);
+                    }
+                    let mut pfd = PollFd {
+                        fd: self.fd.as_raw_fd(),
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` is a valid single `PollFd` waiting for the remaining bytes of an 8-byte atomic write.
+                    let _ = unsafe { poll(&mut pfd as *mut PollFd, 1, 5) };
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Ok(Some((0, 9)));
+            }
+            got += n as usize;
         }
-        read_status_packet(self.fd.as_raw_fd()).map(Some)
+        let gpid = i32::from_le_bytes(pkt[0..4].try_into().unwrap());
+        let wstatus = i32::from_le_bytes(pkt[4..8].try_into().unwrap());
+        Ok(Some((gpid, wstatus)))
     }
 }
 
@@ -526,8 +604,14 @@ impl ParentSignalSender {
                 events: 0,
                 revents: 0,
             };
-            // SAFETY: `pfd` is a valid single `PollFd`.
-            let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, 0) };
+            let rc = loop {
+                // SAFETY: `pfd` is a valid single `PollFd`.
+                let r = unsafe { poll(&mut pfd as *mut PollFd, 1, 0) };
+                if r < 0 && last_errno() == EINTR {
+                    continue;
+                }
+                break r;
+            };
             if rc > 0 && (pfd.revents & (POLLERR | POLLHUP)) != 0 {
                 return Err(ESRCH);
             }
@@ -539,21 +623,26 @@ impl ParentSignalSender {
         pkt[8..12].copy_from_slice(&si_pid.to_le_bytes());
         pkt[12..16].copy_from_slice(&(u32::from(si_value.is_some())).to_le_bytes());
         pkt[16..24].copy_from_slice(&si_value.unwrap_or(0).to_le_bytes());
-        // SAFETY: `self.fd` is a valid nonblocking pipe write end and `pkt` is 24 bytes.
-        let n = unsafe { write(self.fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
-        if n == 24 {
-            Ok(())
-        } else if n < 0 {
-            let err = last_errno();
-            if err == EPIPE {
-                Err(ESRCH)
-            } else if err == EAGAIN {
-                Ok(())
+        loop {
+            // SAFETY: `self.fd` is a valid nonblocking pipe write end and `pkt` is 24 bytes.
+            let n = unsafe { write(self.fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
+            if n == 24 {
+                return Ok(());
+            } else if n < 0 {
+                let err = last_errno();
+                if err == EINTR {
+                    continue;
+                }
+                if err == EPIPE {
+                    return Err(ESRCH);
+                } else if err == EAGAIN {
+                    return Ok(());
+                } else {
+                    return Err(err);
+                }
             } else {
-                Err(err)
+                return Ok(());
             }
-        } else {
-            Ok(())
         }
     }
 }
@@ -568,6 +657,94 @@ pub struct ChildSignalReceiver {
 }
 
 impl ChildSignalReceiver {
+    /// Arm kernel `O_ASYNC` + `F_SETSIG(SIGUSR2)` + `F_SETOWN(getpid())` on Linux so any
+    /// parent signal write immediately delivers `SIGUSR2` to interrupt `KVM_RUN` without
+    /// spawning a background polling thread for short-lived forked children.
+    pub fn arm_async_sigusr2(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            const F_GETFL_L: i32 = 3;
+            const F_SETFL_L: i32 = 4;
+            const F_SETOWN_L: i32 = 8;
+            const F_SETSIG_L: i32 = 10;
+            const O_ASYNC_L: i32 = 0o20000;
+            const SIGUSR2_L: i32 = 12;
+            let raw = self.fd.as_raw_fd();
+            let pid = std::process::id() as i32;
+            // SAFETY: `raw` is our owned pipe read fd; scalar `fcntl` calls configure `SIGUSR2` delivery.
+            unsafe {
+                if fcntl(raw, F_SETOWN_L, pid) < 0 {
+                    return false;
+                }
+                if fcntl(raw, F_SETSIG_L, SIGUSR2_L) < 0 {
+                    return false;
+                }
+                let fl = fcntl(raw, F_GETFL_L);
+                if fl < 0 {
+                    return false;
+                }
+                fcntl(raw, F_SETFL_L, fl | O_ASYNC_L) == 0
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Clear `O_ASYNC` before handing this receiver off to a dedicated background thread.
+    pub fn disarm_async_sigusr2(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            const F_GETFL_L: i32 = 3;
+            const F_SETFL_L: i32 = 4;
+            const O_ASYNC_L: i32 = 0o20000;
+            let raw = self.fd.as_raw_fd();
+            // SAFETY: `raw` is our owned pipe read fd.
+            unsafe {
+                let fl = fcntl(raw, F_GETFL_L);
+                if fl >= 0 && (fl & O_ASYNC_L) != 0 {
+                    let _ = fcntl(raw, F_SETFL_L, fl & !O_ASYNC_L);
+                }
+            }
+        }
+    }
+
+    /// Non-blocking drain of one pending 4-byte signal word (zero `poll()` syscall).
+    pub fn try_read_signal(&self) -> Result<Option<u32>, SignalPipeClosed> {
+        let mut pkt = [0u8; 4];
+        let mut got = 0usize;
+        while got < pkt.len() {
+            // SAFETY: `self.fd` is a valid nonblocking pipe read end and `pkt[got..]` is writable.
+            let n = unsafe {
+                read(
+                    self.fd.as_raw_fd(),
+                    pkt.as_mut_ptr().add(got).cast(),
+                    pkt.len() - got,
+                )
+            };
+            if n < 0 {
+                let err = last_errno();
+                if err == EINTR {
+                    continue;
+                }
+                if err == EAGAIN {
+                    return if got == 0 {
+                        Ok(None)
+                    } else {
+                        Err(SignalPipeClosed)
+                    };
+                }
+                return Err(SignalPipeClosed);
+            }
+            if n == 0 {
+                return Err(SignalPipeClosed);
+            }
+            got += n as usize;
+        }
+        Ok(Some(u32::from_le_bytes(pkt)))
+    }
+
     /// Block up to `timeout_ms` waiting for a parent-delivered signal.
     pub fn poll_signal(&self, timeout_ms: i32) -> Result<Option<u32>, SignalPipeClosed> {
         let mut pfd = PollFd {
@@ -644,7 +821,13 @@ impl ChildStatusWriter {
                     pkt.len() - written,
                 )
             };
-            if n <= 0 {
+            if n < 0 {
+                if last_errno() == EINTR {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
                 break;
             }
             written += n as usize;
@@ -662,6 +845,16 @@ fn read_status_packet(fd: i32) -> Result<(i32, i32), i32> {
         if n < 0 {
             let err = last_errno();
             if err == EINTR {
+                continue;
+            }
+            if err == EAGAIN {
+                let mut pfd = PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` is a valid single `PollFd` waiting for status bytes.
+                let _ = unsafe { poll(&mut pfd as *mut PollFd, 1, 10) };
                 continue;
             }
             return Err(err);
@@ -688,7 +881,7 @@ pub fn fork_child_process(guest_child_pid: i32) -> Result<ForkOutcome, i32> {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
 
-    let (status_r, status_w) = create_pipe_owned(false)?;
+    let (status_r, status_w) = create_pipe_owned(true)?;
     let (sig_r, sig_w) = create_pipe_owned(true)?;
     let (psig_r, psig_w) = create_pipe_owned(true)?;
 
@@ -792,6 +985,29 @@ pub fn exit_child_process_now(status: i32) -> ! {
     unsafe { _exit(status) }
 }
 
+/// Host `lseek(2)` for Linux `SEEK_DATA` (3) and `SEEK_HOLE` (4) on a regular host file.
+/// Translates Linux `whence` to native Darwin values on macOS (`SEEK_HOLE=3`, `SEEK_DATA=4`).
+pub fn lseek_data_hole(file: &std::fs::File, offset: i64, linux_whence: i32) -> Result<u64, i32> {
+    #[cfg(target_os = "macos")]
+    let native_whence = match linux_whence {
+        3 => 4, // Linux SEEK_DATA -> macOS SEEK_DATA
+        4 => 3, // Linux SEEK_HOLE -> macOS SEEK_HOLE
+        _ => return Err(EINVAL),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let native_whence = match linux_whence {
+        3 | 4 => linux_whence,
+        _ => return Err(EINVAL),
+    };
+    // SAFETY: `file` is a valid open file descriptor and `lseek` takes only scalar arguments.
+    let rc = unsafe { lseek(file.as_raw_fd(), offset, native_whence) };
+    if rc < 0 {
+        Err(last_errno())
+    } else {
+        Ok(rc as u64)
+    }
+}
+
 /// Read host `CLOCK_MONOTONIC` as `(tv_sec, tv_nsec)`.
 pub fn host_clock_monotonic() -> (i64, i64) {
     let mut ts = RawTimespec::default();
@@ -816,6 +1032,102 @@ pub fn host_clock_realtime() -> (i64, i64) {
         clock_gettime(CLOCK_REALTIME, &mut ts as *mut RawTimespec);
     }
     (ts.tv_sec, ts.tv_nsec)
+}
+
+/// Return the calling host OS thread's kernel TID (`gettid(2)`) on Linux, or `0` on non-Linux.
+pub fn host_gettid() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `SYS_GETTID` takes no arguments and is always safe on Linux.
+        let tid = unsafe { syscall(SYS_GETTID) };
+        if tid > 0 { tid as i32 } else { 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Read the calling host thread's real CPU time (`CLOCK_THREAD_CPUTIME_ID`) on Linux.
+pub fn host_clock_thread_cputime() -> Option<(i64, i64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = RawTimespec::default();
+        // SAFETY: `ts` is a valid writable `struct timespec` buffer.
+        if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts as *mut RawTimespec) } == 0 {
+            Some((ts.tv_sec, ts.tv_nsec))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Read the host process's real CPU time (`CLOCK_PROCESS_CPUTIME_ID`) on Linux.
+pub fn host_clock_process_cputime() -> Option<(i64, i64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = RawTimespec::default();
+        // SAFETY: `ts` is a valid writable `struct timespec` buffer.
+        if unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut ts as *mut RawTimespec) } == 0 {
+            Some((ts.tv_sec, ts.tv_nsec))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Read a specific host thread's real CPU time (`pthread_getcpuclockid` / `CPUCLOCK_SCHED`) on Linux.
+pub fn host_clock_tid_cputime(host_tid: i32) -> Option<(i64, i64)> {
+    #[cfg(target_os = "linux")]
+    {
+        if host_tid <= 0 {
+            return None;
+        }
+        // Linux MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED=2): ((~tid) << 3) | (2 | 4).
+        let clk_id = ((!host_tid).wrapping_shl(3)) | 6;
+        let mut ts = RawTimespec::default();
+        // SAFETY: `ts` is a valid writable `struct timespec` buffer.
+        if unsafe { clock_gettime(clk_id, &mut ts as *mut RawTimespec) } == 0 {
+            Some((ts.tv_sec, ts.tv_nsec))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = host_tid;
+        None
+    }
+}
+
+/// Best-effort propagation of a guest thread's nice value (`-20..=19`) to the calling host thread.
+/// Never escalates privileges: unprivileged hosts cleanly return `Err(EACCES)` when lowering nice.
+pub fn host_set_thread_nice(nice: i32) -> Result<(), i32> {
+    #[cfg(target_os = "linux")]
+    {
+        const PRIO_PROCESS: i32 = 0;
+        let clamped = nice.clamp(-20, 19);
+        // SAFETY: `setpriority` takes scalar arguments and affects only the calling thread on Linux.
+        let rc = unsafe { setpriority(PRIO_PROCESS, 0, clamped) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = nice;
+        Ok(())
+    }
 }
 
 /// Create an anonymous host kernel `memfd` (`MFD_CLOEXEC`) on Linux; returns `None` on non-Linux.
@@ -882,15 +1194,22 @@ pub fn create_fifo(path: &Path, mode: u32) -> Result<(), i32> {
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
     #[cfg(target_os = "linux")]
     {
-        let fifo_mode = S_IFIFO | (mode & 0o7777);
-        // SAFETY: `c_path` is a valid NUL-terminated C string; `mknodat(AT_FDCWD, path, S_IFIFO | mode, 0)`
-        // creates only a named pipe (FIFO) with dev=0 (matching `--seccomp-vmm` allowlist).
+        const S_IFMT_LOCAL: u32 = 0o170000;
+        const S_IFREG_LOCAL: u32 = 0o100000;
+        let ftype = mode & S_IFMT_LOCAL;
+        let node_mode = if ftype == S_IFREG_LOCAL {
+            S_IFREG_LOCAL | (mode & 0o7777)
+        } else {
+            S_IFIFO | (mode & 0o7777)
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated C string; `mknodat(AT_FDCWD, path, node_mode, 0)`
+        // creates only a FIFO (`S_IFIFO`) or zero-byte regular file (`S_IFREG`) with dev=0.
         let rc = unsafe {
             syscall(
                 SYS_MKNODAT,
                 i64::from(AT_FDCWD),
                 c_path.as_ptr(),
-                u64::from(fifo_mode),
+                u64::from(node_mode),
                 0u64,
             )
         };
@@ -979,9 +1298,7 @@ pub fn fcntl_lock_raw(
             };
         }
         let err = last_errno();
-        if is_wait && err == EINTR {
-            continue;
-        }
+        let _ = is_wait;
         return Err(err);
     }
 }
@@ -1022,6 +1339,20 @@ pub fn poll_raw_fd(raw_fd: i32, default_events: u32) -> u32 {
     }
 }
 
+/// Timed single-FD `poll(2)` wait returning `> 0` if ready, `0` on timeout, `< 0` on `EINTR`/error.
+pub fn poll_raw_fd_timeout(raw_fd: i32, events: u32, timeout_ms: i32) -> i32 {
+    if raw_fd < 0 {
+        return -1;
+    }
+    let mut pfd = PollFd {
+        fd: raw_fd,
+        events: (events & 0xFFFF) as i16,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to a single valid `PollFd` with an open `raw_fd`.
+    unsafe { poll(&mut pfd as *mut PollFd, 1, timeout_ms.clamp(0, 100)) }
+}
+
 /// Send payload bytes and optional `SCM_RIGHTS` file descriptors over an `AF_UNIX` socket.
 pub fn unix_sendmsg_fds(
     sock_fd: i32,
@@ -1029,6 +1360,15 @@ pub fn unix_sendmsg_fds(
     raw_fds: &[i32],
     flags: u32,
 ) -> Result<usize, i32> {
+    if sock_fd < 0 {
+        return Err(EBADF);
+    }
+    if raw_fds.len() > SCM_MAX_FD {
+        return Err(EINVAL);
+    }
+    if raw_fds.iter().any(|&fd| fd < 0) {
+        return Err(EBADF);
+    }
     let mut dummy = [0u8; 1];
     let mut iov = if data.is_empty() {
         IoVec {
@@ -1230,6 +1570,9 @@ pub fn unix_recvmsg_ancillary(
     buf: &mut [u8],
     flags: u32,
 ) -> Result<(usize, bool, Vec<std::fs::File>, Option<(i32, u32, u32)>), i32> {
+    if sock_fd < 0 {
+        return Err(EBADF);
+    }
     let mut dummy = [0u8; 1];
     let mut iov = if buf.is_empty() {
         IoVec {
@@ -1242,7 +1585,9 @@ pub fn unix_recvmsg_ancillary(
             iov_len: buf.len(),
         }
     };
-    let mut cbuf = [0u8; 512];
+    // 2048 bytes accommodates Linux's full `SCM_MAX_FD` (253 * 4 + 16 = 1028 B) plus
+    // `SCM_CREDENTIALS` without spurious `MSG_CTRUNC`.
+    let mut cbuf = [0u8; 2048];
     #[cfg(target_os = "linux")]
     let mut msg = MsgHdr {
         msg_name: std::ptr::null_mut(),
@@ -1299,14 +1644,20 @@ pub fn unix_recvmsg_ancillary(
     let mut pos = 0usize;
     #[cfg(target_os = "linux")]
     while pos + 16 <= ctl_len {
-        let cmsg_len = u64::from_le_bytes(cbuf[pos..pos + 8].try_into().unwrap()) as usize;
+        let cmsg_len_u64 = u64::from_le_bytes(cbuf[pos..pos + 8].try_into().unwrap());
+        let Ok(cmsg_len) = usize::try_from(cmsg_len_u64) else {
+            break;
+        };
         let cmsg_level = i32::from_le_bytes(cbuf[pos + 8..pos + 12].try_into().unwrap());
         let cmsg_type = i32::from_le_bytes(cbuf[pos + 12..pos + 16].try_into().unwrap());
-        if cmsg_len < 16 || pos + cmsg_len > ctl_len {
+        let Some(end) = pos.checked_add(cmsg_len) else {
+            break;
+        };
+        if cmsg_len < 16 || end > ctl_len {
             break;
         }
         if cmsg_level == SOL_SOCKET && cmsg_type == SCM_RIGHTS {
-            for chunk in cbuf[pos + 16..pos + cmsg_len].chunks_exact(4) {
+            for chunk in cbuf[pos + 16..end].chunks_exact(4) {
                 let fd = i32::from_le_bytes(chunk.try_into().unwrap());
                 if fd >= 0 {
                     // SAFETY: `fd` was newly allocated in this process by kernel `SCM_RIGHTS`.
@@ -1319,7 +1670,9 @@ pub fn unix_recvmsg_ancillary(
             let gid = u32::from_le_bytes(cbuf[pos + 24..pos + 28].try_into().unwrap());
             cred = Some((pid, uid, gid));
         }
-        let step = (cmsg_len + 7) & !7;
+        let Some(step) = cmsg_len.checked_add(7).map(|v| v & !7) else {
+            break;
+        };
         if step == 0 {
             break;
         }
@@ -1330,11 +1683,14 @@ pub fn unix_recvmsg_ancillary(
         let cmsg_len = u32::from_le_bytes(cbuf[pos..pos + 4].try_into().unwrap()) as usize;
         let cmsg_level = i32::from_le_bytes(cbuf[pos + 4..pos + 8].try_into().unwrap());
         let cmsg_type = i32::from_le_bytes(cbuf[pos + 8..pos + 12].try_into().unwrap());
-        if cmsg_len < 12 || pos + cmsg_len > ctl_len {
+        let Some(end) = pos.checked_add(cmsg_len) else {
+            break;
+        };
+        if cmsg_len < 12 || end > ctl_len {
             break;
         }
         if cmsg_level == SOL_SOCKET && cmsg_type == SCM_RIGHTS {
-            for chunk in cbuf[pos + 12..pos + cmsg_len].chunks_exact(4) {
+            for chunk in cbuf[pos + 12..end].chunks_exact(4) {
                 let fd = i32::from_le_bytes(chunk.try_into().unwrap());
                 if fd >= 0 {
                     // SAFETY: `fd` was newly allocated in this process by kernel `SCM_RIGHTS`;
@@ -1347,13 +1703,15 @@ pub fn unix_recvmsg_ancillary(
                 }
             }
         }
-        let step = (cmsg_len + 3) & !3;
+        let Some(step) = cmsg_len.checked_add(3).map(|v| v & !3) else {
+            break;
+        };
         if step == 0 {
             break;
         }
         pos = pos.saturating_add(step);
     }
-    let truncated = (msg.msg_flags & MSG_TRUNC) != 0;
+    let truncated = (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0;
     Ok((rc as usize, truncated, files, cred))
 }
 
@@ -1411,42 +1769,141 @@ pub fn unix_get_peercred(sock_fd: i32) -> Option<(i32, u32, u32)> {
     }
 }
 
-/// Raise the host process's soft `RLIMIT_NOFILE` up to `min(target, rlim_max)` so
-/// macOS's default 256-FD limit never starves Linux guests expecting 1024+ open FDs.
-pub fn raise_nofile_limit(target: u64) {
-    #[repr(C)]
-    struct Rlimit {
-        rlim_cur: u64,
-        rlim_max: u64,
-    }
-    #[cfg(target_os = "macos")]
-    const RLIMIT_NOFILE_HOST: i32 = 8;
-    #[cfg(not(target_os = "macos"))]
-    const RLIMIT_NOFILE_HOST: i32 = 7;
+#[repr(C)]
+struct HostRlimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+#[cfg(target_os = "macos")]
+const RLIMIT_NOFILE_HOST: i32 = 8;
+#[cfg(not(target_os = "macos"))]
+const RLIMIT_NOFILE_HOST: i32 = 7;
+
+#[cfg(target_os = "macos")]
+fn macos_maxfilesperproc() -> u64 {
     extern "C" {
-        fn getrlimit(resource: i32, rlp: *mut Rlimit) -> i32;
-        fn setrlimit(resource: i32, rlp: *const Rlimit) -> i32;
+        fn sysctlbyname(
+            name: *const core::ffi::c_char,
+            oldp: *mut u8,
+            oldlenp: *mut usize,
+            newp: *const u8,
+            newlen: usize,
+        ) -> i32;
     }
-    let mut rl = Rlimit {
+    let mut val: i32 = 0;
+    let mut len = core::mem::size_of::<i32>();
+    // SAFETY: `"kern.maxfilesperproc\0"` is a static NUL-terminated string,
+    // `val` is a valid aligned output `i32`, and `len` matches its byte size.
+    let rc = unsafe {
+        sysctlbyname(
+            b"kern.maxfilesperproc\0"
+                .as_ptr()
+                .cast::<core::ffi::c_char>(),
+            (&mut val as *mut i32).cast::<u8>(),
+            &mut len,
+            core::ptr::null(),
+            0,
+        )
+    };
+    if rc == 0 && val > 0 {
+        val as u64
+    } else {
+        10_240
+    }
+}
+
+/// Query the host process's current `(rlim_cur, rlim_max)` for `RLIMIT_NOFILE`.
+///
+/// On macOS, when the kernel reports `RLIM_INFINITY`, `rlim_max` is clamped to
+/// `kern.maxfilesperproc` (fallback `10_240`) so callers receive the real
+/// achievable per-process FD ceiling.
+pub fn host_nofile_limits() -> (u64, u64) {
+    extern "C" {
+        fn getrlimit(resource: i32, rlp: *mut HostRlimit) -> i32;
+    }
+    let mut rl = HostRlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    // SAFETY: `rl` is a valid aligned `Rlimit` struct matching the host C ABI.
+    // SAFETY: `rl` is a valid aligned `HostRlimit` struct matching the host C ABI.
     if unsafe { getrlimit(RLIMIT_NOFILE_HOST, &mut rl) } != 0 {
-        return;
+        return (1024, 1024);
     }
-    let desired = if rl.rlim_max == u64::MAX {
+    #[cfg(target_os = "macos")]
+    {
+        const DARWIN_RLIM_INFINITY: u64 = 0x7fff_ffff_ffff_ffff;
+        let kernel_cap = macos_maxfilesperproc();
+        let eff_max = if rl.rlim_max >= DARWIN_RLIM_INFINITY {
+            kernel_cap.max(rl.rlim_cur)
+        } else {
+            rl.rlim_max.min(kernel_cap.max(rl.rlim_cur))
+        };
+        (rl.rlim_cur, eff_max)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (rl.rlim_cur, rl.rlim_max)
+    }
+}
+
+/// Monotonically raise the host process's soft `RLIMIT_NOFILE` up to `target`
+/// (clamped to host `rlim_max` and, on macOS, `kern.maxfilesperproc`) using a
+/// stepped fallback `[cap, 65_536, 10_240, 8_192, 4_096]`.
+///
+/// Never lowers an already-higher `rlim_cur`. Returns the resulting host `rlim_cur`.
+pub fn raise_nofile_limit(target: u64) -> u64 {
+    extern "C" {
+        fn getrlimit(resource: i32, rlp: *mut HostRlimit) -> i32;
+        fn setrlimit(resource: i32, rlp: *const HostRlimit) -> i32;
+    }
+    let mut rl = HostRlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `rl` is a valid aligned `HostRlimit` struct matching the host C ABI.
+    if unsafe { getrlimit(RLIMIT_NOFILE_HOST, &mut rl) } != 0 {
+        return 1024;
+    }
+    #[cfg(target_os = "macos")]
+    let hard_cap = {
+        const DARWIN_RLIM_INFINITY: u64 = 0x7fff_ffff_ffff_ffff;
+        let kernel_cap = macos_maxfilesperproc();
+        if rl.rlim_max >= DARWIN_RLIM_INFINITY {
+            kernel_cap
+        } else {
+            rl.rlim_max.min(kernel_cap)
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let hard_cap = rl.rlim_max;
+
+    let cap = if hard_cap == u64::MAX {
         target
     } else {
-        target.min(rl.rlim_max)
+        target.min(hard_cap)
     };
-    if desired > rl.rlim_cur {
-        rl.rlim_cur = desired;
-        // SAFETY: `rl` holds a valid `rlim_cur <= rlim_max` soft limit.
-        unsafe {
-            let _ = setrlimit(RLIMIT_NOFILE_HOST, &rl);
+    if cap <= rl.rlim_cur {
+        return rl.rlim_cur;
+    }
+
+    let mut last_tried = 0u64;
+    for cand in [cap, 65_536, 10_240, 8_192, 4_096] {
+        let try_val = cand.min(cap);
+        if try_val <= rl.rlim_cur || try_val == last_tried {
+            continue;
+        }
+        last_tried = try_val;
+        let next = HostRlimit {
+            rlim_cur: try_val,
+            rlim_max: rl.rlim_max,
+        };
+        // SAFETY: `next` holds a valid `rlim_cur <= rlim_max` soft limit.
+        if unsafe { setrlimit(RLIMIT_NOFILE_HOST, &next) } == 0 {
+            return try_val;
         }
     }
+    rl.rlim_cur
 }
 
 /// Query unread queued bytes on the write end of a Linux `AF_UNIX` `SOCK_STREAM`
@@ -1527,5 +1984,27 @@ mod tests {
         assert!(!trunc);
         assert_eq!(&buf[..2], b"OK");
         assert_eq!(files.len(), 1);
+    }
+
+    #[test]
+    fn host_nofile_limits_and_monotonic_raise_work() {
+        let (cur0, max0) = host_nofile_limits();
+        assert!(cur0 >= 256, "cur0={cur0} unexpectedly low");
+        assert!(max0 >= cur0, "max0={max0} < cur0={cur0}");
+
+        let raised = raise_nofile_limit(65_536);
+        let (cur1, max1) = host_nofile_limits();
+        assert_eq!(raised, cur1);
+        assert!(cur1 >= cur0, "raise_nofile_limit lowered cur: {cur0} -> {cur1}");
+        assert!(
+            cur1 >= 4_096u64.min(max1),
+            "raise_nofile_limit(65_536) yielded cur1={cur1} < min(4096, max1={max1})"
+        );
+
+        // Requesting a lower target MUST NEVER lower an already-higher soft limit.
+        let lowered_attempt = raise_nofile_limit(128);
+        let (cur2, _) = host_nofile_limits();
+        assert_eq!(lowered_attempt, cur1);
+        assert_eq!(cur2, cur1, "raise_nofile_limit(128) must never lower rlim_cur");
     }
 }

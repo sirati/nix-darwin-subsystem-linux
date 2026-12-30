@@ -72,6 +72,48 @@ int main(void) {
     /* Simulate a native writer outside the guest ABI. Import must reject it. */
     assert(pwrite(fd, "X", 1, 44) == 1);
     assert(hl_wc_token_snapshot(fd, snapshot, sizeof(snapshot)) == -EINVAL);
+    assert(hl_wc_token_snapshot(fd, NULL, sizeof(snapshot)) == -EINVAL);
     close(fd);
-    puts("seal aliases, fork, resize, writable maps and token mutation rejection passed");
+
+    /* Audit #6: F_SEAL_GROW enforces write/pwrite/writev/pwritev growth,
+     * O_RDONLY fd cannot add seals, unknown cmd rejected, and failed
+     * hl_wc_seal_begin cleans up lockfd without deadlocking subsequent calls. */
+    {
+        char rpath[] = "/tmp/wc-hl-seal-grow-XXXXXX";
+        int rw = mkstemp(rpath); assert(rw >= 0);
+        int ro = open(rpath, O_RDONLY | O_CLOEXEC); assert(ro >= 0);
+        assert(unlink(rpath) == 0);
+        assert(ftruncate(rw, 16) == 0);
+        assert(hl_wc_seal_init(rw, 1) == 0);
+        assert(hl_wc_seal_fcntl(rw, 9999, 0) == -EINVAL);
+        assert(hl_wc_seal_fcntl(ro, 1033, 4) == -EPERM);
+        assert(hl_wc_seal_fcntl(ro, 1034, 0) == 0);
+        assert(hl_wc_seal_fcntl(rw, 1033, 4) == 0); /* F_SEAL_GROW only */
+
+        /* In-bounds overwrite succeeds, growth past EOF fails with EPERM. */
+        assert(hl_wc_pwrite(rw, "abcd", 4, 0) == 4);
+        assert(hl_wc_pwrite(rw, "abcd", 4, 14) < 0 && errno == EPERM);
+        assert(hl_wc_pwrite(rw, "a", 1, -1) < 0 && errno == EINVAL);
+        assert(lseek(rw, 12, SEEK_SET) == 12);
+        assert(hl_wc_write(rw, "1234", 4) == 4);
+        assert(hl_wc_write(rw, "x", 1) < 0 && errno == EPERM);
+        struct iovec iov[2] = { { "ab", 2 }, { "cd", 2 } };
+        assert(hl_wc_pwritev(rw, iov, 2, 12) == 4);
+        assert(hl_wc_pwritev(rw, iov, 2, 13) < 0 && errno == EPERM);
+        assert(hl_wc_pwritev(rw, iov, 2, -1) < 0 && errno == EINVAL);
+        assert(hl_wc_writev(rw, NULL, 1) < 0 && errno == EINVAL);
+        assert(hl_wc_writev(rw, iov, -1) < 0 && errno == EINVAL);
+        assert(lseek(rw, 14, SEEK_SET) == 14);
+        assert(hl_wc_writev(rw, iov, 2) < 0 && errno == EPERM);
+
+        /* Failed hl_wc_seal_begin must NOT leave lockfd held or leak m. */
+        hl_wc_seal_guard leak_check = { .lockfd = -1 };
+        assert(hl_wc_seal_begin(rw, HL_WC_SEAL_RESIZE, 64, &leak_check) < 0 && errno == EPERM);
+        assert(leak_check.lockfd == -1 && leak_check.metadata == NULL);
+        /* Subsequent begin succeeds immediately without deadlock. */
+        assert(hl_wc_seal_begin(rw, 0, 0, &leak_check) == 0);
+        hl_wc_seal_end(&leak_check);
+        close(ro); close(rw);
+    }
+    puts("seal aliases, fork, resize, writable maps, F_SEAL_GROW writes, O_RDONLY denial and token mutation rejection passed");
 }

@@ -179,14 +179,33 @@ impl AshmemRegion {
         Ok((start, end))
     }
 
-    /// `ASHMEM_UNPIN`: marks `[offset, offset+len)` as purgeable under memory pressure.
+    /// `ASHMEM_UNPIN`: marks `[offset, offset+len)` as purgeable under memory pressure,
+    /// coalescing overlapping/adjacent ranges with a strict cap so repeated unpins cannot OOM.
     pub fn unpin(&mut self, pin: AshmemPin) -> Result<i64, i32> {
-        let (start, end) = self.normalize_pin(pin)?;
-        self.unpinned.push(UnpinnedRange {
-            start,
-            end,
-            purged: false,
+        const MAX_UNPINNED_RANGES: usize = 4096;
+        let (mut new_start, mut new_end) = self.normalize_pin(pin)?;
+        let mut merged_purged = false;
+        let mut next = Vec::with_capacity(self.unpinned.len().min(MAX_UNPINNED_RANGES) + 1);
+        for r in self.unpinned.drain(..) {
+            if r.end < new_start || r.start > new_end {
+                next.push(r);
+            } else {
+                new_start = new_start.min(r.start);
+                new_end = new_end.max(r.end);
+                merged_purged |= r.purged;
+            }
+        }
+        if next.len() >= MAX_UNPINNED_RANGES {
+            self.unpinned = next;
+            return Err(ENOMEM);
+        }
+        next.push(UnpinnedRange {
+            start: new_start,
+            end: new_end,
+            purged: merged_purged,
         });
+        next.sort_unstable_by_key(|r| r.start);
+        self.unpinned = next;
         Ok(0)
     }
 

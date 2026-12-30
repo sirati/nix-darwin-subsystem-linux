@@ -1,12 +1,18 @@
 from pathlib import Path
 import re,sys
+if len(sys.argv) < 3:
+ raise SystemExit("usage: special-fd-lifecycle-check.py PATCHED_SOURCE OUT")
 src=Path(sys.argv[1])/'src';out=Path(sys.argv[2]);out.mkdir(parents=True,exist_ok=True)
 (out/'lifecycle-test-main.h').write_text(Path(__file__).with_name('special-fd-lifecycle-check.h').read_text())
 def fun(text,name):
- m=re.search(r'(?m)^[^\n;{}]*\b'+re.escape(name)+r'\([^;{}]*\)\s*\{',text);assert m,name
+ m=re.search(r'(?m)^[^\n;{}]*\b'+re.escape(name)+r'\([^;{}]*\)\s*\{',text)
+ if not m:
+  raise RuntimeError(f"function not found: {name}")
  stripped=re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"',lambda x:' '*len(x[0]),text,flags=re.S)
  a=text.index('{',m.start());level=1;i=a+1
  while level:
+  if i>=len(stripped):
+   raise RuntimeError(f"unterminated function body: {name}")
   level+=(stripped[i]=='{')-(stripped[i]=='}');i+=1
  return text[m.start():i]+'\n'
 core=(src/'syscall.c').read_text();fs=(src/'syscall_fs.c').read_text();exe=(src/'syscall_exec.c').read_text()

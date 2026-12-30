@@ -10,6 +10,7 @@ hl_hvmap_verdict hl_hvmap_classify(const hl_hvmap_entry *e, uint64_t flags,
                                    hl_hvmap_origin origin) {
     const uint64_t rwx = HL_HV_MEMORY_READ | HL_HV_MEMORY_WRITE | HL_HV_MEMORY_EXEC;
     if (!flags || (flags & ~rwx)) return HL_HVMAP_BAD_FLAGS;
+    if (!e) return HL_HVMAP_QUERY_FAILED;
     if (e->is_submap) return HL_HVMAP_SUBMAP;
     /* HVF itself rejects views without write in max protection. */
     if ((e->max_protection & (HL_VM_PROT_READ | HL_VM_PROT_WRITE)) !=
@@ -97,21 +98,25 @@ _Static_assert(HV_MEMORY_READ == HL_HV_MEMORY_READ &&
  * describing what they contain. One trap per entry. */
 hl_hvmap_verdict hl_hv_map_dry_run(const void *addr, size_t size, uint64_t flags,
                                    hl_hvmap_origin origin, hl_hvmap_entry *refused) {
+    const uint64_t rwx = HL_HV_MEMORY_READ | HL_HV_MEMORY_WRITE | HL_HV_MEMORY_EXEC;
     mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)addr;
-    if (!size || at + size < at) return HL_HVMAP_UNMAPPED;
+    if (!size || size > UINT64_MAX - at) return HL_HVMAP_UNMAPPED;
+    if (!flags || (flags & ~rwx)) return HL_HVMAP_BAD_FLAGS;
     const mach_vm_address_t end = at + size;
     while (at < end) {
         mach_vm_address_t base = at;
         mach_vm_size_t len = 0;
         natural_t depth = 0;
-        vm_region_submap_short_info_data_64_t info;
+        vm_region_submap_short_info_data_64_t info = {0};
         mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
         kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &base, &len, &depth,
                                                   (vm_region_recurse_info_t)&info, &count);
         if (kr == KERN_INVALID_ADDRESS) return HL_HVMAP_UNMAPPED;
-        if (kr != KERN_SUCCESS) return HL_HVMAP_QUERY_FAILED;
+        if (kr != KERN_SUCCESS || count < VM_REGION_SUBMAP_SHORT_INFO_COUNT_64)
+            return HL_HVMAP_QUERY_FAILED;
         if (base > at) return HL_HVMAP_UNMAPPED;
-        if (base + len <= at) return HL_HVMAP_QUERY_FAILED;
+        if (len == 0 || len > UINT64_MAX - base || base + len <= at)
+            return HL_HVMAP_QUERY_FAILED;
         hl_hvmap_entry e = {
             .is_submap = info.is_submap, .share_mode = info.share_mode,
             .external_pager = info.external_pager, .shadow_depth = info.shadow_depth,
@@ -140,6 +145,10 @@ static void refuse(const char *call, hl_hvmap_verdict v, const hl_hvmap_entry *e
 hv_return_t hl_hv_map_checked(void *addr, hv_ipa_t ipa, size_t size,
                               hv_memory_flags_t flags, hl_hvmap_origin origin) {
     hl_hvmap_entry e = {0};
+    if (!size || size > UINT64_MAX - (uint64_t)ipa) {
+        refuse("hv_vm_map", HL_HVMAP_UNMAPPED, &e, addr, ipa, size, flags);
+        return HV_BAD_ARGUMENT;
+    }
     hl_hvmap_verdict v = hl_hv_map_dry_run(addr, size, flags, origin, &e);
     if (v != HL_HVMAP_ALLOW) {
         refuse("hv_vm_map", v, &e, addr, ipa, size, flags);
@@ -151,6 +160,10 @@ hv_return_t hl_hv_map_checked(void *addr, hv_ipa_t ipa, size_t size,
 hv_return_t hl_hv_protect_host_checked(void *host, hv_ipa_t ipa, size_t size,
                                        hv_memory_flags_t flags, hl_hvmap_origin origin) {
     hl_hvmap_entry e = {0};
+    if (!size || size > UINT64_MAX - (uint64_t)ipa) {
+        refuse("hv_vm_protect", HL_HVMAP_UNMAPPED, &e, host, ipa, size, flags);
+        return HV_BAD_ARGUMENT;
+    }
     hl_hvmap_verdict v = hl_hv_map_dry_run(host, size, flags, origin, &e);
     if (v != HL_HVMAP_ALLOW) {
         refuse("hv_vm_protect", v, &e, host, ipa, size, flags);

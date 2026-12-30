@@ -171,12 +171,24 @@ int main(void) {
     check("anon-rwmax-request-rwx", rwmax, MiB, R | W | X, G, HL_HVMAP_FLAGS_EXCEED_MAX);
     check("anon-rwmax-request-rw", rwmax, MiB, R | W, G, HL_HVMAP_ALLOW);
 
-    /* (d) a hole inside the range. */
+    /* (d) a hole inside the range, zero size, wrapping host/IPA ranges. */
     char *holey = anon_map(3 * page, 7);
     memset(holey, 8, 3 * page);
     munmap(holey + page, page);
     check("range-with-hole", holey, 3 * page, R | W, G, HL_HVMAP_UNMAPPED);
+    check("zero-size", anon, 0, R | W, G, HL_HVMAP_UNMAPPED);
+    check("wrapping-host-range", anon, SIZE_MAX, R | W, G, HL_HVMAP_UNMAPPED);
     check("bad-flags", anon, MiB, 0, G, HL_HVMAP_BAD_FLAGS);
+    {
+        cases++;
+        int b0 = hv_calls;
+        hv_ipa_t wrap_ipa = UINT64_MAX - page + 1;
+        int ok_ipa = hl_hv_map_checked(anon, wrap_ipa, 2 * page, R | W, G) == HV_BAD_ARGUMENT &&
+                     hl_hv_protect_host_checked(anon, wrap_ipa, 2 * page, R | W, G) == HV_BAD_ARGUMENT &&
+                     hv_calls == b0;
+        failed += !ok_ipa;
+        printf("CASE wrapping-ipa-refused %s\n", ok_ipa ? "PASS" : "FAIL");
+    }
 
     /* SysV shm as syscall_shm attaches it, writable and SHM_RDONLY. */
     int shmid = shmget(IPC_PRIVATE, 256 * 1024, IPC_CREAT | 0600);

@@ -53,6 +53,17 @@ pub trait HostFileLockBackend: Send + Sync {
 
     fn flock(&self, file: &std::fs::File, operation: u32) -> Result<(), i32>;
 
+    /// Host `lseek(2)` for `SEEK_DATA` (3) / `SEEK_HOLE` (4) on a regular host file.
+    /// Returns `None` if unsupported by this backend (falling back to software hole tracking).
+    fn lseek_data_hole(
+        &self,
+        _file: &std::fs::File,
+        _offset: i64,
+        _whence: i32,
+    ) -> Option<Result<u64, i32>> {
+        None
+    }
+
     /// Nonblocking `poll(2)` readiness probe for host file descriptors whose
     /// readiness is dynamic (e.g. host named pipes / FIFOs created via `mkfifo`).
     fn poll_file(&self, _file: &std::fs::File, default_events: u32) -> u32 {
@@ -63,6 +74,10 @@ pub trait HostFileLockBackend: Send + Sync {
     /// connected host `AF_UNIX` portal sockets).
     fn poll_raw_fd(&self, _raw_fd: i32, default_events: u32) -> u32 {
         default_events
+    }
+    /// Wait up to `timeout_ms` for `events` on `raw_fd` (`>0` ready, `0` timeout, `<0` EINTR/err).
+    fn poll_raw_fd_timeout(&self, _raw_fd: i32, _events: u32, _timeout_ms: i32) -> i32 {
+        0
     }
 
     /// Query unread queued bytes on the write end of a host `AF_UNIX` `SOCK_STREAM` socket
@@ -142,6 +157,12 @@ pub trait HostFileLockBackend: Send + Sync {
     /// Inspect a received host FD (`SCM_RIGHTS`), returning `(so_type, f_getfl_flags)`.
     fn inspect_fd_kind(&self, _raw_fd: i32) -> (Option<i32>, i32) {
         (None, 0)
+    }
+
+    /// Hold any internal lock-backend caches across a multi-threaded host `fork()`
+    /// so forked children never inherit locked Rust mutexes/rwlocks.
+    fn with_fork_quiesce(&self, f: &mut dyn FnMut()) {
+        f();
     }
 }
 

@@ -46,7 +46,11 @@ use hypercage_abi::syscall::{
 use hypercage_abi::{GuestMemory, HostFileLockBackend};
 
 pub use caps::{parse_dbus_unix_path, CapabilityPolicy, PortalClass};
-pub use fuse_dev::{FuseCharDevice, FuseDeviceFactory, IoUringInstance};
+pub use fuse_dev::{
+    attach_remote_fuse_mount, create_private_fuse_socket_dir, ensure_verified_fuse_socket_dir,
+    FuseCharDevice, FuseDaemonSocketListener, FuseDeviceFactory, HostUnixAncillaryConnector,
+    HostUnixAncillaryTransport, IoUringInstance,
+};
 pub use hypercage_android;
 pub use hypercage_container;
 pub use hypercage_fuse::{FuseBroker, FuseVfs};
@@ -59,25 +63,28 @@ pub use hypercage_safety;
 pub use hypercage_uring;
 pub use loader::{
     load_elf64, load_elf64_for_arch, load_elf64_for_arch_with_interp, load_elf64_with_interp,
-    InitialMapping, LoadError, LoadedImage,
+    min_low_ram_for_elf, validate_elf_layout_for_ram, InitialMapping, LoadError, LoadedImage,
 };
 pub use macho::{detect_macho, is_macho_file, HostExecDecision, HostExecPolicy, MachOKind};
 pub use net::{
-    parse_tcp_unix_proxy_spec, KernelHostGateway, TcpUnixProxySpec, UnixBridgeHostGateway,
-    VirtNetContext,
+    host_socket_budget_from_rlimit, parse_tcp_unix_proxy_spec, KernelHostGateway,
+    TcpUnixProxySpec, UnixBridgeHostGateway, VirtNetContext,
 };
 pub use seccomp::{GuestSeccompProgram, SeccompData, SharedSeccompState};
 pub use sync::{
     signal_dumps_core, AlarmTimer, EventBus, FutexTable, PendingSignal, SignalDelivery, SignalState,
 };
+pub use ipc::uffd::{self, UffdFaultResolution, UserfaultFd};
 pub use uring::{KernelUringBackend, SharedGuestRingMemory};
 pub use vfs::{
-    ForkBindMount, ForkFdKind, ForkFdSpec, ForkTmpfsEntry, ForkTmpfsMount, JailedFs, MountSpec,
-    StdioMode,
+    dynamic_max_fds_from_host, landlock_domain_is_scoped, ForkBindMount, ForkFdKind, ForkFdSpec,
+    ForkTmpfsEntry, ForkTmpfsMount, JailedFs, LandlockScopeRegistry, MountSpec, StdioMode,
+    WeakJailedFs, HARD_MAX_FDS, MAX_EPHEMERAL_TMPFS_DIRS, MAX_GUEST_MOUNTS, MIN_HOST_FD_BUDGET,
+    VMM_FD_RESERVE,
 };
 pub use virtfs::{
     ContainerProcBridge, IdMapExtent, ProcSnapshot, ProcWritableKind, SetgroupsState, UserNsState,
-    VirtualCharDevice, VirtualDeviceFactory, VirtualFsState,
+    VirtualCharDevice, VirtualDeviceFactory, VirtualFsState, VirtualTimeState,
 };
 pub use vma::{MemoryManager, SharedMemoryManager};
 
@@ -157,6 +164,8 @@ pub struct KernelConfig {
     pub wc_hl_prime_socket: Option<PathBuf>,
     /// Optional `wc-hl-manager` (`HL_CONTAINER_SOCKET`) `/proc/<vpid>` and PID resolution bridge.
     pub container_proc_bridge: Option<Arc<dyn ContainerProcBridge>>,
+    /// True when outer host VMM seccomp-bpf (`--seccomp-vmm`) is active.
+    pub seccomp_vmm: bool,
 }
 
 impl std::fmt::Debug for KernelConfig {
@@ -256,6 +265,7 @@ impl KernelConfig {
             allow_drm_virtual: false,
             wc_hl_prime_socket: None,
             container_proc_bridge: None,
+            seccomp_vmm: false,
         }
     }
 
@@ -302,6 +312,7 @@ impl KernelConfig {
             allow_drm_virtual: false,
             wc_hl_prime_socket: None,
             container_proc_bridge: None,
+            seccomp_vmm: false,
         }
     }
 }
@@ -414,6 +425,8 @@ pub struct CloneThreadRequest {
     pub clone_files: bool,
     /// True when `CLONE_SIGHAND` was requested (shared signal dispositions with parent).
     pub clone_sighand: bool,
+    /// True when `CLONE_NEWNET` was requested alongside `CLONE_VM` (e.g. `clone09`).
+    pub clone_newnet: bool,
 }
 
 /// Optional VMM-side hooks for cross-process coordination on hosts where forked children
@@ -461,6 +474,42 @@ pub trait ProcessControlHooks: Send + Sync {
     /// so `epoll_wait` on `/proc/mounts` wakes across Darwin fork boundaries (`epoll_wait10`).
     fn on_mount_change(&self) {}
 
+    /// Notify parent VMM when this process updates its effective/real/saved UIDs or GIDs.
+    fn on_cred_change(
+        &self,
+        _ruid: u32,
+        _euid: u32,
+        _suid: u32,
+        _rgid: u32,
+        _egid: u32,
+        _sgid: u32,
+    ) {
+    }
+
+    /// Query another live sandbox process's `(ruid, euid, suid, rgid, egid, sgid)`.
+    fn get_process_creds(&self, _pid: i32) -> Option<(u32, u32, u32, u32, u32, u32)> {
+        None
+    }
+
+    /// Query whether `pid` refers to a live process in this sandbox (parent, child, or sibling).
+    fn has_live_process(&self, _pid: i32) -> bool {
+        false
+    }
+
+    /// Query or update scheduling `(policy, priority)` for another live sandbox process.
+    fn get_process_sched_param(&self, _pid: i32) -> Option<(u32, i32)> {
+        None
+    }
+
+    fn set_process_sched_param(
+        &self,
+        _pid: i32,
+        _policy: Option<u32>,
+        _priority: i32,
+    ) -> Result<(), i32> {
+        Err(hypercage_abi::errno::ESRCH)
+    }
+
     /// Returns `true` if any running child currently belongs to process group `pgid`.
     fn has_child_pgid(&self, _pgid: u32) -> bool {
         false
@@ -471,8 +520,11 @@ pub trait ProcessControlHooks: Send + Sync {
         0
     }
 
-    /// Notify parent VMM of a SysV SHM `nattch` delta (`+1` attach, `-1` detach) across Darwin fork.
+    /// Notify parent VMM of a SysV SHM `nattch` delta (`+1` attach, `-1` detach) across fork.
     fn on_shm_nattch_change(&self, _shmid: i32, _delta: i32) {}
+
+    /// Synchronously drain any pending child SysV SHM `nattch` updates before `shmctl` reads them.
+    fn sync_shm_nattch(&self) {}
 
     /// Notify parent VMM that this child executed the binary identified by `path_hash` (`ETXTBSY`).
     fn on_exec_path(&self, _path_hash: u64) {}
@@ -503,6 +555,45 @@ pub trait ProcessControlHooks: Send + Sync {
 
     /// Notify parent VMM that this child called `ptrace(PTRACE_TRACEME)`.
     fn on_ptrace_traceme(&self) {}
+
+    /// Forward a `CLONE_FILES` child's `dup2`/`dup3` into the parent's shared FD table.
+    fn on_clone_files_dup2(&self, _oldfd: i32, _newfd: i32, _cloexec: bool) {}
+
+    /// Forward a `CLONE_FILES` child's `close` into the parent's shared FD table.
+    fn on_clone_files_close(&self, _fd: i32) {}
+
+    /// Forward a `CLONE_FILES` child's `close_range` (without `CLOSE_RANGE_UNSHARE`) into
+    /// the parent's shared FD table.
+    fn on_clone_files_close_range(&self, _first: u32, _last: u32, _flags: u32) {}
+
+    /// Detach a `CLONE_FILES` child from the parent's shared FD table (`CLOSE_RANGE_UNSHARE`
+    /// or `unshare(CLONE_FILES)`).
+    fn on_clone_files_unshare(&self) {}
+
+    /// Reattach a `CLONE_NEWIPC` child back to its parent's shared SysV IPC namespace
+    /// when `setns(parent_ipc_fd, CLONE_NEWIPC)` is called (`setns02`).
+    fn on_setns_ipc(&self, _sysvipc: &Arc<sysvipc::SysvIpcState>) -> bool {
+        false
+    }
+
+    /// Notify the parent VMM of an `open()` on `host_path` so any active `F_SETLEASE`
+    /// holder receives `SIGIO` and can release its lease (`fcntl33` / `fcntl33_64`).
+    fn on_lease_break_open(
+        &self,
+        _host_path: &std::path::Path,
+        _is_write: bool,
+        _nonblock: bool,
+    ) -> Result<(), i32> {
+        Ok(())
+    }
+
+    /// Record that a non-unlocked `F_SETLEASE` lease has been acquired in the VM tree.
+    fn on_lease_set(&self) {}
+
+    /// Fast check: true if another process in the VM tree may hold a `F_SETLEASE` lease.
+    fn has_any_remote_lease(&self) -> bool {
+        false
+    }
 
     /// Execute a `ptrace(2)` control operation (`ATTACH`/`SEIZE`/`DETACH`/`CONT`/`KILL`/
     /// `SYSCALL`/`SINGLESTEP`/`SETOPTIONS`) targeting child `pid`.
@@ -552,6 +643,30 @@ pub trait ProcessControlHooks: Send + Sync {
     fn try_claim_epoll_exclusive(&self, _pipe_ino: u64) -> Option<bool> {
         None
     }
+
+    /// Forward a cross-PID `/proc/<pid>/{setgroups,uid_map,gid_map}` write to a live child.
+    fn on_child_userns_write(&self, _pid: u32, _kind: ProcWritableKind, _data: &[u8]) {}
+
+    /// Notify the VMM runtime that guest thread `tid` changed its nice value (`-20..=19`).
+    fn on_nice_changed(&self, _tid: u32, _nice: i32) {}
+
+    /// Read the calling host thread's real CPU time (`CLOCK_THREAD_CPUTIME_ID`).
+    fn read_host_thread_cputime(&self) -> Option<(i64, i64)> {
+        None
+    }
+
+    /// Read the host process's real CPU time (`CLOCK_PROCESS_CPUTIME_ID`).
+    fn read_host_process_cputime(&self) -> Option<(i64, i64)> {
+        None
+    }
+
+    /// Read a specific host thread's real CPU time (`pthread_getcpuclockid`).
+    fn read_host_tid_cputime(&self, _host_tid: i32) -> Option<(i64, i64)> {
+        None
+    }
+
+    /// Best-effort propagation of guest nice value (`-20..=19`) to calling host thread.
+    fn set_host_thread_nice(&self, _nice: i32) {}
 }
 
 /// Result of dispatching a single Ring-3 guest syscall.
@@ -628,6 +743,7 @@ pub struct PosixTimer {
     pub value_ns: u64,
     pub interval_ns: u64,
     pub armed_at: Option<Instant>,
+    pub abs_realtime_ns: Option<i128>,
     pub overrun: Arc<AtomicI32>,
 }
 
@@ -713,13 +829,27 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub rlimits: Arc<Mutex<[LinuxRlimit; RLIM_NLIMITS]>>,
     /// Process nice value (`-20..=19`, default `0`; `getpriority` returns `20 - nice`).
     pub nice: Arc<AtomicI32>,
-    /// Virtual scheduling policy (`SCHED_OTHER = 0`, etc.) and static priority (`0..=99`).
+    /// Per-thread nice values (`guest_tid -> nice`), overriding process-default `nice`.
+    pub thread_nice: Arc<Mutex<BTreeMap<u32, i32>>>,
+    /// Mapping from live `guest_tid` to host kernel TID (`gettid`) for real per-thread CPU clocks.
+    pub thread_host_tids: Arc<Mutex<BTreeMap<u32, i32>>>,
+    /// Last sampled `(tv_sec, tv_nsec)` CPU time for recently exited threads (bounded).
+    pub exited_thread_cputime: Arc<Mutex<BTreeMap<u32, (i64, i64)>>>,
+    /// Virtual scheduling policy (`SCHED_OTHER = 0`, etc.), static priority (`0..=99`),
+    /// `SCHED_RESET_ON_FORK` flag, and `SCHED_DEADLINE` `(runtime, deadline, period)` tuple.
     pub sched_policy: Arc<AtomicU32>,
     pub sched_priority: Arc<AtomicI32>,
+    pub sched_reset_on_fork: Arc<AtomicBool>,
+    pub sched_deadline: Arc<Mutex<(u64, u64, u64)>>,
+    /// Per-child scheduling `(policy, priority)` map for cross-PID `sched_setparam`/`sched_getparam`.
+    pub child_sched_params: Arc<Mutex<BTreeMap<i32, (u32, i32)>>>,
     /// Per-process CPU affinity bitmask (`sched_setaffinity`/`sched_getaffinity`/`getcpu`).
     pub sched_affinity_mask: Arc<AtomicU64>,
     /// In-VMM System V IPC subsystem (`msg*`, `sem*`, `shm*`).
     pub sysvipc: Arc<sysvipc::SysvIpcState>,
+    /// Parent's SysV IPC namespace saved across `clone(CLONE_NEWIPC)` so `setns(parent_ipc_fd, CLONE_NEWIPC)`
+    /// can restore full SHM/sem/msg visibility (`setns02`).
+    pub parent_sysvipc: Option<Arc<sysvipc::SysvIpcState>>,
     /// In-VMM POSIX message queue registry (`mq_*`).
     pub posix_mq: Arc<sysvipc::PosixMqTable>,
     /// Per-process `prctl(PR_SET_TIMERSLACK)` slack in nanoseconds (default 50,000 ns).
@@ -730,6 +860,8 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub tsc_mode: Arc<AtomicU32>,
     /// Per-process `personality(2)` execution domain bitmask.
     pub personality: Arc<AtomicU32>,
+    /// Per-process virtualized x86 I/O privilege level (`iopl(2)`, 0..=3; never grants host port I/O).
+    pub guest_iopl: u8,
     /// Per-process `ioprio_set(2)` / `ioprio_get(2)` I/O priority word (`(class << 13) | level`).
     pub ioprio: Arc<AtomicU32>,
     /// Clone flags shared with parent process (used by `kcmp(2)`).
@@ -755,6 +887,12 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub child_stime_ticks: Arc<AtomicU64>,
     /// Host `CLOCK_MONOTONIC` duration captured at `start_instant` (synchronized with vDSO `vvar`).
     pub mono_base: Duration,
+    /// Guest-virtualized clock offsets (`CLOCK_REALTIME` delta, `timens` offsets, virtual `adjtimex`).
+    pub vtime: Arc<Mutex<VirtualTimeState>>,
+    /// Active BSD process accounting output file (`acct(2)`), storing the canonical host path.
+    pub acct_path: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// Fast-path flag set once this process acquires any `F_SETLEASE` lease (avoids per-`openat` lease scans).
+    pub any_local_lease: Arc<AtomicBool>,
     /// Optional wall-clock execution deadline for timeout enforcement.
     pub execution_deadline: Option<Instant>,
     /// Container `bpffs` + `SYS_BPF` engine (gated by `config.allow_container_bpf_keyring`).
@@ -781,6 +919,13 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     rng_state: u64,
 }
 
+fn ensure_startup_nofile_limit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = hypercage_container::raise_nofile_limit(65_536);
+    });
+}
+
 fn default_rlimits() -> [LinuxRlimit; RLIM_NLIMITS] {
     let mut lims = [LinuxRlimit {
         rlim_cur: u64::MAX,
@@ -790,9 +935,13 @@ fn default_rlimits() -> [LinuxRlimit; RLIM_NLIMITS] {
         rlim_cur: 8 * 1024 * 1024,
         rlim_max: u64::MAX,
     };
+    let (_host_cur, host_max) = hypercage_container::host_nofile_limits();
+    let max_nofile = 65_536u64
+        .min(host_max.saturating_sub(crate::vfs::VMM_FD_RESERVE))
+        .max(crate::vfs::MIN_HOST_FD_BUDGET);
     lims[RLIMIT_NOFILE as usize] = LinuxRlimit {
         rlim_cur: 1024,
-        rlim_max: 65536,
+        rlim_max: max_nofile,
     };
     lims
 }
@@ -804,6 +953,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         stdio: StdioMode,
         ratchet: R,
     ) -> Result<Self, std::io::Error> {
+        ensure_startup_nofile_limit();
         let mut fs = JailedFs::new_with_cwd(
             &config.root_dir,
             config.root_writable,
@@ -837,6 +987,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         if let Some(ref bridge) = config.container_proc_bridge {
             fs.set_container_proc_bridge(Arc::clone(bridge));
         }
+        fs.set_seccomp_vmm(config.seccomp_vmm);
         if !config.exe_path.is_empty() {
             let exe_host = if config.root_dir == std::path::Path::new("/") {
                 PathBuf::from(&config.exe_path)
@@ -894,6 +1045,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         }
         let user_ns = Arc::new(Mutex::new(UserNsState::new(config.uid, config.gid)));
         fs.set_user_ns(Arc::clone(&user_ns));
+        let proc_pid_maps = Arc::new(Mutex::new(hypercage_container::ProcPidNamespaceMap::new()));
+        fs.set_proc_pid_maps(Arc::clone(&proc_pid_maps));
         let vma = SharedMemoryManager::with_initial_mappings(
             loaded.brk_start,
             loaded.mmap_top,
@@ -923,7 +1076,23 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         let initial_cap_bounding = config.initial_cap_bounding;
 
         let initial_pid = config.pid as i32;
+        let initial_uid = config.uid;
         let initial_gid = config.gid;
+        let supplementary_groups = Arc::new(Mutex::new(vec![initial_gid]));
+        let sysvipc = Arc::new(sysvipc::SysvIpcState::new());
+        let vtime = Arc::new(Mutex::new(VirtualTimeState::default()));
+        let known_children = Arc::new(Mutex::new(BTreeMap::new()));
+        fs.set_sysvipc(Arc::clone(&sysvipc));
+        fs.set_vtime(Arc::clone(&vtime));
+        vma.set_max_map_count_shared(fs.vm_max_map_count_shared());
+        fs.set_next_child_pid(Arc::clone(&next_child_pid));
+        fs.set_known_children(Arc::clone(&known_children));
+        fs.set_guest_cred_sources(
+            initial_uid,
+            initial_gid,
+            Arc::clone(&supplementary_groups),
+            initial_cap_effective,
+        );
         Ok(Self {
             config,
             tid,
@@ -962,7 +1131,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             in_user_ns: Arc::new(AtomicBool::new(false)),
             user_ns,
             pid_ns_for_children: Arc::new(AtomicBool::new(false)),
-            supplementary_groups: Arc::new(Mutex::new(vec![initial_gid])),
+            supplementary_groups,
             parent_ns_pid: initial_pid,
             sigmask: 0,
             temp_sigmask_override: None,
@@ -976,15 +1145,23 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
                 Arc::new(Mutex::new(lims))
             },
             nice: Arc::new(AtomicI32::new(0)),
+            thread_nice: Arc::new(Mutex::new(BTreeMap::new())),
+            thread_host_tids: Arc::new(Mutex::new(BTreeMap::new())),
+            exited_thread_cputime: Arc::new(Mutex::new(BTreeMap::new())),
             sched_policy: Arc::new(AtomicU32::new(0)),
             sched_priority: Arc::new(AtomicI32::new(0)),
+            sched_reset_on_fork: Arc::new(AtomicBool::new(false)),
+            sched_deadline: Arc::new(Mutex::new((0, 0, 0))),
+            child_sched_params: Arc::new(Mutex::new(BTreeMap::new())),
             sched_affinity_mask: Arc::new(AtomicU64::new(0x3)),
-            sysvipc: Arc::new(sysvipc::SysvIpcState::new()),
+            sysvipc,
+            parent_sysvipc: None,
             posix_mq: Arc::new(sysvipc::PosixMqTable::new()),
             timer_slack_ns: Arc::new(AtomicU64::new(50_000)),
             default_timer_slack_ns: Arc::new(AtomicU64::new(50_000)),
             tsc_mode: Arc::new(AtomicU32::new(1)),
             personality: Arc::new(AtomicU32::new(0)),
+            guest_iopl: 0,
             ioprio: Arc::new(AtomicU32::new((2 << 13) | 4)), // IOPRIO_CLASS_BE, prio 4
             shared_with_parent_clone_flags: 0,
             membarrier_registered: Arc::new(AtomicU32::new(0)),
@@ -993,13 +1170,16 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             posix_timers: Arc::new(Mutex::new(BTreeMap::new())),
             next_posix_timer_id: Arc::new(AtomicI32::new(0)),
             next_child_pid,
-            known_children: Arc::new(Mutex::new(BTreeMap::new())),
+            known_children,
             known_child_wstatus: Arc::new(Mutex::new(BTreeMap::new())),
             known_child_host_pids: Arc::new(Mutex::new(BTreeMap::new())),
             start_instant: Instant::now(),
             child_utime_ticks: Arc::new(AtomicU64::new(0)),
             child_stime_ticks: Arc::new(AtomicU64::new(0)),
             mono_base: Duration::ZERO,
+            vtime,
+            acct_path: Arc::new(Mutex::new(None)),
+            any_local_lease: Arc::new(AtomicBool::new(false)),
             execution_deadline: None,
             bpf: Arc::new(Mutex::new(hypercage_container::BpfSubsystem::new())),
             cbpf_socket_filters: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1007,7 +1187,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             keyring: Arc::new(Mutex::new(hypercage_container::KeyringSubsystem::new())),
             namespaces: Arc::new(Mutex::new(hypercage_container::NamespaceSet::initial())),
             netns_registry: Arc::new(Mutex::new(hypercage_container::NetnsRegistry::new())),
-            proc_pid_maps: Arc::new(Mutex::new(hypercage_container::ProcPidNamespaceMap::new())),
+            proc_pid_maps,
             android,
             netfilter: Arc::new(Mutex::new(hypercage_net::NetfilterState::new())),
             process_hooks: None,
@@ -1075,15 +1255,27 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
             rlimits: Arc::clone(&self.rlimits),
             nice: Arc::clone(&self.nice),
+            thread_nice: {
+                let parent_nice = self.thread_nice_for(self.tid);
+                self.thread_nice.lock().unwrap().insert(child_tid, parent_nice);
+                Arc::clone(&self.thread_nice)
+            },
+            thread_host_tids: Arc::clone(&self.thread_host_tids),
+            exited_thread_cputime: Arc::clone(&self.exited_thread_cputime),
             sched_policy: Arc::clone(&self.sched_policy),
             sched_priority: Arc::clone(&self.sched_priority),
+            sched_reset_on_fork: Arc::clone(&self.sched_reset_on_fork),
+            sched_deadline: Arc::clone(&self.sched_deadline),
+            child_sched_params: Arc::clone(&self.child_sched_params),
             sched_affinity_mask: Arc::clone(&self.sched_affinity_mask),
             sysvipc: Arc::clone(&self.sysvipc),
+            parent_sysvipc: self.parent_sysvipc.clone(),
             posix_mq: Arc::clone(&self.posix_mq),
             timer_slack_ns: Arc::clone(&self.timer_slack_ns),
             default_timer_slack_ns: Arc::clone(&self.default_timer_slack_ns),
             tsc_mode: Arc::clone(&self.tsc_mode),
             personality: Arc::clone(&self.personality),
+            guest_iopl: self.guest_iopl,
             ioprio: Arc::clone(&self.ioprio),
             shared_with_parent_clone_flags: self.shared_with_parent_clone_flags,
             membarrier_registered: Arc::clone(&self.membarrier_registered),
@@ -1099,6 +1291,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             child_utime_ticks: Arc::clone(&self.child_utime_ticks),
             child_stime_ticks: Arc::clone(&self.child_stime_ticks),
             mono_base: self.mono_base,
+            vtime: Arc::clone(&self.vtime),
+            acct_path: Arc::clone(&self.acct_path),
+            any_local_lease: Arc::clone(&self.any_local_lease),
             execution_deadline: self.execution_deadline,
             bpf: Arc::clone(&self.bpf),
             cbpf_socket_filters: Arc::clone(&self.cbpf_socket_filters),
@@ -1126,11 +1321,15 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         clone_fs: bool,
         clone_files: bool,
         clone_sighand: bool,
+        clone_newnet: bool,
         ratchet: R2,
     ) -> GuestKernel<R2> {
         let mut child = self.clone_for_thread(child_pid as u32, clear_child_tid, ratchet);
-        if !clone_files {
+        if !clone_files || clone_newnet {
             child.fs = self.fs.clone_for_vfork(clone_fs);
+        }
+        if clone_newnet {
+            child.fs.reset_netns_sysctls();
         }
         if !clone_fs {
             child.umask = Arc::new(AtomicU32::new(self.umask.load(Ordering::Acquire)));
@@ -1170,9 +1369,49 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             .is_some_and(|dl| Instant::now() >= dl)
     }
 
+    /// Return the effective nice value (`-20..=19`) for `tid` (falling back to process nice).
+    pub fn thread_nice_for(&self, tid: u32) -> i32 {
+        self.thread_nice
+            .lock()
+            .unwrap()
+            .get(&tid)
+            .copied()
+            .unwrap_or_else(|| self.nice.load(Ordering::Acquire))
+    }
+
+    /// Record the host kernel TID (`gettid`) backing `guest_tid` so `pthread_getcpuclockid`
+    /// reads real per-thread CPU time from the host Linux scheduler.
+    pub fn register_thread_host_tid(&self, guest_tid: u32, host_tid: i32) {
+        if host_tid > 0 {
+            self.thread_host_tids
+                .lock()
+                .unwrap()
+                .insert(guest_tid, host_tid);
+        }
+        self.exited_thread_cputime
+            .lock()
+            .unwrap()
+            .remove(&guest_tid);
+    }
+
     /// Perform Linux thread-exit cleanup: zero `*clear_child_tid`, wake 1 futex waiter on
     /// `clear_child_tid` (`pthread_join`), and unregister `self.tid` from `SignalState`.
     pub fn handle_thread_exit<M: GuestMemory>(&mut self, mem: &mut M) {
+        if let Some(ts) = self
+            .process_hooks
+            .as_ref()
+            .and_then(|h| h.read_host_thread_cputime())
+        {
+            let mut exited = self.exited_thread_cputime.lock().unwrap();
+            if exited.len() >= 256 {
+                if let Some(&first_key) = exited.keys().next() {
+                    exited.remove(&first_key);
+                }
+            }
+            exited.insert(self.tid, ts);
+        }
+        self.thread_host_tids.lock().unwrap().remove(&self.tid);
+        self.thread_nice.lock().unwrap().remove(&self.tid);
         if self.clear_child_tid != 0 {
             let addr = self.clear_child_tid;
             if let Some(shared) = mem.shared_memory() {
@@ -1208,6 +1447,153 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         }
         let rlim_core = self.rlimits.lock().unwrap()[RLIMIT_CORE as usize].rlim_cur;
         if rlim_core > 0 { 0x80 } else { 0 }
+    }
+
+    /// Write a minimal ELF64 `ET_CORE` dump honoring `MADV_DONTDUMP`/`MADV_DODUMP`,
+    /// `PR_SET_DUMPABLE`, `RLIMIT_CORE`, and `/proc/sys/kernel/core_pattern` when a
+    /// guest terminates via a core-dumping signal and a file-backed `core_pattern` is configured.
+    pub fn maybe_write_core_dump<M: GuestMemory>(&mut self, mem: &M, sig: i32) {
+        if self.core_dump_wstatus_bit(sig) == 0 {
+            return;
+        }
+        let pattern = self.fs.core_pattern();
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() || trimmed.starts_with('|') {
+            return;
+        }
+        let rlim_core = self.rlimits.lock().unwrap()[RLIMIT_CORE as usize].rlim_cur;
+        let max_bytes = (rlim_core.min(32 * 1024 * 1024)) as usize;
+        if max_bytes < 64 {
+            return;
+        }
+        let (uid, gid) = {
+            let u = self.user_ns.lock().unwrap();
+            (u.ruid, u.rgid)
+        };
+        let mut expanded = String::with_capacity(trimmed.len() + 32);
+        let mut chars = trimmed.chars();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                match chars.next() {
+                    Some('%') => expanded.push('%'),
+                    Some('p') | Some('P') => expanded.push_str(&self.config.pid.to_string()),
+                    Some('e') | Some('E') => expanded.push_str(&self.comm),
+                    Some('u') => expanded.push_str(&uid.to_string()),
+                    Some('g') => expanded.push_str(&gid.to_string()),
+                    Some('s') => expanded.push_str(&(sig & 0x7F).to_string()),
+                    Some(other) => {
+                        expanded.push('%');
+                        expanded.push(other);
+                    }
+                    None => expanded.push('%'),
+                }
+            } else {
+                expanded.push(c);
+            }
+        }
+        if expanded.is_empty() {
+            return;
+        }
+
+        const PAGE: u64 = 4096;
+        let ranges = self.vma.collect_dumpable_ranges();
+        let mut segments: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut total_data = 0usize;
+        let budget = max_bytes.saturating_sub(4096);
+        let mut page_buf = [0u8; 4096];
+        for (start, len) in ranges {
+            if total_data >= budget {
+                break;
+            }
+            let end = start.saturating_add(len);
+            let mut cur = start;
+            let mut seg_start = 0u64;
+            let mut seg_bytes: Vec<u8> = Vec::new();
+            while cur < end && total_data < budget {
+                let take = (end - cur).min(PAGE) as usize;
+                let take = take.min(budget - total_data);
+                if mem.read_bytes(cur, &mut page_buf[..take]).is_ok() {
+                    if seg_bytes.is_empty() {
+                        seg_start = cur;
+                    }
+                    seg_bytes.extend_from_slice(&page_buf[..take]);
+                    total_data += take;
+                } else if !seg_bytes.is_empty() {
+                    segments.push((seg_start, std::mem::take(&mut seg_bytes)));
+                }
+                cur = cur.saturating_add(take as u64);
+                if take == 0 {
+                    break;
+                }
+            }
+            if !seg_bytes.is_empty() {
+                segments.push((seg_start, seg_bytes));
+            }
+        }
+
+        // Build valid minimal ELF64 ET_CORE image with PT_LOAD segments.
+        let phnum = segments.len().min(u16::MAX as usize);
+        let ehdr_size: usize = 64;
+        let phdr_size: usize = 56;
+        let data_start = ehdr_size + phnum * phdr_size;
+        let mut out = Vec::with_capacity((data_start + total_data).min(max_bytes));
+        // ELF64 header
+        let mut ehdr = [0u8; 64];
+        ehdr[0..4].copy_from_slice(b"\x7fELF");
+        ehdr[4] = 2; // ELFCLASS64
+        ehdr[5] = 1; // ELFDATA2LSB
+        ehdr[6] = 1; // EV_CURRENT
+        ehdr[16..18].copy_from_slice(&4u16.to_le_bytes()); // ET_CORE
+        ehdr[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        ehdr[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        ehdr[32..40].copy_from_slice(&(ehdr_size as u64).to_le_bytes()); // e_phoff
+        ehdr[52..54].copy_from_slice(&(ehdr_size as u16).to_le_bytes()); // e_ehsize
+        ehdr[54..56].copy_from_slice(&(phdr_size as u16).to_le_bytes()); // e_phentsize
+        ehdr[56..58].copy_from_slice(&(phnum as u16).to_le_bytes()); // e_phnum
+        out.extend_from_slice(&ehdr);
+        let mut file_off = data_start as u64;
+        for (vaddr, bytes) in segments.iter().take(phnum) {
+            let mut phdr = [0u8; 56];
+            phdr[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            phdr[4..8].copy_from_slice(&6u32.to_le_bytes()); // PF_R | PF_W
+            phdr[8..16].copy_from_slice(&file_off.to_le_bytes());
+            phdr[16..24].copy_from_slice(&vaddr.to_le_bytes());
+            phdr[24..32].copy_from_slice(&vaddr.to_le_bytes());
+            phdr[32..40].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            phdr[40..48].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            phdr[48..56].copy_from_slice(&PAGE.to_le_bytes());
+            out.extend_from_slice(&phdr);
+            file_off = file_off.saturating_add(bytes.len() as u64);
+        }
+        for (_, bytes) in segments.iter().take(phnum) {
+            if out.len() >= max_bytes {
+                break;
+            }
+            let take = bytes.len().min(max_bytes - out.len());
+            out.extend_from_slice(&bytes[..take]);
+        }
+
+        const O_WRONLY: i32 = 1;
+        const O_CREAT: i32 = 0o100;
+        const O_TRUNC: i32 = 0o1000;
+        let snap = self.proc_snapshot();
+        if let Ok(fd) = self.fs.openat_with_mode(
+            hypercage_abi::syscall::AT_FDCWD,
+            &expanded,
+            O_WRONLY | O_CREAT | O_TRUNC,
+            0o600,
+            0,
+            &snap,
+        ) {
+            let mut off = 0usize;
+            while off < out.len() {
+                match self.fs.write_file_at(fd, off as u64, &out[off..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => off += n,
+                }
+            }
+            let _ = self.fs.close(fd);
+        }
     }
 
     /// Signal all threads in this process group that a fatal signal `sig` terminated the process.
@@ -1342,6 +1728,20 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         Ok(delivery)
     }
 
+    /// Handle a Ring-3 `#PF` on a `userfaultfd`-registered page by enqueueing
+    /// `UFFD_EVENT_PAGEFAULT` and suspending this vCPU thread until the handler
+    /// resolves the page (`UFFDIO_COPY`/`ZEROPAGE`/`MOVE`/`CONTINUE`/`WRITEPROTECT`/
+    /// `WAKE`/`POISON`/`UNREGISTER`) or closes the uffd.
+    pub fn handle_uffd_page_fault(&self, cr2: u64, error_code: u64) -> Option<UffdFaultResolution> {
+        let (uffd, page_va, flags) = self.vma.lookup_uffd_fault(cr2, error_code)?;
+        let res = uffd.wait_for_page_fault(cr2, page_va, flags, self.tid, || {
+            self.is_timed_out()
+                || self.futex.is_exiting()
+                || self.signals.has_unblocked_pending(self.tid, self.sigmask)
+        });
+        Some(res)
+    }
+
     /// Attempt to deliver a synchronous hardware CPU fault (`#PF`/`#GP`/`#UD`/`#DE`/`#BP`)
     /// to a registered guest signal handler with full `ucontext_t` (`cr2`/`err`/`trapno`).
     pub fn try_deliver_fault_signal<M: GuestMemory>(
@@ -1403,7 +1803,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
 
     /// Update kernel identity and VMA state in place after `execve` loads a new ELF.
     pub fn apply_execve_image(&mut self, loaded: &LoadedImage, exe_path: String, argv: Vec<String>) {
-        self.vma = SharedMemoryManager::with_initial_mappings(
+        self.vma.reset_with_initial_mappings(
             loaded.brk_start,
             loaded.mmap_top,
             &loaded.initial_mappings,
@@ -1418,7 +1818,12 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.vma.set_rlimit_data(rlim_data);
         self.vdso_rt_sigreturn_addr = loaded.vdso_rt_sigreturn_addr;
         self.vvar_addr = loaded.vvar_addr;
-        self.fs.close_cloexec_fds();
+        let closed_writable = self.fs.close_cloexec_fds();
+        if let Some(ref hooks) = self.process_hooks {
+            for hp in closed_writable {
+                hooks.on_writable_file_open(crate::vfs::fnv1a_path_hash(&hp), -1);
+            }
+        }
         self.comm = Path::new(&exe_path)
             .file_name()
             .map(|s| s.to_string_lossy().chars().take(15).collect::<String>())
@@ -1432,6 +1837,67 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.signals.reset_for_exec();
     }
 
+    /// Quiesce all shared kernel mutexes in canonical lock order across host `fork()`,
+    /// invoking `vm_quiesce` at the exact rank between `vma` and `signals` so no peer
+    /// guest thread can hold any Rust mutex when `fork()` snapshots the process.
+    pub fn with_fork_quiesce<T>(
+        &mut self,
+        vm_quiesce: impl FnOnce(&mut dyn FnMut()),
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let _g_bpf = self.bpf.lock().unwrap();
+        let _g_keyring = self.keyring.lock().unwrap();
+        let _g_android = self.android.lock().unwrap();
+        let _g_netfilter = self.netfilter.lock().unwrap();
+        let _g_cbpf = self.cbpf_socket_filters.lock().unwrap();
+        let _g_netns = self.netns_registry.lock().unwrap();
+        let _g_proc_pid = self.proc_pid_maps.lock().unwrap();
+        let _g_ns = self.namespaces.lock().unwrap();
+        let _g_aio = self.aio_contexts.lock().unwrap();
+        let _g_ptimers = self.posix_timers.lock().unwrap();
+        let mut out: Option<T> = None;
+        let mut f_opt = Some(f);
+        self.posix_mq.with_fork_quiesce(|| {
+            self.sysvipc.with_fork_quiesce(|| {
+                self.fs.with_fork_quiesce(|| {
+                    self.vma.with_locked(|| {
+                        vm_quiesce(&mut || {
+                            self.signals.with_actions_locked(|| {
+                                self.seccomp.with_locked(|| {
+                                    let _g_uts_n = self.uts_nodename.lock().unwrap();
+                                    let _g_uts_d = self.uts_domainname.lock().unwrap();
+                                    let _g_user_ns = self.user_ns.lock().unwrap();
+                                    let _g_groups = self.supplementary_groups.lock().unwrap();
+                                    let _g_rlimits = self.rlimits.lock().unwrap();
+                                    let _g_tnice = self.thread_nice.lock().unwrap();
+                                    let _g_thtids = self.thread_host_tids.lock().unwrap();
+                                    let _g_exited_cpu = self.exited_thread_cputime.lock().unwrap();
+                                    let _g_sdead = self.sched_deadline.lock().unwrap();
+                                    let _g_csched = self.child_sched_params.lock().unwrap();
+                                    let _g_kch = self.known_children.lock().unwrap();
+                                    let _g_kws = self.known_child_wstatus.lock().unwrap();
+                                    let _g_khp = self.known_child_host_pids.lock().unwrap();
+                                    let _g_vtime = self.vtime.lock().unwrap();
+                                    let _g_acct = self.acct_path.lock().unwrap();
+                                    if let Some(ref lock_backend) = self.config.host_lock_backend {
+                                        lock_backend.with_fork_quiesce(&mut || {
+                                            if let Some(func) = f_opt.take() {
+                                                out = Some(func());
+                                            }
+                                        });
+                                    } else if let Some(func) = f_opt.take() {
+                                        out = Some(func());
+                                    }
+                                });
+                            });
+                        });
+                    });
+                });
+            });
+        });
+        out.expect("vm_quiesce closure must invoke its callback")
+    }
+
     /// Update kernel PID/PPID/TID and clone namespace state inside a newly forked child process.
     pub fn become_fork_child(&mut self, req: &ForkRequest) {
         let parent_tid = self.tid;
@@ -1443,10 +1909,28 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.parent_ns_pid = req.child_guest_pid;
         self.shared_with_parent_clone_flags = req.clone_flags;
         self.ioprio = Arc::new(AtomicU32::new(self.ioprio.load(Ordering::Acquire)));
+        let reset_sched = self.sched_reset_on_fork.load(Ordering::Acquire);
+        if reset_sched {
+            self.sched_policy = Arc::new(AtomicU32::new(0)); // SCHED_NORMAL
+            self.sched_priority = Arc::new(AtomicI32::new(0));
+            self.sched_reset_on_fork = Arc::new(AtomicBool::new(false));
+            self.sched_deadline = Arc::new(Mutex::new((0, 0, 0)));
+            let cur_nice = self.nice.load(Ordering::Acquire);
+            self.nice = Arc::new(AtomicI32::new(cur_nice.max(0)));
+        } else {
+            self.sched_policy = Arc::new(AtomicU32::new(self.sched_policy.load(Ordering::Acquire)));
+            self.sched_priority = Arc::new(AtomicI32::new(self.sched_priority.load(Ordering::Acquire)));
+            self.sched_reset_on_fork = Arc::new(AtomicBool::new(false));
+            let dl = *self.sched_deadline.lock().unwrap();
+            self.sched_deadline = Arc::new(Mutex::new(dl));
+            self.nice = Arc::new(AtomicI32::new(self.nice.load(Ordering::Acquire)));
+        }
         self.membarrier_registered =
             Arc::new(AtomicU32::new(self.membarrier_registered.load(Ordering::Acquire)));
         self.aio_contexts = Arc::new(Mutex::new(BTreeMap::new()));
         self.next_aio_ctx_id = Arc::new(AtomicU64::new(0x1000));
+        self.posix_timers = Arc::new(Mutex::new(BTreeMap::new()));
+        self.child_sched_params = Arc::new(Mutex::new(BTreeMap::new()));
         self.child_utime_ticks = Arc::new(AtomicU64::new(0));
         self.child_stime_ticks = Arc::new(AtomicU64::new(0));
         if parent_was_subreaper {
@@ -1492,8 +1976,12 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.in_user_ns = Arc::new(AtomicBool::new(child_in_user_ns));
         self.user_ns = Arc::new(Mutex::new(user_ns_copy));
         self.fs.set_user_ns(Arc::clone(&self.user_ns));
-        if req.clone_newnet && self.fs.virt_net().is_some() {
-            self.fs.set_virt_net(crate::VirtNetContext::default_isolated());
+        self.fs.set_landlock_owner_pid(self.parent_ns_pid);
+        if req.clone_newnet {
+            self.fs.reset_netns_sysctls();
+            if self.fs.virt_net().is_some() {
+                self.fs.set_virt_net(crate::VirtNetContext::default_isolated());
+            }
         }
         let mut ns_flags = 0u64;
         if req.clone_newuser {
@@ -1502,6 +1990,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         if req.clone_newpid {
             ns_flags |= hypercage_abi::syscall::CLONE_NEWPID;
         }
+        self.any_local_lease = Arc::new(AtomicBool::new(false));
         if req.clone_newns {
             ns_flags |= hypercage_abi::syscall::CLONE_NEWNS;
         }
@@ -1510,6 +1999,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         }
         if req.clone_newipc {
             ns_flags |= hypercage_abi::syscall::CLONE_NEWIPC;
+            self.parent_sysvipc = Some(Arc::clone(&self.sysvipc));
+            self.sysvipc = Arc::new(sysvipc::SysvIpcState::new());
+            self.fs.set_sysvipc(Arc::clone(&self.sysvipc));
         }
         if req.clone_newuts {
             ns_flags |= hypercage_abi::syscall::CLONE_NEWUTS;
@@ -1520,6 +2012,12 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             self.namespaces = Arc::new(Mutex::new(ns_copy));
         }
         self.supplementary_groups = Arc::new(Mutex::new(groups_copy));
+        self.fs.set_guest_cred_sources(
+            self.config.uid,
+            self.config.gid,
+            Arc::clone(&self.supplementary_groups),
+            self.cap_effective,
+        );
         self.seccomp = self.seccomp.fork_for_child(parent_tid, self.tid);
         self.guest_seccomp_mode = self.seccomp.mode_for(self.tid).max(self.guest_seccomp_mode);
         self.guest_seccomp_filters = self
@@ -1527,13 +2025,23 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             .filter_count_for(self.tid)
             .max(self.guest_seccomp_filters);
         self.next_child_pid = Arc::new(AtomicI32::new(req.child_guest_pid.saturating_add(100)));
+        self.fs.set_next_child_pid(Arc::clone(&self.next_child_pid));
+        let child_vtime = Arc::new(Mutex::new(self.vtime.lock().unwrap().child_fork_copy()));
+        self.vtime = Arc::clone(&child_vtime);
+        self.fs.set_vtime(child_vtime);
         self.next_tid = Arc::new(AtomicU32::new(self.config.pid.saturating_add(1)));
         self.futex = Arc::new(FutexTable::new());
         self.exit_group_code = Arc::new(AtomicI32::new(-1));
         self.exit_group_signal = Arc::new(AtomicI32::new(0));
+        let cur_nice = self.thread_nice_for(self.tid);
+        self.nice = Arc::new(AtomicI32::new(cur_nice));
+        self.thread_nice = Arc::new(Mutex::new(BTreeMap::new()));
+        self.thread_host_tids = Arc::new(Mutex::new(BTreeMap::new()));
+        self.exited_thread_cputime = Arc::new(Mutex::new(BTreeMap::new()));
         let copied_rlimits = *self.rlimits.lock().unwrap();
         self.rlimits = Arc::new(Mutex::new(copied_rlimits));
         self.known_children = Arc::new(Mutex::new(BTreeMap::new()));
+        self.fs.set_known_children(Arc::clone(&self.known_children));
         self.known_child_wstatus = Arc::new(Mutex::new(BTreeMap::new()));
         self.known_child_host_pids = Arc::new(Mutex::new(BTreeMap::new()));
         let new_bus = self.fs.reset_after_fork();
@@ -1592,6 +2100,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
                 || raw_path.starts_with("/dev/fd")
                 || raw_path.starts_with("/dev/std")
                 || raw_path == "/etc/mtab"
+                || raw_path == "/etc/hostid"
+                || raw_path == "/etc/localtime"
         } else {
             dirfd != hypercage_abi::syscall::AT_FDCWD
                 || raw_path.contains("proc")
@@ -1719,15 +2229,17 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         } else {
             Vec::new()
         };
-        let (uts_nodename, uts_domainname) =
-            if raw_path.contains("/sys/kernel/") || !raw_path.starts_with('/') {
-                (
-                    self.uts_nodename.lock().unwrap().clone(),
-                    self.uts_domainname.lock().unwrap().clone(),
-                )
-            } else {
-                (String::new(), String::new())
-            };
+        let (uts_nodename, uts_domainname) = if raw_path.contains("/sys/kernel/")
+            || raw_path.ends_with("/ns/uts")
+            || !raw_path.starts_with('/')
+        {
+            (
+                self.uts_nodename.lock().unwrap().clone(),
+                self.uts_domainname.lock().unwrap().clone(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         let need_cwd = raw_path.contains("/cwd") || !raw_path.starts_with('/');
         let need_cmdline = raw_path.ends_with("/cmdline") || !raw_path.starts_with('/');
         let need_exe = raw_path.ends_with("/exe") || !raw_path.starts_with('/');
@@ -1787,7 +2299,13 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             vm_lck_kb: self.vma.locked_kb(),
             timer_slack_ns: self.timer_slack_ns.load(Ordering::Acquire),
             total_ram_kb: (self.config.ram_size / 1024).max(65536),
-            uptime_secs: self.start_instant.elapsed().as_secs().max(1),
+            uptime_secs: self
+                .vtime
+                .lock()
+                .unwrap()
+                .apply_boottime(self.monotonic_now())
+                .0
+                .max(0) as u64,
             utime_ticks: ((self.start_instant.elapsed().as_millis() / 10) as u64).max(1),
             pgid: self.config.pgid,
             sid: self.config.sid,
@@ -1875,7 +2393,13 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             vm_lck_kb: self.vma.locked_kb(),
             timer_slack_ns: self.timer_slack_ns.load(Ordering::Acquire),
             total_ram_kb: (self.config.ram_size / 1024).max(65536),
-            uptime_secs: self.start_instant.elapsed().as_secs().max(1),
+            uptime_secs: self
+                .vtime
+                .lock()
+                .unwrap()
+                .apply_boottime(self.monotonic_now())
+                .0
+                .max(0) as u64,
             utime_ticks: ((self.start_instant.elapsed().as_millis() / 10) as u64).max(1),
             pgid: self.config.pgid,
             sid: self.config.sid,
@@ -3172,8 +3696,11 @@ mod tests {
 
         // 3. Bug R5b: SYS_CLONE3(NULL, 0) -> -ENOSYS, valid clone_args -> CloneThread with stack top + TLS
         assert_eq!(call(&mut kernel, &mut mem, SYS_CLONE3, 0, 0, 0, 0, 0, 0), errno::neg(ENOSYS));
+        const CLONE_SIGHAND_TEST: u64 = 0x0000_0800;
         let mut cl_args = [0u8; 64];
-        cl_args[0..8].copy_from_slice(&(CLONE_VM | CLONE_THREAD | CLONE_SETTLS).to_le_bytes());
+        cl_args[0..8].copy_from_slice(
+            &(CLONE_VM | CLONE_SIGHAND_TEST | CLONE_THREAD | CLONE_SETTLS).to_le_bytes(),
+        );
         cl_args[40..48].copy_from_slice(&0x20000u64.to_le_bytes()); // stack base
         cl_args[48..56].copy_from_slice(&0x4000u64.to_le_bytes());  // stack size
         cl_args[56..64].copy_from_slice(&0x1234_5678u64.to_le_bytes()); // tls
@@ -3207,5 +3734,1613 @@ mod tests {
         let _ = call(&mut kernel, &mut mem, SYS_CLOSE, sv0 as u64, 0, 0, 0, 0, 0);
         let _ = call(&mut kernel, &mut mem, SYS_CLOSE, sv1 as u64, 0, 0, 0, 0, 0);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_milestone5q_kernel_parity_fixes() {
+        use hypercage_abi::elf::build_minimal_elf64;
+        use hypercage_abi::errno::{self, E2BIG, EFAULT, EINVAL, ENOENT};
+        use hypercage_abi::hypervisor::Arch;
+        use hypercage_abi::memory::{MemoryError, PagePerms};
+        use hypercage_abi::ratchet::NoopPrivilegeRatchet;
+        use hypercage_abi::syscall::{
+            AF_INET, AT_FDCWD, CLONE_FS, CLONE_NEWNS, SOCK_STREAM, SYS_CLONE3, SYS_CLOSE,
+            SYS_OPENAT, SYS_READ, SYS_SETSOCKOPT, SYS_SOCKET,
+        };
+
+        struct FlatMem {
+            ram: Vec<u8>,
+            fs_base: u64,
+        }
+        impl GuestMemory for FlatMem {
+            fn ram_size(&self) -> u64 {
+                self.ram.len() as u64
+            }
+            fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s
+                    .checked_add(buf.len())
+                    .ok_or(MemoryError::OutOfBounds { addr, len: buf.len() })?;
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: buf.len() });
+                }
+                buf.copy_from_slice(&self.ram[s..e]);
+                Ok(())
+            }
+            fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s
+                    .checked_add(data.len())
+                    .ok_or(MemoryError::OutOfBounds { addr, len: data.len() })?;
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: data.len() });
+                }
+                self.ram[s..e].copy_from_slice(data);
+                Ok(())
+            }
+            fn map_pages(&mut self, _addr: u64, _len: u64, _perms: PagePerms) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn unmap_pages(&mut self, _addr: u64, _len: u64) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
+                self.fs_base = base;
+                Ok(())
+            }
+            fn fs_base(&self) -> u64 {
+                self.fs_base
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hc_m5q_parity_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let mut mem = FlatMem {
+            ram: vec![0u8; 8 * 1024 * 1024],
+            fs_base: 0,
+        };
+        let elf = build_minimal_elf64(&[0x0f, 0x05], 0x0040_0000);
+        let loaded = load_elf64_for_arch(
+            &mut mem,
+            Arch::X86_64,
+            &elf,
+            &["/bin/test".into()],
+            &[],
+            1000,
+            1000,
+        )
+        .unwrap();
+        let mut cfg = KernelConfig::new(tmp.clone());
+        cfg.no_net = false;
+        cfg.virt_net = Some(VirtNetContext::default_isolated());
+        let mut kernel = GuestKernel::new(
+            cfg,
+            &loaded,
+            StdioMode::Capture,
+            NoopPrivilegeRatchet::default(),
+        )
+        .unwrap();
+        let scratch = 0x200000u64;
+
+        let call = |k: &mut GuestKernel<NoopPrivilegeRatchet>,
+                    m: &mut FlatMem,
+                    nr: u64,
+                    a0: u64,
+                    a1: u64,
+                    a2: u64,
+                    a3: u64,
+                    a4: u64,
+                    a5: u64|
+         -> i64 {
+            let regs = GuestRegs {
+                rax: nr,
+                rdi: a0,
+                rsi: a1,
+                rdx: a2,
+                r10: a3,
+                r8: a4,
+                r9: a5,
+                ..Default::default()
+            };
+            match k.handle_syscall(m, &regs) {
+                SyscallOutcome::Continue(r) => r,
+                other => panic!("unexpected outcome for syscall {nr}: {other:?}"),
+            }
+        };
+
+        // 1. clone302 validation: extra non-zero bytes (>88) -> E2BIG, sighand-no-VM -> EINVAL,
+        //    fs+newns -> EINVAL (before EPERM), CLONE_PIDFD invalid ptr -> EFAULT.
+        let mut extra = [0u8; 96];
+        extra[95] = 1;
+        mem.write_bytes(scratch, &extra).unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_CLONE3, scratch, 96, 0, 0, 0, 0), errno::neg(E2BIG));
+
+        let mut sighand_no_vm = [0u8; 64];
+        sighand_no_vm[0..8].copy_from_slice(&0x0000_0800u64.to_le_bytes()); // CLONE_SIGHAND
+        mem.write_bytes(scratch + 0x100, &sighand_no_vm).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_CLONE3, scratch + 0x100, 64, 0, 0, 0, 0),
+            errno::neg(EINVAL)
+        );
+
+        let mut fs_newns = [0u8; 64];
+        fs_newns[0..8].copy_from_slice(&(CLONE_FS | CLONE_NEWNS).to_le_bytes());
+        mem.write_bytes(scratch + 0x200, &fs_newns).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_CLONE3, scratch + 0x200, 64, 0, 0, 0, 0),
+            errno::neg(EINVAL)
+        );
+
+        let mut bad_pidfd = [0u8; 64];
+        bad_pidfd[0..8].copy_from_slice(&0x0000_1000u64.to_le_bytes()); // CLONE_PIDFD
+        bad_pidfd[8..16].copy_from_slice(&u64::MAX.to_le_bytes()); // invalid address
+        mem.write_bytes(scratch + 0x300, &bad_pidfd).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_CLONE3, scratch + 0x300, 64, 0, 0, 0, 0),
+            errno::neg(EFAULT)
+        );
+
+        // 2. Virtual /proc/filesystems reports only supported filesystems (tmpfs, not ext4).
+        let ppath = b"/proc/filesystems\0";
+        mem.write_bytes(scratch + 0x400, ppath).unwrap();
+        let fd = call(&mut kernel, &mut mem, SYS_OPENAT, AT_FDCWD as u64, scratch + 0x400, 0, 0, 0, 0);
+        assert!(fd >= 0);
+        let n = call(&mut kernel, &mut mem, SYS_READ, fd as u64, scratch + 0x500, 512, 0, 0, 0);
+        assert!(n > 0);
+        let mut fbuf = vec![0u8; n as usize];
+        mem.read_bytes(scratch + 0x500, &mut fbuf).unwrap();
+        let fstr = String::from_utf8_lossy(&fbuf);
+        assert!(fstr.contains("nodev\ttmpfs\n"), "missing tmpfs: {fstr}");
+        assert!(!fstr.contains("ext2") && !fstr.contains("ext4"), "unexpected block fs: {fstr}");
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0);
+
+        // 3. setsockopt(IPPROTO_TCP, TCP_ULP=31) returns ENOENT (TLS module not loaded).
+        let sfd = call(&mut kernel, &mut mem, SYS_SOCKET, u64::from(AF_INET), SOCK_STREAM as u64, 0, 0, 0, 0);
+        assert!(sfd >= 0);
+        mem.write_bytes(scratch + 0x800, b"tls\0").unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_SETSOCKOPT, sfd as u64, 6, 31, scratch + 0x800, 4, 0),
+            errno::neg(ENOENT)
+        );
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, sfd as u64, 0, 0, 0, 0, 0);
+
+        // 4. SysvIpcState waiter counter tracking (GETNCNT / GETZCNT).
+        let semid = kernel.sysvipc.semget(0x1234, 1, 0o1600, 1000, 1000).unwrap();
+        kernel.sysvipc.sem_adjust_waiters(semid, 1, &[(0, -1, 0)]);
+        assert_eq!(
+            kernel.sysvipc.semctl(semid, 0, crate::sysvipc::GETNCNT, 0, None, None, 1000, 1000, 1000).unwrap().0,
+            1
+        );
+        kernel.sysvipc.sem_adjust_waiters(semid, -1, &[(0, -1, 0)]);
+        assert_eq!(
+            kernel.sysvipc.semctl(semid, 0, crate::sysvipc::GETNCNT, 0, None, None, 1000, 1000, 1000).unwrap().0,
+            0
+        );
+        let _ = kernel.sysvipc.semctl(semid, 0, crate::sysvipc::IPC_RMID, 0, None, None, 1000, 1000, 1000);
+
+        // 5. file_getattr(468) / file_setattr(469) validation (file_attr04 parity).
+        let fpath = b"/fattr_test\0";
+        mem.write_bytes(scratch + 0x900, fpath).unwrap();
+        let rfd = call(
+            &mut kernel,
+            &mut mem,
+            SYS_OPENAT,
+            AT_FDCWD as u64,
+            scratch + 0x900,
+            (hypercage_abi::syscall::O_RDWR | hypercage_abi::syscall::O_CREAT) as u64,
+            0o644,
+            0,
+            0,
+        );
+        assert!(rfd >= 0);
+        // Using a non-directory fd as dirfd with a relative filename must return ENOTDIR.
+        mem.write_bytes(scratch + 0x920, b"subfile\0").unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                hypercage_abi::syscall::SYS_FILE_GETATTR,
+                rfd as u64,
+                scratch + 0x920,
+                scratch + 0x940,
+                24,
+                0,
+                0,
+            ),
+            errno::neg(hypercage_abi::errno::ENOTDIR)
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                hypercage_abi::syscall::SYS_FILE_SETATTR,
+                rfd as u64,
+                scratch + 0x920,
+                scratch + 0x940,
+                24,
+                0,
+                0,
+            ),
+            errno::neg(hypercage_abi::errno::ENOTDIR)
+        );
+        // Valid file succeeds for file_getattr and rejects undersized struct (<24) with EINVAL.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                hypercage_abi::syscall::SYS_FILE_GETATTR,
+                AT_FDCWD as u64,
+                scratch + 0x900,
+                scratch + 0x940,
+                24,
+                0,
+                0,
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                hypercage_abi::syscall::SYS_FILE_GETATTR,
+                AT_FDCWD as u64,
+                scratch + 0x900,
+                scratch + 0x940,
+                20,
+                0,
+                0,
+            ),
+            errno::neg(EINVAL)
+        );
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, rfd as u64, 0, 0, 0, 0, 0);
+        // O_PATH fd on a regular file must also return ENOTDIR when used as dirfd.
+        let pfd = call(
+            &mut kernel,
+            &mut mem,
+            SYS_OPENAT,
+            AT_FDCWD as u64,
+            scratch + 0x900,
+            hypercage_abi::syscall::O_PATH as u64,
+            0,
+            0,
+            0,
+        );
+        assert!(pfd >= 0);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                hypercage_abi::syscall::SYS_FILE_GETATTR,
+                pfd as u64,
+                scratch + 0x920,
+                scratch + 0x940,
+                24,
+                0,
+                0,
+            ),
+            errno::neg(hypercage_abi::errno::ENOTDIR)
+        );
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, pfd as u64, 0, 0, 0, 0, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn milestone5r_pty_fork_close_eio_abstract_unix_dev_shm_cross_pid_proc_and_profile_dir() {
+        use hypercage_abi::errno::{self, EIO, EPERM};
+        use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms};
+        use hypercage_abi::ratchet::NoopPrivilegeRatchet;
+        use hypercage_abi::syscall::{
+            AF_UNIX, AT_FDCWD, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
+            CLONE_NEWUSER, CLONE_NEWUTS, O_CREAT, O_DIRECTORY, O_RDWR, POLLHUP, POLLIN, R_OK,
+            SOCK_STREAM, SYS_CLOSE, SYS_FACCESSAT, SYS_GETDENTS64, SYS_IOCTL, SYS_MOUNT,
+            SYS_NEWFSTATAT, SYS_OPENAT, SYS_READ, SYS_SOCKET, SYS_STATX, SYS_UNSHARE, SYS_WRITE,
+            W_OK, X_OK,
+        };
+
+        struct FlatMem {
+            ram: Vec<u8>,
+            fs_base: u64,
+        }
+        impl GuestMemory for FlatMem {
+            fn ram_size(&self) -> u64 {
+                self.ram.len() as u64
+            }
+            fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s
+                    .checked_add(buf.len())
+                    .ok_or(MemoryError::OutOfBounds { addr, len: buf.len() })?;
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: buf.len() });
+                }
+                buf.copy_from_slice(&self.ram[s..e]);
+                Ok(())
+            }
+            fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s
+                    .checked_add(data.len())
+                    .ok_or(MemoryError::OutOfBounds { addr, len: data.len() })?;
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: data.len() });
+                }
+                self.ram[s..e].copy_from_slice(data);
+                Ok(())
+            }
+            fn map_pages(&mut self, _addr: u64, _len: u64, _perms: PagePerms) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn unmap_pages(&mut self, _addr: u64, _len: u64) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
+                self.fs_base = base;
+                Ok(())
+            }
+            fn fs_base(&self) -> u64 {
+                self.fs_base
+            }
+        }
+
+        let uniq = format!(
+            "hc_m5r_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        // Deliberately > 110-byte sysroot path to exercise H2-11 macOS 104-byte sun_path limit!
+        let long_seg = "waycompose-hl-desktop-sysroot-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let base = std::env::temp_dir().join(&uniq);
+        let ro_root = base.join(long_seg);
+        let rw_tmp = base.join("rw_tmp");
+        let ff_prof = rw_tmp.join("ff-prof");
+        std::fs::create_dir_all(ro_root.join("tmp")).unwrap();
+        std::fs::create_dir_all(&ff_prof).unwrap();
+        assert!(
+            ro_root.join("tmp").as_os_str().len() > 104,
+            "sysroot/tmp must exceed macOS 104-byte sun_path limit"
+        );
+
+        // H2-12: Verify unified auto_back_dev_shm_mount backs `/dev/shm` with distinct
+        // 0o700 ephemeral directories in rooted/sysroot mode, cleans up on drop, and
+        // respects explicit `/dev/shm` mounts.
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let created_a;
+            let created_b;
+            {
+                let mut binds_a = Vec::new();
+                let mut shared_a = Vec::new();
+                let mut eph_a = Vec::new();
+                let mut tmpfs_a = BTreeMap::new();
+                crate::vfs::auto_back_dev_shm_mount(
+                    &ro_root,
+                    false,
+                    &mut binds_a,
+                    &mut shared_a,
+                    &mut eph_a,
+                    &mut tmpfs_a,
+                );
+                let bm_a = binds_a
+                    .iter()
+                    .find(|b| b.guest_path == Path::new("/dev/shm") && b.writable)
+                    .expect("H2-12: rooted sysroot must auto-back writable /dev/shm");
+                let meta_a = std::fs::symlink_metadata(&bm_a.host_path).unwrap();
+                assert!(!meta_a.file_type().is_symlink());
+                assert_eq!(meta_a.mode() & 0o777, 0o700);
+                created_a = bm_a.host_path.clone();
+
+                let mut binds_b = Vec::new();
+                let mut shared_b = Vec::new();
+                let mut eph_b = Vec::new();
+                let mut tmpfs_b = BTreeMap::new();
+                crate::vfs::auto_back_dev_shm_mount(
+                    &ro_root,
+                    false,
+                    &mut binds_b,
+                    &mut shared_b,
+                    &mut eph_b,
+                    &mut tmpfs_b,
+                );
+                let bm_b = binds_b
+                    .iter()
+                    .find(|b| b.guest_path == Path::new("/dev/shm") && b.writable)
+                    .expect("H2-12: second rooted sysroot must auto-back writable /dev/shm");
+                let meta_b = std::fs::symlink_metadata(&bm_b.host_path).unwrap();
+                assert!(!meta_b.file_type().is_symlink());
+                assert_eq!(meta_b.mode() & 0o777, 0o700);
+                created_b = bm_b.host_path.clone();
+                assert_ne!(
+                    created_a, created_b,
+                    "H2-12: two sandboxes on same rootfs must get distinct /dev/shm dirs"
+                );
+                assert_eq!(eph_a.len(), 1);
+                assert_eq!(eph_b.len(), 1);
+            }
+            assert!(
+                !created_a.exists() && !created_b.exists(),
+                "H2-12: EphemeralTmpfsDir must remove auto-backed /dev/shm dirs on drop"
+            );
+
+            // Explicit bind mount overrides any earlier /dev/shm entry cleanly.
+            let fs_shm = JailedFs::new(&ro_root, false, &[], StdioMode::Capture).unwrap();
+            fs_shm.mount_rw_bind(&rw_tmp, Path::new("/dev/shm")).unwrap();
+            let (_, hp, w) = fs_shm.resolve(AT_FDCWD, "/dev/shm").unwrap();
+            assert!(w);
+            assert_eq!(hp, std::fs::canonicalize(&rw_tmp).unwrap());
+        }
+
+        let mut kcfg = KernelConfig::new(ro_root.clone());
+        kcfg.root_writable = false;
+        kcfg.rw_binds.push(MountSpec {
+            host_path: rw_tmp.clone(),
+            guest_path: PathBuf::from("/tmp"),
+        });
+        kcfg.allow_container_bpf_keyring = true;
+        kcfg.fuse_broker = Some(Arc::new(crate::FuseBroker::new()));
+        let loaded = LoadedImage {
+            arch: hypercage_abi::hypervisor::Arch::X86_64,
+            entry_rip: 0x40_0000,
+            initial_rsp: 0x70_0000,
+            brk_start: 0x50_0000,
+            mmap_top: 0x6f_0000,
+            stack_bottom: 0x6f_0000,
+            stack_top: 0x70_0000,
+            vvar_addr: 0,
+            vdso_addr: 0,
+            vdso_rt_sigreturn_addr: 0,
+            interp_base: None,
+            initial_mappings: Vec::new(),
+        };
+        let mut kernel = GuestKernel::new(
+            kcfg,
+            &loaded,
+            StdioMode::Capture,
+            NoopPrivilegeRatchet::default(),
+        )
+        .unwrap();
+        let mut mem = FlatMem {
+            ram: vec![0u8; 8 * 1024 * 1024],
+            fs_base: 0,
+        };
+        let scratch = 0x20_0000u64;
+        let call = |k: &mut GuestKernel<NoopPrivilegeRatchet>,
+                    m: &mut FlatMem,
+                    nr: u64,
+                    a0: u64,
+                    a1: u64,
+                    a2: u64,
+                    a3: u64,
+                    a4: u64,
+                    a5: u64|
+         -> i64 {
+            let regs = GuestRegs {
+                rax: nr,
+                rdi: a0,
+                rsi: a1,
+                rdx: a2,
+                r10: a3,
+                r8: a4,
+                r9: a5,
+                rip: 0x40_0000,
+                rsp: 0x70_0000,
+                ..Default::default()
+            };
+            match k.handle_syscall(m, &regs) {
+                SyscallOutcome::Continue(r) => r,
+                other => panic!("unexpected outcome for syscall {nr}: {other:?}"),
+            }
+        };
+
+        // H2-9: PTY TIOCGPTPEER + slave write -> slave close -> master drains data then gets -EIO & POLLHUP!
+        mem.write_bytes(scratch, b"/dev/ptmx\0").unwrap();
+        let mfd = call(&mut kernel, &mut mem, SYS_OPENAT, AT_FDCWD as u64, scratch, O_RDWR as u64, 0, 0, 0);
+        assert!(mfd >= 3);
+        const TIOCGPTPEER: u64 = 0x5441;
+        let sfd = call(&mut kernel, &mut mem, SYS_IOCTL, mfd as u64, TIOCGPTPEER, O_RDWR as u64, 0, 0, 0);
+        assert!(sfd >= 3, "TIOCGPTPEER must open slave fd, got {sfd}");
+        mem.write_bytes(scratch + 0x40, b"PTY_OK\n").unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_WRITE, sfd as u64, scratch + 0x40, 7, 0, 0, 0), 7);
+        assert_eq!(call(&mut kernel, &mut mem, SYS_CLOSE, sfd as u64, 0, 0, 0, 0, 0), 0);
+        assert_eq!(call(&mut kernel, &mut mem, SYS_READ, mfd as u64, scratch + 0x80, 32, 0, 0, 0), 7);
+        let mut drained = [0u8; 7];
+        mem.read_bytes(scratch + 0x80, &mut drained).unwrap();
+        assert_eq!(&drained, b"PTY_OK\n");
+        // After slave closed and buffer drained, master read returns -EIO (Linux PTY EOF)
+        // and readiness includes POLLHUP (or POLLIN on host UnixStream EOF).
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_READ, mfd as u64, scratch + 0x80, 32, 0, 0, 0),
+            errno::neg(EIO)
+        );
+        let (mask, _) = kernel.fs.poll_fd_readiness(mfd as i32, kernel.tid).unwrap();
+        assert_ne!(mask & (POLLHUP | POLLIN), 0);
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, mfd as u64, 0, 0, 0, 0, 0);
+
+        // H2-9b: Pending slave exported across fork (`export_fork_fd_specs` + `release_exported_pty_pending_slaves`).
+        // Releasing the parent's `pending_slave` drops the only slave end held by the parent so
+        // master reads return `-EIO` instead of hanging forever.
+        let mfd2 = call(&mut kernel, &mut mem, SYS_OPENAT, AT_FDCWD as u64, scratch, O_RDWR as u64, 0, 0, 0);
+        assert!(mfd2 >= 3);
+        let (specs, raw_fds) = kernel.fs.export_fork_fd_specs();
+        assert!(
+            specs.iter().any(|s| s.kind == ForkFdKind::PtyPendingSlave),
+            "H2-9: fork before slave open must export PtyPendingSlave"
+        );
+        assert!(raw_fds.len() >= 2);
+        kernel.fs.release_exported_pty_pending_slaves();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_READ, mfd2 as u64, scratch + 0x80, 32, 0, 0, 0),
+            errno::neg(EIO),
+            "H2-9: parent must not hold pending_slave open after release_exported_pty_pending_slaves"
+        );
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, mfd2 as u64, 0, 0, 0, 0, 0);
+
+        // H2-11: Abstract Unix socket under RO long (>104 byte) sysroot + rw /tmp bind.
+        let srv_fd = call(
+            &mut kernel,
+            &mut mem,
+            SYS_SOCKET,
+            u64::from(AF_UNIX),
+            SOCK_STREAM as u64,
+            0,
+            0,
+            0,
+            0,
+        ) as i32;
+        let cli_fd = call(
+            &mut kernel,
+            &mut mem,
+            SYS_SOCKET,
+            u64::from(AF_UNIX),
+            SOCK_STREAM as u64,
+            0,
+            0,
+            0,
+            0,
+        ) as i32;
+        assert!(srv_fd >= 3 && cli_fd >= 3);
+        let abs_name = format!("hl-rust-m5r-abs-{}", std::process::id());
+        kernel
+            .fs
+            .unix_socket_bind_abstract(srv_fd, abs_name.as_bytes())
+            .expect("H2-11: abstract Unix bind must succeed under RO long sysroot");
+        kernel.fs.unix_socket_listen(srv_fd).unwrap();
+        kernel
+            .fs
+            .unix_socket_connect_abstract(cli_fd, abs_name.as_bytes())
+            .expect("H2-11: abstract Unix connect must succeed");
+        let acc_fd = kernel
+            .fs
+            .unix_socket_accept(srv_fd, false, false, || false)
+            .unwrap();
+        assert_eq!(kernel.fs.write(cli_fd, b"ABS_OK", 0).unwrap(), 6);
+        let mut abuf = [0u8; 6];
+        assert_eq!(kernel.fs.read(acc_fd, &mut abuf).unwrap(), 6);
+        assert_eq!(&abuf, b"ABS_OK");
+        let _ = kernel.fs.close(acc_fd);
+        let _ = kernel.fs.close(cli_fd);
+        let _ = kernel.fs.close(srv_fd);
+
+        // H2-13: /dev/fuse opens cleanly when fuse_broker is attached.
+        mem.write_bytes(scratch + 0x100, b"/dev/fuse\0").unwrap();
+        let fuse_fd = call(&mut kernel, &mut mem, SYS_OPENAT, AT_FDCWD as u64, scratch + 0x100, O_RDWR as u64, 0, 0, 0);
+        assert!(fuse_fd >= 3, "H2-13: /dev/fuse open must succeed, got {fuse_fd}");
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, fuse_fd as u64, 0, 0, 0, 0, 0);
+
+        // H2-14: Cross-PID `/proc/<child_pid>/{setgroups,uid_map,gid_map}` + userns unshare & tmpfs mount.
+        let fake_child_pid = 815i32;
+        kernel
+            .known_children
+            .lock()
+            .unwrap()
+            .insert(fake_child_pid, Arc::new(AtomicBool::new(false)));
+        kernel
+            .proc_pid_maps
+            .lock()
+            .unwrap()
+            .register_user_ns(fake_child_pid as u32);
+
+        mem.write_bytes(scratch + 0x200, b"/proc/815/setgroups\0").unwrap();
+        let sg_fd = call(&mut kernel, &mut mem, SYS_OPENAT, AT_FDCWD as u64, scratch + 0x200, O_RDWR as u64, 0, 0, 0);
+        assert!(sg_fd >= 3, "H2-14: /proc/815/setgroups must open, got {sg_fd}");
+        mem.write_bytes(scratch + 0x240, b"deny\n").unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_WRITE, sg_fd as u64, scratch + 0x240, 5, 0, 0, 0), 5);
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, sg_fd as u64, 0, 0, 0, 0, 0);
+
+        mem.write_bytes(scratch + 0x260, b"/proc/815/uid_map\0").unwrap();
+        let um_fd = call(&mut kernel, &mut mem, SYS_OPENAT, AT_FDCWD as u64, scratch + 0x260, O_RDWR as u64, 0, 0, 0);
+        assert!(um_fd >= 3);
+        mem.write_bytes(scratch + 0x280, b"0 1000 1\n").unwrap();
+        assert_eq!(call(&mut kernel, &mut mem, SYS_WRITE, um_fd as u64, scratch + 0x280, 9, 0, 0, 0), 9);
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, um_fd as u64, 0, 0, 0, 0, 0);
+
+        mem.write_bytes(scratch + 0x2A0, b"/proc/815/gid_map\0").unwrap();
+        let gm_fd = call(&mut kernel, &mut mem, SYS_OPENAT, AT_FDCWD as u64, scratch + 0x2A0, O_RDWR as u64, 0, 0, 0);
+        assert!(gm_fd >= 3);
+        assert_eq!(call(&mut kernel, &mut mem, SYS_WRITE, gm_fd as u64, scratch + 0x280, 9, 0, 0, 0), 9);
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, gm_fd as u64, 0, 0, 0, 0, 0);
+
+        // Before CLONE_NEWUSER, mount("tmpfs") returns EPERM (not ENOSYS even with fuse_broker!).
+        std::fs::create_dir_all(rw_tmp.join("mnt_probe")).unwrap();
+        mem.write_bytes(scratch + 0x300, b"tmpfs\0").unwrap();
+        mem.write_bytes(scratch + 0x320, b"/tmp/mnt_probe\0").unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_MOUNT, scratch + 0x300, scratch + 0x320, scratch + 0x300, 0, 0, 0),
+            errno::neg(EPERM)
+        );
+        // After unshare(CLONE_NEWUSER), non-user namespaces + mount("tmpfs") succeed!
+        assert_eq!(call(&mut kernel, &mut mem, SYS_UNSHARE, CLONE_NEWUSER, 0, 0, 0, 0, 0), 0);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_UNSHARE,
+                CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWNET,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_MOUNT, scratch + 0x300, scratch + 0x320, scratch + 0x300, 0, 0, 0),
+            0
+        );
+
+        // H2-15: Bound writable `/tmp/ff-prof` under RO sysroot across statx, fstatat,
+        // access(R_OK|W_OK|X_OK), openat(O_DIRECTORY), getdents64, and file creation.
+        mem.write_bytes(scratch + 0x400, b"/tmp/ff-prof\0").unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_STATX, AT_FDCWD as u64, scratch + 0x400, 0, 0x7ff, scratch + 0x440, 0),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_NEWFSTATAT, AT_FDCWD as u64, scratch + 0x400, scratch + 0x580, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_FACCESSAT,
+                AT_FDCWD as u64,
+                scratch + 0x400,
+                (R_OK | W_OK | X_OK) as u64,
+                0,
+                0,
+                0,
+            ),
+            0
+        );
+        let dfd = call(&mut kernel, &mut mem, SYS_OPENAT, AT_FDCWD as u64, scratch + 0x400, O_DIRECTORY as u64, 0, 0, 0);
+        assert!(dfd >= 3);
+        let dents = call(&mut kernel, &mut mem, SYS_GETDENTS64, dfd as u64, scratch + 0x600, 1024, 0, 0, 0);
+        assert!(dents > 0);
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, dfd as u64, 0, 0, 0, 0, 0);
+        mem.write_bytes(scratch + 0x420, b"/tmp/ff-prof/.parentlock\0").unwrap();
+        let lfd = call(
+            &mut kernel,
+            &mut mem,
+            SYS_OPENAT,
+            AT_FDCWD as u64,
+            scratch + 0x420,
+            (O_CREAT | O_RDWR) as u64,
+            0o600,
+            0,
+            0,
+        );
+        assert!(lfd >= 3);
+        let _ = call(&mut kernel, &mut mem, SYS_CLOSE, lfd as u64, 0, 0, 0, 0, 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_milestone5u_landlock_abi_v6_fioasync_and_shmctl05_rmid() {
+        use hypercage_abi::errno::{E2BIG, EBADF, EIDRM, EINVAL, EPERM};
+        use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms};
+        use hypercage_abi::ratchet::NoopPrivilegeRatchet;
+        use hypercage_abi::structs::LandlockRulesetAttr;
+        use hypercage_abi::syscall::{
+            AT_FDCWD, FIOASYNC, LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_CREATE_RULESET_VERSION,
+            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET, LANDLOCK_SCOPE_SIGNAL, O_RDONLY,
+            PR_SET_NO_NEW_PRIVS, SYS_CLOSE, SYS_IOCTL, SYS_LANDLOCK_ADD_RULE,
+            SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_RESTRICT_SELF, SYS_OPENAT, SYS_PRCTL,
+            SYS_REMAP_FILE_PAGES, SYS_SHMAT, SYS_SHMCTL, SYS_SHMDT, SYS_SHMGET,
+        };
+
+        struct FlatMem {
+            ram: Vec<u8>,
+            fs_base: u64,
+        }
+        impl GuestMemory for FlatMem {
+            fn ram_size(&self) -> u64 {
+                self.ram.len() as u64
+            }
+            fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s
+                    .checked_add(buf.len())
+                    .ok_or(MemoryError::OutOfBounds { addr, len: buf.len() })?;
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: buf.len() });
+                }
+                buf.copy_from_slice(&self.ram[s..e]);
+                Ok(())
+            }
+            fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s
+                    .checked_add(data.len())
+                    .ok_or(MemoryError::OutOfBounds { addr, len: data.len() })?;
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: data.len() });
+                }
+                self.ram[s..e].copy_from_slice(data);
+                Ok(())
+            }
+            fn map_pages(
+                &mut self,
+                _addr: u64,
+                _len: u64,
+                _perms: PagePerms,
+            ) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn unmap_pages(&mut self, _addr: u64, _len: u64) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
+                self.fs_base = base;
+                Ok(())
+            }
+            fn fs_base(&self) -> u64 {
+                self.fs_base
+            }
+        }
+
+        // 1. Landlock ABI v6 `copy_struct_from_user` semantics (incl. xz 5.8.4 48B zero-padded).
+        let mut attr48 = [0u8; 48];
+        attr48[0..8].copy_from_slice(&LANDLOCK_ACCESS_FS_EXECUTE.to_le_bytes());
+        attr48[16..24].copy_from_slice(&LANDLOCK_SCOPE_SIGNAL.to_le_bytes());
+        let parsed = LandlockRulesetAttr::from_user_slice_abi_v6(&attr48).expect("48B zero-padded");
+        assert_eq!(parsed.handled_access_fs, LANDLOCK_ACCESS_FS_EXECUTE);
+        assert_eq!(parsed.scoped, LANDLOCK_SCOPE_SIGNAL);
+        attr48[32] = 1;
+        assert_eq!(
+            LandlockRulesetAttr::from_user_slice_abi_v6(&attr48),
+            Err(E2BIG)
+        );
+
+        // 2. Domain hierarchy scoping semantics (`landlock_domain_is_scoped`).
+        assert!(!landlock_domain_is_scoped(
+            &[],
+            &[(10, LANDLOCK_SCOPE_SIGNAL)],
+            LANDLOCK_SCOPE_SIGNAL
+        ));
+        assert!(landlock_domain_is_scoped(
+            &[(20, LANDLOCK_SCOPE_SIGNAL)],
+            &[],
+            LANDLOCK_SCOPE_SIGNAL
+        ));
+        assert!(!landlock_domain_is_scoped(
+            &[(20, LANDLOCK_SCOPE_SIGNAL)],
+            &[(20, LANDLOCK_SCOPE_SIGNAL)],
+            LANDLOCK_SCOPE_SIGNAL
+        ));
+        assert!(landlock_domain_is_scoped(
+            &[(20, LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET)],
+            &[(30, LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET)],
+            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+        ));
+
+        // 3. Live GuestKernel syscalls: ABI v6 version, landlock02 EBADF order,
+        //    landlock06 FIOASYNC on /dev/zero, and shmctl05 IPC_RMID -> EIDRM.
+        let mut mem = FlatMem {
+            ram: vec![0u8; 8 * 1024 * 1024],
+            fs_base: 0,
+        };
+        let base = std::env::temp_dir().join(format!("hc_m5u_unit_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        let mut kcfg = KernelConfig::new(base.clone());
+        kcfg.allow_container_bpf_keyring = true;
+        let loaded = LoadedImage {
+            arch: hypercage_abi::hypervisor::Arch::X86_64,
+            entry_rip: 0x0040_0000,
+            initial_rsp: 0x0070_0000,
+            brk_start: 0x0050_0000,
+            mmap_top: 0x006F_0000,
+            stack_bottom: 0x006F_0000,
+            stack_top: 0x0070_0000,
+            vvar_addr: 0,
+            vdso_addr: 0,
+            vdso_rt_sigreturn_addr: 0,
+            interp_base: None,
+            initial_mappings: Vec::new(),
+        };
+        let mut kernel = GuestKernel::new(
+            kcfg,
+            &loaded,
+            StdioMode::Capture,
+            NoopPrivilegeRatchet::default(),
+        )
+        .unwrap();
+        let scratch = 0x0020_0000u64;
+
+        let call = |k: &mut GuestKernel<NoopPrivilegeRatchet>,
+                    m: &mut FlatMem,
+                    nr: u64,
+                    a0: u64,
+                    a1: u64,
+                    a2: u64,
+                    a3: u64,
+                    a4: u64,
+                    a5: u64|
+         -> i64 {
+            let regs = GuestRegs {
+                rax: nr,
+                rdi: a0,
+                rsi: a1,
+                rdx: a2,
+                r10: a3,
+                r8: a4,
+                r9: a5,
+                ..Default::default()
+            };
+            match k.handle_syscall(m, &regs) {
+                SyscallOutcome::Continue(v) => v,
+                other => panic!("unexpected outcome for syscall {nr}: {other:?}"),
+            }
+        };
+
+        // Version == 6
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_LANDLOCK_CREATE_RULESET,
+                0,
+                0,
+                u64::from(LANDLOCK_CREATE_RULESET_VERSION),
+                0,
+                0,
+                0
+            ),
+            6
+        );
+        // landlock02: invalid ruleset_fd (-1) with rule_type=0 MUST return EBADF (not EINVAL)
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_LANDLOCK_ADD_RULE,
+                (-1i32) as u64,
+                0,
+                scratch,
+                0,
+                0,
+                0
+            ),
+            -(EBADF as i64)
+        );
+        // landlock06: ioctl(/dev/zero, FIOASYNC, &flag) MUST return 0
+        mem.write_bytes(scratch, b"/dev/zero\0").unwrap();
+        let zfd = call(
+            &mut kernel,
+            &mut mem,
+            SYS_OPENAT,
+            AT_FDCWD as u64,
+            scratch,
+            O_RDONLY as u64,
+            0,
+            0,
+            0,
+        );
+        assert!(zfd >= 3);
+        mem.write_bytes(scratch + 64, &0u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_IOCTL,
+                zfd as u64,
+                FIOASYNC,
+                scratch + 64,
+                0,
+                0,
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_CLOSE, zfd as u64, 0, 0, 0, 0, 0),
+            0
+        );
+
+        // shmctl05: remap_file_pages after shmctl(IPC_RMID) MUST return -EIDRM
+        let shmid = call(
+            &mut kernel,
+            &mut mem,
+            SYS_SHMGET,
+            0xF00F,
+            4096,
+            (crate::sysvipc::IPC_CREAT | 0o700) as u64,
+            0,
+            0,
+            0,
+        );
+        assert!(shmid > 0);
+        let shmaddr = call(&mut kernel, &mut mem, SYS_SHMAT, shmid as u64, 0, 0, 0, 0, 0);
+        assert!(shmaddr > 0);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_REMAP_FILE_PAGES,
+                shmaddr as u64,
+                4096,
+                0,
+                0,
+                0,
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_SHMCTL,
+                shmid as u64,
+                crate::sysvipc::IPC_RMID as u64,
+                0,
+                0,
+                0,
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_REMAP_FILE_PAGES,
+                shmaddr as u64,
+                4096,
+                0,
+                0,
+                0,
+                0
+            ),
+            -(EIDRM as i64)
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_SHMDT, shmaddr as u64, 0, 0, 0, 0, 0),
+            0
+        );
+
+        // Landlock ABI v6 scoped ruleset creation + enforcement
+        let mut scoped_attr = [0u8; 24];
+        scoped_attr[16..24].copy_from_slice(&LANDLOCK_SCOPE_SIGNAL.to_le_bytes());
+        mem.write_bytes(scratch + 128, &scoped_attr).unwrap();
+        let rs_fd = call(
+            &mut kernel,
+            &mut mem,
+            SYS_LANDLOCK_CREATE_RULESET,
+            scratch + 128,
+            24,
+            0,
+            0,
+            0,
+            0,
+        );
+        assert!(rs_fd >= 3);
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut mem, SYS_LANDLOCK_RESTRICT_SELF, rs_fd as u64, 0, 0, 0, 0, 0),
+            0
+        );
+        // Unknown scope bit returns EINVAL
+        scoped_attr[16..24].copy_from_slice(&(1u64 << 3).to_le_bytes());
+        mem.write_bytes(scratch + 128, &scoped_attr).unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_LANDLOCK_CREATE_RULESET,
+                scratch + 128,
+                24,
+                0,
+                0,
+                0,
+                0
+            ),
+            -(EINVAL as i64)
+        );
+        // Check signal scoping against an unrestricted peer PID registered in the scope table
+        kernel.fs.register_landlock_child_domains(2000);
+        assert_eq!(kernel.fs.check_landlock_signal(2000), Ok(()));
+        // A peer with no domains is outside our scoped domain -> EPERM
+        let other_reg = std::sync::Arc::new(crate::vfs::InProcessLandlockScopeRegistry::new());
+        other_reg.register_process_domains(3000, &[]);
+        kernel.fs.set_landlock_scope_registry(other_reg, 1000);
+        assert_eq!(kernel.fs.check_landlock_signal(3000), Err(EPERM));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn milestone6c_rlimit_nofile_monotonic_and_dynamic_fd_limit() {
+        use hypercage_abi::errno::EMFILE;
+        use hypercage_abi::memory::{MemoryError, PagePerms};
+        use hypercage_abi::ratchet::NoopPrivilegeRatchet;
+        use hypercage_abi::syscall::{SYS_CLOSE, SYS_PIPE2, SYS_PRLIMIT64};
+
+        struct FlatMem {
+            ram: Vec<u8>,
+            fs_base: u64,
+        }
+        impl GuestMemory for FlatMem {
+            fn ram_size(&self) -> u64 {
+                self.ram.len() as u64
+            }
+            fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s + buf.len();
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: buf.len() });
+                }
+                buf.copy_from_slice(&self.ram[s..e]);
+                Ok(())
+            }
+            fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s + data.len();
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: data.len() });
+                }
+                self.ram[s..e].copy_from_slice(data);
+                Ok(())
+            }
+            fn map_pages(&mut self, _a: u64, _l: u64, _p: PagePerms) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn unmap_pages(&mut self, _a: u64, _l: u64) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
+                self.fs_base = base;
+                Ok(())
+            }
+            fn fs_base(&self) -> u64 {
+                self.fs_base
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "hc_m6c_nofile_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut mem = FlatMem {
+            ram: vec![0u8; 8 * 1024 * 1024],
+            fs_base: 0,
+        };
+        let loaded = LoadedImage {
+            arch: Arch::X86_64,
+            entry_rip: 0x0040_0000,
+            initial_rsp: 0x0070_0000,
+            brk_start: 0x0050_0000,
+            mmap_top: 0x006f_0000,
+            stack_bottom: 0x006f_0000,
+            stack_top: 0x0070_0000,
+            vvar_addr: 0,
+            vdso_addr: 0,
+            vdso_rt_sigreturn_addr: 0,
+            interp_base: None,
+            initial_mappings: Vec::new(),
+        };
+        let mut kernel = GuestKernel::new(
+            KernelConfig::new(base.clone()),
+            &loaded,
+            StdioMode::Capture,
+            NoopPrivilegeRatchet::default(),
+        )
+        .unwrap();
+        let call = |k: &mut GuestKernel<NoopPrivilegeRatchet>,
+                    m: &mut FlatMem,
+                    nr: u64,
+                    a0: u64,
+                    a1: u64,
+                    a2: u64,
+                    a3: u64|
+         -> i64 {
+            let regs = GuestRegs {
+                rax: nr,
+                rdi: a0,
+                rsi: a1,
+                rdx: a2,
+                r10: a3,
+                ..Default::default()
+            };
+            match dispatch::dispatch_syscall(k, m, &regs) {
+                crate::SyscallOutcome::Continue(v) => v,
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        };
+
+        let scratch = 0x20_0000u64;
+        let (host_cur_before, host_max_before) = hypercage_container::host_nofile_limits();
+        // GuestKernel::new called raise_nofile_limit(65_536).
+        assert!(
+            host_cur_before >= 4_096u64.min(host_max_before),
+            "host_cur_before={host_cur_before}, host_max_before={host_max_before}"
+        );
+
+        // Raise guest RLIMIT_NOFILE to 8192 (above old 4096 cap) when host allows it.
+        let target_guest = 8192u64.min(kernel.fs.max_host_fds() as u64);
+        let raise_lim = LinuxRlimit {
+            rlim_cur: target_guest,
+            rlim_max: target_guest.max(kernel.rlimits.lock().unwrap()[RLIMIT_NOFILE as usize].rlim_max),
+        };
+        mem.write_bytes(scratch, &raise_lim.to_bytes()).unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_PRLIMIT64,
+                0,
+                RLIMIT_NOFILE as u64,
+                scratch,
+                scratch + 32,
+            ),
+            0
+        );
+        assert_eq!(kernel.fs.effective_nofile_limit(), target_guest as i32);
+        let (host_cur_after_raise, _) = hypercage_container::host_nofile_limits();
+        assert!(host_cur_after_raise >= host_cur_before);
+
+        // Lowering guest RLIMIT_NOFILE to 24 MUST enforce EMFILE in guest while NEVER lowering host RLIMIT_NOFILE.
+        let low_lim = LinuxRlimit {
+            rlim_cur: 24,
+            rlim_max: raise_lim.rlim_max,
+        };
+        mem.write_bytes(scratch, &low_lim.to_bytes()).unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut mem,
+                SYS_PRLIMIT64,
+                0,
+                RLIMIT_NOFILE as u64,
+                scratch,
+                0,
+            ),
+            0
+        );
+        assert_eq!(kernel.fs.effective_nofile_limit(), 24);
+        let (host_cur_after_lower, _) = hypercage_container::host_nofile_limits();
+        assert_eq!(
+            host_cur_after_lower, host_cur_after_raise,
+            "lowering guest RLIMIT_NOFILE must NEVER lower host RLIMIT_NOFILE"
+        );
+
+        let mut opened = Vec::new();
+        let mut hit_emfile = false;
+        for _ in 0..20 {
+            let rc = call(&mut kernel, &mut mem, SYS_PIPE2, scratch + 64, 0, 0, 0);
+            if rc == -(EMFILE as i64) {
+                hit_emfile = true;
+                break;
+            }
+            assert_eq!(rc, 0);
+            let mut fds_raw = [0u8; 8];
+            mem.read_bytes(scratch + 64, &mut fds_raw).unwrap();
+            opened.push(i32::from_le_bytes(fds_raw[0..4].try_into().unwrap()));
+            opened.push(i32::from_le_bytes(fds_raw[4..8].try_into().unwrap()));
+        }
+        assert!(hit_emfile, "guest RLIMIT_NOFILE=24 must enforce EMFILE");
+        for fd in opened {
+            assert_eq!(call(&mut kernel, &mut mem, SYS_CLOSE, fd as u64, 0, 0, 0), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn milestone6c_shared_file_backing_zero_dup_and_inmemory_fallback() {
+        use hypercage_abi::memory::{MemoryError, PagePerms};
+        use hypercage_abi::ratchet::NoopPrivilegeRatchet;
+        use hypercage_abi::syscall::{
+            MAP_ANONYMOUS, MAP_SHARED, MREMAP_MAYMOVE, PROT_READ, PROT_WRITE, SYS_CLOSE, SYS_MMAP,
+            SYS_MPROTECT, SYS_MREMAP, SYS_MUNMAP, SYS_OPENAT,
+        };
+
+        struct MockMem {
+            ram: Vec<u8>,
+            fs_base: u64,
+            direct_mmap: bool,
+        }
+        impl GuestMemory for MockMem {
+            fn ram_size(&self) -> u64 {
+                self.ram.len() as u64
+            }
+            fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s + buf.len();
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: buf.len() });
+                }
+                buf.copy_from_slice(&self.ram[s..e]);
+                Ok(())
+            }
+            fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s + data.len();
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: data.len() });
+                }
+                self.ram[s..e].copy_from_slice(data);
+                Ok(())
+            }
+            fn map_pages(&mut self, _a: u64, _l: u64, _p: PagePerms) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn unmap_pages(&mut self, _a: u64, _l: u64) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
+                self.fs_base = base;
+                Ok(())
+            }
+            fn fs_base(&self) -> u64 {
+                self.fs_base
+            }
+            fn map_shared_file(
+                &mut self,
+                _addr: u64,
+                _len: u64,
+                _raw_fd: i32,
+                _file_offset: u64,
+                _writable: bool,
+            ) -> Result<bool, MemoryError> {
+                Ok(self.direct_mmap)
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "hc_m6c_shared_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let file_data = vec![0x5Au8; 6 * 4096];
+        std::fs::write(base.join("shared.bin"), &file_data).unwrap();
+
+        let call = |k: &mut GuestKernel<NoopPrivilegeRatchet>,
+                    m: &mut MockMem,
+                    nr: u64,
+                    a0: u64,
+                    a1: u64,
+                    a2: u64,
+                    a3: u64,
+                    a4: u64,
+                    a5: u64|
+         -> i64 {
+            let regs = GuestRegs {
+                rax: nr,
+                rdi: a0,
+                rsi: a1,
+                rdx: a2,
+                r10: a3,
+                r8: a4,
+                r9: a5,
+                ..Default::default()
+            };
+            match dispatch::dispatch_syscall(k, m, &regs) {
+                crate::SyscallOutcome::Continue(v) => v,
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        };
+
+        // 1. Direct-mmap backend (`map_shared_file` -> Ok(true)): zero `last_synced` allocation
+        //    across anon MAP_SHARED, file MAP_SHARED, partial mprotect, partial munmap, and mremap.
+        {
+            let mut mem = MockMem {
+                ram: vec![0u8; 8 * 1024 * 1024],
+                fs_base: 0,
+                direct_mmap: true,
+            };
+            let loaded = LoadedImage {
+                arch: Arch::X86_64,
+                entry_rip: 0x0040_0000,
+                initial_rsp: 0x0070_0000,
+                brk_start: 0x0050_0000,
+                mmap_top: 0x006f_0000,
+                stack_bottom: 0x006f_0000,
+                stack_top: 0x0070_0000,
+                vvar_addr: 0,
+                vdso_addr: 0,
+                vdso_rt_sigreturn_addr: 0,
+                interp_base: None,
+                initial_mappings: Vec::new(),
+            };
+            let mut kernel = GuestKernel::new(
+                KernelConfig::new(base.clone()),
+                &loaded,
+                StdioMode::Capture,
+                NoopPrivilegeRatchet::default(),
+            )
+            .unwrap();
+            let scratch = 0x20_0000u64;
+
+            // Anonymous MAP_SHARED (4 pages)
+            let anon = call(
+                &mut kernel,
+                &mut mem,
+                SYS_MMAP,
+                0,
+                4 * 4096,
+                (PROT_READ | PROT_WRITE) as u64,
+                (MAP_SHARED | MAP_ANONYMOUS) as u64,
+                u64::MAX,
+                0,
+            );
+            assert!(anon > 0, "anon MAP_SHARED failed: {anon}");
+            assert_eq!(kernel.vma.shared_backing_info(anon as u64), Some((true, 0, 0)));
+
+            // Partial mprotect (splits VMA into 3 pieces via SharedFileBacking::subslice)
+            assert_eq!(
+                call(
+                    &mut kernel,
+                    &mut mem,
+                    SYS_MPROTECT,
+                    (anon as u64) + 4096,
+                    4096,
+                    PROT_READ as u64,
+                    0,
+                    0,
+                    0,
+                ),
+                0
+            );
+            assert_eq!(kernel.vma.shared_backing_info(anon as u64), Some((true, 0, 0)));
+            assert_eq!(
+                kernel.vma.shared_backing_info((anon as u64) + 4096),
+                Some((true, 0, 0))
+            );
+            assert_eq!(
+                kernel.vma.shared_backing_info((anon as u64) + 2 * 4096),
+                Some((true, 0, 0))
+            );
+
+            // Partial munmap (middle page)
+            assert_eq!(
+                call(
+                    &mut kernel,
+                    &mut mem,
+                    SYS_MUNMAP,
+                    (anon as u64) + 4096,
+                    4096,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+                0
+            );
+            assert_eq!(kernel.vma.shared_backing_info(anon as u64), Some((true, 0, 0)));
+            assert_eq!(
+                kernel.vma.shared_backing_info((anon as u64) + 2 * 4096),
+                Some((true, 0, 0))
+            );
+
+            // File-backed MAP_SHARED (6 pages) -> direct-mmap fast-path with zero last_synced
+            mem.write_bytes(scratch, b"/shared.bin\0").unwrap();
+            let fd = call(
+                &mut kernel,
+                &mut mem,
+                SYS_OPENAT,
+                hypercage_abi::syscall::AT_FDCWD as u64,
+                scratch,
+                hypercage_abi::syscall::O_RDWR as u64,
+                0,
+                0,
+                0,
+            );
+            assert!(fd >= 3, "open /shared.bin failed: {fd}");
+            let fm = call(
+                &mut kernel,
+                &mut mem,
+                SYS_MMAP,
+                0,
+                6 * 4096,
+                (PROT_READ | PROT_WRITE) as u64,
+                MAP_SHARED as u64,
+                fd as u64,
+                0,
+            );
+            assert!(fm > 0, "file MAP_SHARED direct failed: {fm}");
+            assert_eq!(kernel.vma.shared_backing_info(fm as u64), Some((true, 0, 0)));
+
+            // mremap shrink + relocate on direct-mapped VMA must keep capacity == 0
+            let shrunk = call(
+                &mut kernel,
+                &mut mem,
+                SYS_MREMAP,
+                fm as u64,
+                6 * 4096,
+                3 * 4096,
+                MREMAP_MAYMOVE as u64,
+                0,
+                0,
+            );
+            assert!(shrunk > 0, "mremap shrink failed: {shrunk}");
+            assert_eq!(
+                kernel.vma.shared_backing_info(shrunk as u64),
+                Some((true, 0, 0))
+            );
+            let grown = call(
+                &mut kernel,
+                &mut mem,
+                SYS_MREMAP,
+                shrunk as u64,
+                3 * 4096,
+                5 * 4096,
+                MREMAP_MAYMOVE as u64,
+                0,
+                0,
+            );
+            assert!(grown > 0, "mremap grow failed: {grown}");
+            assert_eq!(
+                kernel.vma.shared_backing_info(grown as u64),
+                Some((true, 0, 0))
+            );
+            assert_eq!(
+                call(&mut kernel, &mut mem, SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0),
+                0
+            );
+        }
+
+        // 2. InMemoryVm fallback (`map_shared_file` -> Ok(false)): file-backed MAP_SHARED MUST
+        //    NOT fail with -ENODEV; it falls back cleanly to buffered read_file_at + last_synced.
+        {
+            let mut mem = MockMem {
+                ram: vec![0u8; 8 * 1024 * 1024],
+                fs_base: 0,
+                direct_mmap: false,
+            };
+            let loaded = LoadedImage {
+                arch: Arch::X86_64,
+                entry_rip: 0x0040_0000,
+                initial_rsp: 0x0070_0000,
+                brk_start: 0x0050_0000,
+                mmap_top: 0x006f_0000,
+                stack_bottom: 0x006f_0000,
+                stack_top: 0x0070_0000,
+                vvar_addr: 0,
+                vdso_addr: 0,
+                vdso_rt_sigreturn_addr: 0,
+                interp_base: None,
+                initial_mappings: Vec::new(),
+            };
+            let mut kernel = GuestKernel::new(
+                KernelConfig::new(base.clone()),
+                &loaded,
+                StdioMode::Capture,
+                NoopPrivilegeRatchet::default(),
+            )
+            .unwrap();
+            let scratch = 0x20_0000u64;
+            mem.write_bytes(scratch, b"/shared.bin\0").unwrap();
+            let fd = call(
+                &mut kernel,
+                &mut mem,
+                SYS_OPENAT,
+                hypercage_abi::syscall::AT_FDCWD as u64,
+                scratch,
+                hypercage_abi::syscall::O_RDWR as u64,
+                0,
+                0,
+                0,
+            );
+            assert!(fd >= 3);
+            let fm = call(
+                &mut kernel,
+                &mut mem,
+                SYS_MMAP,
+                0,
+                2 * 4096,
+                (PROT_READ | PROT_WRITE) as u64,
+                MAP_SHARED as u64,
+                fd as u64,
+                0,
+            );
+            assert!(fm > 0, "InMemoryVm file MAP_SHARED fallback failed: {fm}");
+            let (is_direct, ls_len, _ls_cap) =
+                kernel.vma.shared_backing_info(fm as u64).unwrap();
+            assert!(!is_direct);
+            assert_eq!(ls_len, 2 * 4096);
+            let mut got = [0u8; 16];
+            mem.read_bytes(fm as u64, &mut got).unwrap();
+            assert_eq!(got, [0x5Au8; 16]);
+            assert_eq!(
+                call(&mut kernel, &mut mem, SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0),
+                0
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn milestone6c_dev_shm_isolation_and_raii_cleanup_on_ro_rootfs() {
+        use hypercage_abi::syscall::AT_FDCWD;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let base = std::env::temp_dir().join(format!(
+            "hc_m6c_shm_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ro_root = base.join("ro_root");
+        std::fs::create_dir_all(ro_root.join("dev/shm")).unwrap();
+
+        let shm_a;
+        let shm_b;
+        {
+            let fs_a = JailedFs::new(&ro_root, false, &[], StdioMode::Capture).unwrap();
+            let fs_b = JailedFs::new(&ro_root, false, &[], StdioMode::Capture).unwrap();
+            let (_, hp_a, w_a) = fs_a.resolve(AT_FDCWD, "/dev/shm").unwrap();
+            let (_, hp_b, w_b) = fs_b.resolve(AT_FDCWD, "/dev/shm").unwrap();
+            assert!(w_a && w_b, "/dev/shm must be writable in both ro-root sandboxes");
+            assert_ne!(
+                hp_a, hp_b,
+                "two sandboxes against the same ro rootfs must get distinct /dev/shm dirs"
+            );
+            for hp in [&hp_a, &hp_b] {
+                let meta = std::fs::symlink_metadata(hp).expect("symlink_metadata on shm dir");
+                assert!(!meta.file_type().is_symlink());
+                assert!(meta.file_type().is_dir());
+                assert_eq!(meta.mode() & 0o777, 0o700);
+            }
+            // Write a marker in sandbox A and verify sandbox B cannot see it.
+            std::fs::write(hp_a.join("secret_a"), b"A_ONLY").unwrap();
+            assert!(!hp_b.join("secret_a").exists());
+            shm_a = hp_a;
+            shm_b = hp_b;
+        }
+        assert!(
+            !shm_a.exists() && !shm_b.exists(),
+            "auto-backed /dev/shm dirs must be cleaned up on creator drop"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

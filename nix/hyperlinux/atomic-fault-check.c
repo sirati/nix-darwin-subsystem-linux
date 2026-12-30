@@ -80,6 +80,8 @@ int main(int argc,char **argv) {
         _exit(99);
     }
     task_chain original_task;task_snapshot(&original_task);
+    assert(hl_wc_atomic_begin(NULL)==-1);
+    hl_wc_atomic_end(NULL);
     hl_wc_atomic_scope scope;assert(!hl_wc_atomic_begin(&scope));
     assert(hl_wc_atomic_begin(&scope)==-1 && scope.active);
     hl_wc_atomic_end(&scope);

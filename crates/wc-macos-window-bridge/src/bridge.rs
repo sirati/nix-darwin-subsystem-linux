@@ -821,8 +821,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     ) -> Option<HostBackdropPixels> {
         use std::io::Read as _;
         use std::os::unix::fs::MetadataExt;
+        const MAX_BACKDROP_SRC_BYTES: usize = 128 * 1024 * 1024;
         let path = src.shm_path.as_deref()?;
-        if src.pw <= 0 || src.ph <= 0 || src.stride < src.pw.saturating_mul(4) {
+        let min_stride = src.pw.checked_mul(4)?;
+        if src.pw <= 0 || src.ph <= 0 || src.stride < min_stride {
             return None;
         }
         let file = std::fs::File::open(path).ok()?;
@@ -833,7 +835,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             return None;
         }
         let needed = (src.stride as usize).checked_mul(src.ph as usize)?;
-        if (meta.len() as usize) < needed {
+        if needed > MAX_BACKDROP_SRC_BYTES || meta.len() < needed as u64 {
             return None;
         }
         let mut full = vec![0u8; needed];

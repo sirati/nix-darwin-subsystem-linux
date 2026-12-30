@@ -1,3 +1,6 @@
+#if !defined(_GNU_SOURCE) && !defined(__APPLE__)
+#define _GNU_SOURCE
+#endif
 /* Guest seal enforcement. Darwin does NOT provide Linux kernel file seals.
  * The immutable token capability is separate bounded metadata; native importers
  * use its retained registry owner, not a synthetic F_GET_SEALS assertion.
@@ -24,6 +27,7 @@ static int64_t linux_errno(void) { return -errno; }
 #include <sys/xattr.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -175,41 +179,109 @@ int hl_wc_seal_guest(int guestfd, int op, uint64_t value, hl_wc_seal_guard *g) {
     return result;
 }
 #endif
+static ssize_t pread_full(int fd, void *buf, size_t len, off_t offset) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n;
+        do {
+            n = pread(fd, (uint8_t *)buf + got, len - got, offset + (off_t)got);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) return -1;
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    return (ssize_t)got;
+}
+static int seal_check_write_grow(int fd, const metadata *m, int has_offset, off_t offset, uint64_t len) {
+    if (has_offset && offset < 0) { errno = EINVAL; return -1; }
+    if (!m || !(m->hdr.seals & SEAL_GROW) || len == 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -1;
+    if (st.st_size < 0) { errno = EINVAL; return -1; }
+    uint64_t pos;
+    if (has_offset) {
+        pos = (uint64_t)offset;
+    } else {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl < 0) return -1;
+        if (fl & O_APPEND) {
+            pos = (uint64_t)st.st_size;
+        } else {
+            off_t cur = lseek(fd, 0, SEEK_CUR);
+            if (cur < 0) return -1;
+            pos = (uint64_t)cur;
+        }
+    }
+    if (pos > (uint64_t)st.st_size || len > (uint64_t)st.st_size - pos) {
+        errno = EPERM;
+        return -1;
+    }
+    return 0;
+}
+static int seal_iov_total(const struct iovec *iov, int count, uint64_t *total_out) {
+    if (count < 0 || (count > 0 && !iov)) { errno = EINVAL; return -1; }
+    uint64_t total = 0;
+    for (int i = 0; i < count; i++) {
+        uint64_t l = (uint64_t)iov[i].iov_len;
+        if (l > (uint64_t)SSIZE_MAX - total) { errno = EINVAL; return -1; }
+        total += l;
+    }
+    *total_out = total;
+    return 0;
+}
 int hl_wc_seal_begin(int fd, int op, uint64_t value, hl_wc_seal_guard *guard) {
     guard->lockfd = -1; guard->metadata = NULL; guard->fd = fd; guard->dirty = 0; guard->ownfd = 0;
     metadata *m = calloc(1, sizeof(*m));
     if (!m) { errno = ENOMEM; return -1; }
     int present = load(fd, m);
     if (present <= 0) { free(m); return present < 0 ? -1 : 0; }
-    char path[128];
+    char path[PATH_MAX];
 #ifdef HL_WC_SEAL_TEST
     const char *base = getenv("HL_SEAL_TEST_DIR");
-    if (!base) { free(m); errno = EINVAL; return -1; }
+    if (!base || !base[0]) { free(m); errno = EINVAL; return -1; }
 #else
     const char *base = "/var/tmp";
 #endif
-    snprintf(path, sizeof(path), "%s/.waycompose-hl-seals-%u.lock", base, (unsigned)geteuid());
+    int pn = snprintf(path, sizeof(path), "%s/.waycompose-hl-seals-%u.lock", base, (unsigned)geteuid());
+    if (pn < 0 || (size_t)pn >= sizeof(path)) { free(m); errno = ENAMETOOLONG; return -1; }
     int lockfd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     struct stat st;
     if (lockfd < 0 || fstat(lockfd, &st) < 0 || st.st_uid != geteuid() ||
-        (st.st_mode & S_IFMT) != S_IFREG || st.st_mode & 077 || flock(lockfd, LOCK_EX) < 0) {
+        (st.st_mode & S_IFMT) != S_IFREG || (st.st_mode & 077) != 0) {
         int e = lockfd < 0 ? errno : EACCES;
         if (lockfd >= 0) close(lockfd);
         free(m); errno = e; return -1;
     }
+    int frc;
+    do {
+        frc = flock(lockfd, LOCK_EX);
+    } while (frc < 0 && errno == EINTR);
+    if (frc < 0) {
+        int e = errno;
+        close(lockfd);
+        free(m); errno = e; return -1;
+    }
     guard->lockfd = lockfd; guard->metadata = m;
-    if (load(fd, m) != 1) { errno = EINVAL; return -1; }
+    if (load(fd, m) != 1) { errno = EINVAL; goto fail; }
     if ((op == HL_WC_SEAL_WRITE || (op == HL_WC_SEAL_MAP && value)) &&
-        (m->hdr.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE))) { errno = EPERM; return -1; }
+        (m->hdr.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE))) { errno = EPERM; goto fail; }
     if (op == HL_WC_SEAL_RESIZE) {
-        if ((int64_t)value < 0) { errno = EINVAL; return -1; }
-        if (fstat(fd, &st) < 0) return -1;
-        if (st.st_size < 0) { errno = EINVAL; return -1; }
+        if ((int64_t)value < 0) { errno = EINVAL; goto fail; }
+        if (fstat(fd, &st) < 0) goto fail;
+        if (st.st_size < 0) { errno = EINVAL; goto fail; }
         if ((value < (uint64_t)st.st_size && (m->hdr.seals & SEAL_SHRINK)) ||
-            (value > (uint64_t)st.st_size && (m->hdr.seals & SEAL_GROW))) { errno = EPERM; return -1; }
+            (value > (uint64_t)st.st_size && (m->hdr.seals & SEAL_GROW))) { errno = EPERM; goto fail; }
     }
     return 0;
-}
+fail: {
+    int e = errno;
+    free(m);
+    guard->metadata = NULL;
+    close(lockfd);
+    guard->lockfd = -1;
+    errno = e;
+    return -1;
+}}
 void hl_wc_seal_end(hl_wc_seal_guard *g) {
     int saved = errno;
     if (g->metadata && g->dirty) {
@@ -253,22 +325,28 @@ void hl_wc_seal_untrack(int fd, uint64_t id) {
     }
 }
 int hl_wc_token_snapshot(int fd, uint8_t *out, uint64_t cap) {
+    if (!out) return -EINVAL;
     hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
     if (hl_wc_seal_begin(fd, 0, 0, &guard) < 0) return -errno;
     metadata *m = guard.metadata;
     if (!m || !m->hdr.token_len || cap < m->hdr.token_len) return -EINVAL;
     uint8_t current[TOKEN_MAX];
-    if (pread(fd, current, m->hdr.token_len, 0) != m->hdr.token_len || memcmp(current, m->hdr.token, m->hdr.token_len)) return -EINVAL;
+    if (pread_full(fd, current, m->hdr.token_len, 0) != (ssize_t)m->hdr.token_len ||
+        memcmp(current, m->hdr.token, m->hdr.token_len)) return -EINVAL;
     memcpy(out, m->hdr.token, m->hdr.token_len);
     return (int)m->hdr.token_len;
 }
 int64_t hl_wc_seal_fcntl(int fd, int cmd, uint64_t arg) {
+    if (cmd != 1033 && cmd != 1034) return -LINUX_EINVAL;
     hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
     if (hl_wc_seal_begin(fd, 0, 0, &guard) < 0) return linux_errno();
     metadata *m = guard.metadata;
     if (!m) return -LINUX_EINVAL;
     if (cmd == 1034) return m->hdr.seals;
     if (arg & ~31ULL) return -LINUX_EINVAL;
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0) return linux_errno();
+    if ((fl & O_ACCMODE) == O_RDONLY) return -LINUX_EPERM;
     if (m->hdr.seals & SEAL_SEAL) return -LINUX_EPERM;
     if (prune_dead(m)) guard.dirty = 1;
     if (arg & SEAL_WRITE) for (int i = 0; i < MAX_MAPS; i++)
@@ -276,7 +354,7 @@ int64_t hl_wc_seal_fcntl(int fd, int cmd, uint64_t arg) {
     /* Canonicalize only actual PRIME headers. Generic memfds retain seal
      * enforcement without being accepted as a graphics capability. */
     unsigned char bytes[TOKEN_MAX];
-    ssize_t n = pread(fd, bytes, sizeof(bytes), 0);
+    ssize_t n = pread_full(fd, bytes, sizeof(bytes), 0);
     uint32_t token_len = n >= 16 ? ((uint32_t)bytes[12] | (uint32_t)bytes[13]<<8 |
         (uint32_t)bytes[14]<<16 | (uint32_t)bytes[15]<<24) : 0;
     unsigned resulting = m->hdr.seals | (unsigned)arg;
@@ -315,12 +393,12 @@ int hl_wc_memfd_adopt(hl_open_file_t *of, int fd) {
         int rc = wc_hl_prime_register(fd, bytes, (uint64_t)n, &prime);
         if (rc < 0) { errno = -rc; return -1; }
     }
+    if (prime) hl_wc_prime_attach(fd, prime);
     pthread_mutex_lock(&fd_lock);
-    void *old = of->state;
+    void *old = (of->ops == &seal_file_ops) ? of->state : NULL;
     of->ops = &seal_file_ops;
     of->state = prime;
     pthread_mutex_unlock(&fd_lock);
-    if (prime) hl_wc_prime_attach(fd, prime);
     wc_hl_prime_release(old);
     return 1;
 }
@@ -369,21 +447,31 @@ int hl_wc_memfd_restore(int gfd) {
 ssize_t hl_wc_write(int fd, const void *data, size_t len) {
     hl_wc_seal_guard g __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
     if (hl_wc_seal_begin(fd, HL_WC_SEAL_WRITE, 0, &g) < 0) return -1;
+    if (seal_check_write_grow(fd, g.metadata, 0, 0, (uint64_t)len) < 0) return -1;
     return write(fd, data, len);
 }
 ssize_t hl_wc_pwrite(int fd, const void *data, size_t len, off_t offset) {
+    if (offset < 0) { errno = EINVAL; return -1; }
     hl_wc_seal_guard g __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
     if (hl_wc_seal_begin(fd, HL_WC_SEAL_WRITE, 0, &g) < 0) return -1;
+    if (seal_check_write_grow(fd, g.metadata, 1, offset, (uint64_t)len) < 0) return -1;
     return pwrite(fd, data, len, offset);
 }
 ssize_t hl_wc_writev(int fd, const struct iovec *iov, int count) {
+    uint64_t total = 0;
+    if (seal_iov_total(iov, count, &total) < 0) return -1;
     hl_wc_seal_guard g __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
     if (hl_wc_seal_begin(fd, HL_WC_SEAL_WRITE, 0, &g) < 0) return -1;
+    if (seal_check_write_grow(fd, g.metadata, 0, 0, total) < 0) return -1;
     return writev(fd, iov, count);
 }
 ssize_t hl_wc_pwritev(int fd, const struct iovec *iov, int count, off_t offset) {
+    if (offset < 0) { errno = EINVAL; return -1; }
+    uint64_t total = 0;
+    if (seal_iov_total(iov, count, &total) < 0) return -1;
     hl_wc_seal_guard g __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
     if (hl_wc_seal_begin(fd, HL_WC_SEAL_WRITE, 0, &g) < 0) return -1;
+    if (seal_check_write_grow(fd, g.metadata, 1, offset, total) < 0) return -1;
     return pwritev(fd, iov, count, offset);
 }
 int hl_wc_ftruncate(int fd, off_t length) {
@@ -420,7 +508,8 @@ int hl_wc_ftruncate(int fd, off_t length) {
 #endif
 static int memfd_dir(char *dir, size_t n) {
     const char *base = getenv("HL_WC_MEMFD_DIR_BASE");
-    snprintf(dir, n, "%s/hl-memfd-%u", base ? base : "/tmp", (unsigned)geteuid());
+    int w = snprintf(dir, n, "%s/hl-memfd-%u", base ? base : "/tmp", (unsigned)geteuid());
+    if (w < 0 || (size_t)w >= n) { errno = ENAMETOOLONG; return -1; }
     if (mkdir(dir, 0700) < 0 && errno != EEXIST) return -1;
     struct stat st;
     if (lstat(dir, &st) < 0) return -1;
@@ -428,7 +517,8 @@ static int memfd_dir(char *dir, size_t n) {
     /* F_GETPATH reports canonical paths (Darwin /tmp is /private/tmp). */
     char real[MAXPATHLEN];
     if (!realpath(dir, real)) return -1;
-    snprintf(dir, n, "%s", real);
+    w = snprintf(dir, n, "%s", real);
+    if (w < 0 || (size_t)w >= n) { errno = ENAMETOOLONG; return -1; }
     return 0;
 }
 static int lock_shared(int fd) {
@@ -512,7 +602,8 @@ int hl_wc_memfd_backing(const char *name) {
     memfd_reap(dir, 0);
     for (unsigned attempt = 0; attempt < 16; attempt++) {
         uint64_t r[2]; arc4random_buf(r, sizeof(r));
-        snprintf(path, sizeof(path), "%s/m-%016llx%016llx", dir, (unsigned long long)r[0], (unsigned long long)r[1]);
+        int w = snprintf(path, sizeof(path), "%s/m-%016llx%016llx", dir, (unsigned long long)r[0], (unsigned long long)r[1]);
+        if (w < 0 || (size_t)w >= sizeof(path)) { errno = ENAMETOOLONG; return -1; }
         int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_SHLOCK, 0600);
         if (fd < 0) { if (errno == EEXIST) continue; return -1; }
         /* Linux memfds are executable by default. Keep the host backing
@@ -528,24 +619,32 @@ int hl_wc_memfd_backing(const char *name) {
  * Linux /proc/self/fd/N open gives: separate offset and genuinely read-only
  * when asked, so every write path fails natively. */
 int hl_wc_memfd_reopen(int host_fd, int access) {
+    if ((access & ~O_ACCMODE) != 0) { errno = EINVAL; return -1; }
     char dir[MAXPATHLEN], path[MAXPATHLEN];
     struct stat want, st;
     if (memfd_dir(dir, sizeof(dir)) < 0 || fstat(host_fd, &want) < 0) return -1;
     size_t dn = strlen(dir);
     if (fcntl(host_fd, F_GETPATH, path) < 0 || strncmp(path, dir, dn) || path[dn] != '/' ||
+        strncmp(path + dn + 1, "m-", 2) != 0 || strchr(path + dn + 1, '/') != NULL ||
         lstat(path, &st) < 0 || !S_ISREG(st.st_mode) || st.st_dev != want.st_dev || st.st_ino != want.st_ino) {
         errno = ENXIO; return -1;
     }
     int fd = open(path, access | O_NOFOLLOW | O_CLOEXEC | O_SHLOCK | O_NONBLOCK);
     if (fd < 0) return -1;
-    if (fstat(fd, &st) < 0 || st.st_dev != want.st_dev || st.st_ino != want.st_ino || lock_shared(fd) < 0 ||
-        fcntl(fd, F_SETFL, 0) < 0) {
-        int saved = errno; close(fd); errno = saved ? saved : ENXIO; return -1;
+    if (fstat(fd, &st) < 0) {
+        int saved = errno; close(fd); errno = saved; return -1;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_dev != want.st_dev || st.st_ino != want.st_ino) {
+        close(fd); errno = ENXIO; return -1;
+    }
+    if (lock_shared(fd) < 0 || fcntl(fd, F_SETFL, 0) < 0) {
+        int saved = errno; close(fd); errno = saved; return -1;
     }
     return fd;
 }
 /* Linux names a memfd "/memfd:NAME (deleted)"; never expose the host path. */
 int hl_wc_memfd_link(int host_fd, char *buf, size_t n) {
+    if (!buf || n == 0) { errno = EINVAL; return -1; }
     char name[256];
     ssize_t len = name_get(host_fd, name, sizeof(name) - 1);
     if (len < 0) return -1;

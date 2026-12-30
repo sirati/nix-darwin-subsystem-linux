@@ -1626,7 +1626,21 @@ impl<R: FdResolver> DrmNode<R> {
                         return Err(libc::EINVAL);
                     }
                     let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
-                    let info = core.gems.create_dumb(width, height, bpp)?;
+                    let mut file_dumb_count = 0usize;
+                    let mut file_dumb_bytes = 0u64;
+                    for &gid in file.by_gem_id.keys() {
+                        if let Some(d) = core.gems.dumb_by_gem_id(gid) {
+                            file_dumb_count += 1;
+                            file_dumb_bytes = file_dumb_bytes.saturating_add(d.size);
+                        }
+                    }
+                    let info = core.gems.create_dumb_checked(
+                        width,
+                        height,
+                        bpp,
+                        file_dumb_count,
+                        file_dumb_bytes,
+                    )?;
                     let handle = file.insert_gem(info.gem_id);
                     let mut out = d.to_vec();
                     write_u32(&mut out, 16, handle);

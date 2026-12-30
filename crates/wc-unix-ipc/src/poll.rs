@@ -18,8 +18,9 @@ pub fn set_nonblocking(fd: BorrowedFd<'_>, enabled: bool) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn set_cloexec(raw: i32) -> io::Result<()> {
-    // SAFETY: F_SETFD takes an integer flag and affects only this fd.
-    retry(|| unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    // SAFETY: F_GETFD and F_SETFD operate only on this live descriptor's flags.
+    let flags = retry(|| unsafe { libc::fcntl(raw, libc::F_GETFD) })?;
+    retry(|| unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) })?;
     Ok(())
 }
 

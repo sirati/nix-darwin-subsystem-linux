@@ -4,9 +4,11 @@
 //! in-flight request tracker for `IOSQE_IO_DRAIN`.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+
+use crate::uapi::MAX_WORKER_QUEUE_JOBS;
 
 pub const DEFAULT_WORKER_THREADS: usize = 4;
 
@@ -17,6 +19,7 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 #[derive(Default)]
 pub struct InFlightTracker {
     count: AtomicUsize,
+    aborted: AtomicBool,
     lock: Mutex<()>,
     cv: Condvar,
 }
@@ -40,17 +43,25 @@ impl InFlightTracker {
         }
     }
 
+    /// Abort any pending `wait_drained()` callers during engine shutdown so teardown
+    /// can never deadlock behind idle polls or timers.
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        let _g = self.lock.lock().unwrap();
+        self.cv.notify_all();
+    }
+
     pub fn current(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
 
     /// Block until all prior in-flight operations have completed (`IOSQE_IO_DRAIN`).
     pub fn wait_drained(&self) {
-        if self.count.load(Ordering::Acquire) == 0 {
+        if self.count.load(Ordering::Acquire) == 0 || self.aborted.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self.lock.lock().unwrap();
-        while self.count.load(Ordering::Acquire) > 0 {
+        while self.count.load(Ordering::Acquire) > 0 && !self.aborted.load(Ordering::Acquire) {
             guard = self.cv.wait(guard).unwrap();
         }
     }
@@ -122,17 +133,27 @@ impl UringWorkerPool {
     }
 
     /// Enqueue a blocking I/O job onto the bounded worker pool.
-    pub fn spawn<F>(&self, job: F)
+    /// Returns `false` if the pool is shut down or at its `MAX_WORKER_QUEUE_JOBS` cap.
+    pub fn try_spawn<F>(&self, job: F) -> bool
     where
         F: FnOnce() + Send + 'static,
     {
         self.ensure_started();
         let mut q = self.inner.queue.lock().unwrap();
-        if q.shutdown {
-            return;
+        if q.shutdown || q.jobs.len() >= MAX_WORKER_QUEUE_JOBS {
+            return false;
         }
         q.jobs.push_back(Box::new(job));
         self.inner.cv.notify_one();
+        true
+    }
+
+    /// Enqueue a blocking I/O job onto the bounded worker pool (dropping silently on shutdown/cap).
+    pub fn spawn<F>(&self, job: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let _ = self.try_spawn(job);
     }
 
     /// Gracefully drain queued work and join all worker threads.

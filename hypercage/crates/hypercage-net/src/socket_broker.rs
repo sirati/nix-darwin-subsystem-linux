@@ -17,9 +17,33 @@ use std::time::{Duration, Instant};
 
 use crate::errno::{
     from_io_error, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, ECONNREFUSED,
-    ECONNRESET, EDESTADDRREQ, EINVAL, EISCONN, ENETDOWN, ENOENT, ENOTCONN, EOPNOTSUPP, EPERM,
-    EPIPE, EPROTONOSUPPORT, ESHUTDOWN,
+    ECONNRESET, EDESTADDRREQ, EINVAL, EISCONN, EMFILE, EMSGSIZE, ENETDOWN, ENOENT, ENOTCONN,
+    EOPNOTSUPP, EPERM, EPIPE, EPROTONOSUPPORT, ESHUTDOWN,
 };
+
+/// Upper bounds preventing adversarial guest socket/buffer floods from exhausting VMM memory or host FDs.
+pub const MAX_VIRT_SOCKETS: usize = 8192;
+pub const MAX_HOST_SOCKETS: usize = 16_384;
+pub const MAX_STREAM_BUF_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CORK_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_DGRAM_INBOX_COUNT: usize = 1024;
+pub const MAX_DGRAM_INBOX_BYTES: usize = 4 * 1024 * 1024;
+
+/// True if `ip` targets host loopback (`127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.0.0.0/8`)
+/// or an unspecified address (`0.0.0.0`, `::`, `::ffff:0.0.0.0`).
+#[inline]
+pub fn is_loopback_or_unspecified_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    }
+}
 use crate::firewall::{Direction, HostForwardDecision, NatRule, PacketMeta, Protocol};
 use crate::iface::{NetNsId, ProcSocketEntry, ProcSocketState};
 use crate::switch::{AuditCounters, VirtSwitch, VirtualRouteTarget};
@@ -486,11 +510,18 @@ enum StdHostSocket {
 
 /// Real host OS `HostNetGateway` backed purely by `std::net` (works on both
 /// Linux HyperCage and macOS HyperLinux with zero `unsafe` code).
-#[derive(Default)]
 pub struct StdHostNetGateway {
     next_handle: HostSocketHandle,
     sockets: BTreeMap<HostSocketHandle, StdHostSocket>,
     call_count: usize,
+    allow_loopback: bool,
+    max_host_sockets: usize,
+}
+
+impl Default for StdHostNetGateway {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StdHostNetGateway {
@@ -499,7 +530,32 @@ impl StdHostNetGateway {
             next_handle: 1,
             sockets: BTreeMap::new(),
             call_count: 0,
+            allow_loopback: true,
+            max_host_sockets: MAX_HOST_SOCKETS,
         }
+    }
+
+    /// Construct a sandboxed host gateway that unconditionally denies loopback
+    /// and unspecified destinations (including IPv4-mapped IPv6 `::ffff:127.0.0.0/8`).
+    pub fn new_sandboxed() -> Self {
+        Self {
+            next_handle: 1,
+            sockets: BTreeMap::new(),
+            call_count: 0,
+            allow_loopback: false,
+            max_host_sockets: MAX_HOST_SOCKETS,
+        }
+    }
+
+    /// Override the maximum concurrent host sockets allowed by this gateway
+    /// (typically scaled to the owning process's `RLIMIT_NOFILE` budget).
+    pub fn with_max_host_sockets(mut self, max_host_sockets: usize) -> Self {
+        self.max_host_sockets = max_host_sockets.max(1);
+        self
+    }
+
+    pub const fn max_host_sockets(&self) -> usize {
+        self.max_host_sockets
     }
 
     pub const fn call_count(&self) -> usize {
@@ -514,6 +570,12 @@ impl HostNetGateway for StdHostNetGateway {
         remote: SocketAddr,
     ) -> Result<(HostSocketHandle, SocketAddr), i32> {
         self.call_count += 1;
+        if !self.allow_loopback && is_loopback_or_unspecified_ip(remote.ip()) {
+            return Err(EPERM);
+        }
+        if self.sockets.len() >= self.max_host_sockets {
+            return Err(EMFILE);
+        }
         let stream = TcpStream::connect(remote).map_err(|e| from_io_error(&e))?;
         let local = stream.local_addr().map_err(|e| from_io_error(&e))?;
         stream.set_nonblocking(true).map_err(|e| from_io_error(&e))?;
@@ -549,6 +611,9 @@ impl HostNetGateway for StdHostNetGateway {
         local: Option<SocketAddr>,
     ) -> Result<(HostSocketHandle, SocketAddr), i32> {
         self.call_count += 1;
+        if self.sockets.len() >= self.max_host_sockets {
+            return Err(EMFILE);
+        }
         let bind_addr = local.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
         let sock = UdpSocket::bind(bind_addr).map_err(|e| from_io_error(&e))?;
         let bound = sock.local_addr().map_err(|e| from_io_error(&e))?;
@@ -567,6 +632,9 @@ impl HostNetGateway for StdHostNetGateway {
         remote: SocketAddr,
     ) -> Result<usize, i32> {
         self.call_count += 1;
+        if !self.allow_loopback && is_loopback_or_unspecified_ip(remote.ip()) {
+            return Err(EPERM);
+        }
         let Some(StdHostSocket::Udp(sock)) = self.sockets.get_mut(&handle) else {
             return Err(EBADF);
         };
@@ -777,6 +845,9 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         if self.switch.namespace(ns_id).is_none() {
             return Err(ENOENT);
         }
+        if self.sockets.len() >= MAX_VIRT_SOCKETS {
+            return Err(EMFILE);
+        }
         // Accept protocol 0 (default), 6 (IPPROTO_TCP) for Stream, 17 (IPPROTO_UDP) for Dgram.
         let proto_ok = matches!(
             (sock_type, protocol),
@@ -813,6 +884,12 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
             },
         );
         Ok(id)
+    }
+
+    pub fn is_stream_socket(&self, id: VirtSockId) -> bool {
+        self.sockets
+            .get(&id)
+            .is_some_and(|s| s.sock_type == SockType::Stream)
     }
 
     /// Bind a virtual socket to `addr` inside its `VirtNetNs` (zero host OS calls).
@@ -1066,7 +1143,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
             }
         }
 
-        if remote.ip().is_loopback() {
+        if remote.ip().is_loopback() || is_loopback_or_unspecified_ip(remote.ip()) {
             return Err(ENETDOWN);
         }
 
@@ -1168,6 +1245,9 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                     ) {
                         return Err(ENOTCONN);
                     }
+                    if sock.cork_buf.len().saturating_add(data.len()) > MAX_CORK_BYTES {
+                        return Err(EMSGSIZE);
+                    }
                     sock.cork_buf.extend_from_slice(data);
                     return Ok((data.len(), None));
                 }
@@ -1179,6 +1259,9 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                     let target = dest.or(connected_peer).ok_or(EDESTADDRREQ)?;
                     if !sock.domain.matches_ip(target.ip()) {
                         return Err(EAFNOSUPPORT);
+                    }
+                    if sock.cork_buf.len().saturating_add(data.len()) > MAX_CORK_BYTES {
+                        return Err(EMSGSIZE);
                     }
                     sock.cork_buf.extend_from_slice(data);
                     sock.cork_dest = Some(target);
@@ -1282,18 +1365,19 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                         if peer_closed {
                             return Err(EPIPE);
                         }
-                        match side {
-                            StreamSide::A => {
-                                stream.a_to_b.extend(data.iter().copied());
-                                stream.a_to_b_seq = stream.a_to_b_seq.wrapping_add(1);
-                            }
-                            StreamSide::B => {
-                                stream.b_to_a.extend(data.iter().copied());
-                                stream.b_to_a_seq = stream.b_to_a_seq.wrapping_add(1);
-                            }
+                        let (queue, seq) = match side {
+                            StreamSide::A => (&mut stream.a_to_b, &mut stream.a_to_b_seq),
+                            StreamSide::B => (&mut stream.b_to_a, &mut stream.b_to_a_seq),
+                        };
+                        let avail = MAX_STREAM_BUF_BYTES.saturating_sub(queue.len());
+                        if !data.is_empty() && avail == 0 {
+                            return Err(EAGAIN);
                         }
+                        let take = data.len().min(avail);
+                        queue.extend(data[..take].iter().copied());
+                        *seq = seq.wrapping_add(1);
                         *wake_target = Some(peer_sock_id);
-                        Ok(data.len())
+                        Ok(take)
                     }
                     SocketState::ConnectedHost { handle, peer_addr } => {
                         // Re-check firewall policy in case `tighten()` revoked host egress.
@@ -1314,7 +1398,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                         self.switch.record_host_tx(ns_id, peer_addr.ip(), 40 + n);
                         Ok(n)
                     }
-                    _ => Err(ENOTCONN),
+                    _ => Err(EPIPE),
                 }
             }
             SockType::Dgram => {
@@ -1325,6 +1409,13 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                 let target_addr = dest.or(connected_peer).ok_or(EDESTADDRREQ)?;
                 if !domain.matches_ip(target_addr.ip()) {
                     return Err(EAFNOSUPPORT);
+                }
+                let max_udp = match domain {
+                    SockDomain::Inet => 65_507,
+                    SockDomain::Inet6 => 65_527,
+                };
+                if data.len() > max_udp {
+                    return Err(EMSGSIZE);
                 }
 
                 let src_addr = match local_addr {
@@ -1363,11 +1454,18 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                             if !dst_sock.read_shutdown {
                                 dst_sock.activity_seq = dst_sock.activity_seq.wrapping_add(1);
                                 if let SocketState::Dgram { inbox, .. } = &mut dst_sock.state {
-                                    inbox.push_back(VirtDatagram {
-                                        src: src_addr,
-                                        dst: target_addr,
-                                        payload: data.to_vec(),
-                                    });
+                                    let queued_bytes: usize =
+                                        inbox.iter().map(|d| d.payload.len()).sum();
+                                    if inbox.len() < MAX_DGRAM_INBOX_COUNT
+                                        && queued_bytes.saturating_add(data.len())
+                                            <= MAX_DGRAM_INBOX_BYTES
+                                    {
+                                        inbox.push_back(VirtDatagram {
+                                            src: src_addr,
+                                            dst: target_addr,
+                                            payload: data.to_vec(),
+                                        });
+                                    }
                                 }
                                 *wake_target = Some(dst_sock_id);
                             }
@@ -1376,7 +1474,8 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                     return Ok(data.len());
                 }
 
-                if target_addr.ip().is_loopback() {
+                if target_addr.ip().is_loopback() || is_loopback_or_unspecified_ip(target_addr.ip())
+                {
                     return Err(ENETDOWN);
                 }
 

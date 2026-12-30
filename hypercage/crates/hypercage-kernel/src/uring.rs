@@ -395,6 +395,65 @@ impl UringBackend for KernelUringBackend {
         Ok(sent)
     }
 
+    fn sendmsg(
+        &self,
+        fd: i32,
+        data: &[u8],
+        dest_sockaddr: Option<&[u8]>,
+        msg_flags: u32,
+    ) -> Result<usize, i32> {
+        let fs_arc = self.upgrade_fs()?;
+        let is_unix = fs_arc.lock().unwrap().is_unix_socket(fd);
+        if is_unix {
+            let mut jfs = crate::vfs::JailedFs::from_core(fs_arc);
+            if let Some(raw) = dest_sockaddr {
+                if raw.len() < 2 {
+                    return Err(EINVAL);
+                }
+                let family = u16::from_le_bytes([raw[0], raw[1]]);
+                if family != 1 /* AF_UNIX */ {
+                    return Err(hypercage_abi::errno::EAFNOSUPPORT);
+                }
+                let path_bytes = &raw[2..];
+                let nul_pos = path_bytes
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(path_bytes.len());
+                if nul_pos == 0 {
+                    if path_bytes.len() <= 1 {
+                        return Err(EINVAL);
+                    }
+                    jfs.unix_socket_connect_abstract(fd, &path_bytes[1..])?;
+                } else {
+                    let raw_path =
+                        std::str::from_utf8(&path_bytes[..nul_pos]).map_err(|_| EINVAL)?;
+                    jfs.unix_socket_connect_host(fd, raw_path)?;
+                }
+            }
+            let nonblock = (msg_flags & MSG_DONTWAIT) != 0;
+            return match jfs.unix_socket_send(fd, data, nonblock) {
+                Some(res) => res,
+                None => Err(EBADF),
+            };
+        }
+        let (net, sock_id) = {
+            let guard = fs_arc.lock().unwrap();
+            let net = match guard.virt_net() {
+                Some(n) => n.clone(),
+                None => return Err(if self.no_net { EPERM } else { ENOSYS }),
+            };
+            let (sid, _) = guard.virt_socket_info(fd).ok_or(EBADF)?;
+            (net, sid)
+        };
+        let dest = match dest_sockaddr {
+            Some(raw) => Some(decode_sockaddr(raw)?),
+            None => None,
+        };
+        let sent = net.router.lock().unwrap().sendto(sock_id, data, dest)?;
+        net.wake_all();
+        Ok(sent)
+    }
+
     fn recv(&self, fd: i32, max_len: usize, msg_flags: u32) -> Result<Vec<u8>, i32> {
         let fs_arc = self.upgrade_fs()?;
         let (net, sock_id, sock_nb) = {

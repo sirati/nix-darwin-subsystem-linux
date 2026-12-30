@@ -6,8 +6,131 @@ use std::{
         unix::net::UnixStream,
     },
     ptr,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use wc_net_core::protocol::*;
+
+/// Target soft `RLIMIT_NOFILE` raised at broker and worker startup.
+pub const TARGET_NOFILE: u64 = 65536;
+
+/// macOS `OPEN_MAX` stepped fallback when `kern.maxfilesperproc` is unavailable
+/// or exceeds the kernel's `setrlimit` ceiling.
+#[cfg(target_os = "macos")]
+const MACOS_OPEN_MAX: u64 = 10240;
+
+/// Raise the process soft `RLIMIT_NOFILE` up to `TARGET_NOFILE`, bounded by
+/// `rlim_max` (and `kern.maxfilesperproc` / `OPEN_MAX` on macOS).
+/// Never lowers an existing `rlim_cur`. Returns the active soft limit (or 0 if
+/// `getrlimit` itself failed).
+pub fn raise_nofile_limit() -> u64 {
+    raise_nofile_limit_to(TARGET_NOFILE)
+}
+
+/// Stepped `RLIMIT_NOFILE` raise toward `target` without ever lowering `rlim_cur`.
+pub fn raise_nofile_limit_to(target: u64) -> u64 {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `rl` is a valid initialized `libc::rlimit` output buffer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return 0;
+    }
+    let orig_cur = rl.rlim_cur;
+    let hard = if rl.rlim_max == libc::RLIM_INFINITY {
+        u64::MAX
+    } else {
+        rl.rlim_max
+    };
+    #[cfg(target_os = "macos")]
+    let platform_cap = {
+        let mut max_per_proc: libc::c_int = 0;
+        let mut size = mem::size_of::<libc::c_int>();
+        // SAFETY: `sysctlbyname` writes at most `size` bytes into `max_per_proc`
+        // for the NUL-terminated `"kern.maxfilesperproc"` key.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&mut max_per_proc as *mut libc::c_int).cast(),
+                &mut size,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && max_per_proc > 0 {
+            max_per_proc as u64
+        } else {
+            MACOS_OPEN_MAX
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let platform_cap = u64::MAX;
+
+    let desired = target.min(hard).min(platform_cap);
+    if desired <= orig_cur {
+        return orig_cur;
+    }
+    #[cfg(target_os = "macos")]
+    let steps = [
+        desired,
+        MACOS_OPEN_MAX.min(desired),
+        4096u64.min(desired),
+        1024u64.min(desired),
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let steps = [
+        desired,
+        16384u64.min(desired),
+        4096u64.min(desired),
+        1024u64.min(desired),
+    ];
+
+    let mut last_tried = 0u64;
+    for cand in steps {
+        if cand <= orig_cur || cand == last_tried {
+            continue;
+        }
+        last_tried = cand;
+        let next = libc::rlimit {
+            rlim_cur: cand,
+            rlim_max: rl.rlim_max,
+        };
+        // SAFETY: `next` is a valid `libc::rlimit` keeping `rlim_max` unchanged.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } == 0 {
+            return cand;
+        }
+    }
+    orig_cur
+}
+
+/// Probe whether at least one file descriptor slot is currently available in
+/// this process without leaving any descriptor open.
+pub(crate) fn has_free_fd_slot(probe_fd: RawFd) -> io::Result<()> {
+    // SAFETY: `probe_fd` is a live descriptor; `F_DUPFD_CLOEXEC` tests slot availability.
+    let fd = retry_i32(|| unsafe { libc::fcntl(probe_fd, libc::F_DUPFD_CLOEXEC, 0) })?;
+    // SAFETY: `fd` was just created above and is uniquely owned here.
+    unsafe {
+        libc::close(fd);
+    }
+    Ok(())
+}
+
+/// Adopt an inherited connected Unix stream descriptor (`>= 3`), duplicating it
+/// with `FD_CLOEXEC` and closing the original inherited slot.
+pub fn inherited_stream(raw_fd: RawFd) -> io::Result<UnixStream> {
+    // SAFETY: `raw_fd` is an inherited descriptor passed by the parent spawner.
+    let fd = retry_i32(|| unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) })?;
+    if raw_fd >= 3 {
+        // SAFETY: `raw_fd` is owned by this child and has been duplicated above.
+        unsafe {
+            libc::close(raw_fd);
+        }
+    }
+    // SAFETY: successful `F_DUPFD_CLOEXEC` transfers one fresh descriptor.
+    let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    stream.peer_addr()?;
+    Ok(stream)
+}
 fn retry_i32(mut f: impl FnMut() -> libc::c_int) -> io::Result<libc::c_int> {
     loop {
         let rc = f();
@@ -107,7 +230,93 @@ pub fn send(mut s: &UnixStream, f: &Frame, fd: Option<RawFd>) -> io::Result<()> 
     }
     s.write_all(&b[n..])
 }
-pub fn recv(mut s: &UnixStream) -> io::Result<(Frame, Option<OwnedFd>)> {
+fn wait_readable_or_stop(fd: RawFd, term_fd: RawFd, stop: &AtomicBool) -> io::Result<()> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "terminated"));
+        }
+        let mut pfds = [
+            libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: term_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `pfds` contains two valid initialized `pollfd` entries.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                if stop.load(Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "terminated"));
+                }
+                continue;
+            }
+            return Err(err);
+        }
+        if stop.load(Ordering::Acquire) || (pfds[1].revents & libc::POLLIN) != 0 {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "terminated"));
+        }
+        if pfds[0].revents != 0 {
+            return Ok(());
+        }
+    }
+}
+
+fn read_exact_interruptible(
+    s: &UnixStream,
+    mut buf: &mut [u8],
+    term_fd: RawFd,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let fd = s.as_raw_fd();
+    while !buf.is_empty() {
+        wait_readable_or_stop(fd, term_fd, stop)?;
+        // SAFETY: `buf` is writable for `buf.len()` bytes; `MSG_DONTWAIT` avoids blocking.
+        let rc = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        if rc > 0 {
+            let n = rc as usize;
+            buf = &mut buf[n..];
+        } else if rc == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        } else {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                if stop.load(Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "terminated"));
+                }
+                continue;
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+pub fn recv(s: &UnixStream) -> io::Result<(Frame, Option<OwnedFd>)> {
+    recv_inner(s, None)
+}
+
+pub fn recv_interruptible(
+    s: &UnixStream,
+    term_fd: RawFd,
+    stop: &AtomicBool,
+) -> io::Result<(Frame, Option<OwnedFd>)> {
+    recv_inner(s, Some((term_fd, stop)))
+}
+
+fn recv_inner(
+    mut s: &UnixStream,
+    interrupt: Option<(RawFd, &AtomicBool)>,
+) -> io::Result<(Frame, Option<OwnedFd>)> {
     let mut b = vec![0u8; 24];
     let mut vec = libc::iovec {
         iov_base: b.as_mut_ptr().cast(),
@@ -117,19 +326,44 @@ pub fn recv(mut s: &UnixStream) -> io::Result<(Frame, Option<OwnedFd>)> {
     let control_len = size_of_val(&control);
     let mut files: Vec<OwnedFd> = vec![];
     #[cfg(target_os = "linux")]
-    let flags = libc::MSG_CMSG_CLOEXEC;
+    let base_flags = libc::MSG_CMSG_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
-    let flags = 0;
+    let base_flags = 0;
     // SAFETY: zero initializes optional pointers and lengths to null and zero.
     let mut msg: libc::msghdr = unsafe { mem::zeroed() };
     msg.msg_iov = &mut vec;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    let n = retry_isize(|| {
-        msg.msg_controllen = control_len as _;
-        // SAFETY: both output buffers are writable for their advertised lengths.
-        unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, flags) }
-    })?;
+    let n = if let Some((term_fd, stop)) = interrupt {
+        loop {
+            wait_readable_or_stop(s.as_raw_fd(), term_fd, stop)?;
+            msg.msg_controllen = control_len as _;
+            // SAFETY: both output buffers are writable for their advertised lengths.
+            let rc = unsafe {
+                libc::recvmsg(s.as_raw_fd(), &mut msg, base_flags | libc::MSG_DONTWAIT)
+            };
+            if rc >= 0 {
+                break rc as usize;
+            }
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                if stop.load(Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "terminated"));
+                }
+                continue;
+            }
+            return Err(err);
+        }
+    } else {
+        retry_isize(|| {
+            msg.msg_controllen = control_len as _;
+            // SAFETY: both output buffers are writable for their advertised lengths.
+            unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, base_flags) }
+        })?
+    };
     if n == 0 {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
@@ -189,13 +423,21 @@ pub fn recv(mut s: &UnixStream) -> io::Result<(Frame, Option<OwnedFd>)> {
     for fd in &files {
         set_cloexec(fd.as_raw_fd())?;
     }
-    s.read_exact(&mut b[n..])?;
+    if let Some((term_fd, stop)) = interrupt {
+        read_exact_interruptible(s, &mut b[n..], term_fd, stop)?;
+    } else {
+        s.read_exact(&mut b[n..])?;
+    }
     let len = num(&b[12..]).map_err(|_| io::ErrorKind::InvalidData)? as usize;
     if len > MAX_FRAME - 24 {
         return Err(io::ErrorKind::InvalidData.into());
     }
     b.resize(24 + len, 0);
-    s.read_exact(&mut b[24..])?;
+    if let Some((term_fd, stop)) = interrupt {
+        read_exact_interruptible(s, &mut b[24..], term_fd, stop)?;
+    } else {
+        s.read_exact(&mut b[24..])?;
+    }
     Ok((
         Frame::decode(&b).map_err(|_| io::ErrorKind::InvalidData)?,
         files.pop(),
@@ -236,17 +478,45 @@ pub fn sandbox(_: &str) -> io::Result<()> {
 pub struct Events {
     #[cfg(target_os = "macos")]
     queue: OwnedFd,
+    #[cfg(target_os = "macos")]
+    registered: Vec<RawFd>,
 }
 impl Events {
     pub fn new() -> io::Result<Self> {
-        Ok(Self{
-#[cfg(target_os="macos")]
-// SAFETY: kqueue creates a fresh descriptor.
-queue:owned(unsafe{libc::kqueue()})?
-})
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            // SAFETY: kqueue creates a fresh descriptor.
+            queue: owned(unsafe { libc::kqueue() })?,
+            #[cfg(target_os = "macos")]
+            registered: Vec::new(),
+        })
     }
     #[cfg(target_os = "macos")]
-    pub fn wait(&self, fds: &[RawFd]) -> io::Result<Vec<RawFd>> {
+    pub fn wait(&mut self, fds: &[RawFd]) -> io::Result<Vec<RawFd>> {
+        for &old in &self.registered {
+            if !fds.contains(&old) {
+                let del = libc::kevent {
+                    ident: old as _,
+                    filter: libc::EVFILT_READ,
+                    flags: libc::EV_DELETE,
+                    fflags: 0,
+                    data: 0,
+                    udata: ptr::null_mut(),
+                };
+                // SAFETY: `del` is one initialized `kevent`; errors (e.g. ENOENT/EBADF
+                // if already closed) are intentionally ignored on cleanup.
+                let _ = unsafe {
+                    libc::kevent(
+                        self.queue.as_raw_fd(),
+                        &del,
+                        1,
+                        ptr::null_mut(),
+                        0,
+                        ptr::null(),
+                    )
+                };
+            }
+        }
         let changes: Vec<_> = fds
             .iter()
             .map(|&fd| libc::kevent {
@@ -258,6 +528,8 @@ queue:owned(unsafe{libc::kqueue()})?
                 udata: ptr::null_mut(),
             })
             .collect();
+        self.registered.clear();
+        self.registered.extend_from_slice(fds);
         // SAFETY: kevent is all integers and zero-initializable.
         let mut out: [libc::kevent; 64] = unsafe { mem::zeroed() };
         // SAFETY: kevent reads the supplied changes and writes at most 64 events.
@@ -281,7 +553,7 @@ queue:owned(unsafe{libc::kqueue()})?
         Ok(ready)
     }
     #[cfg(not(target_os = "macos"))]
-    pub fn wait(&self, fds: &[RawFd]) -> io::Result<Vec<RawFd>> {
+    pub fn wait(&mut self, fds: &[RawFd]) -> io::Result<Vec<RawFd>> {
         let mut v: Vec<_> = fds
             .iter()
             .map(|&fd| libc::pollfd {
@@ -301,5 +573,41 @@ queue:owned(unsafe{libc::kqueue()})?
             .take(64)
             .map(|p| p.fd)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raise_nofile_limit_never_lowers_and_respects_hard_limit() {
+        let mut before = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `before` is a valid initialized `libc::rlimit`.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) }, 0);
+
+        // Requesting a target below `rlim_cur` must never lower `rlim_cur`.
+        let low = before.rlim_cur.saturating_sub(1).max(1);
+        let after_low = raise_nofile_limit_to(low);
+        assert_eq!(after_low, before.rlim_cur);
+
+        let mut check = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `check` is a valid initialized `libc::rlimit`.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut check) }, 0);
+        assert_eq!(check.rlim_cur, before.rlim_cur);
+        assert_eq!(check.rlim_max, before.rlim_max);
+
+        // Raising with default target returns >= previous soft limit and <= hard limit.
+        let raised = raise_nofile_limit();
+        assert!(raised >= before.rlim_cur);
+        if before.rlim_max != libc::RLIM_INFINITY {
+            assert!(raised <= before.rlim_max);
+        }
     }
 }

@@ -76,6 +76,37 @@ static int64_t sys_openat_cstr(guest_t *g, int dirfd, const char *path, int flag
     return 42;
 }
 
+static int g_mock_crosses_mount = 0;
+static int g_last_xdev_dirfd = 0;
+static int g_last_xdev_follow = -1;
+static char g_last_xdev_path[LINUX_PATH_MAX];
+
+static int openat2_dirfd_valid(int dirfd) {
+    return dirfd >= 0 && dirfd < FD_TABLE_SIZE && fd_table[dirfd].type != FD_CLOSED;
+}
+
+static int64_t g_mock_validate_rc = 0;
+static int g_last_val_dirfd = 0;
+static uint64_t g_last_val_resolve = 0;
+static int g_last_val_follow = -1;
+static char g_last_val_path[LINUX_PATH_MAX];
+
+static int64_t openat2_validate_resolve(int dirfd, const char *eff_path,
+                                        uint64_t resolve, int follow_final) {
+    g_last_val_dirfd = dirfd;
+    g_last_val_resolve = resolve;
+    g_last_val_follow = follow_final;
+    snprintf(g_last_val_path, sizeof(g_last_val_path), "%s", eff_path ? eff_path : "");
+    return g_mock_validate_rc;
+}
+
+static int openat2_crosses_mount(int dirfd, const char *path, int follow_final) {
+    g_last_xdev_dirfd = dirfd;
+    g_last_xdev_follow = follow_final;
+    snprintf(g_last_xdev_path, sizeof(g_last_xdev_path), "%s", path ? path : "");
+    return g_mock_crosses_mount;
+}
+
 #include "wave93-openat2.inc"
 
 /* -------- Longest-prefix precedence slice from src/hl_fuse_uring.c -------- */
@@ -155,6 +186,51 @@ static void test_openat2_arm64_flags(void) {
     how.flags = LINUX_O_LARGEFILE;
     how.mode = 0644;
     assert(sys_openat2(&g, LINUX_AT_FDCWD, 0x1000, 0x2000, sizeof(how)) == -LINUX_EINVAL);
+
+    /* H2-3: RESOLVE_NO_XDEV detects relative mount crossings (Buildah mountedByOpenat2). */
+    fd_table[5].type = FD_REGULAR;
+    guest_t g_rel = { .how_ptr = &how, .how_len = sizeof(how), .path_str = "rootfs" };
+    memset(&how, 0, sizeof(how));
+    how.flags = LINUX_O_PATH | LINUX_O_CLOEXEC | LINUX_O_NOFOLLOW;
+    how.resolve = LINUX_RESOLVE_NO_XDEV;
+    g_mock_crosses_mount = 1;
+    assert(sys_openat2(&g_rel, 5, 0x1000, 0x2000, sizeof(how)) == -LINUX_EXDEV);
+    assert(g_last_xdev_dirfd == 5 && g_last_xdev_follow == 0 &&
+           strcmp(g_last_xdev_path, "rootfs") == 0);
+
+    /* Same-mount relative lookup with RESOLVE_NO_XDEV succeeds. */
+    g_mock_crosses_mount = 0;
+    assert(sys_openat2(&g_rel, 5, 0x1000, 0x2000, sizeof(how)) == 42);
+
+    /* RESOLVE_NO_XDEV combined with RESOLVE_IN_ROOT also enforces mount crossing. */
+    how.resolve = LINUX_RESOLVE_NO_XDEV | LINUX_RESOLVE_IN_ROOT;
+    g_mock_crosses_mount = 1;
+    assert(sys_openat2(&g_rel, 5, 0x1000, 0x2000, sizeof(how)) == -LINUX_EXDEV);
+    g_mock_crosses_mount = 0;
+
+    /* Audit #3: RESOLVE_IN_ROOT must NOT bypass RESOLVE_NO_MAGICLINKS / RESOLVE_NO_SYMLINKS. */
+    guest_t g_magic = { .how_ptr = &how, .how_len = sizeof(how), .path_str = "/proc/self/fd/0" };
+    memset(&how, 0, sizeof(how));
+    how.flags = LINUX_O_CLOEXEC;
+    how.resolve = LINUX_RESOLVE_IN_ROOT | LINUX_RESOLVE_NO_MAGICLINKS;
+    assert(sys_openat2(&g_magic, 5, 0x1000, 0x2000, sizeof(how)) == -LINUX_ELOOP);
+    how.resolve = LINUX_RESOLVE_IN_ROOT | LINUX_RESOLVE_NO_SYMLINKS;
+    assert(sys_openat2(&g_magic, 5, 0x1000, 0x2000, sizeof(how)) == -LINUX_ELOOP);
+
+    /* Audit #3: RESOLVE_BENEATH symlink escape & RESOLVE_NO_SYMLINKS intermediate symlink
+     * must be enforced via openat2_validate_resolve() before sys_openat_cstr(). */
+    memset(&how, 0, sizeof(how));
+    how.flags = LINUX_O_CLOEXEC;
+    how.resolve = LINUX_RESOLVE_BENEATH;
+    g_mock_validate_rc = -LINUX_EXDEV;
+    assert(sys_openat2(&g_rel, 5, 0x1000, 0x2000, sizeof(how)) == -LINUX_EXDEV);
+    assert(g_last_val_dirfd == 5 && g_last_val_resolve == LINUX_RESOLVE_BENEATH &&
+           g_last_val_follow == 1 && strcmp(g_last_val_path, "rootfs") == 0);
+    how.resolve = LINUX_RESOLVE_NO_SYMLINKS;
+    g_mock_validate_rc = -LINUX_ELOOP;
+    assert(sys_openat2(&g_rel, 5, 0x1000, 0x2000, sizeof(how)) == -LINUX_ELOOP);
+    assert(g_last_val_follow == 0);
+    g_mock_validate_rc = 0;
 }
 
 static void test_longest_prefix_precedence(void) {

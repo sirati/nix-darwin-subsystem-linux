@@ -4,6 +4,12 @@
  */
 #include "wc_hyperlinux.h"
 #include <errno.h>
+
+extern int32_t wc_hl_container_pid_exists(int32_t vpid);
+extern int32_t wc_hl_eventfd_export_fds(const wc_hl_eventfd *handle, int32_t *out_fds);
+extern int32_t wc_hl_eventfd_probe_backing_fd(int32_t raw_fd);
+extern int32_t wc_hl_eventfd_adopt_fds(int32_t backing_fd, int32_t read_fd, int32_t write_fd,
+    wc_hl_eventfd **out_handle, int32_t *out_poll_fd);
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,16 +71,24 @@ int main(int argc, char **argv) {
     }
     CHECK(found_slice);
 
-    /* Cross-box eventfd create + export/adopt via backing fd + signal + poll + read. */
+    /* Non-disclosing PID existence check via OP_PID_EXISTS. */
+    CHECK(wc_hl_container_pid_exists(child_vpid) == 0);
+    CHECK(wc_hl_container_pid_exists(99999) == -ESRCH);
+
+    /* Peer-to-peer local CrossEventFd: create + 3-FD export/adopt + signal + poll + read. */
     wc_hl_eventfd *e1 = NULL, *e2 = NULL;
     int32_t p1 = -1, p2 = -1;
     uint64_t eid = 0;
     CHECK(wc_hl_eventfd_create(0, 0, &e1, &p1, &eid) == 0);
     CHECK(eid > 0 && e1 != NULL && p1 >= 0);
-    int32_t bfd = wc_hl_eventfd_export_fd(e1);
-    CHECK(bfd >= 0);
-    CHECK(wc_hl_eventfd_adopt_fd(bfd, &e2, &p2) == 1);
-    close(bfd);
+    int32_t efds[3] = { -1, -1, -1 };
+    CHECK(wc_hl_eventfd_export_fds(e1, efds) == 0);
+    CHECK(efds[0] >= 0 && efds[1] >= 0 && efds[2] >= 0);
+    CHECK(wc_hl_eventfd_probe_backing_fd(efds[0]) == 1);
+    CHECK(wc_hl_eventfd_adopt_fds(efds[0], efds[1], efds[2], &e2, &p2) == 1);
+    close(efds[0]);
+    close(efds[1]);
+    close(efds[2]);
     CHECK(e2 != NULL && p2 >= 0);
     CHECK(wc_hl_eventfd_write(e1, 42) == 0);
     struct pollfd epfd = { .fd = p2, .events = POLLIN, .revents = 0 };

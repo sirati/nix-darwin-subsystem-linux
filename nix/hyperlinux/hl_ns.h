@@ -72,9 +72,17 @@ void hl_ns_init(void);
 /* Republish the calling process's guest PID in the shared ns task table
  * (e.g. after hl_container_init() assigns a container vpid). */
 void hl_ns_republish_pid(int64_t pid);
-/* Persist the active private mount namespace's VFS mount table so another
- * process in the same container session can adopt it via setns(CLONE_NEWNS). */
+/* Persist the active mount namespace's VFS mount table and overlay records so
+ * forked/exec'd children or processes joining via setns(CLONE_NEWNS) adopt them. */
 void hl_ns_save_mnt_vfs(void);
+/* Active mount namespace ID for the calling thread (initial or dynamic). */
+uint32_t hl_ns_active_mnt_id(void);
+/* Restore overlay mount records from the active mount namespace's sidecar file.
+ * Returns 0 on verified load, -1 if unavailable or invalid (leaving current state intact). */
+int hl_ns_restore_mnt_overlays(void);
+/* Post-fork mount-namespace synchronization (saves newly unshared CLONE_NEWNS
+ * VFS + overlay state or refreshes inherited overlay state). */
+void hl_ns_post_fork_sync(void);
 
 /* ---- identity in the caller's user namespace (from_kuid_munged) ---- */
 uint32_t hl_ns_uid(void);
@@ -107,6 +115,8 @@ int hl_ns_net_prefix(uint8_t *wire, size_t capacity, int (*prepare)(uint64_t));
 int hl_ns_fd_stat(int fd, struct stat *st);
 int hl_ns_fd_export(int fd);
 int hl_ns_fd_import(int fd, int tag, int flags);
+void hl_ns_fd_notify_close(int fd);
+void hl_ns_fd_notify_dup(int newfd);
 int64_t hl_ns_capget(guest_t *g, uint64_t hdr_gva, uint64_t data_gva);
 int64_t hl_ns_capset(guest_t *g, uint64_t hdr_gva, uint64_t data_gva);
 /* prctl options owned here (capability bounding/ambient sets, keepcaps).
@@ -185,6 +195,10 @@ int hl_ns_path_confined(void);
 /* True when this process owns a private mount namespace (CLONE_NEWNS or
  * pivot_root), inherited across fork via ns_blob_t. */
 int hl_ns_in_private_mnt_ns(void);
+/* True when the calling thread has a per-thread private mount namespace override
+ * (from multi-threaded unshare(CLONE_NEWNS) or setns(CLONE_NEWNS)) while the
+ * process-base mount namespace is still the initial mount namespace. */
+int hl_ns_thread_private_mnt_ns(void);
 void hl_ns_mark_private_mnt_ns(void);
 
 /* ---- network and IPC namespaces ---- */

@@ -23,7 +23,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{PollSource, RegisteredBufferDesc, UringBackend};
-use crate::errno::{EBADF, EBUSY, ECANCELED, EFAULT, EINVAL, ENOENT, ENXIO, EOPNOTSUPP, ETIME};
+use crate::errno::{
+    EAGAIN, EBADF, EBUSY, ECANCELED, EFAULT, EINVAL, ENOENT, ENOMEM, ENOSPC, ENXIO, EOPNOTSUPP,
+    ETIME,
+};
 use crate::memory::RingMemory;
 use crate::reactor::UringReactor;
 use crate::uapi::{
@@ -32,23 +35,27 @@ use crate::uapi::{
     CQ_RING_HEAD_OFF, CQ_RING_MASK_OFF, CQ_RING_OVERFLOW_OFF, CQ_RING_TAIL_OFF,
     HYPERCAGE_URING_FEATURES, IORING_ASYNC_CANCEL_ALL, IORING_ASYNC_CANCEL_ANY,
     IORING_ASYNC_CANCEL_FD, IORING_ASYNC_CANCEL_FD_FIXED, IORING_ENTER_GETEVENTS,
-    IORING_ENTER_SQ_WAKEUP, IORING_FILE_INDEX_ALLOC, IORING_FSYNC_DATASYNC,
-    IORING_MSG_RING_CQE_SKIP, IORING_MSG_RING_FLAGS_PASS, IORING_OFF_CQ_RING, IORING_OFF_SQES,
-    IORING_OFF_SQ_RING, IORING_OP_ACCEPT, IORING_OP_ASYNC_CANCEL, IORING_OP_CLOSE,
-    IORING_OP_CONNECT, IORING_OP_FSYNC, IORING_OP_LAST, IORING_OP_MSG_RING, IORING_OP_NOP,
-    IORING_OP_OPENAT, IORING_OP_POLL_ADD, IORING_OP_POLL_REMOVE, IORING_OP_READ, IORING_OP_READV,
-    IORING_OP_READ_FIXED, IORING_OP_RECV, IORING_OP_SEND, IORING_OP_SOCKET, IORING_OP_SPLICE,
-    IORING_OP_STATX, IORING_OP_TIMEOUT, IORING_OP_TIMEOUT_REMOVE, IORING_OP_URING_CMD,
-    IORING_OP_WRITE, IORING_OP_WRITEV, IORING_OP_WRITE_FIXED, IORING_POLL_ADD_LEVEL,
-    IORING_POLL_ADD_MULTI, IORING_POLL_UPDATE_EVENTS, IORING_POLL_UPDATE_USER_DATA,
-    IORING_REGISTER_BUFFERS, IORING_REGISTER_FILES, IORING_REGISTER_FILES_UPDATE,
-    IORING_REGISTER_PROBE, IORING_REGISTER_RING_FDS, IORING_SETUP_CLAMP, IORING_SETUP_CQE32,
-    IORING_SETUP_CQSIZE, IORING_SETUP_SQE128, IORING_SETUP_SQPOLL, IORING_SQ_CQ_OVERFLOW,
-    IORING_SQ_NEED_WAKEUP, IORING_TIMEOUT_ABS, IORING_TIMEOUT_ETIME_SUCCESS,
-    IORING_TIMEOUT_MULTISHOT, IORING_TIMEOUT_REALTIME, IORING_TIMEOUT_UPDATE,
-    IORING_UNREGISTER_BUFFERS, IORING_UNREGISTER_FILES, IORING_UNREGISTER_RING_FDS,
-    IOSQE_CQE_SKIP_SUCCESS, IOSQE_FIXED_FILE, IOSQE_IO_DRAIN, IOSQE_IO_HARDLINK, IOSQE_IO_LINK,
-    IO_URING_OP_SUPPORTED, MAX_CQ_ENTRIES, MAX_SQ_ENTRIES, POLLIN, SPLICE_F_FD_IN_FIXED,
+    IORING_ENTER_KNOWN_FLAGS, IORING_ENTER_SQ_WAKEUP, IORING_FILE_INDEX_ALLOC,
+    IORING_FSYNC_DATASYNC, IORING_MSG_RING_CQE_SKIP, IORING_MSG_RING_FLAGS_PASS,
+    IORING_OFF_CQ_RING, IORING_OFF_SQES, IORING_OFF_SQ_RING, IORING_OP_ACCEPT,
+    IORING_OP_ASYNC_CANCEL, IORING_OP_CLOSE, IORING_OP_CONNECT, IORING_OP_FSYNC, IORING_OP_LAST,
+    IORING_OP_MSG_RING, IORING_OP_NOP, IORING_OP_OPENAT, IORING_OP_POLL_ADD,
+    IORING_OP_POLL_REMOVE, IORING_OP_READ, IORING_OP_READV, IORING_OP_READ_FIXED, IORING_OP_RECV,
+    IORING_OP_SEND, IORING_OP_SENDMSG, IORING_OP_SOCKET, IORING_OP_SPLICE, IORING_OP_STATX,
+    IORING_OP_TIMEOUT, IORING_OP_TIMEOUT_REMOVE, IORING_OP_URING_CMD, IORING_OP_WRITE,
+    IORING_OP_WRITEV, IORING_OP_WRITE_FIXED, IORING_POLL_ADD_LEVEL, IORING_POLL_ADD_MULTI,
+    IORING_POLL_UPDATE_EVENTS, IORING_POLL_UPDATE_USER_DATA, IORING_REGISTER_BUFFERS,
+    IORING_REGISTER_FILES, IORING_REGISTER_FILES_UPDATE, IORING_REGISTER_PROBE,
+    IORING_REGISTER_RESTRICTIONS, IORING_REGISTER_RING_FDS, IORING_SETUP_CLAMP, IORING_SETUP_CQE32,
+    IORING_SETUP_CQSIZE, IORING_SETUP_KNOWN_FLAGS, IORING_SETUP_R_DISABLED, IORING_SETUP_SQE128,
+    IORING_SETUP_SQPOLL, IORING_SETUP_SQ_AFF, IORING_SQ_CQ_OVERFLOW, IORING_SQ_NEED_WAKEUP,
+    IORING_TIMEOUT_ABS, IORING_TIMEOUT_ETIME_SUCCESS, IORING_TIMEOUT_MULTISHOT,
+    IORING_TIMEOUT_REALTIME, IORING_TIMEOUT_UPDATE, IORING_UNREGISTER_BUFFERS,
+    IORING_UNREGISTER_FILES, IORING_UNREGISTER_RING_FDS, IOSQE_CQE_SKIP_SUCCESS, IOSQE_FIXED_FILE,
+    IOSQE_IO_DRAIN, IOSQE_IO_HARDLINK, IOSQE_IO_LINK, IO_URING_OP_SUPPORTED, MAX_CQ_ENTRIES,
+    MAX_CQ_OVERFLOW, MAX_LINK_CHAIN_DEPTH, MAX_REGISTERED_BUFFERS,
+    MAX_REGISTERED_BUFFER_TOTAL_BYTES, MAX_REGISTERED_FILES, MAX_REGISTERED_RINGS,
+    MAX_RESTRICTIONS, MAX_SQ_ENTRIES, MAX_SQ_IDLE_MS, POLLIN, SPLICE_F_FD_IN_FIXED,
     SQ_RING_ARRAY_OFF, SQ_RING_DROPPED_OFF, SQ_RING_ENTRIES_OFF, SQ_RING_FLAGS_OFF,
     SQ_RING_HEAD_OFF, SQ_RING_MASK_OFF, SQ_RING_TAIL_OFF, SUPPORTED_OPCODES,
 };
@@ -182,6 +189,15 @@ impl IoUringEngine {
         worker_threads: usize,
     ) -> Result<Self, i32> {
         let flags = params_in.flags;
+        if params_in.resv != [0, 0, 0] {
+            return Err(EINVAL);
+        }
+        if (flags & !IORING_SETUP_KNOWN_FLAGS) != 0 {
+            return Err(EINVAL);
+        }
+        if (flags & IORING_SETUP_SQ_AFF) != 0 && (flags & IORING_SETUP_SQPOLL) == 0 {
+            return Err(EINVAL);
+        }
         let clamp = (flags & IORING_SETUP_CLAMP) != 0;
 
         if entries == 0 {
@@ -213,7 +229,7 @@ impl IoUringEngine {
             };
             clamped_cq.next_power_of_two().min(MAX_CQ_ENTRIES)
         } else {
-            (sq_entries * 2).min(MAX_CQ_ENTRIES)
+            sq_entries.saturating_mul(2).min(MAX_CQ_ENTRIES)
         };
 
         let sqe_size = if (flags & IORING_SETUP_SQE128) != 0 {
@@ -230,7 +246,7 @@ impl IoUringEngine {
         let idle_ms = if params_in.sq_thread_idle == 0 {
             DEFAULT_SQ_IDLE_MS
         } else {
-            params_in.sq_thread_idle
+            params_in.sq_thread_idle.min(MAX_SQ_IDLE_MS)
         };
 
         let params = IoUringParams {
@@ -328,32 +344,100 @@ impl IoUringEngine {
     ) -> Result<(), i32> {
         let should_start_sqpoll = {
             let mut m = self.core.mappings.write().unwrap();
-            m.mem = Some(Arc::clone(&mem));
             match offset {
                 IORING_OFF_SQ_RING => {
-                    m.sq_ring_addr = Some(addr);
-                    mem.atomic_store_u32(addr + u64::from(SQ_RING_HEAD_OFF), 0, Ordering::Relaxed)?;
-                    mem.atomic_store_u32(addr + u64::from(SQ_RING_TAIL_OFF), 0, Ordering::Relaxed)?;
-                    mem.write_u32(addr + u64::from(SQ_RING_MASK_OFF), self.core.sq_mask)?;
-                    mem.write_u32(addr + u64::from(SQ_RING_ENTRIES_OFF), self.core.sq_entries)?;
-                    mem.atomic_store_u32(addr + u64::from(SQ_RING_FLAGS_OFF), 0, Ordering::Relaxed)?;
-                    mem.write_u32(addr + u64::from(SQ_RING_DROPPED_OFF), 0)?;
+                    let span = u64::from(SQ_RING_ARRAY_OFF)
+                        .checked_add(u64::from(self.core.sq_entries) * 4)
+                        .ok_or(EFAULT)?;
+                    let end = addr.checked_add(span).ok_or(EFAULT)?;
+                    let mut probe = [0u8; 1];
+                    mem.read_bytes(end - 1, &mut probe)?;
+                    mem.atomic_store_u32(
+                        addr.checked_add(u64::from(SQ_RING_HEAD_OFF)).ok_or(EFAULT)?,
+                        0,
+                        Ordering::Relaxed,
+                    )?;
+                    mem.atomic_store_u32(
+                        addr.checked_add(u64::from(SQ_RING_TAIL_OFF)).ok_or(EFAULT)?,
+                        0,
+                        Ordering::Relaxed,
+                    )?;
+                    mem.write_u32(
+                        addr.checked_add(u64::from(SQ_RING_MASK_OFF)).ok_or(EFAULT)?,
+                        self.core.sq_mask,
+                    )?;
+                    mem.write_u32(
+                        addr.checked_add(u64::from(SQ_RING_ENTRIES_OFF))
+                            .ok_or(EFAULT)?,
+                        self.core.sq_entries,
+                    )?;
+                    mem.atomic_store_u32(
+                        addr.checked_add(u64::from(SQ_RING_FLAGS_OFF)).ok_or(EFAULT)?,
+                        0,
+                        Ordering::Relaxed,
+                    )?;
+                    mem.write_u32(
+                        addr.checked_add(u64::from(SQ_RING_DROPPED_OFF))
+                            .ok_or(EFAULT)?,
+                        0,
+                    )?;
                     for i in 0..self.core.sq_entries {
-                        let slot_addr =
-                            addr + u64::from(SQ_RING_ARRAY_OFF) + u64::from(i) * 4;
+                        let slot_addr = addr
+                            .checked_add(u64::from(SQ_RING_ARRAY_OFF))
+                            .and_then(|a| a.checked_add(u64::from(i) * 4))
+                            .ok_or(EFAULT)?;
                         mem.write_u32(slot_addr, i)?;
                     }
+                    m.mem = Some(Arc::clone(&mem));
+                    m.sq_ring_addr = Some(addr);
                 }
                 IORING_OFF_CQ_RING => {
+                    let span = u64::from(CQ_RING_CQES_OFF)
+                        .checked_add(u64::from(self.core.cq_entries) * (self.core.cqe_size as u64))
+                        .ok_or(EFAULT)?;
+                    let end = addr.checked_add(span).ok_or(EFAULT)?;
+                    let mut probe = [0u8; 1];
+                    mem.read_bytes(end - 1, &mut probe)?;
+                    mem.atomic_store_u32(
+                        addr.checked_add(u64::from(CQ_RING_HEAD_OFF)).ok_or(EFAULT)?,
+                        0,
+                        Ordering::Relaxed,
+                    )?;
+                    mem.atomic_store_u32(
+                        addr.checked_add(u64::from(CQ_RING_TAIL_OFF)).ok_or(EFAULT)?,
+                        0,
+                        Ordering::Relaxed,
+                    )?;
+                    mem.write_u32(
+                        addr.checked_add(u64::from(CQ_RING_MASK_OFF)).ok_or(EFAULT)?,
+                        self.core.cq_mask,
+                    )?;
+                    mem.write_u32(
+                        addr.checked_add(u64::from(CQ_RING_ENTRIES_OFF))
+                            .ok_or(EFAULT)?,
+                        self.core.cq_entries,
+                    )?;
+                    mem.write_u32(
+                        addr.checked_add(u64::from(CQ_RING_OVERFLOW_OFF))
+                            .ok_or(EFAULT)?,
+                        0,
+                    )?;
+                    mem.write_u32(
+                        addr.checked_add(u64::from(CQ_RING_FLAGS_OFF)).ok_or(EFAULT)?,
+                        0,
+                    )?;
+                    m.mem = Some(Arc::clone(&mem));
                     m.cq_ring_addr = Some(addr);
-                    mem.atomic_store_u32(addr + u64::from(CQ_RING_HEAD_OFF), 0, Ordering::Relaxed)?;
-                    mem.atomic_store_u32(addr + u64::from(CQ_RING_TAIL_OFF), 0, Ordering::Relaxed)?;
-                    mem.write_u32(addr + u64::from(CQ_RING_MASK_OFF), self.core.cq_mask)?;
-                    mem.write_u32(addr + u64::from(CQ_RING_ENTRIES_OFF), self.core.cq_entries)?;
-                    mem.write_u32(addr + u64::from(CQ_RING_OVERFLOW_OFF), 0)?;
-                    mem.write_u32(addr + u64::from(CQ_RING_FLAGS_OFF), 0)?;
                 }
                 IORING_OFF_SQES => {
+                    let span = u64::from(self.core.sq_entries)
+                        .checked_mul(self.core.sqe_size as u64)
+                        .ok_or(EFAULT)?;
+                    let end = addr.checked_add(span).ok_or(EFAULT)?;
+                    let mut probe = [0u8; 1];
+                    mem.read_bytes(addr, &mut probe)?;
+                    mem.read_bytes(end - 1, &mut probe)?;
+                    m.mem = Some(Arc::clone(&mem));
                     m.sqes_addr = Some(addr);
                 }
                 _ => return Err(EINVAL),
@@ -369,6 +453,9 @@ impl IoUringEngine {
 
     /// Execute `io_uring_enter(to_submit, min_complete, flags)`.
     pub fn enter(&self, to_submit: u32, min_complete: u32, flags: u32) -> Result<u32, i32> {
+        if (flags & !IORING_ENTER_KNOWN_FLAGS) != 0 {
+            return Err(EINVAL);
+        }
         // Flush any CQ overflow entries before checking available completions.
         self.core.flush_cq_overflow();
 
@@ -383,16 +470,17 @@ impl IoUringEngine {
             }
         }
 
+        let bounded_submit = to_submit.min(self.core.sq_entries);
         let submitted = if is_sqpoll {
             // In SQPOLL mode, kernel poller drains SQEs; if caller passed to_submit > 0
             // with SQ_WAKEUP or synchronously, also ensure pending SQEs are consumed promptly.
-            if to_submit > 0 {
-                self.core.consume_and_dispatch(to_submit, false)?
+            if bounded_submit > 0 {
+                self.core.consume_and_dispatch(bounded_submit, false)?
             } else {
                 0
             }
-        } else if to_submit > 0 {
-            self.core.consume_and_dispatch(to_submit, false)?
+        } else if bounded_submit > 0 {
+            self.core.consume_and_dispatch(bounded_submit, false)?
         } else {
             0
         };
@@ -412,15 +500,15 @@ impl IoUringEngine {
         nr_args: u32,
         mem: &dyn RingMemory,
     ) -> Result<i32, i32> {
-        let count = (nr_args as usize).min(1024);
         match opcode {
             IORING_REGISTER_BUFFERS => {
-                if nr_args == 0 {
+                if nr_args == 0 || (nr_args as usize) > MAX_REGISTERED_BUFFERS {
                     return Err(EINVAL);
                 }
                 if arg == 0 {
                     return Err(EFAULT);
                 }
+                let count = nr_args as usize;
                 {
                     let res = self.core.resources.read().unwrap();
                     if !res.fixed_buffers.is_empty() {
@@ -428,12 +516,20 @@ impl IoUringEngine {
                     }
                 }
                 let mut bufs = Vec::with_capacity(count);
+                let mut total_bytes: usize = 0;
                 for i in 0..count {
+                    let iov_addr = arg.checked_add((i * IoVec::SIZE) as u64).ok_or(EFAULT)?;
                     let mut raw = [0u8; IoVec::SIZE];
-                    mem.read_bytes(arg + (i * IoVec::SIZE) as u64, &mut raw)?;
+                    mem.read_bytes(iov_addr, &mut raw)?;
                     let iov = IoVec::decode(&raw)?;
                     if iov.iov_len > MAX_IO_BYTES as u64 {
                         return Err(EINVAL);
+                    }
+                    total_bytes = total_bytes
+                        .checked_add(iov.iov_len as usize)
+                        .ok_or(ENOMEM)?;
+                    if total_bytes > MAX_REGISTERED_BUFFER_TOTAL_BYTES {
+                        return Err(ENOMEM);
                     }
                     if iov.iov_len > 0 && iov.iov_base != 0 {
                         if iov.iov_base.checked_add(iov.iov_len).is_none() {
@@ -464,12 +560,13 @@ impl IoUringEngine {
                 Ok(0)
             }
             IORING_REGISTER_FILES => {
-                if nr_args == 0 {
+                if nr_args == 0 || (nr_args as usize) > MAX_REGISTERED_FILES {
                     return Err(EINVAL);
                 }
                 if arg == 0 {
                     return Err(EFAULT);
                 }
+                let count = nr_args as usize;
                 {
                     let res = self.core.resources.read().unwrap();
                     if !res.fixed_files.is_empty() {
@@ -478,7 +575,8 @@ impl IoUringEngine {
                 }
                 let mut files = Vec::with_capacity(count);
                 for i in 0..count {
-                    let fd = mem.read_u32(arg + (i * 4) as u64)? as i32;
+                    let fd_addr = arg.checked_add((i * 4) as u64).ok_or(EFAULT)?;
+                    let fd = mem.read_u32(fd_addr)? as i32;
                     files.push(fd);
                 }
                 self.core.resources.write().unwrap().fixed_files = files;
@@ -493,12 +591,19 @@ impl IoUringEngine {
                 Ok(0)
             }
             IORING_REGISTER_FILES_UPDATE => {
+                if (nr_args as usize) > MAX_REGISTERED_FILES {
+                    return Err(EINVAL);
+                }
                 if arg == 0 {
                     return Err(EFAULT);
                 }
+                let count = nr_args as usize;
                 let mut raw = [0u8; IoUringFilesUpdate::SIZE];
                 mem.read_bytes(arg, &mut raw)?;
                 let upd = IoUringFilesUpdate::decode(&raw)?;
+                if upd.resv != 0 {
+                    return Err(EINVAL);
+                }
                 if upd.data == 0 && count > 0 {
                     return Err(EFAULT);
                 }
@@ -509,39 +614,56 @@ impl IoUringEngine {
                 }
                 let mut updated = 0i32;
                 for i in 0..count {
-                    let slot = start + i;
+                    let Some(slot) = start.checked_add(i) else {
+                        return Err(EINVAL);
+                    };
                     if slot >= res.fixed_files.len() {
                         break;
                     }
-                    let new_fd = mem.read_u32(upd.data + (i * 4) as u64)? as i32;
+                    let fd_addr = upd.data.checked_add((i * 4) as u64).ok_or(EFAULT)?;
+                    let new_fd = mem.read_u32(fd_addr)? as i32;
                     res.fixed_files[slot] = new_fd;
                     updated += 1;
                 }
                 Ok(updated)
             }
             IORING_REGISTER_RING_FDS => {
+                if nr_args == 0 || (nr_args as usize) > MAX_REGISTERED_RINGS {
+                    return Err(EINVAL);
+                }
                 if arg == 0 {
                     return Err(EFAULT);
                 }
+                let count = nr_args as usize;
                 let mut res = self.core.resources.write().unwrap();
                 let mut registered = 0i32;
                 for i in 0..count {
-                    let entry_addr = arg + (i * IoUringFilesUpdate::SIZE) as u64;
+                    let entry_addr = arg
+                        .checked_add((i * IoUringFilesUpdate::SIZE) as u64)
+                        .ok_or(EFAULT)?;
                     let mut raw = [0u8; IoUringFilesUpdate::SIZE];
                     mem.read_bytes(entry_addr, &mut raw)?;
                     let mut upd = IoUringFilesUpdate::decode(&raw)?;
+                    if upd.resv != 0 {
+                        return Err(EINVAL);
+                    }
                     let ring_fd = upd.data as i32;
                     let slot = if upd.offset == u32::MAX {
                         if let Some(pos) = res.registered_rings.iter().position(|r| r.is_none()) {
                             res.registered_rings[pos] = Some(ring_fd);
                             pos as u32
-                        } else {
+                        } else if res.registered_rings.len() < MAX_REGISTERED_RINGS {
                             let pos = res.registered_rings.len() as u32;
                             res.registered_rings.push(Some(ring_fd));
                             pos
+                        } else {
+                            return Err(ENOSPC);
                         }
                     } else {
                         let idx = upd.offset as usize;
+                        if idx >= MAX_REGISTERED_RINGS {
+                            return Err(EINVAL);
+                        }
                         if idx >= res.registered_rings.len() {
                             res.registered_rings.resize(idx + 1, None);
                         }
@@ -555,13 +677,19 @@ impl IoUringEngine {
                 Ok(registered)
             }
             IORING_UNREGISTER_RING_FDS => {
+                if nr_args == 0 || (nr_args as usize) > MAX_REGISTERED_RINGS {
+                    return Err(EINVAL);
+                }
                 if arg == 0 {
                     return Err(EFAULT);
                 }
+                let count = nr_args as usize;
                 let mut res = self.core.resources.write().unwrap();
                 let mut unregistered = 0i32;
                 for i in 0..count {
-                    let entry_addr = arg + (i * IoUringFilesUpdate::SIZE) as u64;
+                    let entry_addr = arg
+                        .checked_add((i * IoUringFilesUpdate::SIZE) as u64)
+                        .ok_or(EFAULT)?;
                     let mut raw = [0u8; IoUringFilesUpdate::SIZE];
                     mem.read_bytes(entry_addr, &mut raw)?;
                     let upd = IoUringFilesUpdate::decode(&raw)?;
@@ -574,12 +702,30 @@ impl IoUringEngine {
                 }
                 Ok(unregistered)
             }
+            IORING_REGISTER_RESTRICTIONS => {
+                if (self.core.flags & IORING_SETUP_R_DISABLED) == 0 {
+                    return Err(EINVAL);
+                }
+                if nr_args == 0 || (nr_args as usize) > MAX_RESTRICTIONS {
+                    return Err(EINVAL);
+                }
+                if arg == 0 {
+                    return Err(EFAULT);
+                }
+                // Validate guest memory range (`struct io_uring_restriction` is 16 bytes) without OOM.
+                for i in 0..(nr_args as usize) {
+                    let entry_addr = arg.checked_add((i * 16) as u64).ok_or(EFAULT)?;
+                    let mut raw = [0u8; 16];
+                    mem.read_bytes(entry_addr, &mut raw)?;
+                }
+                Err(EINVAL)
+            }
             IORING_REGISTER_PROBE => {
                 if arg == 0 {
                     return Err(EFAULT);
                 }
                 // struct io_uring_probe { last_op: u8, ops_len: u8, resv: u16, resv2: [u32; 3], ops: [io_uring_probe_op] }
-                let ops_len = nr_args.min(256) as u8;
+                let ops_len = nr_args.min(u32::from(u8::MAX)) as u8;
                 let mut hdr = [0u8; 16];
                 hdr[0] = IORING_OP_LAST - 1;
                 hdr[1] = ops_len;
@@ -591,7 +737,10 @@ impl IoUringEngine {
                     entry[0] = op_u8;
                     let flags = if supported { IO_URING_OP_SUPPORTED } else { 0 };
                     entry[2..4].copy_from_slice(&flags.to_le_bytes());
-                    mem.write_bytes(arg + 16 + u64::from(op) * 8, &entry)?;
+                    let entry_addr = arg
+                        .checked_add(16 + u64::from(op) * 8)
+                        .ok_or(EFAULT)?;
+                    mem.write_bytes(entry_addr, &entry)?;
                 }
                 Ok(0)
             }
@@ -602,6 +751,7 @@ impl IoUringEngine {
     /// Explicitly stop the `SQPOLL` thread, reactor, and worker pool.
     pub fn shutdown(&self) {
         self.core.shutting_down.store(true, Ordering::Release);
+        self.core.in_flight.abort();
         {
             let _guard = self.core.cq_state.lock().unwrap();
             self.core.cq_notify.notify_all();
@@ -791,22 +941,38 @@ impl EngineCore {
             let sq_tail =
                 mem.atomic_load_u32(sq_ring + u64::from(SQ_RING_TAIL_OFF), Ordering::Acquire)?;
             let mut head = self.sq_head.load(Ordering::Acquire);
-            let mut sqes = Vec::new();
+            // Strictly bound per-enter drain to `sq_entries` so a guest corrupting `sq_tail`
+            // in shared ring memory can never cause an unbounded loop or OOM.
+            let pending = sq_tail.wrapping_sub(head);
+            let limit = max_submit.min(self.sq_entries).min(pending);
+            let mut sqes = Vec::with_capacity(limit as usize);
             let mut raw = vec![0u8; self.sqe_size];
+            let mut dropped: u32 = 0;
 
-            while (sqes.len() as u32) < max_submit && head != sq_tail {
+            for _ in 0..limit {
                 let arr_slot = head & self.sq_mask;
                 let sqe_idx = mem.read_u32(
                     sq_ring + u64::from(SQ_RING_ARRAY_OFF) + u64::from(arr_slot) * 4,
                 )?;
-                let sqe_off = u64::from(sqe_idx & self.sq_mask) * (self.sqe_size as u64);
-                mem.read_bytes(sqes_addr + sqe_off, &mut raw)?;
+                head = head.wrapping_add(1);
+                if sqe_idx >= self.sq_entries {
+                    dropped = dropped.saturating_add(1);
+                    continue;
+                }
+                let sqe_off = u64::from(sqe_idx) * (self.sqe_size as u64);
+                let sqe_addr = sqes_addr.checked_add(sqe_off).ok_or(EFAULT)?;
+                mem.read_bytes(sqe_addr, &mut raw)?;
                 let sqe = IoUringSqe::decode(&raw)?;
                 sqes.push(sqe);
-                head = head.wrapping_add(1);
             }
 
-            if !sqes.is_empty() {
+            if dropped > 0 {
+                let dropped_addr = sq_ring + u64::from(SQ_RING_DROPPED_OFF);
+                let prev = mem.read_u32(dropped_addr).unwrap_or(0);
+                let _ = mem.write_u32(dropped_addr, prev.saturating_add(dropped));
+            }
+
+            if limit > 0 {
                 self.sq_head.store(head, Ordering::Release);
                 mem.atomic_store_u32(
                     sq_ring + u64::from(SQ_RING_HEAD_OFF),
@@ -845,11 +1011,17 @@ impl EngineCore {
                     // without blocking the SQPOLL poller or other independent SQEs.
                     let core = Arc::clone(self);
                     let mem_c = Arc::clone(&mem);
+                    let user_datas: Vec<u64> = chain.iter().map(|s| s.user_data).collect();
                     self.in_flight.inc();
-                    self.workers.spawn(move || {
+                    if !self.workers.try_spawn(move || {
                         core.execute_link_chain(chain, &mem_c);
                         core.in_flight.dec();
-                    });
+                    }) {
+                        self.in_flight.dec();
+                        for ud in user_datas {
+                            let _ = self.post_cqe(IoUringCqe::new(ud, -EAGAIN, 0), false);
+                        }
+                    }
                 }
             }
         }
@@ -912,24 +1084,32 @@ impl EngineCore {
             // Blocking file/socket/FUSE ops -> bounded `UringWorkerPool`.
             _ => {
                 let core = Arc::clone(self);
+                let ud = sqe.user_data;
                 self.in_flight.inc();
                 let _ = from_sqpoll;
-                self.workers.spawn(move || {
+                if !self.workers.try_spawn(move || {
                     let res = core.execute_sync_op(&sqe, &mem);
                     if !(skip_success && res >= 0) {
                         let _ = core.post_cqe(IoUringCqe::new(sqe.user_data, res, 0), false);
                     }
                     core.in_flight.dec();
-                });
+                }) {
+                    self.in_flight.dec();
+                    let _ = self.post_cqe(IoUringCqe::new(ud, -EAGAIN, 0), false);
+                }
             }
         }
     }
 
     fn execute_link_chain(self: &Arc<Self>, chain: Vec<IoUringSqe>, mem: &Arc<dyn RingMemory>) {
         let mut chain_failed = false;
-        for sqe in chain {
-            if chain_failed {
+        for (depth, sqe) in chain.into_iter().enumerate() {
+            if chain_failed
+                || depth >= MAX_LINK_CHAIN_DEPTH
+                || self.shutting_down.load(Ordering::Acquire)
+            {
                 let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, -ECANCELED, 0), false);
+                chain_failed = true;
                 continue;
             }
             let skip_success = (sqe.flags & IOSQE_CQE_SKIP_SUCCESS) != 0;
@@ -989,13 +1169,14 @@ impl EngineCore {
                             let mem_c = Arc::clone(&mem);
                             let sqe_c = sqe.clone();
                             self.in_flight.inc();
-                            reactor.add_virtual_waiter(
+                            if let Err(e) = reactor.add_virtual_waiter(
                                 sqe.user_data,
                                 fd,
                                 POLLIN,
                                 Box::new(move || {
                                     let core_w = Arc::clone(&core);
-                                    core.workers.spawn(move || {
+                                    let ud = sqe_c.user_data;
+                                    if !core.workers.try_spawn(move || {
                                         let res = core_w.execute_sync_op(&sqe_c, &mem_c);
                                         if !(skip_success && res >= 0) {
                                             let _ = core_w.post_cqe(
@@ -1004,9 +1185,15 @@ impl EngineCore {
                                             );
                                         }
                                         core_w.in_flight.dec();
-                                    });
+                                    }) {
+                                        let _ = core.post_cqe(IoUringCqe::new(ud, -EAGAIN, 0), false);
+                                        core.in_flight.dec();
+                                    }
                                 }),
-                            );
+                            ) {
+                                self.in_flight.dec();
+                                let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, -e, 0), false);
+                            }
                             return;
                         }
                     }
@@ -1113,14 +1300,17 @@ impl EngineCore {
                 match self.ensure_reactor() {
                     Ok(reactor) => {
                         self.in_flight.inc();
-                        reactor.add_virtual_poll(
+                        if let Err(e) = reactor.add_virtual_poll(
                             sqe.user_data,
                             fd,
                             poll_mask,
                             multishot,
                             level_triggered,
                             skip_success,
-                        );
+                        ) {
+                            self.in_flight.dec();
+                            let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, -e, 0), false);
+                        }
                     }
                     Err(e) => {
                         let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, -e, 0), false);
@@ -1306,14 +1496,17 @@ impl EngineCore {
         match self.ensure_reactor() {
             Ok(reactor) => {
                 self.in_flight.inc();
-                reactor.add_timeout(
+                if let Err(e) = reactor.add_timeout(
                     sqe.user_data,
                     dur,
                     wait_count,
                     multishot,
                     etime_success,
                     skip_success,
-                );
+                ) {
+                    self.in_flight.dec();
+                    let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, -e, 0), true);
+                }
             }
             Err(e) => {
                 let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, -e, 0), true);
@@ -1328,7 +1521,19 @@ impl EngineCore {
             Err(e) => return -e,
         };
         if !dur.is_zero() {
-            thread::sleep(dur);
+            let deadline = Instant::now() + dur;
+            let mut st = self.cq_state.lock().unwrap();
+            loop {
+                if self.shutting_down.load(Ordering::Acquire) {
+                    return -ECANCELED;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (ng, _) = self.cq_notify.wait_timeout(st, rem).unwrap();
+                st = ng;
+            }
         }
         if etime_success {
             0
@@ -1499,11 +1704,11 @@ impl EngineCore {
                 let mut cur_off = if sqe.off == u64::MAX { None } else { Some(sqe.off) };
                 let mut total = 0usize;
                 for i in 0..iovcnt {
+                    let Some(iov_addr) = sqe.addr.checked_add((i * IoVec::SIZE) as u64) else {
+                        return if total > 0 { total as i32 } else { -EFAULT };
+                    };
                     let mut raw = [0u8; IoVec::SIZE];
-                    if mem
-                        .read_bytes(sqe.addr + (i * IoVec::SIZE) as u64, &mut raw)
-                        .is_err()
-                    {
+                    if mem.read_bytes(iov_addr, &mut raw).is_err() {
                         return if total > 0 { total as i32 } else { -EFAULT };
                     }
                     let Ok(iov) = IoVec::decode(&raw) else {
@@ -1512,7 +1717,11 @@ impl EngineCore {
                     if iov.iov_len == 0 {
                         continue;
                     }
-                    let chunk = (iov.iov_len as usize).min(MAX_IO_BYTES);
+                    let remain = MAX_IO_BYTES.saturating_sub(total);
+                    if remain == 0 {
+                        break;
+                    }
+                    let chunk = (iov.iov_len as usize).min(remain);
                     let mut buf = vec![0u8; chunk];
                     match self.backend.read(fd, cur_off, &mut buf) {
                         Ok(n) => {
@@ -1543,11 +1752,11 @@ impl EngineCore {
                 let mut cur_off = if sqe.off == u64::MAX { None } else { Some(sqe.off) };
                 let mut total = 0usize;
                 for i in 0..iovcnt {
+                    let Some(iov_addr) = sqe.addr.checked_add((i * IoVec::SIZE) as u64) else {
+                        return if total > 0 { total as i32 } else { -EFAULT };
+                    };
                     let mut raw = [0u8; IoVec::SIZE];
-                    if mem
-                        .read_bytes(sqe.addr + (i * IoVec::SIZE) as u64, &mut raw)
-                        .is_err()
-                    {
+                    if mem.read_bytes(iov_addr, &mut raw).is_err() {
                         return if total > 0 { total as i32 } else { -EFAULT };
                     }
                     let Ok(iov) = IoVec::decode(&raw) else {
@@ -1556,7 +1765,11 @@ impl EngineCore {
                     if iov.iov_len == 0 {
                         continue;
                     }
-                    let chunk = (iov.iov_len as usize).min(MAX_IO_BYTES);
+                    let remain = MAX_IO_BYTES.saturating_sub(total);
+                    if remain == 0 {
+                        break;
+                    }
+                    let chunk = (iov.iov_len as usize).min(remain);
                     let mut buf = vec![0u8; chunk];
                     if mem.read_bytes(iov.iov_base, &mut buf).is_err() {
                         return if total > 0 { total as i32 } else { -EFAULT };
@@ -1738,6 +1951,64 @@ impl EngineCore {
                     Err(e) => -e,
                 }
             }
+            IORING_OP_SENDMSG => {
+                if fd < 0 {
+                    return -EBADF;
+                }
+                let mut hdr = [0u8; 56];
+                if sqe.addr == 0 || mem.read_bytes(sqe.addr, &mut hdr).is_err() {
+                    return -EFAULT;
+                }
+                let msg_name = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+                let msg_namelen = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+                let msg_iov = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+                let msg_iovlen = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+                if msg_iovlen > 1024 {
+                    return -EINVAL;
+                }
+                let dest_buf = if msg_name != 0 && msg_namelen > 0 {
+                    let take = msg_namelen.min(128);
+                    let mut b = vec![0u8; take];
+                    if mem.read_bytes(msg_name, &mut b).is_err() {
+                        return -EFAULT;
+                    }
+                    Some(b)
+                } else {
+                    None
+                };
+                let mut payload = Vec::new();
+                for i in 0..msg_iovlen {
+                    let mut iov = [0u8; 16];
+                    let Some(entry_addr) = msg_iov.checked_add(i * 16) else {
+                        return -EFAULT;
+                    };
+                    if mem.read_bytes(entry_addr, &mut iov).is_err() {
+                        return -EFAULT;
+                    }
+                    let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+                    let ilen = u64::from_le_bytes(iov[8..16].try_into().unwrap()) as usize;
+                    if ilen == 0 {
+                        continue;
+                    }
+                    let remain = MAX_IO_BYTES.saturating_sub(payload.len());
+                    let take = ilen.min(remain);
+                    if take == 0 {
+                        break;
+                    }
+                    let start = payload.len();
+                    payload.resize(start + take, 0);
+                    if mem.read_bytes(base, &mut payload[start..]).is_err() {
+                        return -EFAULT;
+                    }
+                }
+                match self
+                    .backend
+                    .sendmsg(fd, &payload, dest_buf.as_deref(), sqe.op_flags)
+                {
+                    Ok(n) => n as i32,
+                    Err(e) => -e,
+                }
+            }
             IORING_OP_RECV => {
                 if fd < 0 {
                     return -EBADF;
@@ -1842,7 +2113,9 @@ impl EngineCore {
                     Ordering::Release,
                 )?;
             } else {
-                st.overflow.push_back(cqe);
+                if st.overflow.len() < MAX_CQ_OVERFLOW {
+                    st.overflow.push_back(cqe);
+                }
                 st.overflow_count = st.overflow_count.saturating_add(1);
                 let _ = mem.write_u32(cq_ring + u64::from(CQ_RING_OVERFLOW_OFF), st.overflow_count);
                 let _ = mem.atomic_fetch_or_u32(

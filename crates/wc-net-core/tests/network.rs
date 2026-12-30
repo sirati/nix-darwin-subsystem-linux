@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    net::{IpAddr, Ipv6Addr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
 };
 use wc_net_core::{icmp::*, netlink::*, protocol::*, sandbox_policy::*, vswitch::*, *};
 fn ip(s: &str) -> IpAddr {
@@ -324,6 +324,12 @@ fn profiles() {
     assert!(host_iface(true).contains("localhost:*"));
     let c = coordinator("/bin/worker").unwrap();
     assert!(!c.contains("AF_INET"));
+    assert!(!c.contains("(allow process-fork)"));
+    assert!(!c.contains("(allow process-exec"));
+    assert!(!c.contains("(allow file-"));
+    assert!(c.contains("(allow sysctl-read)"));
+    assert!(c.contains("AF_UNIX"));
+    assert!(c.contains("AF_ROUTE"));
     assert!(coordinator("/x\"").is_none())
 }
 #[test]
@@ -561,4 +567,273 @@ fn refresh_capacity_error_is_atomic() {
     })
     .unwrap();
     assert_eq!(sw.snapshot(0).unwrap().iface(2).unwrap().host, Some(42));
+}
+
+#[test]
+fn unspecified_and_mapped_loopback_stay_local_to_namespace() {
+    let mut sw = topology();
+    sw.set_bridge_policy("podman1".into(), false);
+    // External internet still egresses through the host NIC.
+    assert_eq!(sw.path(1, ip("1.1.1.1")), Ok(Path::Host(3)));
+    // Unspecified and loopback addresses (including IPv4-mapped IPv6) must
+    // stay on the private namespace's own loopback (never Path::Host).
+    for dst in [
+        "0.0.0.0",
+        "::",
+        "::ffff:0.0.0.0",
+        "127.0.0.1",
+        "127.0.0.2",
+        "::1",
+        "::ffff:127.0.0.1",
+        "::ffff:127.42.0.9",
+    ] {
+        assert_eq!(
+            sw.path(1, ip(dst)),
+            Ok(Path::Local(1, 1)),
+            "ns=1 path({dst}) must stay local"
+        );
+        // Even with SO_BINDTODEVICE on eth0 (index 1026), unspecified/loopback
+        // must never escape to Path::Host.
+        let bound = sw.bound_path(1, ip(dst), 1026);
+        assert!(
+            matches!(bound, Ok(Path::Local(1, 1)) | Err(101)),
+            "ns=1 bound_path({dst}, eth0) returned {bound:?}"
+        );
+        // Host namespace (ns=0) resolves unspecified/loopback to its own loopback.
+        assert_eq!(sw.path(0, ip(dst)), Ok(Path::Local(0, 1)));
+    }
+    // Container-internal 127.0.0.1 listener matches unspecified and mapped connects.
+    let lo_ep = "127.0.0.1:8080".parse().unwrap();
+    sw.bind((1, Transport::Tcp, lo_ep)).unwrap();
+    for dst in [
+        "0.0.0.0:8080",
+        "[::ffff:0.0.0.0]:8080",
+        "[::ffff:127.0.0.1]:8080",
+        "127.0.0.1:8080",
+    ] {
+        assert_eq!(
+            sw.endpoint(1, Transport::Tcp, dst.parse().unwrap()),
+            Ok((1, Transport::Tcp, lo_ep))
+        );
+    }
+}
+
+#[test]
+fn ipv4_mapped_ipv6_bind_collides_and_connects_cleanly() {
+    let mut sw = Switch::new(NetPolicyMode::ContainedVirtual);
+    sw.create(1).unwrap();
+    let veth = encode_link(&Link {
+        name: Some("veth0".into()),
+        kind: Some(IfaceKind::Veth),
+        peer: Some(Box::new(Link {
+            name: Some("eth0".into()),
+            ns_fd: Some(7),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let fds = BTreeMap::from([(7, 1)]);
+    sw.mutate(0, &decode(&frame(RTM_NEWLINK, 0, 1, &veth)).unwrap()[0], &fds)
+        .unwrap();
+    let addr_msg = encode_address(1025, ip("10.10.0.2"), 24, 0);
+    sw.mutate(1, &decode(&frame(RTM_NEWADDR, 0, 2, &addr_msg)).unwrap()[0], &fds)
+        .unwrap();
+
+    // Binding 10.10.0.2:8080 then [::ffff:10.10.0.2]:8080 must collide with EADDRINUSE (98).
+    let v4_8080: SocketAddr = "10.10.0.2:8080".parse().unwrap();
+    let mapped_8080: SocketAddr = "[::ffff:10.10.0.2]:8080".parse().unwrap();
+    sw.bind((1, Transport::Tcp, v4_8080)).unwrap();
+    assert_eq!(sw.bind((1, Transport::Tcp, mapped_8080)), Err(98));
+
+    // Binding [::ffff:10.10.0.2]:8081 canonicalizes to 10.10.0.2:8081 and is reachable
+    // from both IPv4 and IPv4-mapped IPv6 connect/accept lookups.
+    let v4_8081: SocketAddr = "10.10.0.2:8081".parse().unwrap();
+    let mapped_8081: SocketAddr = "[::ffff:10.10.0.2]:8081".parse().unwrap();
+    sw.bind((1, Transport::Tcp, mapped_8081)).unwrap();
+    assert_eq!(sw.bind((1, Transport::Tcp, v4_8081)), Err(98));
+    assert_eq!(
+        sw.endpoint(1, Transport::Tcp, v4_8081),
+        Ok((1, Transport::Tcp, v4_8081))
+    );
+    assert_eq!(
+        sw.endpoint(1, Transport::Tcp, mapped_8081),
+        Ok((1, Transport::Tcp, v4_8081))
+    );
+}
+
+#[test]
+fn rtm_dellink_prunes_endpoints_and_forwards_for_removed_interface() {
+    let mut sw = Switch::new(NetPolicyMode::ContainedVirtual);
+    sw.create(1).unwrap();
+    let veth = encode_link(&Link {
+        name: Some("veth0".into()),
+        kind: Some(IfaceKind::Veth),
+        peer: Some(Box::new(Link {
+            name: Some("eth0".into()),
+            ns_fd: Some(7),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let fds = BTreeMap::from([(7, 1)]);
+    sw.mutate(0, &decode(&frame(RTM_NEWLINK, 0, 1, &veth)).unwrap()[0], &fds)
+        .unwrap();
+    let addr_msg = encode_address(1025, ip("10.20.0.2"), 24, 0);
+    sw.mutate(1, &decode(&frame(RTM_NEWADDR, 0, 2, &addr_msg)).unwrap()[0], &fds)
+        .unwrap();
+
+    let veth_tcp: SocketAddr = "10.20.0.2:8080".parse().unwrap();
+    let veth_udp: SocketAddr = "10.20.0.2:9090".parse().unwrap();
+    let lo_tcp: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let any_tcp: SocketAddr = "0.0.0.0:7070".parse().unwrap();
+    sw.bind((1, Transport::Tcp, veth_tcp)).unwrap();
+    sw.bind((1, Transport::Udp, veth_udp)).unwrap();
+    sw.bind((1, Transport::Tcp, lo_tcp)).unwrap();
+    sw.bind((1, Transport::Tcp, any_tcp)).unwrap();
+
+    let fwd = PortForwardRule {
+        host: "127.0.0.1:18080".parse().unwrap(),
+        netns_id: 1,
+        target: veth_tcp,
+        transport: Transport::Tcp,
+    };
+    sw.forward(fwd, true).unwrap();
+
+    // Delete eth0 (and its host peer veth0) via RTM_DELLINK.
+    let del = encode_link(&Link {
+        index: 1025,
+        ..Default::default()
+    });
+    sw.mutate(1, &decode(&frame(RTM_DELLINK, 0, 3, &del)).unwrap()[0], &fds)
+        .unwrap();
+
+    // Endpoints & forwards bound exclusively to the deleted interface IP are pruned,
+    // while loopback and 0.0.0.0 endpoints stay intact.
+    assert!(!sw.endpoints.contains(&(1, Transport::Tcp, veth_tcp)));
+    assert!(!sw.endpoints.contains(&(1, Transport::Udp, veth_udp)));
+    assert!(sw.endpoints.contains(&(1, Transport::Tcp, lo_tcp)));
+    assert!(sw.endpoints.contains(&(1, Transport::Tcp, any_tcp)));
+    assert!(sw.forwards.is_empty());
+}
+
+#[test]
+fn isolated_namespace_blocks_host_nic_and_link_local_while_preserving_bridge_gateway() {
+    let mut en1 = NetIface::new(17, "en1".into(), IfaceKind::HostNic);
+    en1.v4.push(Ipv4AddrEntry {
+        addr: "192.168.1.50".parse().unwrap(),
+        prefix: 24,
+        flags: 128,
+    });
+    let mut utun4 = NetIface::new(92, "utun4".into(), IfaceKind::HostNic);
+    utun4.v4.push(Ipv4AddrEntry {
+        addr: "100.64.0.10".parse().unwrap(),
+        prefix: 32,
+        flags: 128,
+    });
+    utun4.v6.push(Ipv6AddrEntry {
+        addr: "fd7a:115c:a1e0::1".parse().unwrap(),
+        prefix: 128,
+        flags: 128,
+    });
+
+    let mut sw = Switch::new(NetPolicyMode::ContainedVirtual);
+    sw.refresh(NetSnapshot {
+        interfaces: vec![en1, utun4],
+        routes: vec![
+            route("0.0.0.0", 0, 92, 100),
+            route("::", 0, 92, 100),
+            route("192.168.1.0", 24, 17, 50),
+        ],
+    })
+    .unwrap();
+    bridge(&mut sw);
+    apply(&mut sw, 0, 20, &encode_address(1024, ip("fd00:89::1"), 64, 128));
+    sw.create(1).unwrap();
+    sw.create(2).unwrap();
+    for n in 1..=2u64 {
+        let veth = Link {
+            kind: Some(IfaceKind::Veth),
+            master: Some(1024),
+            peer: Some(Box::new(Link {
+                ns_fd: Some(n as u32 + 7),
+                ..link("eth0")
+            })),
+            ..link(&format!("veth{n}"))
+        };
+        apply(&mut sw, 0, 16, &encode_link(&veth));
+        let idx = 1024 + 2 * n as u32;
+        apply(
+            &mut sw,
+            n,
+            20,
+            &encode_address(idx, ip(&format!("10.89.0.{}", n + 1)), 24, 0x180),
+        );
+        apply(
+            &mut sw,
+            n,
+            20,
+            &encode_address(idx, ip(&format!("fd00:89::{}", n + 1)), 64, 0x180),
+        );
+        apply(
+            &mut sw,
+            n,
+            24,
+            &encode_route(&RouteEntry {
+                gateway: Some(ip("10.89.0.1")),
+                ..route("0.0.0.0", 0, idx, 5)
+            }),
+        );
+        apply(
+            &mut sw,
+            n,
+            24,
+            &encode_route(&RouteEntry {
+                gateway: Some(ip("fd00:89::1")),
+                ..route("::", 0, idx, 5)
+            }),
+        );
+    }
+
+    // Isolated ns=1 must be blocked from host NIC IPs (en1, utun4) and link-local addresses.
+    for blocked in [
+        "192.168.1.50",
+        "::ffff:192.168.1.50",
+        "100.64.0.10",
+        "fd7a:115c:a1e0::1",
+        "169.254.169.254",
+        "169.254.0.1",
+        "::ffff:169.254.169.254",
+        "fe80::1",
+        "ff02::1",
+    ] {
+        assert_eq!(
+            sw.path(1, ip(blocked)),
+            Err(101),
+            "isolated ns=1 must not route to {blocked}"
+        );
+        assert_eq!(
+            sw.bound_path(1, ip(blocked), 1026),
+            Err(101),
+            "isolated ns=1 bound_path must not route to {blocked}"
+        );
+    }
+
+    // Podman bridge gateway (b.host == None), bridge peers, and upstream LAN/public DNS still work.
+    assert_eq!(sw.path(1, ip("10.89.0.1")), Ok(Path::Local(0, 1024)));
+    assert_eq!(sw.path(1, ip("10.89.0.3")), Ok(Path::Local(2, 1028)));
+    assert_eq!(sw.path(1, ip("192.168.1.1")), Ok(Path::Host(2)));
+    assert_eq!(sw.path(1, ip("1.1.1.1")), Ok(Path::Host(3)));
+    assert_eq!(sw.path(1, ip("100.100.100.100")), Ok(Path::Host(3)));
+
+    // Root ns=0 continues to reach its own host NIC IPs and link-local addresses normally.
+    assert_eq!(sw.path(0, ip("192.168.1.50")), Ok(Path::Local(0, 2)));
+    assert_eq!(sw.path(0, ip("100.64.0.10")), Ok(Path::Local(0, 3)));
+    assert_eq!(sw.path(0, ip("169.254.169.254")), Ok(Path::Host(3)));
+    assert_eq!(sw.path(0, ip("fe80::1")), Ok(Path::Host(3)));
+
+    // Explicit opt-in switch allows host NIC IPs while keeping link-local blocked.
+    sw.set_allow_isolated_host_nic_egress(true);
+    assert_eq!(sw.path(1, ip("192.168.1.50")), Ok(Path::Host(2)));
+    assert_eq!(sw.path(1, ip("169.254.169.254")), Err(101));
+    assert_eq!(sw.path(1, ip("fe80::1")), Err(101));
 }

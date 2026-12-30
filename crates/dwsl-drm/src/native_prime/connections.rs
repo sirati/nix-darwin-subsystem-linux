@@ -4,7 +4,7 @@
 //! compositor accept turn.
 #[cfg(target_os = "macos")]
 use super::no_sigpipe;
-use super::{MAX_HEADER, Owner, REQUEST_LEN, Registry, invalid, peer_uid};
+use super::{Owner, REQUEST_LEN, Registry, dispatch_frame, invalid, peer_uid};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -12,10 +12,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-/// One native owner connection can own many tokens. The current runtime uses
-/// one connection per backing, so 2048 permits 2048 independent live backings
-/// serviced by a single reactor thread (1 socket FD + 1 retained token FD per
-/// backing, well within `RLIMIT_NOFILE = 8192`).
+/// One native owner connection can multiplex many tokens (and revoke individual
+/// nonces via `n == 0` unregister frames). Keeping `MAX_CONNECTIONS = 2048`
+/// also preserves compatibility with runtimes that open one connection per
+/// backing; because registrations retain zero token FDs, each connection uses
+/// only 1 socket FD.
 pub const MAX_CONNECTIONS: usize = 2048;
 /// Accept at most 32 connections per compositor turn, including rejected excess
 /// connections. A permanently full listen queue cannot starve rendering.
@@ -121,7 +122,7 @@ impl Conn {
                     Ok(RecvFirst::Eof) => return Step::Closed,
                     Ok(RecvFirst::Got(fd, n)) => {
                         progressed = true;
-                        self.pending_fd = Some(fd);
+                        self.pending_fd = fd;
                         self.read = n;
                     }
                     Err(_) => return Step::Closed,
@@ -144,16 +145,9 @@ impl Conn {
                     Err(_) => return Step::Closed,
                 }
             }
-            let Some(fd) = self.pending_fd.take() else {
-                return Step::Closed;
-            };
+            let fd = self.pending_fd.take();
             self.read = 0;
-            let n = u32::from_le_bytes(crate::field(&self.buf, 0)) as usize;
-            let result = if n == 0 || n > MAX_HEADER || self.buf[4 + n..].iter().any(|b| *b != 0) {
-                Err(invalid("invalid registration frame"))
-            } else {
-                self.owner.register(fd, &self.buf[4..4 + n])
-            };
+            let result = dispatch_frame(&self.owner, fd, &self.buf);
             let ack = u8::from(result.is_err());
             match try_send_ack(&self.stream, ack) {
                 Ok(true) => {
@@ -174,7 +168,7 @@ impl Conn {
 enum RecvFirst {
     WouldBlock,
     Eof,
-    Got(OwnedFd, usize),
+    Got(Option<OwnedFd>, usize),
 }
 
 fn try_recv_first(stream: &UnixStream, bytes: &mut [u8; REQUEST_LEN]) -> io::Result<RecvFirst> {
@@ -238,12 +232,14 @@ fn try_recv_first(stream: &UnixStream, bytes: &mut [u8; REQUEST_LEN]) -> io::Res
         || n == 0
         || (n as usize) > REQUEST_LEN
         || msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0
-        || fds.len() != 1
+        || fds.len() > 1
     {
-        return Err(invalid("expected exactly one token FD"));
+        return Err(invalid("expected at most one token FD"));
     }
-    let fd = fds.pop().ok_or_else(|| invalid("missing token FD"))?;
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+    let fd = fds.pop();
+    if let Some(ref fd) = fd
+        && unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(RecvFirst::Got(fd, n as usize))
@@ -741,5 +737,83 @@ mod tests {
         drop(healthy);
         wait_for_active(&owners, 0);
         assert!(registry.import(fd.as_fd()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reactor_handles_fdless_unregister_and_rejects_malformed_frames() {
+        use crate::token_wire::Token;
+        use std::os::fd::AsFd;
+
+        let make_token = |nonce: [u8; 16]| -> (OwnedFd, Vec<u8>) {
+            let token = Token {
+                size: 16384,
+                nonce,
+                name: "/tmp/sv-prime-unreg".into(),
+                record: String::new(),
+            };
+            let bytes = token.encode();
+            let fd =
+                unsafe { libc::memfd_create(c"prime-unreg-test".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0);
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            assert_eq!(
+                unsafe { libc::ftruncate(fd.as_raw_fd(), token.size as _) },
+                0
+            );
+            assert_eq!(
+                unsafe { libc::pwrite(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), 0) },
+                bytes.len() as _
+            );
+            (fd, bytes)
+        };
+
+        let socket = Socket::new();
+        let registry = Registry::default();
+        let mut owners = Connections::default();
+        let mut client = UnixStream::connect(&socket.path).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(
+            owners.accept_pending(&socket.listener, &registry).unwrap().accepted,
+            1
+        );
+
+        let nonce_a = [0xaa; 16];
+        let nonce_b = [0xbb; 16];
+        let (fd_a, hdr_a) = make_token(nonce_a);
+        let (fd_b, hdr_b) = make_token(nonce_b);
+        super::super::register(&mut client, fd_a.as_fd(), &hdr_a).unwrap();
+        super::super::register(&mut client, fd_b.as_fd(), &hdr_b).unwrap();
+        assert!(registry.import(fd_a.as_fd()).is_ok());
+        assert!(registry.import(fd_b.as_fd()).is_ok());
+
+        // Malformed: n == 0 with non-zero padding gets ACK 1 and leaves connection alive.
+        let mut bad = [0u8; REQUEST_LEN];
+        bad[4..20].copy_from_slice(&nonce_b);
+        bad[451] = 0xff;
+        client.write_all(&bad).unwrap();
+        let mut ack = [255u8; 1];
+        client.read_exact(&mut ack).unwrap();
+        assert_eq!(ack[0], 1);
+        assert!(registry.import(fd_b.as_fd()).is_ok());
+
+        // Malformed: n > 0 with no FD gets ACK 1 and leaves connection alive.
+        let mut no_fd = [0u8; REQUEST_LEN];
+        no_fd[..4].copy_from_slice(&(hdr_a.len() as u32).to_le_bytes());
+        no_fd[4..4 + hdr_a.len()].copy_from_slice(&hdr_a);
+        client.write_all(&no_fd).unwrap();
+        client.read_exact(&mut ack).unwrap();
+        assert_eq!(ack[0], 1);
+
+        // Valid FD-less unregister revokes nonce_a while leaving nonce_b alive.
+        super::super::unregister(&mut client, &nonce_a).unwrap();
+        assert!(registry.import(fd_a.as_fd()).is_err());
+        assert!(registry.import(fd_b.as_fd()).is_ok());
+
+        drop(client);
+        wait_for_active(&owners, 0);
+        assert!(registry.import(fd_b.as_fd()).is_err());
     }
 }

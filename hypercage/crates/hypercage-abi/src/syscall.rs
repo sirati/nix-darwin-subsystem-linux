@@ -130,6 +130,7 @@ pub const SYS_RT_SIGTIMEDWAIT: u64 = 128;
 pub const SYS_RT_SIGQUEUEINFO: u64 = 129;
 pub const SYS_RT_SIGSUSPEND: u64 = 130;
 pub const SYS_SIGALTSTACK: u64 = 131;
+pub const SYS_UTIME: u64 = 132;
 pub const SYS_MKNOD: u64 = 133;
 pub const SYS_PERSONALITY: u64 = 135;
 pub const SYS_STATFS: u64 = 137;
@@ -142,6 +143,7 @@ pub const SYS_SCHED_SETSCHEDULER: u64 = 144;
 pub const SYS_SCHED_GETSCHEDULER: u64 = 145;
 pub const SYS_SCHED_GET_PRIORITY_MAX: u64 = 146;
 pub const SYS_SCHED_GET_PRIORITY_MIN: u64 = 147;
+pub const SYS_SCHED_RR_GET_INTERVAL: u64 = 148;
 pub const SYS_MLOCK: u64 = 149;
 pub const SYS_MUNLOCK: u64 = 150;
 pub const SYS_MLOCKALL: u64 = 151;
@@ -153,11 +155,15 @@ pub const SYS_ADJTIMEX: u64 = 159;
 pub const SYS_SETRLIMIT: u64 = 160;
 pub const SYS_CHROOT: u64 = 161;
 pub const SYS_SYNC: u64 = 162;
+pub const SYS_ACCT: u64 = 163;
 pub const SYS_SETTIMEOFDAY: u64 = 164;
 pub const SYS_MOUNT: u64 = 165;
 pub const SYS_UMOUNT2: u64 = 166;
+pub const SYS_REBOOT: u64 = 169;
 pub const SYS_SETHOSTNAME: u64 = 170;
 pub const SYS_SETDOMAINNAME: u64 = 171;
+pub const SYS_IOPL: u64 = 172;
+pub const SYS_IOPERM: u64 = 173;
 pub const SYS_INIT_MODULE: u64 = 175;
 pub const SYS_GETTID: u64 = 186;
 pub const SYS_SETXATTR: u64 = 188;
@@ -196,6 +202,7 @@ pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_EPOLL_WAIT: u64 = 232;
 pub const SYS_EPOLL_CTL: u64 = 233;
 pub const SYS_TGKILL: u64 = 234;
+pub const SYS_UTIMES: u64 = 235;
 pub const SYS_MQ_OPEN: u64 = 240;
 pub const SYS_MQ_UNLINK: u64 = 241;
 pub const SYS_MQ_TIMEDSEND: u64 = 242;
@@ -284,6 +291,12 @@ pub const SYS_PIDFD_SEND_SIGNAL: u64 = 424;
 pub const SYS_IO_URING_SETUP: u64 = 425;
 pub const SYS_IO_URING_ENTER: u64 = 426;
 pub const SYS_IO_URING_REGISTER: u64 = 427;
+pub const SYS_OPEN_TREE: u64 = 428;
+pub const SYS_MOVE_MOUNT: u64 = 429;
+pub const SYS_FSOPEN: u64 = 430;
+pub const SYS_FSCONFIG: u64 = 431;
+pub const SYS_FSMOUNT: u64 = 432;
+pub const SYS_FSPICK: u64 = 433;
 pub const SYS_PIDFD_OPEN: u64 = 434;
 pub const SYS_CLONE3: u64 = 435;
 pub const SYS_CLOSE_RANGE: u64 = 436;
@@ -315,6 +328,8 @@ pub const SYS_LSM_GET_SELF_ATTR: u64 = 459;
 pub const SYS_LSM_SET_SELF_ATTR: u64 = 460;
 pub const SYS_LSM_LIST_MODULES: u64 = 461;
 pub const SYS_MSEAL: u64 = 462;
+pub const SYS_FILE_GETATTR: u64 = 468;
+pub const SYS_FILE_SETATTR: u64 = 469;
 
 // open / openat flags
 pub const S_IFMT: u32 = 0o170000;
@@ -353,6 +368,14 @@ pub const EXT4_SUPER_MAGIC: i64 = 0xEF53;
 pub const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 pub const SYSFS_MAGIC: i64 = 0x6265_6572;
 pub const ST_RDONLY: i64 = 0x0001;
+pub const ST_NOSUID: i64 = 0x0002;
+pub const ST_NODEV: i64 = 0x0004;
+pub const ST_NOEXEC: i64 = 0x0008;
+pub const ST_SYNCHRONOUS: i64 = 0x0010;
+pub const ST_NOATIME: i64 = 0x0400;
+pub const ST_NODIRATIME: i64 = 0x0800;
+pub const ST_RELATIME: i64 = 0x1000;
+pub const ST_NOSYMFOLLOW: i64 = 0x2000;
 pub const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
 
 // mount(2) / umount2(2) flags
@@ -360,7 +383,11 @@ pub const MS_RDONLY: u64 = 1;
 pub const MS_NOSUID: u64 = 2;
 pub const MS_NODEV: u64 = 4;
 pub const MS_NOEXEC: u64 = 8;
+pub const MS_SYNCHRONOUS: u64 = 16;
 pub const MS_REMOUNT: u64 = 32;
+pub const MS_NOSYMFOLLOW: u64 = 0x100;
+pub const MS_NOATIME: u64 = 1024;
+pub const MS_NODIRATIME: u64 = 2048;
 pub const MS_BIND: u64 = 4096;
 pub const MS_MOVE: u64 = 8192;
 pub const MS_REC: u64 = 16384;
@@ -368,10 +395,51 @@ pub const MS_UNBINDABLE: u64 = 1 << 17;
 pub const MS_PRIVATE: u64 = 1 << 18;
 pub const MS_SLAVE: u64 = 1 << 19;
 pub const MS_SHARED: u64 = 1 << 20;
+pub const MS_RELATIME: u64 = 1 << 21;
+pub const MS_STRICTATIME: u64 = 1 << 24;
 pub const MNT_FORCE: i32 = 1;
 pub const MNT_DETACH: i32 = 2;
 pub const MNT_EXPIRE: i32 = 4;
 pub const UMOUNT_NOFOLLOW: i32 = 8;
+
+// Modern Linux Mount API constants (`fsopen`, `fsconfig`, `fsmount`, `fspick`, `open_tree`, `move_mount`, `mount_setattr`)
+pub const FSOPEN_CLOEXEC: u32 = 0x0000_0001;
+pub const FSPICK_CLOEXEC: u32 = 0x0000_0001;
+pub const FSPICK_SYMLINK_NOFOLLOW: u32 = 0x0000_0002;
+pub const FSPICK_NO_AUTOMOUNT: u32 = 0x0000_0004;
+pub const FSPICK_EMPTY_PATH: u32 = 0x0000_0008;
+pub const FSCONFIG_SET_FLAG: u32 = 0;
+pub const FSCONFIG_SET_STRING: u32 = 1;
+pub const FSCONFIG_SET_BINARY: u32 = 2;
+pub const FSCONFIG_SET_PATH: u32 = 3;
+pub const FSCONFIG_SET_PATH_EMPTY: u32 = 4;
+pub const FSCONFIG_SET_FD: u32 = 5;
+pub const FSCONFIG_CMD_CREATE: u32 = 6;
+pub const FSCONFIG_CMD_RECONFIGURE: u32 = 7;
+pub const FSCONFIG_CMD_CREATE_EXCL: u32 = 8;
+pub const FSMOUNT_CLOEXEC: u32 = 0x0000_0001;
+pub const OPEN_TREE_CLONE: u32 = 1;
+pub const OPEN_TREE_CLOEXEC: u32 = 0o2000000;
+pub const AT_RECURSIVE: u32 = 0x8000;
+pub const MOVE_MOUNT_F_SYMLINKS: u32 = 0x0000_0001;
+pub const MOVE_MOUNT_F_AUTOMOUNTS: u32 = 0x0000_0002;
+pub const MOVE_MOUNT_F_EMPTY_PATH: u32 = 0x0000_0004;
+pub const MOVE_MOUNT_T_SYMLINKS: u32 = 0x0000_0010;
+pub const MOVE_MOUNT_T_AUTOMOUNTS: u32 = 0x0000_0020;
+pub const MOVE_MOUNT_T_EMPTY_PATH: u32 = 0x0000_0040;
+pub const MOVE_MOUNT_SET_GROUP: u32 = 0x0000_0100;
+pub const MOVE_MOUNT_BENEATH: u32 = 0x0000_0200;
+pub const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+pub const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+pub const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+pub const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+pub const MOUNT_ATTR__ATIME: u64 = 0x0000_0070;
+pub const MOUNT_ATTR_RELATIME: u64 = 0x0000_0000;
+pub const MOUNT_ATTR_NOATIME: u64 = 0x0000_0010;
+pub const MOUNT_ATTR_STRICTATIME: u64 = 0x0000_0020;
+pub const MOUNT_ATTR_NODIRATIME: u64 = 0x0000_0080;
+pub const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+pub const MOUNT_ATTR_NOSYMFOLLOW: u64 = 0x0020_0000;
 pub const O_RDONLY: i32 = 0;
 pub const O_WRONLY: i32 = 1;
 pub const O_RDWR: i32 = 2;
@@ -840,6 +908,7 @@ pub const FIONREAD: u64 = 0x541B;
 pub const FIONBIO: u64 = 0x5421;
 pub const FIONCLEX: u64 = 0x5450;
 pub const FIOCLEX: u64 = 0x5451;
+pub const FIOASYNC: u64 = 0x5452;
 
 // clock_gettime
 pub const CLOCK_REALTIME: i32 = 0;
@@ -851,6 +920,7 @@ pub const CLOCK_BOOTTIME: i32 = 7;
 
 // Landlock constants (Linux UAPI)
 pub const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+pub const LANDLOCK_CREATE_RULESET_ERRATA: u32 = 1 << 1;
 pub const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 pub const LANDLOCK_RULE_NET_PORT: u32 = 2;
 
@@ -893,6 +963,101 @@ pub const LANDLOCK_ACCESS_FS_ABI_V5: u64 = LANDLOCK_ACCESS_FS_ABI_V3 | LANDLOCK_
 // Landlock network access rights (ABI v4+)
 pub const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
 pub const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+pub const LANDLOCK_ACCESS_NET_ABI_V4: u64 =
+    LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
+
+// Landlock scope flags (ABI v6+)
+pub const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+pub const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
+pub const LANDLOCK_SCOPE_ABI_V6: u64 =
+    LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL;
+
+/// Landlock filesystem rights valid on non-directory (regular file / device / FIFO) fds.
+pub const LANDLOCK_ACCESS_FS_FILE_ONLY: u64 = LANDLOCK_ACCESS_FS_EXECUTE
+    | LANDLOCK_ACCESS_FS_WRITE_FILE
+    | LANDLOCK_ACCESS_FS_READ_FILE
+    | LANDLOCK_ACCESS_FS_TRUNCATE
+    | LANDLOCK_ACCESS_FS_IOCTL_DEV;
+
+// Linux `userfaultfd(2)` UAPI constants
+pub const UFFD_USER_MODE_ONLY: u32 = 1;
+pub const UFFD_API: u64 = 0xAA;
+
+pub const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
+pub const UFFD_EVENT_FORK: u8 = 0x13;
+pub const UFFD_EVENT_REMAP: u8 = 0x14;
+pub const UFFD_EVENT_REMOVE: u8 = 0x15;
+pub const UFFD_EVENT_UNMAP: u8 = 0x16;
+
+pub const UFFD_PAGEFAULT_FLAG_WRITE: u64 = 1 << 0;
+pub const UFFD_PAGEFAULT_FLAG_WP: u64 = 1 << 1;
+pub const UFFD_PAGEFAULT_FLAG_MINOR: u64 = 1 << 2;
+
+pub const UFFD_FEATURE_PAGEFAULT_FLAG_WP: u64 = 1 << 0;
+pub const UFFD_FEATURE_EVENT_FORK: u64 = 1 << 1;
+pub const UFFD_FEATURE_EVENT_REMAP: u64 = 1 << 2;
+pub const UFFD_FEATURE_EVENT_REMOVE: u64 = 1 << 3;
+pub const UFFD_FEATURE_MISSING_HUGETLBFS: u64 = 1 << 4;
+pub const UFFD_FEATURE_MISSING_SHMEM: u64 = 1 << 5;
+pub const UFFD_FEATURE_EVENT_UNMAP: u64 = 1 << 6;
+pub const UFFD_FEATURE_SIGBUS: u64 = 1 << 7;
+pub const UFFD_FEATURE_THREAD_ID: u64 = 1 << 8;
+pub const UFFD_FEATURE_MINOR_HUGETLBFS: u64 = 1 << 9;
+pub const UFFD_FEATURE_MINOR_SHMEM: u64 = 1 << 10;
+pub const UFFD_FEATURE_EXACT_ADDRESS: u64 = 1 << 11;
+pub const UFFD_FEATURE_WP_HUGETLBFS_SHMEM: u64 = 1 << 12;
+pub const UFFD_FEATURE_WP_UNPOPULATED: u64 = 1 << 13;
+pub const UFFD_FEATURE_POISON: u64 = 1 << 14;
+pub const UFFD_FEATURE_WP_ASYNC: u64 = 1 << 15;
+pub const UFFD_FEATURE_MOVE: u64 = 1 << 16;
+
+pub const UFFDIO_REGISTER_MODE_MISSING: u64 = 1 << 0;
+pub const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
+pub const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
+
+pub const UFFDIO_COPY_MODE_DONTWAKE: u64 = 1 << 0;
+pub const UFFDIO_COPY_MODE_WP: u64 = 1 << 1;
+pub const UFFDIO_ZEROPAGE_MODE_DONTWAKE: u64 = 1 << 0;
+pub const UFFDIO_MOVE_MODE_DONTWAKE: u64 = 1 << 0;
+pub const UFFDIO_MOVE_MODE_ALLOW_SRC_HOLES: u64 = 1 << 1;
+pub const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
+pub const UFFDIO_WRITEPROTECT_MODE_DONTWAKE: u64 = 1 << 1;
+pub const UFFDIO_CONTINUE_MODE_DONTWAKE: u64 = 1 << 0;
+pub const UFFDIO_CONTINUE_MODE_WP: u64 = 1 << 1;
+pub const UFFDIO_POISON_MODE_DONTWAKE: u64 = 1 << 0;
+
+pub const _UFFDIO_REGISTER: u32 = 0x00;
+pub const _UFFDIO_UNREGISTER: u32 = 0x01;
+pub const _UFFDIO_WAKE: u32 = 0x02;
+pub const _UFFDIO_COPY: u32 = 0x03;
+pub const _UFFDIO_ZEROPAGE: u32 = 0x04;
+pub const _UFFDIO_MOVE: u32 = 0x05;
+pub const _UFFDIO_WRITEPROTECT: u32 = 0x06;
+pub const _UFFDIO_CONTINUE: u32 = 0x07;
+pub const _UFFDIO_POISON: u32 = 0x08;
+pub const _UFFDIO_API: u32 = 0x3F;
+
+pub const UFFD_API_IOCTLS: u64 = (1u64 << _UFFDIO_REGISTER)
+    | (1u64 << _UFFDIO_UNREGISTER)
+    | (1u64 << _UFFDIO_API);
+pub const UFFD_API_RANGE_IOCTLS: u64 = (1u64 << _UFFDIO_WAKE)
+    | (1u64 << _UFFDIO_COPY)
+    | (1u64 << _UFFDIO_ZEROPAGE)
+    | (1u64 << _UFFDIO_MOVE)
+    | (1u64 << _UFFDIO_WRITEPROTECT)
+    | (1u64 << _UFFDIO_CONTINUE)
+    | (1u64 << _UFFDIO_POISON);
+
+pub const UFFDIO_API: u32 = 0xC018_AA3F;
+pub const UFFDIO_REGISTER: u32 = 0xC020_AA00;
+pub const UFFDIO_UNREGISTER: u32 = 0x8010_AA01;
+pub const UFFDIO_WAKE: u32 = 0x8010_AA02;
+pub const UFFDIO_COPY: u32 = 0xC028_AA03;
+pub const UFFDIO_ZEROPAGE: u32 = 0xC020_AA04;
+pub const UFFDIO_MOVE: u32 = 0xC028_AA05;
+pub const UFFDIO_WRITEPROTECT: u32 = 0xC018_AA06;
+pub const UFFDIO_CONTINUE: u32 = 0xC020_AA07;
+pub const UFFDIO_POISON: u32 = 0xC020_AA08;
 
 // Linux socket constants
 pub const AF_UNIX: u16 = 1;
@@ -1142,6 +1307,12 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_IO_URING_SETUP => "io_uring_setup",
         SYS_IO_URING_ENTER => "io_uring_enter",
         SYS_IO_URING_REGISTER => "io_uring_register",
+        SYS_OPEN_TREE => "open_tree",
+        SYS_MOVE_MOUNT => "move_mount",
+        SYS_FSOPEN => "fsopen",
+        SYS_FSCONFIG => "fsconfig",
+        SYS_FSMOUNT => "fsmount",
+        SYS_FSPICK => "fspick",
         SYS_PIDFD_OPEN => "pidfd_open",
         SYS_CLONE3 => "clone3",
         SYS_CLOSE_RANGE => "close_range",
@@ -1163,6 +1334,8 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_SCHED_GETSCHEDULER => "sched_getscheduler",
         SYS_SCHED_GET_PRIORITY_MAX => "sched_get_priority_max",
         SYS_SCHED_GET_PRIORITY_MIN => "sched_get_priority_min",
+        SYS_SCHED_RR_GET_INTERVAL => "sched_rr_get_interval",
+        SYS_REBOOT => "reboot",
         SYS_SCHED_SETATTR => "sched_setattr",
         SYS_SCHED_GETATTR => "sched_getattr",
         SYS_MLOCK => "mlock",
@@ -1222,6 +1395,8 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_LSM_SET_SELF_ATTR => "lsm_set_self_attr",
         SYS_LSM_LIST_MODULES => "lsm_list_modules",
         SYS_MSEAL => "mseal",
+        SYS_FILE_GETATTR => "file_getattr",
+        SYS_FILE_SETATTR => "file_setattr",
         SYS_SELECT => "select",
         SYS_MREMAP => "mremap",
         SYS_MSYNC => "msync",
@@ -1367,10 +1542,13 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         120 => Some(SYS_SCHED_GETSCHEDULER),
         121 => Some(SYS_SCHED_GETPARAM),
         122 => Some(SYS_SCHED_SETAFFINITY),
+        89 => Some(SYS_ACCT),
         123 => Some(SYS_SCHED_GETAFFINITY),
         124 => Some(SYS_SCHED_YIELD),
         125 => Some(SYS_SCHED_GET_PRIORITY_MAX),
         126 => Some(SYS_SCHED_GET_PRIORITY_MIN),
+        127 => Some(SYS_SCHED_RR_GET_INTERVAL),
+        142 => Some(SYS_REBOOT),
         129 => Some(SYS_KILL),
         130 => Some(SYS_TKILL),
         131 => Some(SYS_TGKILL),
@@ -1510,6 +1688,12 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         425 => Some(SYS_IO_URING_SETUP),
         426 => Some(SYS_IO_URING_ENTER),
         427 => Some(SYS_IO_URING_REGISTER),
+        428 => Some(SYS_OPEN_TREE),
+        429 => Some(SYS_MOVE_MOUNT),
+        430 => Some(SYS_FSOPEN),
+        431 => Some(SYS_FSCONFIG),
+        432 => Some(SYS_FSMOUNT),
+        433 => Some(SYS_FSPICK),
         434 => Some(SYS_PIDFD_OPEN),
         435 => Some(SYS_CLONE3),
         436 => Some(SYS_CLOSE_RANGE),
@@ -1539,6 +1723,8 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         460 => Some(SYS_LSM_SET_SELF_ATTR),
         461 => Some(SYS_LSM_LIST_MODULES),
         462 => Some(SYS_MSEAL),
+        468 => Some(SYS_FILE_GETATTR),
+        469 => Some(SYS_FILE_SETATTR),
         _ => None,
     }
 }

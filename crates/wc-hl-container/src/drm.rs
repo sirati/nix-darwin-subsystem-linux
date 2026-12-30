@@ -29,7 +29,7 @@ use dwsl_drm::kms::{
     ATOMIC_SIZE, CURSOR_FORMATS, DRM_CLIENT_CAP_ATOMIC, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888,
     DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XRGB8888,
     DRM_FORMAT_XRGB2101010, DRM_MODE_ADDFB, DRM_MODE_ADDFB2, DRM_MODE_ATOMIC, DRM_MODE_CLOSEFB,
-    DRM_MODE_CREATEPROPBLOB, DRM_MODE_DESTROY_DUMB, DRM_MODE_DESTROYPROPBLOB,
+    DRM_MODE_CREATE_DUMB, DRM_MODE_CREATEPROPBLOB, DRM_MODE_DESTROY_DUMB, DRM_MODE_DESTROYPROPBLOB,
     DRM_MODE_FB_MODIFIERS, DRM_MODE_GETCONNECTOR, DRM_MODE_GETPROPERTY, DRM_MODE_OBJECT_ANY,
     DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJ_GETPROPERTIES, DRM_MODE_PROP_IMMUTABLE,
     DRM_MODE_PROP_RANGE, DRM_MODE_RMFB, DrmModeInfo, EventNotifier, FB_CMD_SIZE, FB_CMD2_SIZE,
@@ -53,6 +53,49 @@ pub const DEV_TRANSFER_MAGIC: u64 = 0x5743_4445_5630_3031;
 
 /// Fixed byte length of every `DevTransferHeader` unlinked backing file.
 pub const DEV_TRANSFER_PAGE_LEN: usize = 4096;
+
+/// Byte offset inside the 4096-byte `transfer_fd` backing page where the
+/// per-handle 128-bit random capability nonce is stored (immediately after the
+/// 32-byte [`DevTransferHeader`]).
+const DEV_TRANSFER_NONCE_OFFSET: u64 = 32;
+
+/// Generate a 128-bit random capability nonce from OS entropy.
+pub(crate) fn random_transfer_nonce() -> [u8; 16] {
+    let mut nonce = [0u8; 16];
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `nonce` is a valid 16-byte writable buffer.
+        unsafe {
+            libc::arc4random_buf(nonce.as_mut_ptr().cast(), nonce.len());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0usize;
+        while filled < nonce.len() {
+            // SAFETY: `nonce[filled..]` is a valid writable buffer of length `nonce.len() - filled`.
+            let n = unsafe {
+                libc::getrandom(
+                    nonce[filled..].as_mut_ptr().cast(),
+                    nonce.len() - filled,
+                    0,
+                )
+            };
+            if n > 0 {
+                filled += n as usize;
+            } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        if filled < nonce.len()
+            && let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        {
+            use std::io::Read;
+            let _ = f.read_exact(&mut nonce);
+        }
+    }
+    nonce
+}
 
 /// Linux character device major/minor numbers for `/dev/dri/card0` and
 /// `/dev/dri/renderD128`.
@@ -230,6 +273,93 @@ pub(crate) fn drain_wake_pipe(rfd: RawFd) {
 }
 
 /// Create an unlinked 4096-byte `0600` regular file stamped with a
+/// [`DevTransferHeader`] at offset 0 and a 128-bit capability nonce at offset 32.
+pub(crate) fn create_transfer_fd_with_nonce(
+    kind: DevTransferKind,
+    dev_major: u32,
+    dev_minor: u32,
+    handle_id: u64,
+    nonce: &[u8; 16],
+) -> io::Result<OwnedFd> {
+    let fd = create_unlinked_file(b"/tmp/wc-hl-dev-XXXXXX\0", DEV_TRANSFER_PAGE_LEN as u64)?;
+    let hdr = DevTransferHeader::new(kind, dev_major, dev_minor, handle_id);
+    pwrite_all(fd.as_raw_fd(), &hdr.to_bytes(), 0)?;
+    pwrite_all(fd.as_raw_fd(), nonce, DEV_TRANSFER_NONCE_OFFSET)?;
+    Ok(fd)
+}
+
+/// Return `(st_dev, st_ino)` for a regular transfer token file so the broker
+/// can verify capability proofs without retaining a host file descriptor.
+pub(crate) fn stat_transfer_fd(fd: RawFd) -> io::Result<(u64, u64)> {
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // SAFETY: `libc::stat` is valid when zero-initialized.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat` writes to valid local stat storage and borrows `fd`.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
+/// Verify that a caller-supplied `candidate` fd matches the broker's
+/// unlinked transfer token metadata `(expected_dev, expected_ino)` and
+/// matching 128-bit capability nonce at offset 32.
+pub(crate) fn verify_transfer_fd(
+    candidate: RawFd,
+    expected_dev: u64,
+    expected_ino: u64,
+    expected_nonce: &[u8; 16],
+) -> bool {
+    if candidate < 0 {
+        return false;
+    }
+    // SAFETY: `libc::stat` is valid when zero-initialized.
+    let mut cand_st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat` writes to valid local stat storage and borrows the fd.
+    if unsafe { libc::fstat(candidate, &mut cand_st) } != 0 {
+        return false;
+    }
+    if (cand_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || cand_st.st_size != DEV_TRANSFER_PAGE_LEN as libc::off_t
+    {
+        return false;
+    }
+    if cand_st.st_dev as u64 != expected_dev || cand_st.st_ino as u64 != expected_ino {
+        return false;
+    }
+    let mut buf = [0u8; 16];
+    let mut read_so_far = 0usize;
+    while read_so_far < buf.len() {
+        // SAFETY: `buf[read_so_far..]` is writable for `buf.len() - read_so_far` bytes.
+        let n = unsafe {
+            libc::pread(
+                candidate,
+                buf[read_so_far..].as_mut_ptr().cast(),
+                buf.len() - read_so_far,
+                (DEV_TRANSFER_NONCE_OFFSET as usize + read_so_far) as libc::off_t,
+            )
+        };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if n == 0 {
+            return false;
+        }
+        read_so_far += n as usize;
+    }
+    let mut diff = 0u8;
+    for (a, b) in buf.iter().zip(expected_nonce.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Create an unlinked 4096-byte `0600` regular file stamped with a
 /// [`DevTransferHeader`] at offset 0.
 pub fn create_transfer_fd(
     kind: DevTransferKind,
@@ -237,10 +367,8 @@ pub fn create_transfer_fd(
     dev_minor: u32,
     handle_id: u64,
 ) -> io::Result<OwnedFd> {
-    let fd = create_unlinked_file(b"/tmp/wc-hl-dev-XXXXXX\0", DEV_TRANSFER_PAGE_LEN as u64)?;
-    let hdr = DevTransferHeader::new(kind, dev_major, dev_minor, handle_id);
-    pwrite_all(fd.as_raw_fd(), &hdr.to_bytes(), 0)?;
-    Ok(fd)
+    let nonce = random_transfer_nonce();
+    create_transfer_fd_with_nonce(kind, dev_major, dev_minor, handle_id, &nonce)
 }
 
 /// Probe an arbitrary host fd received over `SCM_RIGHTS`.
@@ -354,20 +482,46 @@ pub struct DrmDumbMmapInfo {
 
 /// Maximum duration an unattached in-flight `SCM_RIGHTS` transfer keeps a
 /// closed DRM handle alive before reaping.
-const INFLIGHT_TTL: Duration = Duration::from_secs(30);
+const INFLIGHT_TTL: Duration = Duration::from_secs(5);
 
 /// Upper bound on concurrent in-flight transfer refs per DRM handle.
-const MAX_INFLIGHT_PER_HANDLE: usize = 1024;
+const MAX_INFLIGHT_PER_HANDLE: usize = 64;
+
+/// Upper bound on globally pinned (`refs == 0 && !in_flight.is_empty()`) handles.
+pub const MAX_PINNED_HANDLES: usize = 32;
+
+/// Upper bound on concurrent open DRM file descriptions per broker.
+pub const MAX_DRM_OPENS: usize = 1024;
+
+/// Reserved DRM open slots exclusively for privileged (initial-userns root / host) callers.
+pub const ROOT_RESERVED_DRM_OPENS: usize = 64;
+
+/// Per-owner open DRM handle cap for unprivileged callers across all connections.
+pub const MAX_UNPRIV_DRM_OPENS_PER_OWNER: usize = 128;
+
+/// Upper bound on retained unlinked dumb-buffer backing file descriptors.
+pub const MAX_DUMB_BACKINGS: usize = 128;
+
+/// Upper bound on live dumb buffers owned by a single DRM file handle `fh`.
+pub const MAX_DUMB_PER_FH: usize = 32;
+
+/// Upper bound on retained imported PRIME backing file descriptors.
+pub const MAX_PRIME_BACKINGS: usize = 512;
 
 /// Per-open DRM file description tracked across boxes by [`DrmBroker`].
+/// Stores only `(transfer_dev, transfer_ino, transfer_nonce)` metadata rather
+/// than retaining a long-lived `transfer_fd` in `wc-hl-manager`.
 pub struct DrmOpenEntry {
     pub fh: u64,
     pub kind: DrmNodeKind,
     pub refs: usize,
+    owner: crate::daemon::QuotaOwner,
     in_flight: Vec<Instant>,
     wake_rfd: OwnedFd,
     wake_wfd: OwnedFd,
-    transfer_fd: OwnedFd,
+    transfer_dev: u64,
+    transfer_ino: u64,
+    transfer_nonce: [u8; 16],
 }
 
 struct PipeEventNotifier {
@@ -400,6 +554,9 @@ impl BackingStore {
             return existing
                 .try_clone()
                 .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE));
+        }
+        if self.dumb_backings.len() >= MAX_DUMB_BACKINGS {
+            return Err(-libc::ENOMEM);
         }
         let alloc_size = size.max(4096);
         let fd = create_unlinked_file(b"/tmp/wc-hl-dumb-XXXXXX\0", alloc_size)
@@ -663,6 +820,35 @@ impl DrmBroker {
         }
     }
 
+    /// Number of currently disconnected-pinned handles (`refs == 0 && !in_flight.is_empty()`).
+    pub fn pinned_count(&self) -> usize {
+        self.opens
+            .values()
+            .filter(|e| e.refs == 0 && !e.in_flight.is_empty())
+            .count()
+    }
+
+    /// Evict oldest disconnected-pinned handles until at most `limit` remain.
+    fn evict_excess_pinned(&mut self, limit: usize) {
+        let mut pinned: Vec<(u64, Instant)> = self
+            .opens
+            .iter()
+            .filter(|(_, e)| e.refs == 0 && !e.in_flight.is_empty())
+            .map(|(&fh, e)| {
+                let earliest = e.in_flight.iter().copied().min().unwrap_or_else(Instant::now);
+                (fh, earliest)
+            })
+            .collect();
+        if pinned.len() <= limit {
+            return;
+        }
+        pinned.sort_by_key(|&(_, t)| t);
+        let to_evict = pinned.len() - limit;
+        for (fh, _) in pinned.into_iter().take(to_evict) {
+            self.release_entry(fh);
+        }
+    }
+
     /// Reap any expired in-flight `SCM_RIGHTS` transfer references, releasing
     /// handles whose `refs` have already reached 0.
     pub fn reap_expired_inflight(&mut self) {
@@ -675,6 +861,7 @@ impl DrmBroker {
     pub fn begin_transfer(&mut self, fh: u64) -> Result<(), i32> {
         let now = Instant::now();
         self.reap_expired_inflight_at(now);
+        self.evict_excess_pinned(MAX_PINNED_HANDLES);
         let entry = self.opens.get_mut(&fh).ok_or(-libc::EBADF)?;
         if entry.in_flight.len() >= MAX_INFLIGHT_PER_HANDLE {
             return Err(-libc::ENOMEM);
@@ -684,15 +871,17 @@ impl DrmBroker {
     }
 
     /// Cancel one uncommitted in-flight `SCM_RIGHTS` transfer for `fh` (e.g.
-    /// when `sendmsg` fails). Releases `fh` if both `refs` and `in_flight`
-    /// reach 0.
+    /// when `sendmsg` fails). Returns `-EINVAL` if no transfer is in flight.
+    /// Releases `fh` if both `refs` and `in_flight` reach 0.
     pub fn cancel_transfer(&mut self, fh: u64) -> Result<(), i32> {
         self.reap_expired_inflight();
         let should_release = {
             let Some(entry) = self.opens.get_mut(&fh) else {
                 return Err(-libc::EBADF);
             };
-            entry.in_flight.pop();
+            if entry.in_flight.pop().is_none() {
+                return Err(-libc::EINVAL);
+            }
             entry.refs == 0 && entry.in_flight.is_empty()
         };
         if should_release {
@@ -709,7 +898,41 @@ impl DrmBroker {
         uid: u32,
         pid: u32,
     ) -> Result<(u64, OwnedFd, OwnedFd), i32> {
+        self.open_with_owner(kind, uid, pid, crate::daemon::QuotaOwner::Privileged)
+    }
+
+    /// Open a new DRM file description under `owner`, reserving
+    /// `ROOT_RESERVED_DRM_OPENS` slots for privileged callers and enforcing
+    /// `MAX_UNPRIV_DRM_OPENS_PER_OWNER` across all connections for unprivileged owners.
+    pub fn open_with_owner(
+        &mut self,
+        kind: DrmNodeKind,
+        uid: u32,
+        pid: u32,
+        owner: crate::daemon::QuotaOwner,
+    ) -> Result<(u64, OwnedFd, OwnedFd), i32> {
         self.reap_expired_inflight();
+        self.evict_excess_pinned(MAX_PINNED_HANDLES);
+        let global_cap = if owner == crate::daemon::QuotaOwner::Privileged {
+            MAX_DRM_OPENS
+        } else {
+            MAX_DRM_OPENS.saturating_sub(ROOT_RESERVED_DRM_OPENS)
+        };
+        if self.opens.len() >= global_cap {
+            let pinned = self.pinned_count();
+            if pinned > 0 {
+                self.evict_excess_pinned(pinned - 1);
+            }
+        }
+        if self.opens.len() >= global_cap {
+            return Err(-libc::EMFILE);
+        }
+        if owner != crate::daemon::QuotaOwner::Privileged {
+            let owner_count = self.opens.values().filter(|e| e.owner == owner).count();
+            if owner_count >= MAX_UNPRIV_DRM_OPENS_PER_OWNER {
+                return Err(-libc::EMFILE);
+            }
+        }
         let hdr = InHeader {
             uid,
             pid,
@@ -731,22 +954,25 @@ impl DrmBroker {
             DrmNodeKind::Primary => (DevTransferKind::DrmPrimary, DRM_PRIMARY_MINOR),
             DrmNodeKind::Render => (DevTransferKind::DrmRender, DRM_RENDER_MINOR),
         };
-        let transfer_fd = match create_transfer_fd(transfer_kind, DRM_MAJOR, minor, fh) {
-            Ok(fd) => fd,
+        let transfer_nonce = random_transfer_nonce();
+        let out_transfer =
+            match create_transfer_fd_with_nonce(transfer_kind, DRM_MAJOR, minor, fh, &transfer_nonce)
+            {
+                Ok(fd) => fd,
+                Err(e) => {
+                    self.node.release(fh);
+                    return Err(-e.raw_os_error().unwrap_or(libc::EMFILE));
+                }
+            };
+        let (transfer_dev, transfer_ino) = match stat_transfer_fd(out_transfer.as_raw_fd()) {
+            Ok(meta) => meta,
             Err(e) => {
                 self.node.release(fh);
-                return Err(-e.raw_os_error().unwrap_or(libc::EMFILE));
+                return Err(-e.raw_os_error().unwrap_or(libc::EIO));
             }
         };
 
         let out_wake = match wake_rfd.try_clone() {
-            Ok(fd) => fd,
-            Err(e) => {
-                self.node.release(fh);
-                return Err(-e.raw_os_error().unwrap_or(libc::EMFILE));
-            }
-        };
-        let out_transfer = match transfer_fd.try_clone() {
             Ok(fd) => fd,
             Err(e) => {
                 self.node.release(fh);
@@ -763,34 +989,63 @@ impl DrmBroker {
                 fh,
                 kind,
                 refs: 1,
+                owner,
                 in_flight: Vec::new(),
                 wake_rfd,
                 wake_wfd,
-                transfer_fd,
+                transfer_dev,
+                transfer_ino,
+                transfer_nonce,
             },
         );
         Ok((fh, out_wake, out_transfer))
     }
 
-    /// Attach a second box to an existing open DRM file description `fh`
-    /// (incrementing `refs`, consuming one in-flight transfer ref if present,
-    /// and returning cloned `wake_rfd` and `transfer_fd`).
-    pub fn attach(&mut self, fh: u64) -> Result<(DrmNodeKind, OwnedFd, OwnedFd), i32> {
+    /// Attach a caller to an existing open DRM file description `fh` after
+    /// verifying authorization:
+    /// - If `transfer_fd` is supplied, it MUST match `fh`'s unlinked transfer
+    ///   token metadata `(transfer_dev, transfer_ino)` and 128-bit capability nonce.
+    /// - Otherwise, `already_owned` (same connection) MUST be true.
+    ///
+    /// Rejects unauthorized cross-client attaches with `-EPERM` even when
+    /// `in_flight` transfer lifetime pins are active, and returns only `[wake_fd]`
+    /// (the caller retains its own `transfer_fd`).
+    pub fn attach_authorized(
+        &mut self,
+        fh: u64,
+        already_owned: bool,
+        transfer_fd: Option<&OwnedFd>,
+    ) -> Result<(DrmNodeKind, OwnedFd), i32> {
         self.reap_expired_inflight();
         let entry = self.opens.get_mut(&fh).ok_or(-libc::ENOENT)?;
+        if let Some(tfd) = transfer_fd {
+            if !verify_transfer_fd(
+                tfd.as_raw_fd(),
+                entry.transfer_dev,
+                entry.transfer_ino,
+                &entry.transfer_nonce,
+            ) {
+                return Err(-libc::EPERM);
+            }
+        } else if !already_owned {
+            return Err(-libc::EPERM);
+        }
         let out_wake = entry
             .wake_rfd
-            .try_clone()
-            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
-        let out_transfer = entry
-            .transfer_fd
             .try_clone()
             .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
         if !entry.in_flight.is_empty() {
             entry.in_flight.remove(0);
         }
         entry.refs = entry.refs.saturating_add(1);
-        Ok((entry.kind, out_wake, out_transfer))
+        Ok((entry.kind, out_wake))
+    }
+
+    /// Attach a second box to an existing open DRM file description `fh`
+    /// (incrementing `refs`, consuming one in-flight transfer ref if present,
+    /// and returning cloned `wake_rfd`).
+    pub fn attach(&mut self, fh: u64) -> Result<(DrmNodeKind, OwnedFd), i32> {
+        self.attach_authorized(fh, true, None)
     }
 
     /// Decrement `refs` for `fh`; when both `refs` and `in_flight` hit 0,
@@ -810,6 +1065,8 @@ impl DrmBroker {
         };
         if should_release {
             self.release_entry(fh);
+        } else {
+            self.evict_excess_pinned(MAX_PINNED_HANDLES);
         }
         Ok(())
     }
@@ -842,24 +1099,22 @@ impl DrmBroker {
 
         let nr = ioc_nr(cmd);
 
-        if nr == DRM_MODE_GETPROPERTY {
-            if let Some(reply) = self.try_handle_suggested_getproperty(arg, out_size, in_data) {
-                return reply;
-            }
+        if nr == DRM_MODE_GETPROPERTY
+            && let Some(reply) = self.try_handle_suggested_getproperty(arg, out_size, in_data)
+        {
+            return reply;
         }
-        if nr == DRM_MODE_OBJ_GETPROPERTIES {
-            if let Some(reply) =
+        if nr == DRM_MODE_OBJ_GETPROPERTIES
+            && let Some(reply) =
                 self.try_handle_connector_obj_getproperties(fh, uid, pid, arg, out_size, in_data)
-            {
-                return reply;
-            }
+        {
+            return reply;
         }
-        if nr == DRM_MODE_GETCONNECTOR {
-            if let Some(reply) =
+        if nr == DRM_MODE_GETCONNECTOR
+            && let Some(reply) =
                 self.try_handle_getconnector_with_suggested(fh, uid, pid, arg, out_size, in_data)
-            {
-                return reply;
-            }
+        {
+            return reply;
         }
         if nr == DRM_MODE_ADDFB2 && in_data.len() == FB_CMD2_SIZE {
             self.validate_addfb2_input(fh, in_data)?;
@@ -868,12 +1123,37 @@ impl DrmBroker {
             self.validate_atomic_scanout(in_data, out_size)?;
         }
 
+        if nr == DRM_MODE_CREATE_DUMB {
+            self.prune_dead_backings();
+            let dumb_count = self
+                .node
+                .files
+                .get(&fh)
+                .map(|f| {
+                    f.by_gem_id
+                        .keys()
+                        .filter(|&&gid| self.shared.dumb_buffer_by_gem_id(gid).is_some())
+                        .count()
+                })
+                .unwrap_or(0);
+            if dumb_count >= MAX_DUMB_PER_FH {
+                return Err(-libc::ENOMEM);
+            }
+        }
+
         let mut import_ctx: Option<(Token, Option<OwnedFd>)> = None;
 
         if nr == DRM_PRIME_FD_TO_HANDLE && in_data.len() == 12 {
             let token = Token::decode(prime_token).map_err(|_| -libc::EINVAL)?;
             if let Some(ref host_fd) = prime_host_fd {
                 validate_prime_host_fd(host_fd.as_raw_fd(), token.size)?;
+                self.prune_dead_backings();
+                if let Ok(backings) = self.backings.lock()
+                    && !backings.prime_fds.contains_key(&token.nonce)
+                    && backings.prime_fds.len() >= MAX_PRIME_BACKINGS
+                {
+                    return Err(-libc::ENOMEM);
+                }
             }
             if let Ok(mut slot) = self.resolver_token.lock() {
                 *slot = Some(token.clone());
@@ -917,13 +1197,15 @@ impl DrmBroker {
                 {
                     let handle =
                         u32::from_ne_bytes(data[0..4].try_into().map_err(|_| -libc::EINVAL)?);
-                    let gem_id = self.node.gem_id_for_handle(fh, handle);
-                    if let Ok(mut backings) = self.backings.lock() {
-                        if let Some(host_fd) = maybe_fd {
-                            backings.prime_fds.entry(token.nonce).or_insert(host_fd);
-                        }
-                        if let Some(gid) = gem_id {
-                            backings.prime_gem_ids.insert(token.nonce, gid);
+                    if let Some(gid) = self.node.gem_id_for_handle(fh, handle)
+                        && let Ok(mut backings) = self.backings.lock()
+                    {
+                        backings.prime_gem_ids.insert(token.nonce, gid);
+                        if let Some(host_fd) = maybe_fd
+                            && !backings.prime_fds.contains_key(&token.nonce)
+                            && backings.prime_fds.len() < MAX_PRIME_BACKINGS
+                        {
+                            backings.prime_fds.insert(token.nonce, host_fd);
                         }
                     }
                 }
@@ -1305,23 +1587,29 @@ impl DrmBroker {
         }
         let pitch0 = u32::from_ne_bytes(in_data[36..40].try_into().map_err(|_| -libc::EINVAL)?);
         let offset0 = u32::from_ne_bytes(in_data[52..56].try_into().map_err(|_| -libc::EINVAL)?);
-        let min_row_bytes = width.saturating_mul(bpp.div_ceil(8));
+        let min_row_bytes = width
+            .checked_mul(bpp.div_ceil(8))
+            .ok_or(-libc::EINVAL)?;
         if pitch0 < min_row_bytes {
             return Err(-libc::EINVAL);
         }
+        let plane_bytes = u64::from(pitch0)
+            .checked_mul(u64::from(height))
+            .ok_or(-libc::EINVAL)?;
+        let req_end = u64::from(offset0)
+            .checked_add(plane_bytes)
+            .ok_or(-libc::EINVAL)?;
         if handle0 != 0
             && let Some(gem_id) = self.node.gem_id_for_handle(fh, handle0)
             && let Some(obj) = self.shared.gem_object(gem_id)
         {
             match obj.backing {
-                GemBacking::Prime(_) => {
-                    if offset0 != 0 {
+                GemBacking::Prime(ref token) => {
+                    if offset0 != 0 || req_end > token.size {
                         return Err(-libc::EINVAL);
                     }
                 }
                 GemBacking::Dumb(ref info) => {
-                    let req_end = u64::from(offset0)
-                        .saturating_add(u64::from(pitch0).saturating_mul(u64::from(height)));
                     if req_end > info.size {
                         return Err(-libc::EINVAL);
                     }
@@ -1714,8 +2002,9 @@ impl DrmBroker {
         }
         let wake_rfd = entry.wake_rfd.as_raw_fd();
         let wake_wfd = entry.wake_wfd.as_raw_fd();
+        let clamped_max = (max_bytes as usize).min(crate::protocol::MAX_FRAME_LEN - 64);
 
-        match self.shared.read_events(fh, max_bytes as usize) {
+        match self.shared.read_events(fh, clamped_max) {
             Ok(bytes) => {
                 drain_wake_pipe(wake_rfd);
                 if self.shared.has_pending_events(fh) {
@@ -1755,6 +2044,15 @@ impl DrmBroker {
             .shared
             .dumb_buffer_by_offset(offset)
             .ok_or(-libc::ENOENT)?;
+        let owns_gem = self
+            .node
+            .files
+            .get(&fh)
+            .is_some_and(|f| f.by_gem_id.contains_key(&info.gem_id));
+        if !owns_gem {
+            return Err(-libc::EPERM);
+        }
+        self.prune_dead_backings();
         let backing_fd = {
             let mut backings = self.backings.lock().map_err(|_| -libc::EIO)?;
             backings.ensure_dumb_backing(info.gem_id, info.size)?
@@ -1775,28 +2073,19 @@ impl DrmBroker {
         let Ok(mut backings) = self.backings.lock() else {
             return;
         };
-        backings
-            .dumb_backings
-            .retain(|&gem_id, _| self.shared.dumb_buffer_by_gem_id(gem_id).is_some());
+        let BackingStore {
+            prime_fds,
+            prime_gem_ids,
+            dumb_backings,
+        } = &mut *backings;
+        dumb_backings.retain(|&gem_id, _| self.shared.dumb_buffer_by_gem_id(gem_id).is_some());
         let shared = &self.shared;
-        let gem_ids = &backings.prime_gem_ids;
-        let dead_nonces: Vec<[u8; 16]> = backings
-            .prime_fds
-            .keys()
-            .filter(|nonce| {
-                gem_ids
-                    .get(*nonce)
-                    .is_some_and(|&gid| shared.gem_object(gid).is_none())
-            })
-            .copied()
-            .collect();
-        for nonce in dead_nonces {
-            backings.prime_fds.remove(&nonce);
-            backings.prime_gem_ids.remove(&nonce);
-        }
-        backings
-            .prime_gem_ids
-            .retain(|_, gid| shared.gem_object(*gid).is_some());
+        prime_gem_ids.retain(|_, gid| shared.gem_object(*gid).is_some());
+        prime_fds.retain(|nonce, _| {
+            prime_gem_ids
+                .get(nonce)
+                .is_some_and(|&gid| shared.gem_object(gid).is_some())
+        });
     }
 }
 
@@ -1892,7 +2181,7 @@ mod tests {
         assert_eq!(probed.handle_id, fh);
         assert_eq!(probed.transfer_kind(), Some(DevTransferKind::DrmPrimary));
 
-        let (kind, _wake2, _xfer2) = broker.attach(fh).unwrap();
+        let (kind, _wake2) = broker.attach(fh).unwrap();
         assert_eq!(kind, DrmNodeKind::Primary);
         assert_eq!(broker.refs_for(fh), Some(2));
 
@@ -1924,7 +2213,7 @@ mod tests {
         assert_eq!(broker.close(fh), Err(-libc::EBADF));
 
         // Receiver later adopts the transfer_fd and attaches.
-        let (kind, _wake2, _xfer2) = broker.attach(fh).unwrap();
+        let (kind, _wake2) = broker.attach(fh).unwrap();
         assert_eq!(kind, DrmNodeKind::Primary);
         assert_eq!(broker.refs_for(fh), Some(1));
         assert_eq!(broker.opens.get(&fh).unwrap().in_flight.len(), 0);
@@ -1970,7 +2259,7 @@ mod tests {
         assert_eq!(broker.active_master(), Some(fh));
 
         // Before TTL expires, entry remains alive.
-        let before = Instant::now() + Duration::from_secs(15);
+        let before = Instant::now() + INFLIGHT_TTL / 2;
         broker.reap_expired_inflight_at(before);
         assert_eq!(broker.open_count(), 1);
 
@@ -2230,7 +2519,7 @@ mod tests {
 
         // Import a valid fullscreen 1280x800 PRIME buffer WITH retained host fd.
         let tok_good = Token {
-            name: "/wc-test-scanout-good".to_owned(),
+            name: "/sv-shared-wc-test-scanout-good".to_owned(),
             record: String::new(),
             nonce: [0x11; 16],
             size: 1280 * 800 * 4,
@@ -2352,7 +2641,7 @@ mod tests {
 
         // PRIME buffer without retained host backing fd is rejected with -EINVAL in TEST_ONLY.
         let tok_nofd = Token {
-            name: "/wc-test-scanout-nofd".to_owned(),
+            name: "/sv-shared-wc-test-scanout-nofd".to_owned(),
             record: String::new(),
             nonce: [0x22; 16],
             size: 1280 * 800 * 4,
@@ -2559,5 +2848,406 @@ mod tests {
 
         broker.close(fh2).unwrap();
         assert!(broker.mode_blobs.is_empty());
+    }
+
+    #[test]
+    fn addfb2_rejects_width_bpp_overflow_and_oversized_prime_plane() {
+        let mut broker = DrmBroker::new();
+        let mut mem = TestMem::new();
+        let (fh, _wake, _xfer) = broker.open(DrmNodeKind::Primary, 0, 200).unwrap();
+
+        // Import a small 4096-byte PRIME buffer.
+        let tok = Token {
+            name: "/sv-shared-wc-test-small-prime".to_owned(),
+            record: String::new(),
+            nonce: [0x33; 16],
+            size: 4096,
+        };
+        let fd = create_unlinked_file(b"/tmp/wc-prime-small-XXXXXX\0", tok.size).unwrap();
+        let p_addr = mem.alloc(vec![0u8; 12]);
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_PRIME_FD_TO_HANDLE, 12),
+                p_addr,
+                &tok.encode(),
+                Some(fd),
+            ),
+            Ok(0)
+        );
+        let handle = u32::from_ne_bytes(mem.read(p_addr, 4).try_into().unwrap());
+
+        // 1. width * 4 overflows u32 (0x5000_0000 * 4 = 0x1_4000_0000) with pitch = u32::MAX.
+        let mut overflow_fb = [0u8; FB_CMD2_SIZE];
+        overflow_fb[4..8].copy_from_slice(&0x5000_0000u32.to_ne_bytes());
+        overflow_fb[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        overflow_fb[12..16].copy_from_slice(&DRM_FORMAT_ARGB8888.to_ne_bytes());
+        overflow_fb[20..24].copy_from_slice(&handle.to_ne_bytes());
+        overflow_fb[36..40].copy_from_slice(&u32::MAX.to_ne_bytes());
+        let ov_addr = mem.alloc(overflow_fb.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+                ov_addr,
+                &[],
+                None,
+            ),
+            Err(-libc::EINVAL)
+        );
+
+        // 2. Plane size (64 * 4 * 64 = 16384) exceeds PRIME token.size (4096) -> -EINVAL.
+        let mut oversized_fb = [0u8; FB_CMD2_SIZE];
+        oversized_fb[4..8].copy_from_slice(&64u32.to_ne_bytes());
+        oversized_fb[8..12].copy_from_slice(&64u32.to_ne_bytes());
+        oversized_fb[12..16].copy_from_slice(&DRM_FORMAT_ARGB8888.to_ne_bytes());
+        oversized_fb[20..24].copy_from_slice(&handle.to_ne_bytes());
+        oversized_fb[36..40].copy_from_slice(&(64u32 * 4).to_ne_bytes());
+        let os_addr = mem.alloc(oversized_fb.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+                os_addr,
+                &[],
+                None,
+            ),
+            Err(-libc::EINVAL)
+        );
+
+        // 3. Valid 32x32x4 = 4096-byte FB fits within token.size and succeeds.
+        let mut ok_fb = [0u8; FB_CMD2_SIZE];
+        ok_fb[4..8].copy_from_slice(&32u32.to_ne_bytes());
+        ok_fb[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        ok_fb[12..16].copy_from_slice(&DRM_FORMAT_ARGB8888.to_ne_bytes());
+        ok_fb[20..24].copy_from_slice(&handle.to_ne_bytes());
+        ok_fb[36..40].copy_from_slice(&(32u32 * 4).to_ne_bytes());
+        let ok_addr = mem.alloc(ok_fb.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+                ok_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn dumb_mmap_rejects_unrelated_fh_stealing_another_clients_framebuffer() {
+        use dwsl_drm::kms::{DRM_MODE_CREATE_DUMB, DRM_MODE_MAP_DUMB};
+
+        let mut broker = DrmBroker::new();
+        let mut mem = TestMem::new();
+        let (fh_owner, _w1, _t1) = broker.open(DrmNodeKind::Primary, 1000, 101).unwrap();
+        let (fh_render, _w2, _t2) = broker.open(DrmNodeKind::Render, 1000, 102).unwrap();
+        let (fh_other_primary, _w3, _t3) = broker.open(DrmNodeKind::Primary, 1000, 103).unwrap();
+
+        // Owner creates a 64x64x32 dumb buffer and maps it.
+        let mut create = [0u8; 32];
+        create[0..4].copy_from_slice(&64u32.to_ne_bytes()); // height
+        create[4..8].copy_from_slice(&64u32.to_ne_bytes()); // width
+        create[8..12].copy_from_slice(&32u32.to_ne_bytes()); // bpp
+        let create_addr = mem.alloc(create.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh_owner,
+                drm_ioc(3, DRM_MODE_CREATE_DUMB, 32),
+                create_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+        let handle = u32::from_ne_bytes(mem.read(create_addr + 16, 4).try_into().unwrap());
+
+        let mut map_req = [0u8; 16];
+        map_req[0..4].copy_from_slice(&handle.to_ne_bytes());
+        let map_addr = mem.alloc(map_req.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh_owner,
+                drm_ioc(3, DRM_MODE_MAP_DUMB, 16),
+                map_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+        let mmap_offset = u64::from_ne_bytes(mem.read(map_addr + 8, 8).try_into().unwrap());
+
+        // Owner can map its own dumb buffer.
+        assert!(broker.dumb_mmap(fh_owner, mmap_offset).is_ok());
+
+        // Unrelated render and primary clients MUST NOT steal owner's framebuffer backing FD.
+        assert_eq!(
+            broker.dumb_mmap(fh_render, mmap_offset).err(),
+            Some(-libc::EPERM)
+        );
+        assert_eq!(
+            broker.dumb_mmap(fh_other_primary, mmap_offset).err(),
+            Some(-libc::EPERM)
+        );
+    }
+
+    #[test]
+    fn dumb_backings_enforces_max_cap_and_reclaims_on_close() {
+        use dwsl_drm::kms::{CREATE_DUMB_SIZE, DRM_MODE_CREATE_DUMB, DRM_MODE_MAP_DUMB, MAP_DUMB_SIZE};
+
+        let mut broker = DrmBroker::new();
+        let mut mem = TestMem::new();
+        let mut fhs = Vec::new();
+        let mut mapped = 0usize;
+
+        // Open multiple files (each capped at MAX_DUMB_PER_FH = 32) to hit MAX_DUMB_BACKINGS = 128.
+        for file_idx in 0..5 {
+            let (fh, _w, _x) = broker
+                .open(DrmNodeKind::Primary, 1000, 100 + file_idx)
+                .unwrap();
+            fhs.push(fh);
+            for _ in 0..MAX_DUMB_PER_FH {
+                let mut req = [0u8; CREATE_DUMB_SIZE];
+                req[0..4].copy_from_slice(&16u32.to_ne_bytes());
+                req[4..8].copy_from_slice(&16u32.to_ne_bytes());
+                req[8..12].copy_from_slice(&32u32.to_ne_bytes());
+                let create_addr = mem.alloc(req.to_vec());
+                assert_eq!(
+                    drive_broker_ioctl(
+                        &mut broker,
+                        &mut mem,
+                        fh,
+                        drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+                        create_addr,
+                        &[],
+                        None,
+                    ),
+                    Ok(0)
+                );
+                let handle = u32::from_ne_bytes(mem.read(create_addr + 16, 4).try_into().unwrap());
+                let mut map_req = [0u8; MAP_DUMB_SIZE];
+                map_req[0..4].copy_from_slice(&handle.to_ne_bytes());
+                let map_addr = mem.alloc(map_req.to_vec());
+                assert_eq!(
+                    drive_broker_ioctl(
+                        &mut broker,
+                        &mut mem,
+                        fh,
+                        drm_ioc(3, DRM_MODE_MAP_DUMB, MAP_DUMB_SIZE as u32),
+                        map_addr,
+                        &[],
+                        None,
+                    ),
+                    Ok(0)
+                );
+                let offset = u64::from_ne_bytes(mem.read(map_addr + 8, 8).try_into().unwrap());
+                if mapped < MAX_DUMB_BACKINGS {
+                    broker.dumb_mmap(fh, offset).unwrap();
+                    mapped += 1;
+                } else {
+                    assert_eq!(broker.dumb_mmap(fh, offset).err(), Some(-libc::ENOMEM));
+                    // Releasing the first file reclaims its MAX_DUMB_PER_FH dumb backings.
+                    broker.close(fhs.remove(0)).unwrap();
+                    broker.dumb_mmap(fh, offset).unwrap();
+                    for rem_fh in fhs {
+                        broker.close(rem_fh).unwrap();
+                    }
+                    return;
+                }
+            }
+        }
+        panic!("expected to hit MAX_DUMB_BACKINGS cap");
+    }
+
+    #[test]
+    fn p1_1_p1_2_drm_transfer_proof_dumb_per_fh_and_prime_fds_cap_prune() {
+        use dwsl_drm::kms::{CREATE_DUMB_SIZE, DRM_MODE_CREATE_DUMB, DRM_MODE_DESTROY_DUMB};
+
+        // Raise soft RLIMIT_NOFILE up to hard limit (capped at 16384) so opening
+        // 512 real PRIME backing FDs never triggers EMFILE alongside parallel tests.
+        // SAFETY: `libc::rlimit` is valid when zero-initialized.
+        let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: `getrlimit`/`setrlimit` operate on valid local `rlimit` storage.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
+            let target = rl.rlim_max.min(16_384);
+            if rl.rlim_cur < target {
+                rl.rlim_cur = target;
+                // SAFETY: raising soft limit within rlim_max.
+                let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) };
+            }
+        }
+
+        let mut broker = DrmBroker::new();
+        let (fh, _wake1, xfer1) = broker.open(DrmNodeKind::Primary, 0, 200).unwrap();
+
+        // Unauthenticated cross-client attach fails even while in_flight pin is active!
+        broker.begin_transfer(fh).unwrap();
+        assert_eq!(
+            broker.attach_authorized(fh, false, None).err(),
+            Some(-libc::EPERM)
+        );
+        // Forged transfer_fd fails with -EPERM.
+        let fake = create_transfer_fd(
+            DevTransferKind::DrmPrimary,
+            DRM_MAJOR,
+            DRM_PRIMARY_MINOR,
+            fh,
+        )
+        .unwrap();
+        assert_eq!(
+            broker.attach_authorized(fh, false, Some(&fake)).err(),
+            Some(-libc::EPERM)
+        );
+        // Genuine transfer_fd succeeds using (transfer_dev, transfer_ino, transfer_nonce)
+        // metadata (zero broker-retained transfer_fd) and returns only [wake_fd].
+        let (kind, _wake2) = broker.attach_authorized(fh, false, Some(&xfer1)).unwrap();
+        assert_eq!(kind, DrmNodeKind::Primary);
+        assert_eq!(broker.refs_for(fh), Some(2));
+        broker.close(fh).unwrap();
+
+        // Per-fh dumb buffer cap (MAX_DUMB_PER_FH = 32).
+        let mut mem = TestMem::new();
+        let mut dumb_handles = Vec::new();
+        for _ in 0..MAX_DUMB_PER_FH {
+            let mut req = [0u8; CREATE_DUMB_SIZE];
+            req[0..4].copy_from_slice(&16u32.to_ne_bytes());
+            req[4..8].copy_from_slice(&16u32.to_ne_bytes());
+            req[8..12].copy_from_slice(&32u32.to_ne_bytes());
+            let addr = mem.alloc(req.to_vec());
+            assert_eq!(
+                drive_broker_ioctl(
+                    &mut broker,
+                    &mut mem,
+                    fh,
+                    drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+                    addr,
+                    &[],
+                    None,
+                ),
+                Ok(0)
+            );
+            dumb_handles.push(u32::from_ne_bytes(mem.read(addr + 16, 4).try_into().unwrap()));
+        }
+        // 33rd dumb buffer on same fh must fail with -ENOMEM.
+        let mut req33 = [0u8; CREATE_DUMB_SIZE];
+        req33[0..4].copy_from_slice(&16u32.to_ne_bytes());
+        req33[4..8].copy_from_slice(&16u32.to_ne_bytes());
+        req33[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        let addr33 = mem.alloc(req33.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+                addr33,
+                &[],
+                None,
+            ),
+            Err(-libc::ENOMEM)
+        );
+        // Destroying one dumb buffer immediately restores headroom.
+        let del_addr = mem.alloc(dumb_handles[0].to_ne_bytes().to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_MODE_DESTROY_DUMB, 4),
+                del_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+                addr33,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+
+        // PRIME backing cap (MAX_PRIME_BACKINGS = 512) and leak-free retain() pruning.
+        let backing_template = create_unlinked_file(b"/tmp/wc-prime-cap-XXXXXX\0", 4096).unwrap();
+        let make_token = |idx: u32| -> Token {
+            let mut nonce = [0u8; 16];
+            nonce[0..4].copy_from_slice(&idx.to_le_bytes());
+            nonce[4..8].copy_from_slice(&0xA5A5_5A5Au32.to_le_bytes());
+            Token {
+                name: format!("/sv-shared-wc-test-prime-{idx}"),
+                size: 4096,
+                nonce,
+                record: String::new(),
+            }
+        };
+        let prime_cmd = drm_ioc(3, DRM_PRIME_FD_TO_HANDLE, 12);
+        let mut prime_handles = Vec::new();
+        for idx in 0..(MAX_PRIME_BACKINGS as u32) {
+            let tok = make_token(idx).encode();
+            let dup = backing_template.try_clone().unwrap();
+            let mut in_buf = [0u8; 12];
+            in_buf[4..8].copy_from_slice(&0u32.to_ne_bytes());
+            let reply = broker
+                .ioctl(fh, 0, 200, prime_cmd, 0, 12, &in_buf, &tok, Some(dup))
+                .unwrap();
+            let DrmIoctlReply::Done { result: 0, out_data } = reply else {
+                panic!("expected prime import success at idx {idx}");
+            };
+            prime_handles.push(u32::from_ne_bytes(out_data[0..4].try_into().unwrap()));
+        }
+        assert_eq!(broker.backings.lock().unwrap().prime_fds.len(), MAX_PRIME_BACKINGS);
+
+        // 513th distinct PRIME import with host_fd must fail with -ENOMEM.
+        let tok_over = make_token(MAX_PRIME_BACKINGS as u32).encode();
+        let dup_over = backing_template.try_clone().unwrap();
+        assert_eq!(
+            broker
+                .ioctl(fh, 0, 200, prime_cmd, 0, 12, &[0u8; 12], &tok_over, Some(dup_over))
+                .err(),
+            Some(-libc::ENOMEM)
+        );
+
+        // Inject an orphaned prime_fds entry (no prime_gem_ids entry) to confirm
+        // retain() prunes even entries that lack a gem_id mapping.
+        {
+            let mut b = broker.backings.lock().unwrap();
+            b.prime_fds
+                .insert([0xFFu8; 16], backing_template.try_clone().unwrap());
+        }
+        // Close one GEM handle -> triggers prune_dead_backings -> removes closed + orphan!
+        let close_cmd = drm_ioc(1, DRM_GEM_CLOSE, 8);
+        let mut close_req = [0u8; 8];
+        close_req[0..4].copy_from_slice(&prime_handles[0].to_ne_bytes());
+        broker
+            .ioctl(fh, 0, 200, close_cmd, 0, 0, &close_req, &[], None)
+            .unwrap();
+        assert_eq!(
+            broker.backings.lock().unwrap().prime_fds.len(),
+            MAX_PRIME_BACKINGS - 1
+        );
+
+        // Closing fh releases all remaining GEM handles and prunes prime_fds to 0.
+        broker.close(fh).unwrap();
+        assert_eq!(broker.backings.lock().unwrap().prime_fds.len(), 0);
+        assert_eq!(broker.backings.lock().unwrap().prime_gem_ids.len(), 0);
     }
 }

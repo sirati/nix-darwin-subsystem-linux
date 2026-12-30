@@ -1,33 +1,46 @@
-//! Local `hypercaged` warm-VM pool daemon and asynchronous `vm_fd` reaper.
+//! Local `hypercaged` authenticated warm-VM zygote daemon and asynchronous `vm_fd` reaper.
 //!
 //! Eliminates both cold KVM VM creation latency AND the ~18 ms Linux KVM
 //! `kvm_destroy_vm()` / `synchronize_srcu()` teardown stall on one-shot CLI
-//! invocations by:
-//! 1. Keeping pre-warmed `WarmVm` instances ready in a bounded pool (`WarmVmPool`).
-//! 2. Handling client connections concurrently with RAII pool-slot guards and socket
-//!    timeouts so stalled or abruptly disconnected clients never leak slots or FDs.
-//! 3. Sending responses back to the CLI client BEFORE resetting/reaping the VM.
-//! 4. Performing any `KvmVm` destruction asynchronously on a dedicated `VmReaper`
-//!    background thread, and draining all workers + reaper cleanly on shutdown.
+//! invocations while enforcing strict process-level security isolation:
+//! 1. Binds a `0o600` Unix domain socket inside a verified `0o700` UID-owned directory
+//!    and enforces fail-closed `SO_PEERCRED` UID verification on every connection.
+//! 2. Transfers caller-opened ELF descriptors via `SCM_RIGHTS` (never opening arbitrary
+//!    `req.elf_path` strings inside the daemon or worker).
+//! 3. Dispatches every client socket FD via `SCM_RIGHTS` to a pre-warmed
+//!    `__daemon-worker` child process (spawned cleanly via `Command` / `posix_spawn`,
+//!    never multi-threaded `fork()`), running each request with its own address space,
+//!    per-request `FuseBroker`, and full `TSYNC` `HostPrivilegeRatchet::new()`.
+//! 4. Recycles a worker only when zero host privilege drops / confinements occurred;
+//!    any confined or tainted worker exits immediately after flushing the client
+//!    response while a fresh replacement zygote spawns off the critical path.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::collections::VecDeque;
+use std::fs::{DirBuilder, File, Permissions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hypercage_abi::ratchet::NoopPrivilegeRatchet;
+use hypercage_abi::ratchet::PrivilegeRatchet;
 use hypercage_fuse::FuseBroker;
+use hypercage_host_security::HostPrivilegeRatchet;
 use hypercage_kernel::{MountSpec, StdioMode};
 
 use crate::{SandboxConfig, SandboxError, WarmVm};
 
 const FRAME_MAGIC: [u8; 4] = *b"HCD1";
 const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
+const MAX_ELF_BYTES: usize = MAX_FRAME_LEN;
+const MAX_DAEMON_RX_FDS: usize = 16;
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Configuration for the local `hypercaged` warm-VM daemon.
 #[derive(Debug, Clone)]
@@ -47,15 +60,154 @@ impl Default for DaemonConfig {
     }
 }
 
-/// Default Unix domain socket path for `hypercage daemon` / `hypercage run --daemon`.
+/// Default UID-scoped `0o700` Unix domain socket path for `hypercage daemon` /
+/// `hypercage run --daemon`. Never places the socket directly inside world-writable `/tmp`.
 pub fn default_daemon_socket_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         let p = PathBuf::from(dir);
         if p.is_dir() {
-            return p.join("hypercaged.sock");
+            return p.join("hypercage").join("hypercaged.sock");
         }
     }
-    std::env::temp_dir().join("hypercaged.sock")
+    let uid = hypercage_sys::host_euid_egid().0;
+    std::env::temp_dir()
+        .join(format!("hypercage-{uid}"))
+        .join("hypercaged.sock")
+}
+
+/// Verify fail-closed `SO_PEERCRED` UID equality on an `AF_UNIX` stream socket.
+fn verify_same_uid_peer(sock_fd: i32) -> io::Result<()> {
+    let expected_uid = hypercage_sys::host_euid_egid().0;
+    match hypercage_sys::unix_get_peercred(sock_fd) {
+        Some((_pid, peer_uid, _gid)) if peer_uid == expected_uid => Ok(()),
+        _ => Err(io::Error::from_raw_os_error(hypercage_abi::errno::EPERM)),
+    }
+}
+
+/// Ensure `socket_path`'s parent directory is a non-symlink `0o700` directory
+/// owned by `geteuid()`, bind the Unix listener, and lock socket permissions to `0o600`.
+fn bind_authenticated_unix_listener(socket_path: &Path) -> Result<UnixListener, SandboxError> {
+    let host_euid = hypercage_sys::host_euid_egid().0;
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            SandboxError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hypercaged socket path must have a parent directory",
+            ))
+        })?;
+
+    // Reject binding directly inside shared world-writable system temp directories.
+    if parent == Path::new("/tmp")
+        || parent == Path::new("/var/tmp")
+        || parent == Path::new("/private/tmp")
+    {
+        return Err(SandboxError::Io(io::Error::from_raw_os_error(
+            hypercage_abi::errno::EPERM,
+        )));
+    }
+
+    if !parent.exists() {
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(parent)?;
+    }
+
+    let meta = std::fs::symlink_metadata(parent)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != host_euid {
+        return Err(SandboxError::Io(io::Error::from_raw_os_error(
+            hypercage_abi::errno::EPERM,
+        )));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        std::fs::set_permissions(parent, Permissions::from_mode(0o700))?;
+        let recheck = std::fs::symlink_metadata(parent)?;
+        if recheck.file_type().is_symlink()
+            || !recheck.is_dir()
+            || recheck.uid() != host_euid
+            || (recheck.mode() & 0o077) != 0
+        {
+            return Err(SandboxError::Io(io::Error::from_raw_os_error(
+                hypercage_abi::errno::EPERM,
+            )));
+        }
+    }
+
+    if let Ok(sm) = std::fs::symlink_metadata(socket_path) {
+        if sm.file_type().is_symlink() || sm.uid() != host_euid {
+            return Err(SandboxError::Io(io::Error::from_raw_os_error(
+                hypercage_abi::errno::EPERM,
+            )));
+        }
+        let _ = std::fs::remove_file(socket_path);
+    }
+
+    let listener = UnixListener::bind(socket_path)?;
+    std::fs::set_permissions(socket_path, Permissions::from_mode(0o600))?;
+    let sock_meta = std::fs::symlink_metadata(socket_path)?;
+    if sock_meta.uid() != host_euid || (sock_meta.mode() & 0o077) != 0 {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(SandboxError::Io(io::Error::from_raw_os_error(
+            hypercage_abi::errno::EPERM,
+        )));
+    }
+    Ok(listener)
+}
+
+/// Locate the `hypercage` CLI binary used to spawn `__daemon-worker` zygotes.
+fn resolve_daemon_worker_exe() -> Result<PathBuf, SandboxError> {
+    if let Some(explicit) = std::env::var_os("HYPERCAGE_WORKER_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        let fname = cur.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let parent_name = cur
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if matches!(fname, "hypercage" | "hl" | "hl-rust")
+            && parent_name != "tests"
+            && parent_name != "deps"
+        {
+            return Ok(cur);
+        }
+        if let Some(parent) = cur.parent() {
+            if let Some(grand) = parent.parent() {
+                // Nix unit2nix test layout: `<out>/tests/<test>` -> `<out>/bin/hypercage`
+                let nix_bin = grand.join("bin").join("hypercage");
+                if nix_bin.is_file() {
+                    return Ok(nix_bin);
+                }
+                // Cargo layout: `target/<profile>/deps/<test>` -> `target/<profile>/hypercage`
+                let cargo_bin = grand.join("hypercage");
+                if cargo_bin.is_file() {
+                    return Ok(cargo_bin);
+                }
+            }
+            let sibling = parent.join("hypercage");
+            if sibling.is_file() && parent_name != "tests" && parent_name != "deps" {
+                return Ok(sibling);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("hypercage");
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(SandboxError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        "unable to locate `hypercage` binary for `__daemon-worker` zygote pool",
+    )))
 }
 
 /// Asynchronous background reaper thread that absorbs `kvm_destroy_vm()` /
@@ -486,11 +638,306 @@ impl WorkerQueue {
     }
 }
 
+struct ZygoteWorker {
+    ctrl: Option<UnixStream>,
+    child: Child,
+}
+
+impl ZygoteWorker {
+    fn spawn(worker_exe: &Path, default_ram_size: u64) -> Result<Self, SandboxError> {
+        let (mut ctrl_parent, ctrl_child) = UnixStream::pair()?;
+        let ctrl_child_w = ctrl_child.try_clone()?;
+        let mut child = Command::new(worker_exe)
+            .arg("__daemon-worker")
+            .arg("--ram-bytes")
+            .arg(default_ram_size.to_string())
+            .stdin(Stdio::from(OwnedFd::from(ctrl_child)))
+            .stdout(Stdio::from(OwnedFd::from(ctrl_child_w)))
+            .stderr(Stdio::inherit())
+            .spawn()?;
+
+        let _ = ctrl_parent.set_read_timeout(Some(WORKER_READY_TIMEOUT));
+        let mut ready = [0u8; 1];
+        if let Err(e) = ctrl_parent.read_exact(&mut ready) {
+            drop(ctrl_parent);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SandboxError::Io(io::Error::new(
+                e.kind(),
+                format!("hypercaged zygote worker failed startup handshake: {e}"),
+            )));
+        }
+        if ready[0] != b'R' {
+            drop(ctrl_parent);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SandboxError::Io(io::Error::other(
+                "hypercaged zygote worker reported non-ready startup byte",
+            )));
+        }
+        let _ = ctrl_parent.set_read_timeout(None);
+        Ok(Self {
+            ctrl: Some(ctrl_parent),
+            child,
+        })
+    }
+
+    fn ctrl_mut(&mut self) -> &mut UnixStream {
+        self.ctrl.as_mut().expect("ZygoteWorker ctrl socket closed")
+    }
+
+    /// Close control socket so the worker exits cleanly on EOF and reap its PID.
+    fn shutdown_and_reap(mut self) {
+        self.ctrl.take();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+struct ZygotePoolState {
+    idle: Vec<ZygoteWorker>,
+    in_flight: usize,
+    shutdown: bool,
+}
+
+struct ZygotePoolInner {
+    state: Mutex<ZygotePoolState>,
+    cvar: Condvar,
+    target_size: usize,
+    default_ram_size: u64,
+    worker_exe: PathBuf,
+}
+
+struct ZygoteWorkerPool {
+    inner: Arc<ZygotePoolInner>,
+    replenisher: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ZygoteWorkerPool {
+    fn new(pool_size: usize, default_ram_size: u64) -> Result<Self, SandboxError> {
+        let target = pool_size.max(1);
+        let worker_exe = resolve_daemon_worker_exe()?;
+
+        // Spawn initial pre-warmed zygote worker processes in parallel.
+        let mut spawn_handles = Vec::with_capacity(target);
+        for _ in 0..target {
+            let exe = worker_exe.clone();
+            spawn_handles.push(thread::spawn(move || ZygoteWorker::spawn(&exe, default_ram_size)));
+        }
+        let mut initial = Vec::with_capacity(target);
+        let mut first_err = None;
+        for h in spawn_handles {
+            match h.join() {
+                Ok(Ok(w)) => initial.push(w),
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(SandboxError::Io(io::Error::other(
+                            "zygote spawn thread panicked",
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            for w in initial {
+                w.shutdown_and_reap();
+            }
+            return Err(err);
+        }
+
+        let inner = Arc::new(ZygotePoolInner {
+            state: Mutex::new(ZygotePoolState {
+                idle: initial,
+                in_flight: 0,
+                shutdown: false,
+            }),
+            cvar: Condvar::new(),
+            target_size: target,
+            default_ram_size,
+            worker_exe,
+        });
+
+        let bg = Arc::clone(&inner);
+        let replenisher = thread::Builder::new()
+            .name("hypercaged-zpool".to_string())
+            .spawn(move || loop {
+                let need_one = {
+                    let mut st = bg.state.lock().unwrap();
+                    while !st.shutdown && st.idle.len() + st.in_flight >= bg.target_size {
+                        st = bg.cvar.wait(st).unwrap();
+                    }
+                    if st.shutdown {
+                        break;
+                    }
+                    st.idle.len() + st.in_flight < bg.target_size
+                };
+                if need_one {
+                    match ZygoteWorker::spawn(&bg.worker_exe, bg.default_ram_size) {
+                        Ok(w) => {
+                            let mut st = bg.state.lock().unwrap();
+                            if !st.shutdown && st.idle.len() + st.in_flight < bg.target_size {
+                                st.idle.push(w);
+                                bg.cvar.notify_one();
+                            } else {
+                                drop(st);
+                                w.shutdown_and_reap();
+                            }
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Ok(Self {
+            inner,
+            replenisher: Mutex::new(replenisher),
+        })
+    }
+
+    fn acquire(&self) -> Result<ZygoteWorker, SandboxError> {
+        let mut st = self.inner.state.lock().unwrap();
+        loop {
+            if st.shutdown {
+                return Err(SandboxError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "hypercaged zygote pool is shutting down",
+                )));
+            }
+            if let Some(w) = st.idle.pop() {
+                st.in_flight += 1;
+                return Ok(w);
+            }
+            if st.in_flight < self.inner.target_size {
+                st.in_flight += 1;
+                drop(st);
+                match ZygoteWorker::spawn(&self.inner.worker_exe, self.inner.default_ram_size) {
+                    Ok(w) => return Ok(w),
+                    Err(e) => {
+                        let mut st = self.inner.state.lock().unwrap();
+                        st.in_flight = st.in_flight.saturating_sub(1);
+                        self.inner.cvar.notify_all();
+                        return Err(e);
+                    }
+                }
+            }
+            st = self.inner.cvar.wait(st).unwrap();
+        }
+    }
+
+    fn finish_worker(&self, worker: ZygoteWorker, reusable: bool) {
+        if reusable {
+            let mut st = self.inner.state.lock().unwrap();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            if !st.shutdown && st.idle.len() < self.inner.target_size {
+                st.idle.push(worker);
+                self.inner.cvar.notify_one();
+                return;
+            }
+            drop(st);
+            worker.shutdown_and_reap();
+            self.inner.cvar.notify_all();
+        } else {
+            worker.shutdown_and_reap();
+            let mut st = self.inner.state.lock().unwrap();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            self.inner.cvar.notify_all();
+        }
+    }
+
+    fn dispatch_client(&self, client: UnixStream) {
+        if verify_same_uid_peer(client.as_raw_fd()).is_err() {
+            drop(client);
+            return;
+        }
+        let Ok(mut worker) = self.acquire() else {
+            drop(client);
+            return;
+        };
+
+        // Hand off the authenticated client socket FD directly to the isolated
+        // zygote worker process over SCM_RIGHTS, then drop the daemon's copy so
+        // the worker exclusively owns the client connection.
+        let send_res = hypercage_sys::unix_sendmsg_fds(
+            worker.ctrl_mut().as_raw_fd(),
+            b"J",
+            &[client.as_raw_fd()],
+            0,
+        );
+        drop(client);
+        if send_res.is_err() {
+            self.finish_worker(worker, false);
+            return;
+        }
+
+        // Wait for the worker's post-response readiness status (`b'R'` = clean & reset,
+        // `b'X'` or EOF = confined/tainted, exit & replace).
+        let mut status = [0u8; 1];
+        let reusable = matches!(worker.ctrl_mut().read_exact(&mut status), Ok(()) if status[0] == b'R');
+        self.finish_worker(worker, reusable);
+    }
+
+    fn available(&self) -> usize {
+        self.inner.state.lock().unwrap().idle.len()
+    }
+
+    fn in_flight(&self) -> usize {
+        self.inner.state.lock().unwrap().in_flight
+    }
+
+    fn capacity(&self) -> usize {
+        self.inner.target_size
+    }
+
+    fn shutdown_and_drain(&self) {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            st.shutdown = true;
+        }
+        self.inner.cvar.notify_all();
+        if let Some(h) = self.replenisher.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        let leftover: Vec<ZygoteWorker> = {
+            let mut st = self.inner.state.lock().unwrap();
+            std::mem::take(&mut st.idle)
+        };
+        for w in leftover {
+            w.shutdown_and_reap();
+        }
+    }
+}
+
+impl Drop for ZygoteWorkerPool {
+    fn drop(&mut self) {
+        self.shutdown_and_drain();
+    }
+}
+
 /// Running background `hypercaged` Unix-socket daemon handle.
 pub struct HyperCageDaemon {
     socket_path: PathBuf,
-    pool: Arc<WarmVmPool>,
-    fuse_broker: Arc<FuseBroker>,
+    pool: Arc<ZygoteWorkerPool>,
     shutdown: Arc<AtomicBool>,
     worker_queue: Arc<WorkerQueue>,
     workers: Vec<JoinHandle<()>>,
@@ -499,13 +946,15 @@ pub struct HyperCageDaemon {
 
 impl HyperCageDaemon {
     /// Start a background `hypercaged` daemon listening on `config.socket_path`
-    /// with a pre-warmed `WarmVmPool`, pre-spawned concurrent worker threads
-    /// (zero per-request `pthread_create` latency), shared `FuseBroker`, and async `VmReaper`.
+    /// (`0o600` in a verified `0o700` UID-owned directory) backed by process-isolated
+    /// `__daemon-worker` zygotes with full `TSYNC` `HostPrivilegeRatchet` enforcement.
     pub fn start(config: DaemonConfig) -> Result<Self, SandboxError> {
-        let _ = std::fs::remove_file(&config.socket_path);
-        let listener = UnixListener::bind(&config.socket_path)?;
-        let pool = Arc::new(WarmVmPool::new(config.pool_size, config.default_ram_size)?);
-        let fuse_broker = Arc::new(FuseBroker::new());
+        let _ = hypercage_sys::raise_nofile_limit(65_536);
+        let listener = bind_authenticated_unix_listener(&config.socket_path)?;
+        let pool = Arc::new(ZygoteWorkerPool::new(
+            config.pool_size,
+            config.default_ram_size,
+        )?);
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_queue = Arc::new(WorkerQueue::new());
 
@@ -514,12 +963,11 @@ impl HyperCageDaemon {
         for idx in 0..worker_count {
             let q = Arc::clone(&worker_queue);
             let p = Arc::clone(&pool);
-            let fb = Arc::clone(&fuse_broker);
             let handle = thread::Builder::new()
                 .name(format!("hypercaged-w{idx}"))
                 .spawn(move || {
                     while let Some(stream) = q.pop() {
-                        handle_client_connection(stream, &p, &fb);
+                        p.dispatch_client(stream);
                     }
                 })?;
             workers.push(handle);
@@ -554,7 +1002,6 @@ impl HyperCageDaemon {
         Ok(Self {
             socket_path: config.socket_path,
             pool,
-            fuse_broker,
             shutdown,
             worker_queue,
             workers,
@@ -564,21 +1011,22 @@ impl HyperCageDaemon {
 
     /// Run `hypercaged` in the foreground (used by `hypercage daemon`).
     pub fn run_foreground(config: DaemonConfig) -> Result<(), SandboxError> {
-        let _ = std::fs::remove_file(&config.socket_path);
-        let listener = UnixListener::bind(&config.socket_path)?;
-        let pool = Arc::new(WarmVmPool::new(config.pool_size, config.default_ram_size)?);
-        let fuse_broker = Arc::new(FuseBroker::new());
+        let _ = hypercage_sys::raise_nofile_limit(65_536);
+        let listener = bind_authenticated_unix_listener(&config.socket_path)?;
+        let pool = Arc::new(ZygoteWorkerPool::new(
+            config.pool_size,
+            config.default_ram_size,
+        )?);
         let worker_queue = Arc::new(WorkerQueue::new());
         let worker_count = (config.pool_size.max(1) * 2).clamp(4, 16);
         for idx in 0..worker_count {
             let q = Arc::clone(&worker_queue);
             let p = Arc::clone(&pool);
-            let fb = Arc::clone(&fuse_broker);
             let _ = thread::Builder::new()
                 .name(format!("hypercaged-w{idx}"))
                 .spawn(move || {
                     while let Some(stream) = q.pop() {
-                        handle_client_connection(stream, &p, &fb);
+                        p.dispatch_client(stream);
                     }
                 });
         }
@@ -610,11 +1058,6 @@ impl HyperCageDaemon {
     pub fn pool_capacity(&self) -> usize {
         self.pool.capacity()
     }
-
-    /// Shared cross-process FUSE 7.48 mount broker for guests dispatched by this daemon.
-    pub fn fuse_broker(&self) -> Arc<FuseBroker> {
-        Arc::clone(&self.fuse_broker)
-    }
 }
 
 impl Drop for HyperCageDaemon {
@@ -625,12 +1068,12 @@ impl Drop for HyperCageDaemon {
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
         }
-        // Signal worker queue shutdown and join every pre-spawned worker cleanly.
+        // Signal worker queue shutdown and join every dispatch thread cleanly.
         self.worker_queue.shutdown();
         for h in self.workers.drain(..) {
             let _ = h.join();
         }
-        // Drain replenisher + async reaper so all KVM FDs are closed before Drop returns.
+        // Shutdown and reap all zygote worker processes cleanly (`STRAY_PROCS=0`).
         self.pool.shutdown_and_drain();
         let _ = std::fs::remove_file(&self.socket_path);
     }
@@ -645,69 +1088,148 @@ impl DaemonClient {
         req: &DaemonRunRequest,
     ) -> Result<DaemonRunResponse, SandboxError> {
         let mut stream = UnixStream::connect(socket_path)?;
+        verify_same_uid_peer(stream.as_raw_fd())?;
+
+        // Open any `elf_path` in the CLIENT process under the caller's own credentials
+        // and pass the read-only descriptor to the isolated zygote worker via SCM_RIGHTS.
+        let elf_file = if req.elf_bytes.is_empty() {
+            if let Some(ref path) = req.elf_path {
+                Some(File::open(path)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let payload = encode_request(req);
-        write_frame(&mut stream, &payload)?;
+        if let Some(ref file) = elf_file {
+            write_frame_with_fd(&mut stream, &payload, file.as_raw_fd())?;
+        } else {
+            write_frame(&mut stream, &payload)?;
+        }
         stream.flush()?;
+        drop(elf_file);
 
         let resp_bytes = read_frame(&mut stream)?;
         decode_response(&resp_bytes)
     }
 }
 
-fn read_cached_elf(path: &Path) -> io::Result<Arc<[u8]>> {
-    if path.starts_with("/nix/store/") {
-        static ELF_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, Arc<[u8]>>>> = OnceLock::new();
-        let cache = ELF_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-        if let Some(hit) = cache.lock().unwrap().get(path) {
-            return Ok(Arc::clone(hit));
+/// Entry point for `<hypercage> __daemon-worker --ram-bytes <N>`.
+///
+/// Receives authenticated client `UnixStream` FDs over FD 0 (`stdin` control socket),
+/// runs each request inside this isolated OS process with a per-request `FuseBroker`
+/// and full `TSYNC` `HostPrivilegeRatchet::new()`, flushes the response to the client
+/// before resetting, and exits immediately if any privilege drop / confinement occurred.
+pub fn run_daemon_worker(default_ram_size: u64) -> Result<(), SandboxError> {
+    let mut warm_vm = WarmVm::new(default_ram_size, None)?;
+    let ctrl_in_fd = io::stdin().as_raw_fd();
+    let mut ctrl_out = io::stdout();
+
+    ctrl_out.write_all(b"R")?;
+    ctrl_out.flush()?;
+
+    let mut cmd = [0u8; 8];
+    loop {
+        let (n, _trunc, mut fds, _cred) =
+            match hypercage_sys::unix_recvmsg_ancillary(ctrl_in_fd, &mut cmd, 0) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+        if n == 0 || cmd[0] != b'J' || fds.is_empty() {
+            break;
         }
-        let bytes: Arc<[u8]> = std::fs::read(path)?.into();
-        let mut guard = cache.lock().unwrap();
-        if guard.len() >= 128 {
-            guard.clear();
+        let client_file = fds.remove(0);
+        let client = UnixStream::from(OwnedFd::from(client_file));
+
+        let reusable = execute_worker_client(client, &mut warm_vm, default_ram_size);
+        if reusable {
+            if ctrl_out.write_all(b"R").is_err() || ctrl_out.flush().is_err() {
+                break;
+            }
+        } else {
+            let _ = ctrl_out.write_all(b"X");
+            let _ = ctrl_out.flush();
+            // Exit immediately after notifying the daemon: confined/tainted workers
+            // are never recycled and OS teardown reclaims VM/FDs cleanly even under
+            // strict seccomp filters.
+            std::process::exit(0);
         }
-        guard.insert(path.to_path_buf(), Arc::clone(&bytes));
-        return Ok(bytes);
     }
-    Ok(std::fs::read(path)?.into())
+    Ok(())
 }
 
-fn handle_client_connection(
+fn extract_and_validate_elf(
+    req: &mut DaemonRunRequest,
+    rx_fds: Vec<File>,
+) -> Result<Vec<u8>, &'static str> {
+    if !req.elf_bytes.is_empty() {
+        if !rx_fds.is_empty() {
+            drop(rx_fds);
+            return Err("unexpected SCM_RIGHTS descriptors with inline ELF payload");
+        }
+        return Ok(std::mem::take(&mut req.elf_bytes));
+    }
+    if rx_fds.is_empty() {
+        return Err(
+            "missing ELF payload or SCM_RIGHTS ELF FD; server-side elf_path reads are disabled",
+        );
+    }
+    if rx_fds.len() != 1 {
+        drop(rx_fds);
+        return Err("expected exactly one SCM_RIGHTS ELF descriptor");
+    }
+    let mut elf_file = rx_fds.into_iter().next().unwrap();
+    let meta = elf_file
+        .metadata()
+        .map_err(|_| "failed to stat SCM_RIGHTS ELF descriptor")?;
+    if !meta.is_file() {
+        return Err("SCM_RIGHTS ELF descriptor must be a regular file");
+    }
+    if meta.len() > MAX_ELF_BYTES as u64 {
+        return Err("SCM_RIGHTS ELF descriptor exceeds maximum size");
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    if elf_file.seek(SeekFrom::Start(0)).is_err()
+        || (&mut elf_file)
+            .take((MAX_ELF_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+        || buf.len() > MAX_ELF_BYTES
+    {
+        return Err("failed to read SCM_RIGHTS ELF descriptor");
+    }
+    Ok(buf)
+}
+
+fn execute_worker_client(
     mut stream: UnixStream,
-    pool: &Arc<WarmVmPool>,
-    fuse_broker: &Arc<FuseBroker>,
-) {
+    warm_vm: &mut WarmVm,
+    default_ram_size: u64,
+) -> bool {
     let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
 
-    let Ok(req_bytes) = read_frame(&mut stream) else {
-        return;
+    let Ok((req_bytes, rx_fds)) = read_frame_with_fds(&mut stream) else {
+        return true;
     };
-    let req = match decode_request(&req_bytes) {
+    let mut req = match decode_request(&req_bytes) {
         Ok(r) => r,
         Err(msg) => {
             let _ = write_frame(&mut stream, &encode_err_response(&msg));
-            return;
+            let _ = stream.flush();
+            return true;
         }
     };
 
-    let t_total = Instant::now();
-    let elf_bytes: Arc<[u8]> = if !req.elf_bytes.is_empty() {
-        req.elf_bytes.into()
-    } else if let Some(ref path) = req.elf_path {
-        match read_cached_elf(path) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = write_frame(
-                    &mut stream,
-                    &encode_err_response(&format!("failed to read '{}': {e}", path.display())),
-                );
-                return;
-            }
+    let elf_bytes: Vec<u8> = match extract_and_validate_elf(&mut req, rx_fds) {
+        Ok(bytes) => bytes,
+        Err(msg) => {
+            let _ = write_frame(&mut stream, &encode_err_response(msg));
+            let _ = stream.flush();
+            return true;
         }
-    } else {
-        let _ = write_frame(&mut stream, &encode_err_response("missing ELF payload"));
-        return;
     };
 
     let mut cfg = if req.transparent_root {
@@ -732,98 +1254,150 @@ fn handle_client_connection(
     cfg.stdio = StdioMode::Capture;
     cfg.exe_path = Some(req.exe_path);
     cfg.timeout = req.timeout;
-    cfg.fuse_broker = Some(Arc::clone(fuse_broker));
+    // Per-request isolated `FuseBroker`: never shared across unrelated daemon clients.
+    cfg.fuse_broker = Some(Arc::new(FuseBroker::new()));
 
-    let mut leased_vm = match pool.acquire_lease(cfg.ram_size) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = write_frame(&mut stream, &encode_err_response(&e.to_string()));
-            return;
-        }
-    };
+    // Always run with a live full-TSYNC `HostPrivilegeRatchet::new()` inside this
+    // isolated zygote worker process so dynamic guest privilege drops are enforced
+    // in the host kernel even without `--seccomp-vmm`.
+    let ratchet = HostPrivilegeRatchet::new();
+    let ratchet_probe = ratchet.clone();
 
-    // Execute directly on the warm VM. If outer host seccomp/Landlock was requested,
-    // run on an isolated thread-scoped worker so irrevocable Linux LSM/seccomp filters
-    // (without TSYNC) never confine the daemon's own accept/pool threads.
-    let run_result = if cfg.seccomp_vmm || cfg.apply_initial_host_landlock {
-        let argv = req.argv;
-        let envp = req.envp;
-        let cfg_clone = cfg.clone();
-        let elf_arc = Arc::clone(&elf_bytes);
-        let mut moved_vm = leased_vm.take_vm();
-        let (tx, rx) = mpsc::channel();
-        let spawn_res = thread::Builder::new()
-            .name("hypercaged-confined-exec".to_string())
-            .spawn(move || {
-                let mut ratchet = hypercage_host_security::HostPrivilegeRatchet::new_thread_scoped();
-                if cfg_clone.seccomp_vmm {
-                    if let Err(e) = ratchet.harden_vmm_baseline() {
-                        let _ = tx.send((moved_vm, Err(SandboxError::HostSecurity(e))));
-                        return;
-                    }
-                }
-                let r = moved_vm.run_elf(&elf_arc, &argv, &envp, &cfg_clone, ratchet);
-                let _ = tx.send((moved_vm, r));
-            });
-        match spawn_res {
-            Ok(h) => {
-                let recv_res = rx.recv();
-                let _ = h.join();
-                match recv_res {
-                    Ok((returned_vm, res)) => {
-                        leased_vm.put_back(returned_vm);
-                        res
-                    }
-                    Err(_) => Err(SandboxError::Io(io::Error::other(
-                        "confined daemon worker exited unexpectedly",
-                    ))),
-                }
-            }
-            Err(e) => Err(SandboxError::Io(e)),
-        }
+    let use_warm_vm = cfg.ram_size == default_ram_size;
+    let run_result = if use_warm_vm {
+        warm_vm.run_elf(&elf_bytes, &req.argv, &req.envp, &cfg, ratchet)
     } else {
-        leased_vm.as_mut().run_elf(
-            &elf_bytes,
-            &req.argv,
-            &req.envp,
-            &cfg,
-            NoopPrivilegeRatchet::default(),
-        )
+        match WarmVm::new(cfg.ram_size, None) {
+            Ok(mut custom_vm) => custom_vm.run_elf(&elf_bytes, &req.argv, &req.envp, &cfg, ratchet),
+            Err(e) => Err(e),
+        }
     };
 
-    if matches!(run_result, Err(SandboxError::TimedOut | SandboxError::Kvm(_))) {
-        leased_vm.mark_tainted();
+    let mut tainted = !use_warm_vm
+        || cfg.seccomp_vmm
+        || cfg.apply_initial_host_landlock
+        || cfg.drop_caps
+        || matches!(
+            run_result,
+            Err(SandboxError::TimedOut | SandboxError::Kvm(_) | SandboxError::HostSecurity(_))
+        );
+
+    let snap = ratchet_probe.snapshot();
+    if snap.no_new_privs
+        || snap.landlock_domains_applied > 0
+        || snap.seccomp_filters_applied > 0
+        || snap.cap_drops_applied > 0
+        || !snap.events.is_empty()
+    {
+        tainted = true;
     }
 
     let resp_frame = match run_result {
-        Ok(report) => {
-            let _ = t_total;
-            encode_ok_response(&DaemonRunResponse {
-                exit_code: report.exit_code,
-                setup_duration: report.setup_duration,
-                exec_duration: report.exec_duration,
-                total_syscalls: report.stats.total_syscalls,
-                total_denied: report.stats.total_denied(),
-                stdout: report.captured_stdout,
-                stderr: report.captured_stderr,
-            })
-        }
+        Ok(report) => encode_ok_response(&DaemonRunResponse {
+            exit_code: report.exit_code,
+            setup_duration: report.setup_duration,
+            exec_duration: report.exec_duration,
+            total_syscalls: report.stats.total_syscalls,
+            total_denied: report.stats.total_denied(),
+            stdout: report.captured_stdout,
+            stderr: report.captured_stderr,
+        }),
         Err(e) => encode_err_response(&e.to_string()),
     };
 
     // CRITICAL FOR <1 ms ONE-SHOT LATENCY:
-    // Flush the response and close the client stream BEFORE resetting or reaping `leased_vm`!
+    // Flush the response and close the client stream BEFORE resetting `warm_vm`
+    // or exiting a tainted worker!
     let _ = write_frame(&mut stream, &resp_frame);
     let _ = stream.flush();
     drop(stream);
 
-    // RAII drop resets and returns `leased_vm` to pool (or reaps asynchronously + replenishes).
-    drop(leased_vm);
+    if tainted {
+        return false;
+    }
+    warm_vm.reset_now().is_ok()
 }
 
 // ============================================================================
 // Zero-dependency compact binary protocol codec
 // ============================================================================
+
+fn write_frame_with_fd(stream: &mut UnixStream, payload: &[u8], fd: i32) -> io::Result<()> {
+    let mut hdr = [0u8; 8];
+    hdr[0..4].copy_from_slice(&FRAME_MAGIC);
+    hdr[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+    let sent = hypercage_sys::unix_sendmsg_fds(stream.as_raw_fd(), &hdr, &[fd], 0)
+        .map_err(io::Error::from_raw_os_error)?;
+    if sent == 0 {
+        return Err(io::Error::from(io::ErrorKind::WriteZero));
+    }
+    if sent < hdr.len() {
+        stream.write_all(&hdr[sent..])?;
+    }
+    stream.write_all(payload)
+}
+
+fn read_exact_bounded(r: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut buf = Vec::with_capacity(len.min(CHUNK_BYTES));
+    let mut chunk = [0u8; CHUNK_BYTES];
+    let mut remaining = len;
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        let n = r.read(&mut chunk[..to_read])?;
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        remaining -= n;
+    }
+    Ok(buf)
+}
+
+fn read_frame_with_fds(stream: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<File>)> {
+    let mut hdr = [0u8; 8];
+    let mut fds = Vec::new();
+    let mut off = 0usize;
+    while off < hdr.len() {
+        let (n, trunc, rx_fds, _cred) =
+            hypercage_sys::unix_recvmsg_ancillary(stream.as_raw_fd(), &mut hdr[off..], 0)
+                .map_err(io::Error::from_raw_os_error)?;
+        if trunc {
+            drop(rx_fds);
+            drop(fds);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ancillary control data truncated",
+            ));
+        }
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        if fds.len().saturating_add(rx_fds.len()) > MAX_DAEMON_RX_FDS {
+            drop(rx_fds);
+            drop(fds);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many SCM_RIGHTS descriptors",
+            ));
+        }
+        fds.extend(rx_fds);
+        off += n;
+    }
+    if hdr[0..4] != FRAME_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad daemon magic"));
+    }
+    let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "daemon frame too large",
+        ));
+    }
+    let buf = read_exact_bounded(stream, len)?;
+    Ok((buf, fds))
+}
 
 fn write_frame(w: &mut impl Write, payload: &[u8]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(8 + payload.len());
@@ -846,9 +1420,7 @@ fn read_frame(r: &mut impl Read) -> io::Result<Vec<u8>> {
             "daemon frame too large",
         ));
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    Ok(buf)
+    read_exact_bounded(r, len)
 }
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
@@ -1111,4 +1683,97 @@ fn decode_response(buf: &[u8]) -> Result<DaemonRunResponse, SandboxError> {
         stdout,
         stderr,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_req(inline_elf: Vec<u8>) -> DaemonRunRequest {
+        DaemonRunRequest {
+            root_dir: PathBuf::from("/"),
+            transparent_root: true,
+            initial_cwd: PathBuf::from("/"),
+            root_writable: false,
+            ro_binds: Vec::new(),
+            no_net: true,
+            allow_vulkan_unsafe: false,
+            allow_audio: false,
+            allow_wayland: false,
+            allow_dbus: false,
+            drop_caps: false,
+            seccomp_vmm: false,
+            apply_initial_host_landlock: false,
+            ram_size: 64 * 1024 * 1024,
+            exe_path: "/bin/test".to_string(),
+            elf_path: None,
+            elf_bytes: inline_elf,
+            argv: vec!["/bin/test".to_string()],
+            envp: Vec::new(),
+            timeout: None,
+        }
+    }
+
+    #[test]
+    fn extract_and_validate_elf_rejects_dev_zero_dirs_and_extra_fds() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "hc_daemon_elf_val_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, b"\x7fELF_SAMPLE").unwrap();
+
+        // 1. /dev/zero (seekable character device) must be rejected BEFORE reading a byte.
+        let dev_zero = File::open("/dev/zero").expect("open /dev/zero");
+        let mut req_zero = sample_req(Vec::new());
+        let err_zero = extract_and_validate_elf(&mut req_zero, vec![dev_zero]).unwrap_err();
+        assert!(
+            err_zero.contains("regular file"),
+            "unexpected error for /dev/zero: {err_zero}"
+        );
+
+        // 2. Directory FD must be rejected.
+        let dir_fd = File::open("/tmp").expect("open /tmp");
+        let mut req_dir = sample_req(Vec::new());
+        assert!(extract_and_validate_elf(&mut req_dir, vec![dir_fd]).is_err());
+
+        // 3. Multiple SCM_RIGHTS FDs must be rejected.
+        let f1 = File::open(&tmp_path).unwrap();
+        let f2 = File::open(&tmp_path).unwrap();
+        let mut req_multi = sample_req(Vec::new());
+        assert!(extract_and_validate_elf(&mut req_multi, vec![f1, f2]).is_err());
+
+        // 4. Inline ELF + any SCM_RIGHTS FD must be rejected.
+        let f3 = File::open(&tmp_path).unwrap();
+        let mut req_inline_plus_fd = sample_req(b"\x7fELF".to_vec());
+        assert!(extract_and_validate_elf(&mut req_inline_plus_fd, vec![f3]).is_err());
+
+        // 5. Valid single regular-file FD succeeds.
+        let f4 = File::open(&tmp_path).unwrap();
+        let mut req_ok = sample_req(Vec::new());
+        let bytes = extract_and_validate_elf(&mut req_ok, vec![f4]).unwrap();
+        assert_eq!(bytes, b"\x7fELF_SAMPLE");
+
+        // 6. Valid inline ELF with zero FDs succeeds.
+        let mut req_inline = sample_req(b"\x7fELF_INLINE".to_vec());
+        let inline_bytes = extract_and_validate_elf(&mut req_inline, Vec::new()).unwrap();
+        assert_eq!(inline_bytes, b"\x7fELF_INLINE");
+
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn read_frame_with_fds_avoids_eager_128mib_alloc_on_unbacked_header() {
+        let (mut tx, mut rx) = UnixStream::pair().expect("unix pair");
+        let sender = thread::spawn(move || {
+            let mut hdr = [0u8; 8];
+            hdr[0..4].copy_from_slice(&FRAME_MAGIC);
+            // Claim full 128 MiB payload, send 16 bytes, then close immediately.
+            hdr[4..8].copy_from_slice(&(MAX_FRAME_LEN as u32).to_le_bytes());
+            tx.write_all(&hdr).unwrap();
+            tx.write_all(&[0x42u8; 16]).unwrap();
+        });
+        let err = read_frame_with_fds(&mut rx).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        sender.join().unwrap();
+    }
 }

@@ -134,6 +134,10 @@ pub struct IdleCpuTestSummary {
     pub tracked_count: usize,
 }
 
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 impl IdleCpuTestSummary {
     pub fn from_reports(reports: &[IdleCpuReport]) -> Self {
         let mut passed = true;
@@ -168,8 +172,8 @@ impl IdleCpuTestSummary {
             "{{\"passed\":{},\"samples\":{},\"worst_total_pct\":{:.3},\"worst_proc_pct\":{:.3},\"tracked_count\":{}}}",
             self.passed,
             self.samples,
-            self.worst_total_pct,
-            self.worst_proc_pct,
+            finite_or_zero(self.worst_total_pct),
+            finite_or_zero(self.worst_proc_pct),
             self.tracked_count
         )
     }
@@ -421,6 +425,20 @@ pub fn evaluate_samples(
     let total_cpu_pct = compute_cpu_pct(total_cpu_ns, wall_ns);
 
     let mut violations = Vec::new();
+    let valid_proc_limit = cfg.max_proc_pct.is_finite() && cfg.max_proc_pct > 0.0;
+    let valid_total_limit = cfg.max_total_pct.is_finite() && cfg.max_total_pct > 0.0;
+    if !valid_proc_limit {
+        violations.push(format!(
+            "invalid max_proc_pct threshold: {} (must be finite and > 0)",
+            cfg.max_proc_pct
+        ));
+    }
+    if !valid_total_limit {
+        violations.push(format!(
+            "invalid max_total_pct threshold: {} (must be finite and > 0)",
+            cfg.max_total_pct
+        ));
+    }
     for p in &processes {
         if p.offending {
             violations.push(format!(
@@ -434,7 +452,7 @@ pub fn evaluate_samples(
             ));
         }
     }
-    if total_cpu_pct >= cfg.max_total_pct {
+    if valid_total_limit && total_cpu_pct >= cfg.max_total_pct {
         violations.push(format!(
             "stack aggregate total {:.2}% >= {:.2}% (waycompose={:.2}%, daemons={:.2}%, guest_hl={:.2}%)",
             total_cpu_pct,
@@ -448,7 +466,7 @@ pub fn evaluate_samples(
     IdleCpuReport {
         label: cfg.label.clone(),
         passed: violations.is_empty(),
-        settle_ms: cfg.settle.as_millis() as u64,
+        settle_ms: u64::try_from(cfg.settle.as_millis()).unwrap_or(u64::MAX),
         window_ns: wall_ns,
         max_proc_pct: cfg.max_proc_pct,
         max_total_pct: cfg.max_total_pct,
@@ -480,7 +498,7 @@ pub fn measure_idle_cpu(cfg: &IdleCpuConfig) -> io::Result<IdleCpuReport> {
         thread::sleep(cfg.window);
     }
 
-    let (_, mut t1) = platform::snapshot_processes(Some(t0_mark))?;
+    let (_, mut t1) = platform::snapshot_processes(t0_mark)?;
     let wall_ns = t0_instant.elapsed().as_nanos().max(1);
 
     if !include_self {
@@ -559,7 +577,7 @@ impl IdleCpuReport {
     /// Serialize the full report as compact single-line JSON (zero external crates).
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(512);
-        let window_ms = (self.window_ns / 1_000_000) as u64;
+        let window_ms = u64::try_from(self.window_ns / 1_000_000).unwrap_or(u64::MAX);
         let _ = write!(
             out,
             "{{\"label\":\"{}\",\"passed\":{},\"settle_ms\":{},\"window_ms\":{},\"window_ns\":{},\"max_proc_pct\":{:.3},\"max_total_pct\":{:.3},\"tracked_count\":{},\"total_cpu_pct\":{:.3},\"max_observed_proc_pct\":{:.3},\"total_cpu_ns\":{},\"groups\":{{\"waycompose_pct\":{:.3},\"daemons_pct\":{:.3},\"guest_hl_pct\":{:.3}}},\"violations\":[",
@@ -568,15 +586,15 @@ impl IdleCpuReport {
             self.settle_ms,
             window_ms,
             self.window_ns,
-            self.max_proc_pct,
-            self.max_total_pct,
+            finite_or_zero(self.max_proc_pct),
+            finite_or_zero(self.max_total_pct),
             self.tracked_count,
-            self.total_cpu_pct,
-            self.max_observed_proc_pct,
+            finite_or_zero(self.total_cpu_pct),
+            finite_or_zero(self.max_observed_proc_pct),
             self.total_cpu_ns,
-            self.groups.waycompose_pct,
-            self.groups.daemons_pct,
-            self.groups.guest_hl_pct,
+            finite_or_zero(self.groups.waycompose_pct),
+            finite_or_zero(self.groups.daemons_pct),
+            finite_or_zero(self.groups.guest_hl_pct),
         );
         for (i, v) in self.violations.iter().enumerate() {
             if i > 0 {
@@ -602,7 +620,7 @@ impl IdleCpuReport {
                 p.group.as_str(),
                 json_escape(&p.name),
                 json_escape(&truncate_display(&p.cmdline, 512)),
-                p.cpu_pct,
+                finite_or_zero(p.cpu_pct),
                 p.delta_cpu_ns,
                 p.offending
             );
@@ -616,6 +634,8 @@ impl IdleCpuReport {
 /// space-joined command line string.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_kern_procargs2(buf: &[u8]) -> Option<String> {
+    const MAX_PARSED_ARGS: usize = 512;
+    const MAX_PARSED_BYTES: usize = 64 * 1024;
     if buf.len() < 4 {
         return None;
     }
@@ -632,16 +652,23 @@ pub(crate) fn parse_kern_procargs2(buf: &[u8]) -> Option<String> {
     while pos < buf.len() && buf[pos] == 0 {
         pos += 1;
     }
-    let mut args = Vec::with_capacity((argc as usize).min(64));
-    for _ in 0..argc {
-        if pos >= buf.len() {
+    let limit = (argc as usize).min(MAX_PARSED_ARGS);
+    let mut args = Vec::with_capacity(limit.min(64));
+    let mut total_bytes = 0usize;
+    for _ in 0..limit {
+        if pos >= buf.len() || total_bytes >= MAX_PARSED_BYTES {
             break;
         }
         let start = pos;
         while pos < buf.len() && buf[pos] != 0 {
             pos += 1;
         }
-        args.push(String::from_utf8_lossy(&buf[start..pos]).into_owned());
+        let slice = &buf[start..pos];
+        if !slice.is_empty() {
+            let take = slice.len().min(MAX_PARSED_BYTES - total_bytes);
+            total_bytes += take;
+            args.push(String::from_utf8_lossy(&slice[..take]).into_owned());
+        }
         if pos < buf.len() {
             pos += 1;
         }
@@ -774,14 +801,20 @@ mod platform {
     }
 
     fn list_all_pids() -> io::Result<Vec<libc::pid_t>> {
+        const MAX_PID_CAP: usize = 1_048_576;
         let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        if count <= 0 {
+        if count < 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut cap = (count as usize).saturating_add(128).max(256);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut cap = (count as usize).saturating_add(128).clamp(256, MAX_PID_CAP);
         for _ in 0..4 {
             let mut pids = vec![0 as libc::pid_t; cap];
-            let byte_len = (pids.len() * size_of::<libc::pid_t>())
+            let byte_len = pids
+                .len()
+                .saturating_mul(size_of::<libc::pid_t>())
                 .min(libc::c_int::MAX as usize) as libc::c_int;
             let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), byte_len) };
             if got < 0 {
@@ -793,10 +826,12 @@ mod platform {
                 pids.retain(|&p| p > 0);
                 return Ok(pids);
             }
-            cap = cap.saturating_mul(2);
+            cap = cap.saturating_mul(2).min(MAX_PID_CAP);
         }
         let mut pids = vec![0 as libc::pid_t; cap];
-        let byte_len = (pids.len() * size_of::<libc::pid_t>())
+        let byte_len = pids
+            .len()
+            .saturating_mul(size_of::<libc::pid_t>())
             .min(libc::c_int::MAX as usize) as libc::c_int;
         let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), byte_len) };
         if got < 0 {
@@ -841,10 +876,11 @@ mod platform {
 
     pub(super) fn snapshot_processes(
         t0_epoch_us: Option<u64>,
-    ) -> io::Result<(u64, Vec<RawProcSample>)> {
+    ) -> io::Result<(Option<u64>, Vec<RawProcSample>)> {
         let now_epoch_us = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_micros() as u64);
+            .ok()
+            .and_then(|d| u64::try_from(d.as_micros()).ok());
         let (numer, denom) = timebase();
         let pids = list_all_pids()?;
         let mut out = Vec::with_capacity(pids.len());
@@ -928,7 +964,7 @@ mod platform {
 mod platform {
     use super::{RawProcSample, basename, parse_linux_proc_stat};
     use std::fs;
-    use std::io;
+    use std::io::{self, Read};
     use std::sync::OnceLock;
 
     fn clk_tck() -> u64 {
@@ -939,16 +975,20 @@ mod platform {
         })
     }
 
-    fn boot_ticks_now() -> u64 {
+    fn boot_ticks_now() -> Option<u64> {
         let tck = clk_tck() as f64;
         fs::read_to_string("/proc/uptime")
             .ok()
             .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
-            .map_or(0, |secs| (secs * tck) as u64)
+            .filter(|secs| secs.is_finite() && *secs >= 0.0)
+            .map(|secs| (secs * tck) as u64)
     }
 
     fn read_cmdline(pid: i32) -> Option<String> {
-        let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        const MAX_CMDLINE_BYTES: u64 = 64 * 1024;
+        let file = fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
+        let mut raw = Vec::new();
+        file.take(MAX_CMDLINE_BYTES).read_to_end(&mut raw).ok()?;
         let trimmed = raw
             .iter()
             .rposition(|&b| b != 0)
@@ -971,7 +1011,7 @@ mod platform {
 
     pub(super) fn snapshot_processes(
         t0_boot_ticks: Option<u64>,
-    ) -> io::Result<(u64, Vec<RawProcSample>)> {
+    ) -> io::Result<(Option<u64>, Vec<RawProcSample>)> {
         let now_ticks = boot_ticks_now();
         let tck = clk_tck() as u128;
         let mut out = Vec::new();
@@ -1026,7 +1066,9 @@ mod platform {
     use super::RawProcSample;
     use std::io;
 
-    pub(super) fn snapshot_processes(_t0_mark: Option<u64>) -> io::Result<(u64, Vec<RawProcSample>)> {
+    pub(super) fn snapshot_processes(
+        _t0_mark: Option<u64>,
+    ) -> io::Result<(Option<u64>, Vec<RawProcSample>)> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "idle-cpu sampling is only implemented on macOS and Linux",
@@ -1224,6 +1266,30 @@ mod tests {
         assert_eq!(utime, 123);
         assert_eq!(stime, 45);
         assert_eq!(starttime, 987654);
+
+        // Adversarial huge argc with NUL-filled buffer stays bounded.
+        let mut crafted = Vec::with_capacity(4 + 4 + 10_000);
+        crafted.extend_from_slice(&i32::MAX.to_ne_bytes());
+        crafted.extend_from_slice(b"a\0b\0");
+        crafted.resize(10_008, 0);
+        assert_eq!(parse_kern_procargs2(&crafted).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn non_finite_thresholds_fail_gate_and_emit_valid_json() {
+        let cfg = IdleCpuConfig {
+            max_proc_pct: f64::NAN,
+            max_total_pct: f64::INFINITY,
+            ..IdleCpuConfig::default()
+        };
+        let report = evaluate_samples(&[], &[], 5_000_000_000, &cfg);
+        assert!(!report.passed, "NaN/inf thresholds must never silently pass");
+        assert_eq!(report.violations.len(), 2);
+        let json = report.to_json();
+        assert!(json.contains("\"max_proc_pct\":0.000"));
+        assert!(json.contains("\"max_total_pct\":0.000"));
+        assert!(!json.contains(":NaN"));
+        assert!(!json.contains(":inf"));
     }
 
     #[cfg(target_os = "linux")]

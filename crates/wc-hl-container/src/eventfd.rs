@@ -38,6 +38,49 @@ struct EventFdShared {
 
 const PAGE_LEN: usize = 4096;
 
+static NEXT_LOCAL_EFD_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_local_eventfd_id() -> u64 {
+    let seq = NEXT_LOCAL_EFD_ID.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let id = (pid << 32) | (seq & 0xffff_ffff);
+    if id == 0 { 1 } else { id }
+}
+
+fn validate_backing_fd(fd: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: libc::stat contains only fields with valid all-zero representations.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat receives writable stat storage and only borrows the descriptor.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_size != PAGE_LEN as libc::off_t {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    Ok(())
+}
+
+fn validate_pipe_fd(fd: BorrowedFd<'_>, expected_accmode: libc::c_int) -> io::Result<()> {
+    // SAFETY: libc::stat contains only fields with valid all-zero representations.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat receives writable stat storage and only borrows the descriptor.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    // SAFETY: F_GETFL takes no extra arguments and only inspects the live fd.
+    let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if fl < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (fl & libc::O_ACCMODE) != expected_accmode {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    Ok(())
+}
+
 pub struct CrossEventFd {
     backing_fd: OwnedFd,
     read_fd: std::fs::File,
@@ -51,7 +94,18 @@ unsafe impl Send for CrossEventFd {}
 unsafe impl Sync for CrossEventFd {}
 
 fn map_shared(fd: BorrowedFd<'_>) -> io::Result<NonNull<EventFdShared>> {
-    // SAFETY: regular 4096-byte file mapped MAP_SHARED read/write.
+    // Validate regular file + minimum length before mmap so a truncated or
+    // non-regular fd received over SCM_RIGHTS can never trigger SIGBUS.
+    // SAFETY: libc::stat contains only fields with valid all-zero representations.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat receives writable stat storage and only borrows the descriptor.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_size < PAGE_LEN as libc::off_t {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    // SAFETY: regular file of at least PAGE_LEN bytes mapped MAP_SHARED read/write.
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -80,7 +134,17 @@ impl CrossEventFd {
         Self::new_with_id(0, initval, flags)
     }
 
+    /// Create a process-local `CrossEventFd` with a unique non-zero ID stamped
+    /// into its shared backing page so `probe_backing_fd()` recognizes it on
+    /// peer-to-peer `SCM_RIGHTS` and Binder transfers with zero manager RPCs.
+    pub fn new_local(initval: u64, flags: u32) -> io::Result<Self> {
+        Self::new_with_id(next_local_eventfd_id(), initval, flags)
+    }
+
     pub fn new_with_id(id: u64, initval: u64, flags: u32) -> io::Result<Self> {
+        if initval == u64::MAX {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         let backing_fd = wc_unix_ipc::create_private_shm("wc-hl-efd", PAGE_LEN)?;
         // Both ends must travel over SCM_RIGHTS. A coalescing WakePipe cannot
         // export its writer or report EAGAIN for the EPOLLET retry below.
@@ -121,10 +185,27 @@ impl CrossEventFd {
             return None;
         }
         let mut hdr = [0u8; 16];
-        // SAFETY: The output buffer covers the requested byte count at this offset.
-        let n = unsafe { libc::pread(raw_fd, hdr.as_mut_ptr().cast(), hdr.len(), 0) };
-        if n != hdr.len() as isize {
-            return None;
+        let mut read_so_far = 0usize;
+        while read_so_far < hdr.len() {
+            // SAFETY: The output buffer covers the requested byte count at this offset.
+            let n = unsafe {
+                libc::pread(
+                    raw_fd,
+                    hdr[read_so_far..].as_mut_ptr().cast(),
+                    hdr.len() - read_so_far,
+                    read_so_far as libc::off_t,
+                )
+            };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if n == 0 {
+                return None;
+            }
+            read_so_far += n as usize;
         }
         let magic = u64::from_le_bytes(hdr[0..8].try_into().ok()?);
         let id = u64::from_le_bytes(hdr[8..16].try_into().ok()?);
@@ -144,12 +225,55 @@ impl CrossEventFd {
         self.backing_fd.try_clone()
     }
 
+    /// Verify that `candidate_fd` refers to the exact same unlinked regular
+    /// backing inode (`(st_dev, st_ino)`) as this `CrossEventFd`.
+    pub fn matches_backing_fd(&self, candidate_fd: i32) -> bool {
+        if candidate_fd < 0 {
+            return false;
+        }
+        // SAFETY: libc::stat is all-integer POD.
+        let mut st_cand: libc::stat = unsafe { std::mem::zeroed() };
+        let mut st_self: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: both fds are checked non-negative and live for the syscall.
+        if unsafe { libc::fstat(candidate_fd, &mut st_cand) } != 0
+            || unsafe { libc::fstat(self.backing_fd.as_raw_fd(), &mut st_self) } != 0
+        {
+            return false;
+        }
+        (st_cand.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && st_cand.st_dev == st_self.st_dev
+            && st_cand.st_ino == st_self.st_ino
+    }
+
     /// Adopt an existing `CrossEventFd` from three duplicated host descriptors
-    /// (transferred via `SCM_RIGHTS` or `fork`).
+    /// (transferred via `SCM_RIGHTS`, Binder, or `fork`).
+    ///
+    /// Strictly validates that `backing_fd` is an exact `PAGE_LEN`-byte regular
+    /// file stamped with `EVENTFD_MAGIC`, `read_fd` is an `O_RDONLY` FIFO, and
+    /// `write_fd` is an `O_WRONLY` FIFO before mapping or mutating fd flags.
     pub fn from_fds(backing_fd: OwnedFd, read_fd: OwnedFd, write_fd: OwnedFd) -> io::Result<Self> {
-        crate::drm::set_nonblock_cloexec(&read_fd)?;
-        crate::drm::set_nonblock_cloexec(&write_fd)?;
+        validate_backing_fd(backing_fd.as_fd())?;
+        validate_pipe_fd(read_fd.as_fd(), libc::O_RDONLY)?;
+        validate_pipe_fd(write_fd.as_fd(), libc::O_WRONLY)?;
         let shared = map_shared(backing_fd.as_fd())?;
+        // SAFETY: `shared` is freshly mapped for `PAGE_LEN` bytes.
+        let magic = unsafe { shared.as_ref().magic };
+        if magic != EVENTFD_MAGIC {
+            // SAFETY: unmap the exact mapping created by `map_shared` above.
+            unsafe {
+                libc::munmap(shared.as_ptr().cast(), PAGE_LEN);
+            }
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        if let Err(err) = crate::drm::set_nonblock_cloexec(&read_fd)
+            .and_then(|()| crate::drm::set_nonblock_cloexec(&write_fd))
+        {
+            // SAFETY: unmap the exact mapping created by `map_shared` above.
+            unsafe {
+                libc::munmap(shared.as_ptr().cast(), PAGE_LEN);
+            }
+            return Err(err);
+        }
         Ok(Self {
             backing_fd,
             read_fd: read_fd.into(),
@@ -215,7 +339,7 @@ impl CrossEventFd {
         let s = unsafe { self.shared.as_ref() };
         loop {
             let cur = s.counter.load(Ordering::Acquire);
-            if u64::MAX - 1 - cur < val {
+            if (u64::MAX - 1).saturating_sub(cur) < val {
                 return Err(-libc::EAGAIN);
             }
             let next = cur + val;
@@ -507,5 +631,96 @@ mod tests {
 
         pfd[0].revents = 0;
         assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn from_fds_rejects_truncated_and_non_regular_backing_fds_without_sigbus() {
+        // 0-byte regular file must be rejected before mmap (prevents SIGBUS).
+        let empty = wc_unix_ipc::create_private_shm("wc-efd-empty", 0).unwrap();
+        let (r1, w1) = crate::drm::create_nonblock_pipe().unwrap();
+        assert!(CrossEventFd::from_fds(empty, r1, w1).is_err());
+
+        // Under-sized regular file (< PAGE_LEN) must be rejected before mmap.
+        let short = wc_unix_ipc::create_private_shm("wc-efd-short", 64).unwrap();
+        let (r2, w2) = crate::drm::create_nonblock_pipe().unwrap();
+        assert!(CrossEventFd::from_fds(short, r2, w2).is_err());
+
+        // Non-regular fd (pipe) must be rejected cleanly.
+        let (pipe_bad, _pipe_peer) = crate::drm::create_nonblock_pipe().unwrap();
+        let (r3, w3) = crate::drm::create_nonblock_pipe().unwrap();
+        assert!(CrossEventFd::from_fds(pipe_bad, r3, w3).is_err());
+    }
+
+    #[test]
+    fn rejects_u64_max_initval_and_write_never_underflows_on_corrupted_counter() {
+        let err = CrossEventFd::new(u64::MAX, 0).err().expect("u64::MAX must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        let err2 = CrossEventFd::new_with_id(7, u64::MAX, 0)
+            .err()
+            .expect("u64::MAX with id must fail");
+        assert_eq!(err2.raw_os_error(), Some(libc::EINVAL));
+
+        // Even if shared memory is corrupted to u64::MAX externally, write()
+        // must return -EAGAIN instead of panicking on subtraction underflow.
+        let e = CrossEventFd::new(0, 0).unwrap();
+        // SAFETY: `e` owns the live shared page mapping in this test.
+        unsafe {
+            e.shared.as_ref().counter.store(u64::MAX, Ordering::Release);
+        }
+        assert_eq!(e.write(1), Err(-libc::EAGAIN));
+        assert_eq!(e.write(u64::MAX), Err(-libc::EINVAL));
+        assert_eq!(e.write(0), Ok(()));
+    }
+
+    #[test]
+    fn new_local_stamps_nonzero_id_transfers_over_scm_rights_and_from_fds_validates_strictly() {
+        use std::os::unix::net::UnixStream;
+
+        let e1 = CrossEventFd::new_local(5, 0).unwrap();
+        let e2 = CrossEventFd::new_local(0, 0).unwrap();
+        assert_ne!(e1.id(), 0);
+        assert_ne!(e2.id(), 0);
+        assert_ne!(e1.id(), e2.id());
+        assert_eq!(
+            CrossEventFd::probe_backing_fd(e1.backing_raw_fd()),
+            Some(e1.id())
+        );
+
+        // Peer-to-peer 3-FD SCM_RIGHTS transfer over UnixStream::pair with zero manager RPCs.
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let (b, r, w) = e1.try_clone_fds().unwrap();
+        let raw = [b.as_raw_fd(), r.as_raw_fd(), w.as_raw_fd()];
+        crate::protocol::send_frame(tx.as_raw_fd(), b"efd", &raw).unwrap();
+        drop((b, r, w));
+        let (payload, mut recv_fds) = crate::protocol::recv_frame(rx.as_raw_fd()).unwrap();
+        assert_eq!(payload, b"efd");
+        assert_eq!(recv_fds.len(), 3);
+        let rw = recv_fds.pop().unwrap();
+        let rr = recv_fds.pop().unwrap();
+        let rb = recv_fds.pop().unwrap();
+        assert_eq!(CrossEventFd::probe_backing_fd(rb.as_raw_fd()), Some(e1.id()));
+        let adopted = CrossEventFd::from_fds(rb, rr, rw).unwrap();
+        assert_eq!(adopted.try_read().unwrap(), 5);
+        adopted.write(9).unwrap();
+        assert_eq!(e1.try_read().unwrap(), 9);
+
+        // Strict validation: wrong magic in 4096-byte regular file must be rejected.
+        let bad_magic = wc_unix_ipc::create_private_shm("wc-efd-badmagic", PAGE_LEN).unwrap();
+        let (r_ok, w_ok) = crate::drm::create_nonblock_pipe().unwrap();
+        assert!(CrossEventFd::from_fds(bad_magic, r_ok, w_ok).is_err());
+
+        // Oversized regular file (!= PAGE_LEN) must be rejected.
+        let big = wc_unix_ipc::create_private_shm("wc-efd-big", PAGE_LEN * 2).unwrap();
+        let (r_ok2, w_ok2) = crate::drm::create_nonblock_pipe().unwrap();
+        assert!(CrossEventFd::from_fds(big, r_ok2, w_ok2).is_err());
+
+        // Swapped pipe ends (O_WRONLY passed as read_fd, O_RDONLY passed as write_fd) rejected.
+        let (b_sw, r_sw, w_sw) = e1.try_clone_fds().unwrap();
+        assert!(CrossEventFd::from_fds(b_sw, w_sw, r_sw).is_err());
+
+        // Non-FIFO (regular file) passed as read_fd or write_fd rejected.
+        let (b_nf, _r_nf, w_nf) = e1.try_clone_fds().unwrap();
+        let reg_not_pipe = wc_unix_ipc::create_private_shm("wc-efd-regpipe", 16).unwrap();
+        assert!(CrossEventFd::from_fds(b_nf, reg_not_pipe, w_nf).is_err());
     }
 }

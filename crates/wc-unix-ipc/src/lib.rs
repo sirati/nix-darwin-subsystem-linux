@@ -23,6 +23,106 @@ pub use sys::*;
 pub use wake_pipe::*;
 
 use std::io;
+use std::ops::Deref;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+
+/// Reference-counted [`UnixStream`] wrapper supporting concurrent reads and
+/// writes without duplicating the underlying file descriptor via
+/// [`UnixStream::try_clone`].
+#[derive(Debug, Clone)]
+pub struct SharedStream(pub Arc<UnixStream>);
+
+impl SharedStream {
+    pub fn new(stream: UnixStream) -> Self {
+        Self(Arc::new(stream))
+    }
+
+    pub fn into_inner(self) -> Result<UnixStream, Self> {
+        Arc::try_unwrap(self.0).map_err(Self)
+    }
+}
+
+impl From<UnixStream> for SharedStream {
+    fn from(stream: UnixStream) -> Self {
+        Self::new(stream)
+    }
+}
+
+impl From<Arc<UnixStream>> for SharedStream {
+    fn from(stream: Arc<UnixStream>) -> Self {
+        Self(stream)
+    }
+}
+
+impl Deref for SharedStream {
+    type Target = UnixStream;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl io::Read for SharedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
+        (&*self.0).read_vectored(bufs)
+    }
+}
+
+impl io::Read for &SharedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
+        (&*self.0).read_vectored(bufs)
+    }
+}
+
+impl io::Write for SharedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        (&*self.0).write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+impl io::Write for &SharedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        (&*self.0).write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+impl AsRawFd for SharedStream {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl AsFd for SharedStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
 
 fn retry(mut call: impl FnMut() -> libc::c_int) -> io::Result<libc::c_int> {
     loop {
@@ -202,6 +302,182 @@ mod tests {
         assert_eq!(&data, b"abc");
         assert!(create_private_shm("bad\0name", 1).is_err());
         assert!(create_private_shm("too-large", usize::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_ipc_inputs() -> io::Result<()> {
+        let (a, b) = UnixStream::pair()?;
+        // Empty payload with fds must be rejected.
+        assert_eq!(
+            send_with_fds(a.as_fd(), b"", &[b.as_fd()])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // More than MAX_RIGHTS (253) fds must be rejected.
+        let too_many = vec![b.as_fd(); 254];
+        assert_eq!(
+            send_with_fds(a.as_fd(), b"x", &too_many)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // Empty receive buffer must be rejected.
+        assert_eq!(
+            recv_with_fds(b.as_fd(), &mut [], 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // Invalid socket paths (empty, NUL, too long) must be rejected.
+        assert_eq!(
+            bind_unix_socket_0600(std::path::Path::new(""))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            bind_unix_socket_0600(std::path::Path::new("/tmp/bad\0sock"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let long_path = format!("/tmp/{}", "a".repeat(256));
+        assert_eq!(
+            bind_unix_socket_0600(std::path::Path::new(&long_path))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_stream_concurrent_rw_without_fd_duplication() -> io::Result<()> {
+        let (a, b) = UnixStream::pair()?;
+        let shared = SharedStream::new(a);
+        let base_fd = shared.as_raw_fd();
+        let mut reader = shared.clone();
+        let mut writer = shared.clone();
+        assert_eq!(reader.as_raw_fd(), base_fd);
+        assert_eq!(writer.as_raw_fd(), base_fd);
+        assert_eq!(reader.as_fd().as_raw_fd(), base_fd);
+        assert_eq!(writer.as_fd().as_raw_fd(), base_fd);
+
+        let mut peer_read = SharedStream::from(b);
+        let mut peer_write = peer_read.clone();
+        assert_eq!(peer_read.as_raw_fd(), peer_write.as_raw_fd());
+
+        // `into_inner` fails while clones are alive.
+        let shared = shared.into_inner().unwrap_err();
+        assert_eq!(shared.as_raw_fd(), base_fd);
+
+        let payload_ab: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        let payload_ba: Vec<u8> = (0..64 * 1024).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let expected_ab = payload_ab.clone();
+        let expected_ba = payload_ba.clone();
+        let len_ab = expected_ab.len();
+        let len_ba = expected_ba.len();
+
+        let t_reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut got = vec![0u8; len_ba];
+            reader.read_exact(&mut got)?;
+            Ok(got)
+        });
+        let t_peer_reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut got = vec![0u8; len_ab];
+            peer_read.read_exact(&mut got)?;
+            Ok(got)
+        });
+        let t_peer_writer = std::thread::spawn(move || -> io::Result<()> {
+            peer_write.write_all(&payload_ba)?;
+            peer_write.flush()
+        });
+
+        writer.write_all(&payload_ab)?;
+        writer.flush()?;
+
+        t_peer_writer.join().unwrap()?;
+        assert_eq!(t_reader.join().unwrap()?, expected_ba);
+        assert_eq!(t_peer_reader.join().unwrap()?, expected_ab);
+
+        // Dropping writer leaves `shared` as the sole owner so `into_inner` succeeds.
+        drop(writer);
+        let recovered = shared.into_inner().unwrap();
+        assert_eq!(recovered.as_raw_fd(), base_fd);
+        Ok(())
+    }
+
+    #[test]
+    fn raise_nofile_limit_in_child_process() -> io::Result<()> {
+        const CHILD_ENV: &str = "WC_UNIX_IPC_RLIMIT_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let mut orig = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: orig is a writable rlimit struct.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig) }, 0);
+            let orig_max: u64 = orig.rlim_max;
+
+            // Lower soft limit to 256 while keeping hard limit intact.
+            let lowered = libc::rlimit {
+                rlim_cur: 256u64.min(orig_max),
+                rlim_max: orig.rlim_max,
+            };
+            // SAFETY: lowered.rlim_cur <= lowered.rlim_max.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+
+            let raised = raise_nofile_limit(65_536)?;
+            let expected_floor = 4096u64.min(orig_max);
+            assert!(
+                raised >= expected_floor,
+                "expected raised limit >= {expected_floor}, got {raised} (orig_max={orig_max})"
+            );
+            let mut after = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: after is a writable rlimit struct.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut after) }, 0);
+            assert_eq!(after.rlim_cur, raised);
+
+            // Calling again with the same target is idempotent.
+            assert_eq!(raise_nofile_limit(65_536)?, raised);
+
+            // Calling with a smaller desired limit must never lower rlim_cur.
+            assert_eq!(raise_nofile_limit(1024)?, raised);
+            // SAFETY: after is a writable rlimit struct.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut after) }, 0);
+            assert_eq!(after.rlim_cur, raised);
+
+            // Lower hard limit to 512 and soft to 256; raise must clamp to 512 without failing.
+            let tight_max = 512u64.min(orig_max);
+            let tight = libc::rlimit {
+                rlim_cur: 256u64.min(tight_max),
+                rlim_max: tight_max,
+            };
+            // SAFETY: tight.rlim_cur <= tight.rlim_max <= orig.rlim_max.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &tight) }, 0);
+            assert_eq!(raise_nofile_limit(65_536)?, tight_max);
+            // Calling again when cur == max must remain Ok(tight_max).
+            assert_eq!(raise_nofile_limit(65_536)?, tight_max);
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe()?;
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("tests::raise_nofile_limit_in_child_process")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "child rlimit test failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 }

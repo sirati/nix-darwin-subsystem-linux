@@ -37,9 +37,9 @@ pub use netdev_ioctl::{
     SIOCSIFFLAGS, SOL_IP, SOL_IPV6, XT_GETINFO_SIZE, XT_TABLE_MAXNAMELEN,
 };
 pub use socket_broker::{
-    DenyHostGateway, HostForwardContext, HostGatewayCall, HostNetGateway, HostSocketHandle,
-    RecordingHostGateway, ShutdownHow, SockDomain, SockType, StdHostNetGateway, VirtDatagram,
-    VirtSockId, VirtSocketRouter, VirtStream,
+    is_loopback_or_unspecified_ip, DenyHostGateway, HostForwardContext, HostGatewayCall,
+    HostNetGateway, HostSocketHandle, RecordingHostGateway, ShutdownHow, SockDomain, SockType,
+    StdHostNetGateway, VirtDatagram, VirtSockId, VirtSocketRouter, VirtStream,
 };
 pub use switch::{
     AuditCounters, DeliveredPacket, Packet, PacketPayload, RouteOutcome, VirtSwitch,

@@ -11,7 +11,9 @@ hlCross.overrideAttrs (old: {
   src = import ./source.nix;
   patches = (old.patches or [ ]) ++ runtimeInputs.patches;
   postPatch = (old.postPatch or "") + "\n" +
-    lib.concatMapStringsSep "\n" (source: "cp ${source} src/${builtins.baseNameOf source}") runtimeInputs.sources;
+    lib.concatMapStringsSep "\n" (source:
+      "cp -- ${lib.escapeShellArg (toString source)} ${lib.escapeShellArg "src/${builtins.baseNameOf source}"}"
+    ) runtimeInputs.sources;
   WC_HYPERLINUX_LIB = "${backend}/lib/libwc_hyperlinux.a";
   # Preserve upstream signing after the final linked binary is installed.
   dontStrip = true;

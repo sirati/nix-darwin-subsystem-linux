@@ -1,5 +1,9 @@
 //! PATH translation ABI. All counts are element counts. Output lengths exclude NUL.
-use crate::{WcHlHostBindMount, container::write_c_string_out, ffi_check::*};
+use crate::{
+    WcHlHostBindMount,
+    container::{validate_c_string_out_args, write_c_string_out},
+    ffi_check::*,
+};
 use std::{ffi::c_char, io, panic, path::Path};
 use wc_hl_container::{
     binfmt::mirror::{HlSpec, Mirror, reverse_path},
@@ -48,6 +52,7 @@ pub unsafe extern "C" fn wc_hl_binfmt_translate_path(
     out_len: *mut usize,
 ) -> i32 {
     guard(|| {
+        validate_c_string_out_args(buf, cap, out_len)?;
         // SAFETY: caller provides readable strings and counted arrays. Helpers check
         // nullability, alignment, byte limits and UTF-8 before returning views.
         let (root, trampoline, spec, pairs, binds) = unsafe {
@@ -103,6 +108,7 @@ pub unsafe extern "C" fn wc_hl_binfmt_reverse_path(
     out_len: *mut usize,
 ) -> i32 {
     guard(|| {
+        validate_c_string_out_args(buf, cap, out_len)?;
         // SAFETY: caller supplies readable C strings. Both scans are bounded.
         let (root, path) = unsafe {
             (

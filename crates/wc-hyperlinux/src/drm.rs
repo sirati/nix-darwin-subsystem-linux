@@ -335,6 +335,18 @@ impl DrmRuntime {
         if backing_fd < 0 {
             return Err(libc::EBADF);
         }
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `backing_fd >= 0` is checked above and `st` is writable.
+        if unsafe { libc::fstat(backing_fd, st.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EBADF));
+        }
+        // SAFETY: `fstat` succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        if !crate::is_mappable_file_stat(&st) || st.st_size < 0 {
+            return Err(libc::EINVAL);
+        }
         if self.shared.dumb_buffer_by_gem_id(gem_id).is_none() {
             return Err(libc::ENOENT);
         }
@@ -534,7 +546,7 @@ struct RemoteState {
     fh: u64,
     kind: DrmNodeKind,
     wake_rfd: OwnedFd,
-    transfer_fd: OwnedFd,
+    transfer_fd: Option<OwnedFd>,
     token_fd_fn: RemoteTokenFdSlot,
     adopt_export_fn: RemoteAdoptExportSlot,
 }
@@ -561,7 +573,11 @@ fn header(uid: u32, pid: u32) -> InHeader {
 }
 
 fn pos_errno(rc: i32) -> i32 {
-    rc.checked_abs().unwrap_or(libc::EIO)
+    if rc == 0 {
+        libc::EIO
+    } else {
+        rc.checked_abs().unwrap_or(libc::EIO)
+    }
 }
 
 fn errno(f: impl FnOnce() -> Result<i32, i32>) -> i32 {
@@ -619,7 +635,7 @@ unsafe fn open_kind_ffi(kind: DrmNodeKind, uid: u32, pid: u32, out: *mut *mut Op
                 fh,
                 kind,
                 wake_rfd,
-                transfer_fd,
+                transfer_fd: Some(transfer_fd),
                 token_fd_fn: RemoteTokenFdSlot {
                     func: None,
                     context: std::ptr::null_mut(),
@@ -637,10 +653,100 @@ unsafe fn open_kind_ffi(kind: DrmNodeKind, uid: u32, pid: u32, out: *mut *mut Op
     })
 }
 
-/// Attach to an existing cross-box DRM handle `fh` transferred via `SCM_RIGHTS`
-/// (`DevTransferHeader`). Returns `0` on success, writing `*out_handle`,
-/// `*out_is_primary` (`1` for card0, `0` for renderD128), `*out_wake_fd`, and
-/// `*out_transfer_fd`.
+/// Attach to an existing cross-box DRM handle `fh` proving possession of
+/// `transfer_fd` received via `SCM_RIGHTS` (`DevTransferHeader`). Locally
+/// duplicates `transfer_fd` (`FD_CLOEXEC`) into `RemoteState.transfer_fd` and
+/// `*out_transfer_fd` so re-transfer works without retaining `transfer_fd` in
+/// `wc-hl-manager` (Trap #7/#8).
+///
+/// # Safety
+/// All non-null output pointers must be aligned, writable, and non-overlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wc_hl_drm_attach_fd(
+    fh: u64,
+    transfer_fd: i32,
+    out_handle: *mut *mut Open,
+    out_is_primary: *mut i32,
+    out_wake_fd: *mut i32,
+    out_transfer_fd: *mut i32,
+) -> i32 {
+    let ranges = match (
+        ffi_check::byte_range(out_handle.cast_const(), 1),
+        ffi_check::opt_ptr_range(out_is_primary.cast_const()),
+        ffi_check::byte_range(out_wake_fd.cast_const(), 1),
+        ffi_check::byte_range(out_transfer_fd.cast_const(), 1),
+    ) {
+        (Ok(r0), Ok(r1), Ok(r2), Ok(r3)) => [r0, r1, r2, r3],
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+            return e;
+        }
+    };
+    if let Err(e) = ffi_check::non_overlapping_ranges(&ranges) {
+        return e;
+    }
+    // SAFETY: `non_overlapping_ranges` proved all outputs are disjoint;
+    // `out_mut`/`opt_out_mut` check non-null and alignment, and caller guarantees
+    // writable storage.
+    let (handle_slot, mut primary_slot, wake_slot, xfer_slot) = match (
+        unsafe { ffi_check::out_mut(out_handle) },
+        unsafe { ffi_check::opt_out_mut(out_is_primary) },
+        unsafe { ffi_check::out_mut(out_wake_fd) },
+        unsafe { ffi_check::out_mut(out_transfer_fd) },
+    ) {
+        (Ok(h), Ok(p), Ok(w), Ok(x)) => (h, p, w, x),
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+            return e;
+        }
+    };
+    *handle_slot = std::ptr::null_mut();
+    if let Some(p) = primary_slot.as_deref_mut() {
+        *p = 0;
+    }
+    *wake_slot = -1;
+    *xfer_slot = -1;
+    if transfer_fd < 0 {
+        return -libc::EBADF;
+    }
+
+    errno(|| {
+        // Duplicate `transfer_fd` locally BEFORE incrementing broker refcount
+        // so EMFILE never leaks a daemon ref and both `RemoteState.transfer_fd`
+        // and `*out_transfer_fd` preserve re-transfer.
+        let local_xfer = dup_cloexec(transfer_fd)?;
+        let ret_xfer = dup_cloexec(transfer_fd)?;
+        let (kind, wake_rfd) =
+            crate::container::with_client(|c| c.drm_attach_with_fd(fh, transfer_fd))
+                .map_err(pos_errno)?;
+        // Construct `RemoteState` immediately so that if `dup_cloexec` on
+        // `wake_rfd` fails, `RemoteState::drop` balances `drm_close(fh)`.
+        let state = RemoteState {
+            fh,
+            kind,
+            wake_rfd,
+            transfer_fd: Some(local_xfer),
+            token_fd_fn: RemoteTokenFdSlot {
+                func: None,
+                context: std::ptr::null_mut(),
+            },
+            adopt_export_fn: RemoteAdoptExportSlot {
+                func: None,
+                context: std::ptr::null_mut(),
+            },
+        };
+        let ret_wake = dup_cloexec(state.wake_rfd.as_raw_fd())?;
+        let open = Open(Mutex::new(OpenInner::Remote(state)));
+        *handle_slot = Box::into_raw(Box::new(open));
+        if let Some(p) = primary_slot {
+            *p = i32::from(kind == DrmNodeKind::Primary);
+        }
+        *wake_slot = ret_wake.into_raw_fd();
+        *xfer_slot = ret_xfer.into_raw_fd();
+        Ok(0)
+    })
+}
+
+/// Attach to an existing cross-box DRM handle `fh` on the same connection
+/// (cross-connection callers must use [`wc_hl_drm_attach_fd`] with `transfer_fd`).
 ///
 /// # Safety
 /// All non-null output pointers must be aligned, writable, and non-overlapping.
@@ -688,16 +794,15 @@ pub unsafe extern "C" fn wc_hl_drm_attach(
     *xfer_slot = -1;
 
     errno(|| {
-        let (kind, wake_rfd, transfer_fd) =
+        let (kind, wake_rfd) =
             crate::container::with_client(|c| c.drm_attach(fh)).map_err(pos_errno)?;
-        // Construct `RemoteState` immediately so that if either `dup_cloexec`
-        // fails (e.g. `EMFILE`), `RemoteState::drop` balances the daemon-side
-        // refcount via `drm_close(fh)`.
+        // Construct `RemoteState` immediately so that if `dup_cloexec` fails
+        // (e.g. `EMFILE`), `RemoteState::drop` balances `drm_close(fh)`.
         let state = RemoteState {
             fh,
             kind,
             wake_rfd,
-            transfer_fd,
+            transfer_fd: None,
             token_fd_fn: RemoteTokenFdSlot {
                 func: None,
                 context: std::ptr::null_mut(),
@@ -708,14 +813,13 @@ pub unsafe extern "C" fn wc_hl_drm_attach(
             },
         };
         let ret_wake = dup_cloexec(state.wake_rfd.as_raw_fd())?;
-        let ret_xfer = dup_cloexec(state.transfer_fd.as_raw_fd())?;
         let open = Open(Mutex::new(OpenInner::Remote(state)));
         *handle_slot = Box::into_raw(Box::new(open));
         if let Some(p) = primary_slot {
             *p = i32::from(kind == DrmNodeKind::Primary);
         }
         *wake_slot = ret_wake.into_raw_fd();
-        *xfer_slot = ret_xfer.into_raw_fd();
+        *xfer_slot = -1;
         Ok(0)
     })
 }
@@ -757,7 +861,10 @@ pub unsafe extern "C" fn wc_hl_drm_export_transfer_fd(handle: *mut Open) -> i32 
     errno(|| {
         let guard = open.0.lock().map_err(|_| libc::EIO)?;
         match &*guard {
-            OpenInner::Remote(r) => Ok(dup_cloexec(r.transfer_fd.as_raw_fd())?.into_raw_fd()),
+            OpenInner::Remote(r) => match r.transfer_fd.as_ref() {
+                Some(tfd) => Ok(dup_cloexec(tfd.as_raw_fd())?.into_raw_fd()),
+                None => Err(libc::EOPNOTSUPP),
+            },
             OpenInner::Local(_) => Err(libc::ENOTCONN),
         }
     })
@@ -894,14 +1001,17 @@ fn read_guest_iovs(cb: &Callbacks, inputs: &[IoVec]) -> Result<Vec<u8>, i32> {
     let mut data = Vec::new();
     for v in inputs {
         let len = usize::try_from(v.len).map_err(|_| libc::EOVERFLOW)?;
-        if len > MAX_IOCTL_IOV_LEN || data.len() + len > MAX_IOCTL_TOTAL_LEN {
+        let Some(new_len) = data.len().checked_add(len) else {
+            return Err(libc::E2BIG);
+        };
+        if len > MAX_IOCTL_IOV_LEN || new_len > MAX_IOCTL_TOTAL_LEN {
             return Err(libc::E2BIG);
         }
         if len == 0 {
             continue;
         }
         let off = data.len();
-        data.resize(off + len, 0);
+        data.resize(new_len, 0);
         // SAFETY: `cb` is valid for this synchronous ioctl call and `data[off..]`
         // has `len == v.len` writable bytes.
         let r = unsafe { (cb.read)(cb.context, v.base, data[off..].as_mut_ptr(), v.len) };
@@ -915,7 +1025,8 @@ fn read_guest_iovs(cb: &Callbacks, inputs: &[IoVec]) -> Result<Vec<u8>, i32> {
 fn write_guest_iovs(cb: &Callbacks, outputs: &[IoVec], data: &[u8]) -> Result<(), i32> {
     let mut off = 0usize;
     for v in outputs {
-        let n = (v.len as usize).min(data.len().saturating_sub(off));
+        let v_len = usize::try_from(v.len).unwrap_or(usize::MAX);
+        let n = v_len.min(data.len().saturating_sub(off));
         if n > 0 {
             // SAFETY: `cb` is valid for this synchronous ioctl call and `data[off..off+n]`
             // is readable for `n` bytes.
@@ -961,6 +1072,7 @@ fn ioctl_remote(
     cb: &Callbacks,
 ) -> Result<i32, i32> {
     let nr = ioc_nr(cmd);
+    let is_drm_base = dwsl_drm::drm::ioc_type(cmd) == dwsl_drm::drm::DRM_IOCTL_BASE;
     let mut inputs: Vec<IoVec> = Vec::new();
     let mut outputs: Vec<IoVec> = Vec::new();
     for _ in 0..8 {
@@ -975,7 +1087,7 @@ fn ioctl_remote(
 
         let mut prime_token = Vec::new();
         let mut prime_host_fd: Option<OwnedFd> = None;
-        if nr == DRM_PRIME_FD_TO_HANDLE && data.len() == 12 {
+        if is_drm_base && nr == DRM_PRIME_FD_TO_HANDLE && data.len() == 12 {
             let guest_fd = i32::from_ne_bytes(data[8..12].try_into().map_err(|_| libc::EINVAL)?);
             let mut tok_buf = [0u8; 448];
             if let Some(f) = remote.token_fd_fn.func {
@@ -1239,7 +1351,8 @@ pub unsafe extern "C" fn wc_hl_drm_ioctl(
                 };
                 drop(clear);
 
-                if matches!(reply, IoctlReply::Done { .. })
+                if is_drm_base
+                    && matches!(reply, IoctlReply::Done { .. })
                     && matches!(
                         nr,
                         DRM_GEM_CLOSE
@@ -1298,7 +1411,7 @@ pub unsafe extern "C" fn wc_hl_drm_ioctl(
                             )
                         };
                         if gfd < 0 {
-                            return Err(-gfd);
+                            return Err(pos_errno(gfd));
                         }
                         data[8..12].copy_from_slice(&gfd.to_ne_bytes());
                     }
@@ -1397,10 +1510,24 @@ pub unsafe extern "C" fn wc_hl_drm_poll_events(handle: *mut Open, wake_fd: i32) 
             };
             match &*guard {
                 OpenInner::Local(state) => {
-                    if wake_fd >= 0
-                        && let Ok(mut pipes) = state.runtime.wake_pipes.lock()
-                    {
-                        pipes.insert(state.fh, wake_fd);
+                    if wake_fd >= 0 {
+                        // Validate that `wake_fd` is open and non-blocking so
+                        // `PipeEventNotifier::on_events_ready` can never block
+                        // while holding `SharedDrm` + `wake_pipes` locks.
+                        // SAFETY: `F_GETFL` takes no pointers; invalid descriptors return -1.
+                        let fl = unsafe { libc::fcntl(wake_fd, libc::F_GETFL) };
+                        let ok = if fl < 0 {
+                            false
+                        } else if (fl & libc::O_NONBLOCK) != 0 {
+                            true
+                        } else {
+                            // SAFETY: `wake_fd` is a valid open descriptor (`fl >= 0`);
+                            // setting `O_NONBLOCK` prevents blocking under DRM locks.
+                            unsafe { libc::fcntl(wake_fd, libc::F_SETFL, fl | libc::O_NONBLOCK) == 0 }
+                        };
+                        if ok && let Ok(mut pipes) = state.runtime.wake_pipes.lock() {
+                            pipes.insert(state.fh, wake_fd);
+                        }
                     }
                     return state.node.poll_events(state.fh);
                 }
@@ -2455,6 +2582,95 @@ mod tests {
     }
 
     #[test]
+    fn drm_hardening_guards_pos_errno_backing_type_and_nonblock_wake_pipe() {
+        let _guard = FFI_TEST_LOCK.lock().unwrap();
+
+        // `pos_errno` handles `i32::MIN` without overflow and never returns 0.
+        assert_eq!(pos_errno(i32::MIN), libc::EIO);
+        assert_eq!(pos_errno(0), libc::EIO);
+        assert_eq!(pos_errno(-libc::EINVAL), libc::EINVAL);
+
+        // Non-mappable fds (`/dev/null` char device and pipe) must be rejected
+        // by `wc_hl_drm_dumb_attach_backing_fd` with -EINVAL.
+        let dev_null = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(
+            // SAFETY: `dev_null` is a valid open fd; null `out_fd` is permitted.
+            unsafe { wc_hl_drm_dumb_attach_backing_fd(1, dev_null.as_raw_fd(), std::ptr::null_mut()) },
+            -libc::EINVAL
+        );
+
+        let mut pipefd = [-1i32; 2];
+        // SAFETY: `pipefd` is a valid writable 2-element array for `pipe(2)`.
+        assert_eq!(unsafe { libc::pipe(pipefd.as_mut_ptr()) }, 0);
+        // SAFETY: `pipefd` holds freshly created descriptors owned by this test.
+        let pipe_r = unsafe { OwnedFd::from_raw_fd(pipefd[0]) };
+        // SAFETY: `pipefd[1]` is a freshly created descriptor owned by this test.
+        let pipe_w = unsafe { OwnedFd::from_raw_fd(pipefd[1]) };
+        assert_eq!(
+            // SAFETY: `pipe_w` is an open pipe fd; pipes are non-mappable -> -EINVAL.
+            unsafe { wc_hl_drm_dumb_attach_backing_fd(1, pipe_w.as_raw_fd(), std::ptr::null_mut()) },
+            -libc::EINVAL
+        );
+
+        // Registering a blocking pipe with `wc_hl_drm_poll_events` upgrades it to
+        // O_NONBLOCK so PipeEventNotifier cannot deadlock while holding locks.
+        let mut card: *mut Open = std::ptr::null_mut();
+        // SAFETY: `card` is aligned and writable.
+        assert_eq!(unsafe { wc_hl_drm_open_primary(1000, 400, &mut card) }, 0);
+        // SAFETY: `card` is live and `pipe_w` stays open until after `wc_hl_drm_release`.
+        let _ = unsafe { wc_hl_drm_poll_events(card, pipe_w.as_raw_fd()) };
+        // SAFETY: `pipe_w` is a valid open fd.
+        let flags = unsafe { libc::fcntl(pipe_w.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0 && (flags & libc::O_NONBLOCK) != 0);
+
+        // Prime exporter returning `i32::MIN` must map cleanly to `-EIO` without panic.
+        unsafe extern "C" fn export_i32_min(
+            _ctx: *mut c_void,
+            _pid: u32,
+            _gem_id: u64,
+            _is_dumb: u8,
+            _flags: u32,
+            _token_bytes: *const u8,
+            _token_len: u64,
+            _dumb_offset: u64,
+            _dumb_size: u64,
+        ) -> i32 {
+            i32::MIN
+        }
+        assert_eq!(
+            // SAFETY: `card` is live; callback does not use `context`.
+            unsafe { wc_hl_drm_set_prime_exporter(card, Some(export_i32_min), std::ptr::null_mut()) },
+            0
+        );
+        let mut guest = MockGuest::new();
+        guest.put_u32(64, 64);
+        guest.put_u32(68, 64);
+        guest.put_u32(72, 32);
+        guest.put_u32(76, 0);
+        let cb = guest.callbacks();
+        assert_eq!(
+            // SAFETY: `card` is live and `cb` borrows `guest`.
+            unsafe { wc_hl_drm_ioctl(card, 1000, 400, IOCTL_MODE_CREATE_DUMB, 64, cb) },
+            0
+        );
+        let handle = guest.get_u32(80);
+        guest.put_u32(128, handle);
+        guest.put_u32(132, 0);
+        guest.put_u32(136, 0);
+        let cb = guest.callbacks();
+        assert_eq!(
+            // SAFETY: `card` is live and `cb` borrows `guest`.
+            unsafe { wc_hl_drm_ioctl(card, 1000, 400, IOCTL_PRIME_HANDLE_TO_FD, 128, cb) },
+            -libc::EIO
+        );
+
+        // SAFETY: `card` is uniquely owned and released once.
+        unsafe { wc_hl_drm_release(card) };
+        drop(pipe_w);
+        drop(pipe_r);
+    }
+
+    #[test]
     fn ffi_cross_box_drm_transfer_prime_dumb_evdev_and_uevent_roundtrip() {
         use std::ffi::CString;
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -2519,24 +2735,32 @@ mod tests {
         assert_eq!(kind, 1); // DevTransferKind::DrmPrimary
         assert_eq!((major, minor), (226, 0));
         assert!(fh > 0);
-        // SAFETY: `xfer1` and `wake1` are caller-owned descriptors exported above.
-        unsafe {
-            libc::close(xfer1);
-            libc::close(wake1);
-        }
-
         let mut card2: *mut Open = std::ptr::null_mut();
         let mut is_primary = 0i32;
         let mut wake2 = -1i32;
         let mut xfer2 = -1i32;
         assert_eq!(
-            // SAFETY: all four out pointers are aligned, writable, and disjoint.
-            unsafe { wc_hl_drm_attach(fh, &mut card2, &mut is_primary, &mut wake2, &mut xfer2) },
+            // SAFETY: all four out pointers are aligned, writable, and disjoint;
+            // `xfer1` is a live transfer token fd.
+            unsafe {
+                wc_hl_drm_attach_fd(fh, xfer1, &mut card2, &mut is_primary, &mut wake2, &mut xfer2)
+            },
             0
         );
+        // SAFETY: `xfer1` and `wake1` are caller-owned descriptors exported above.
+        unsafe {
+            libc::close(xfer1);
+            libc::close(wake1);
+        }
         assert_eq!(is_primary, 1);
         assert!(wake2 >= 0);
         assert!(xfer2 >= 0);
+        // Verify re-transfer works from attached handle via RemoteState.transfer_fd.
+        // SAFETY: `card2` is a live attached handle with locally dup'd `transfer_fd`.
+        let re_xfer = unsafe { wc_hl_drm_export_transfer_fd(card2) };
+        assert!(re_xfer >= 0);
+        // SAFETY: caller-owned exported descriptor.
+        unsafe { libc::close(re_xfer) };
         assert_eq!(daemon.drm().lock().unwrap().refs_for(fh), Some(2));
 
         // 2. Dumb buffer create + MAP_DUMB + single-RPC wc_hl_drm_dumb_mmap on attached handle.
@@ -2610,10 +2834,12 @@ mod tests {
         let mut ev_wake2 = -1i32;
         let mut ev_xfer2 = -1i32;
         assert_eq!(
-            // SAFETY: all three out pointers are aligned, writable, and disjoint.
+            // SAFETY: all three out pointers are aligned, writable, and disjoint;
+            // `ev_xfer1` is a live transfer token fd.
             unsafe {
-                crate::container::wc_hl_evdev_attach(
+                crate::container::wc_hl_evdev_attach_fd(
                     ev_id,
+                    ev_xfer1,
                     &mut ev_kind2,
                     &mut ev_wake2,
                     &mut ev_xfer2,
@@ -2622,6 +2848,8 @@ mod tests {
             0
         );
         assert_eq!(ev_kind2, 0);
+        assert!(ev_wake2 >= 0);
+        assert!(ev_xfer2 >= 0);
 
         let mut ver_bytes = [0u8; 4];
         let mut out_len = 0usize;
@@ -3132,8 +3360,31 @@ mod tests {
         let mut card: *mut Open = std::ptr::null_mut();
         // SAFETY: `card` is a valid writable out-pointer slot.
         assert_eq!(unsafe { wc_hl_drm_open_primary(0, 300, &mut card) }, 0);
-
+        // SAFETY: `card` is a live remote DRM handle.
+        let xfer = unsafe { wc_hl_drm_export_transfer_fd(card) };
+        assert!(xfer >= 0);
+        let mut fh = 0u64;
+        assert_eq!(
+            // SAFETY: `xfer` is open and `fh` is aligned and writable.
+            unsafe {
+                crate::container::wc_hl_dev_probe_transfer_fd(
+                    xfer,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut fh,
+                )
+            },
+            1
+        );
         let (_dumb_handle, mmap_offset, atomic_off) = setup_atomic_dumb_state(card, &guest_lock);
+
+        // Keep `xfer` open so the two worker-thread connections prove possession
+        // via `wc_hl_drm_attach_fd` (since `TEST_CLIENT` is thread-local).
+        // SAFETY: `card` is a live remote DRM handle.
+        assert_eq!(unsafe { wc_hl_drm_transfer_ref(card, 1) }, 0);
+        // SAFETY: `card` is a live remote DRM handle.
+        assert_eq!(unsafe { wc_hl_drm_transfer_ref(card, 1) }, 0);
 
         const ITERS: usize = 1000;
         let barrier = Arc::new(Barrier::new(2));
@@ -3151,6 +3402,30 @@ mod tests {
             let cs = CString::new(sock_a.to_str().unwrap()).unwrap();
             // SAFETY: `cs` is a valid NUL-terminated CString.
             assert_eq!(unsafe { crate::container::wc_hl_container_connect(cs.as_ptr()) }, 1);
+            // Under `#[cfg(test)]`, `TEST_CLIENT` is thread-local so each thread opens
+            // its own daemon connection; attach `fh` on this connection with `xfer` proof.
+            let mut attached: *mut Open = std::ptr::null_mut();
+            let mut wake_fd = -1i32;
+            let mut xfer_fd = -1i32;
+            assert_eq!(
+                // SAFETY: all out pointers are disjoint, aligned, and writable; `xfer` stays open until join.
+                unsafe {
+                    wc_hl_drm_attach_fd(
+                        fh,
+                        xfer,
+                        &mut attached,
+                        std::ptr::null_mut(),
+                        &mut wake_fd,
+                        &mut xfer_fd,
+                    )
+                },
+                0
+            );
+            // SAFETY: `wake_fd` and `xfer_fd` are caller-owned descriptors returned above.
+            unsafe {
+                libc::close(wake_fd);
+                libc::close(xfer_fd);
+            }
             let card_handle = card_send;
             let mem_lock = guest_ptr;
             b_a.wait();
@@ -3169,6 +3444,8 @@ mod tests {
                 // SAFETY: `backing_fd` is caller-owned from `wc_hl_drm_dumb_mmap`.
                 unsafe { libc::close(backing_fd) };
             }
+            // SAFETY: `attached` is uniquely owned by this thread and released once.
+            unsafe { wc_hl_drm_release(attached) };
             let _ = tx_a.send("thread_a");
         });
 
@@ -3181,6 +3458,28 @@ mod tests {
             let cs = CString::new(sock_b.to_str().unwrap()).unwrap();
             // SAFETY: `cs` is a valid NUL-terminated CString.
             assert_eq!(unsafe { crate::container::wc_hl_container_connect(cs.as_ptr()) }, 1);
+            let mut attached: *mut Open = std::ptr::null_mut();
+            let mut wake_fd = -1i32;
+            let mut xfer_fd = -1i32;
+            assert_eq!(
+                // SAFETY: all out pointers are disjoint, aligned, and writable; `xfer` stays open until join.
+                unsafe {
+                    wc_hl_drm_attach_fd(
+                        fh,
+                        xfer,
+                        &mut attached,
+                        std::ptr::null_mut(),
+                        &mut wake_fd,
+                        &mut xfer_fd,
+                    )
+                },
+                0
+            );
+            // SAFETY: `wake_fd` and `xfer_fd` are caller-owned descriptors returned above.
+            unsafe {
+                libc::close(wake_fd);
+                libc::close(xfer_fd);
+            }
             let card_handle = card_send;
             let mem_lock = guest_ptr;
             let cb = Callbacks {
@@ -3198,6 +3497,8 @@ mod tests {
                 };
                 assert_eq!(rc, 0);
             }
+            // SAFETY: `attached` is uniquely owned by this thread and released once.
+            unsafe { wc_hl_drm_release(attached) };
             let _ = tx_b.send("thread_b");
         });
 
@@ -3209,10 +3510,231 @@ mod tests {
         }
         t_a.join().unwrap();
         t_b.join().unwrap();
+        // SAFETY: both worker threads joined; `xfer` is caller-owned and closed once.
+        unsafe { libc::close(xfer) };
 
         // SAFETY: both worker threads joined; `card` is uniquely owned and released once.
         unsafe { wc_hl_drm_release(card) };
         assert_eq!(daemon.drm().lock().unwrap().open_count(), 0);
         drop(daemon);
+    }
+
+    #[test]
+    fn p1_1_p1_2_drm_and_evdev_attach_fd_reject_unauth_and_preserve_retransfer() {
+        use std::ffi::CString;
+        use wc_hl_container::daemon::ContainerDaemon;
+
+        struct DisconnectGuard;
+        impl Drop for DisconnectGuard {
+            fn drop(&mut self) {
+                crate::container::wc_hl_container_disconnect();
+            }
+        }
+
+        let _guard = FFI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "wc-hl-drm-retransfer-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("mgr.sock");
+        let daemon = ContainerDaemon::spawn("retransfer".into(), sock_path.clone()).unwrap();
+
+        let _disc = DisconnectGuard;
+        let c_sock = CString::new(sock_path.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated CString.
+        assert_eq!(
+            unsafe { crate::container::wc_hl_container_connect(c_sock.as_ptr()) },
+            1
+        );
+
+        // Connection 1 (logind): open DRM primary + evdev keyboard and export transfer FDs.
+        let mut card1: *mut Open = std::ptr::null_mut();
+        // SAFETY: valid writable output slot.
+        assert_eq!(unsafe { wc_hl_drm_open_primary(0, 100, &mut card1) }, 0);
+        // SAFETY: `card1` is live.
+        let xfer1 = unsafe { wc_hl_drm_export_transfer_fd(card1) };
+        assert!(xfer1 >= 0);
+        let mut fh = 0u64;
+        assert_eq!(
+            // SAFETY: `xfer1` is open and `fh` is writable.
+            unsafe {
+                crate::container::wc_hl_dev_probe_transfer_fd(
+                    xfer1,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut fh,
+                )
+            },
+            1
+        );
+        // SAFETY: `card1` is live.
+        assert_eq!(unsafe { wc_hl_drm_transfer_ref(card1, 1) }, 0);
+
+        let mut ev_id = 0u64;
+        let mut ev_wake1 = -1i32;
+        let mut ev_xfer1 = -1i32;
+        assert_eq!(
+            // SAFETY: valid disjoint output slots.
+            unsafe {
+                crate::container::wc_hl_evdev_open(0, &mut ev_id, &mut ev_wake1, &mut ev_xfer1)
+            },
+            0
+        );
+        assert_eq!(crate::container::wc_hl_evdev_transfer_ref(ev_id, 1), 0);
+
+        // Connection 2 (compositor on separate thread): unauth attach without transfer_fd
+        // fails with -EPERM even while transfer_ref(+1) is active, while attach_fd succeeds
+        // and produces a locally dup'd out_transfer_fd usable for re-transfer to Connection 3!
+        let sock2 = sock_path.clone();
+        let sock3 = sock_path;
+        let (re_drm_xfer, re_ev_xfer) = std::thread::spawn(move || {
+            let _d2 = DisconnectGuard;
+            let cs = CString::new(sock2.to_str().unwrap()).unwrap();
+            // SAFETY: valid NUL-terminated CString.
+            assert_eq!(
+                unsafe { crate::container::wc_hl_container_connect(cs.as_ptr()) },
+                1
+            );
+
+            // Unauthenticated cross-connection attach MUST fail with -EPERM!
+            let mut bad_card: *mut Open = std::ptr::null_mut();
+            let mut bad_w = -1i32;
+            let mut bad_x = -1i32;
+            assert_eq!(
+                // SAFETY: disjoint writable outputs.
+                unsafe {
+                    wc_hl_drm_attach(fh, &mut bad_card, std::ptr::null_mut(), &mut bad_w, &mut bad_x)
+                },
+                -libc::EPERM
+            );
+            let mut bad_ek = 0u8;
+            assert_eq!(
+                // SAFETY: disjoint writable outputs.
+                unsafe {
+                    crate::container::wc_hl_evdev_attach(ev_id, &mut bad_ek, &mut bad_w, &mut bad_x)
+                },
+                -libc::EPERM
+            );
+
+            // Authenticated attach_fd succeeds and returns a valid locally dup'd xfer fd.
+            let mut card2: *mut Open = std::ptr::null_mut();
+            let mut is_prim = 0i32;
+            let mut wake2 = -1i32;
+            let mut xfer2 = -1i32;
+            assert_eq!(
+                // SAFETY: disjoint writable outputs and live `xfer1`.
+                unsafe {
+                    wc_hl_drm_attach_fd(fh, xfer1, &mut card2, &mut is_prim, &mut wake2, &mut xfer2)
+                },
+                0
+            );
+            assert_eq!(is_prim, 1);
+            assert!(wake2 >= 0 && xfer2 >= 0);
+            // Export from RemoteState.transfer_fd also succeeds for re-transfer!
+            // SAFETY: `card2` is live.
+            let re_drm = unsafe { wc_hl_drm_export_transfer_fd(card2) };
+            assert!(re_drm >= 0);
+            // SAFETY: caller-owned descriptors.
+            unsafe {
+                libc::close(wake2);
+                libc::close(xfer2);
+                wc_hl_drm_release(card2);
+            }
+
+            let mut ev_k2 = 99u8;
+            let mut ev_w2 = -1i32;
+            let mut ev_x2 = -1i32;
+            assert_eq!(
+                // SAFETY: disjoint writable outputs and live `ev_xfer1`.
+                unsafe {
+                    crate::container::wc_hl_evdev_attach_fd(
+                        ev_id, ev_xfer1, &mut ev_k2, &mut ev_w2, &mut ev_x2,
+                    )
+                },
+                0
+            );
+            assert_eq!(ev_k2, 0);
+            assert!(ev_w2 >= 0 && ev_x2 >= 0);
+            // SAFETY: caller-owned wake fd.
+            unsafe { libc::close(ev_w2) };
+            assert_eq!(crate::container::wc_hl_evdev_close(ev_id), 0);
+            (re_drm, ev_x2)
+        })
+        .join()
+        .unwrap();
+
+        // Connection 3: re-transfer using the locally dup'd transfer FDs from Connection 2!
+        std::thread::spawn(move || {
+            let _d3 = DisconnectGuard;
+            let cs = CString::new(sock3.to_str().unwrap()).unwrap();
+            // SAFETY: valid NUL-terminated CString.
+            assert_eq!(
+                unsafe { crate::container::wc_hl_container_connect(cs.as_ptr()) },
+                1
+            );
+            let mut card3: *mut Open = std::ptr::null_mut();
+            let mut is_prim3 = 0i32;
+            let mut wake3 = -1i32;
+            let mut xfer3 = -1i32;
+            assert_eq!(
+                // SAFETY: disjoint outputs and live `re_drm_xfer`.
+                unsafe {
+                    wc_hl_drm_attach_fd(
+                        fh, re_drm_xfer, &mut card3, &mut is_prim3, &mut wake3, &mut xfer3,
+                    )
+                },
+                0
+            );
+            assert_eq!(is_prim3, 1);
+            assert!(wake3 >= 0 && xfer3 >= 0);
+            // SAFETY: caller-owned descriptors and unique handle.
+            unsafe {
+                libc::close(wake3);
+                libc::close(xfer3);
+                libc::close(re_drm_xfer);
+                wc_hl_drm_release(card3);
+            }
+
+            let mut ev_k3 = 99u8;
+            let mut ev_w3 = -1i32;
+            let mut ev_x3 = -1i32;
+            assert_eq!(
+                // SAFETY: disjoint outputs and live `re_ev_xfer`.
+                unsafe {
+                    crate::container::wc_hl_evdev_attach_fd(
+                        ev_id, re_ev_xfer, &mut ev_k3, &mut ev_w3, &mut ev_x3,
+                    )
+                },
+                0
+            );
+            assert_eq!(ev_k3, 0);
+            assert!(ev_w3 >= 0 && ev_x3 >= 0);
+            // SAFETY: caller-owned descriptors.
+            unsafe {
+                libc::close(ev_w3);
+                libc::close(ev_x3);
+                libc::close(re_ev_xfer);
+            }
+            assert_eq!(crate::container::wc_hl_evdev_close(ev_id), 0);
+        })
+        .join()
+        .unwrap();
+
+        // Clean up Connection 1.
+        // SAFETY: caller-owned descriptors and unique handle.
+        unsafe {
+            libc::close(xfer1);
+            libc::close(ev_wake1);
+            libc::close(ev_xfer1);
+            wc_hl_drm_release(card1);
+        }
+        assert_eq!(crate::container::wc_hl_evdev_close(ev_id), 0);
+        assert_eq!(daemon.drm().lock().unwrap().open_count(), 0);
+        assert_eq!(daemon.evdev().lock().unwrap().open_count(), 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

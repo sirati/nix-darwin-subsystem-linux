@@ -9,4 +9,5 @@ pub mod coordinator;
 pub mod darwin_exec;
 pub mod host_darwin;
 pub mod ipc;
+pub use coordinator::spawner;
 pub mod worker;

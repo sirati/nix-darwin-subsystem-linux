@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sv_drm::kms::{
+use dwsl_drm::kms::{
     CRTC_ID, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
     DrmModeInfo, GemBacking, KmsCommitSink, KmsOutputDesc, KmsScanoutCommit,
 };
@@ -689,7 +689,7 @@ struct PresenterState {
     conn: WaylandConn,
     config: KmsPresenterConfig,
     drm: Arc<Mutex<DrmBroker>>,
-    shared_drm: sv_drm::drm::SharedDrm,
+    shared_drm: dwsl_drm::drm::SharedDrm,
     evdev: Arc<Mutex<EvdevBroker>>,
     uevent: Arc<Mutex<UeventBroker>>,
     display_backend: Option<Arc<dyn HostDisplayBackend>>,
@@ -2571,7 +2571,7 @@ impl PresenterState {
                     }
                     if let Some(ref mut stream) = self.prime_reg_stream {
                         let encoded = token.encode();
-                        match sv_drm::native_prime::register(stream, native_fd.as_fd(), &encoded) {
+                        match dwsl_drm::native_prime::register(stream, native_fd.as_fd(), &encoded) {
                             Ok(()) => {
                                 self.registered_nonces.insert(token.nonce);
                                 self.logged_prime_reg_err = false;
@@ -2673,9 +2673,20 @@ impl PresenterState {
                 let Some(shm_id) = self.shm_id else {
                     return Ok(None);
                 };
+                // Wayland wl_shm.create_pool/create_buffer take signed 32-bit `int` arguments;
+                // reject out-of-range sizes/geometry cleanly instead of truncating and triggering
+                // a fatal Wayland protocol error.
+                let (Ok(pool_size), Ok(_off_i32), Ok(_w_i32), Ok(_h_i32), Ok(_stride_i32)) = (
+                    i32::try_from(info.size),
+                    i32::try_from(offset),
+                    i32::try_from(width),
+                    i32::try_from(height),
+                    i32::try_from(stride),
+                ) else {
+                    return Ok(None);
+                };
                 let pool_id = self.alloc_id()?;
                 let buf_id = self.alloc_id()?;
-                let pool_size = i32::try_from(info.size).unwrap_or(i32::MAX);
 
                 let create_pool = wl_msg(shm_id, REQ_SHM_CREATE_POOL, &[pool_id, pool_size as u32]);
                 self.conn.send(&create_pool, &[backing_fd.as_fd()])?;
@@ -3543,10 +3554,10 @@ fn run_presenter_loop(
 mod tests {
     use super::*;
 
-    use sv_drm::drm::{
+    use dwsl_drm::drm::{
         DRM_PRIME_FD_TO_HANDLE, DRM_SET_CLIENT_CAP, DrmNodeKind, drm_ioc,
     };
-    use sv_drm::kms::{
+    use dwsl_drm::kms::{
         ATOMIC_SIZE, CONNECTOR_ID, CREATE_BLOB_SIZE, CREATE_DUMB_SIZE, CRTC_ID, CURSOR2_SIZE,
         CURSOR_PLANE_ID, DRM_CLIENT_CAP_ATOMIC, DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_MODE_ADDFB2,
         DRM_MODE_ATOMIC, DRM_MODE_ATOMIC_ALLOW_MODESET, DRM_MODE_CREATE_DUMB,
@@ -3556,7 +3567,7 @@ mod tests {
         PROP_CRTC_X, PROP_CRTC_Y, PROP_FB_ID, PROP_HOTSPOT_X, PROP_HOTSPOT_Y, PROP_MODE_ID,
         PROP_SRC_H, PROP_SRC_W, PROP_SRC_X, PROP_SRC_Y,
     };
-    use sv_drm::token_wire::Token;
+    use dwsl_drm::token_wire::Token;
 
     use crate::drm::{create_unlinked_file, pwrite_all};
     use crate::evdev::{
@@ -4035,8 +4046,8 @@ mod tests {
         prime_token: &[u8],
         prime_host_fd: Option<OwnedFd>,
     ) {
-        let mut inputs: Vec<sv_drm::cuse::IoVec> = Vec::new();
-        let mut outputs: Vec<sv_drm::cuse::IoVec> = Vec::new();
+        let mut inputs: Vec<dwsl_drm::cuse::IoVec> = Vec::new();
+        let mut outputs: Vec<dwsl_drm::cuse::IoVec> = Vec::new();
         let mut pending_fd = prime_host_fd;
         for _ in 0..8 {
             let mut in_data = Vec::new();
@@ -4486,7 +4497,7 @@ mod tests {
         assert_eq!(count_modes, 1, "resized connector must advertise only the active host mode");
         let first_mode = DrmModeInfo::from_bytes(&mem.read(modes_ptr, MODEINFO_SIZE)).unwrap();
         assert_eq!((first_mode.hdisplay, first_mode.vdisplay), (1600, 900));
-        assert_ne!(first_mode.type_flags & sv_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
+        assert_ne!(first_mode.type_flags & dwsl_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
 
         presenter.stop();
     }
@@ -4496,7 +4507,7 @@ mod tests {
         let modes = build_mode_list(818, 962);
         assert_eq!(modes.len(), 1);
         assert_eq!((modes[0].hdisplay, modes[0].vdisplay), (818, 962));
-        assert_ne!(modes[0].type_flags & sv_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
+        assert_ne!(modes[0].type_flags & dwsl_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
     }
 
     #[test]
@@ -5802,7 +5813,7 @@ mod tests {
         assert_eq!(count_modes, 1);
         let first_mode = DrmModeInfo::from_bytes(&mem.read(modes_ptr, MODEINFO_SIZE)).unwrap();
         assert_eq!((first_mode.hdisplay, first_mode.vdisplay), (1637, 962));
-        assert_ne!(first_mode.type_flags & sv_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
+        assert_ne!(first_mode.type_flags & dwsl_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
 
         presenter.stop();
     }
@@ -6074,7 +6085,7 @@ mod tests {
         let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 70).unwrap();
         let (mode, mm_w, mm_h) = query_connector_mode_and_mm(&drm, fh);
         assert_eq!((mode.hdisplay, mode.vdisplay), (3274, 1924));
-        assert_ne!(mode.type_flags & sv_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
+        assert_ne!(mode.type_flags & dwsl_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
         assert_eq!((mm_w, mm_h), physical_mm_for_logical_size(1637, 962));
         let dpi_x = f64::from(mode.hdisplay) / (f64::from(mm_w) / 25.4);
         assert!(
@@ -6687,7 +6698,7 @@ mod tests {
         h: u32,
         refresh_hz: u32,
     ) {
-        use sv_drm::kms::{connector_id_for, crtc_id_for, primary_plane_id_for};
+        use dwsl_drm::kms::{connector_id_for, crtc_id_for, primary_plane_id_for};
         let mut broker = drm.lock().unwrap();
         let mut cd = vec![0u8; CREATE_DUMB_SIZE];
         cd[0..4].copy_from_slice(&h.to_ne_bytes());
@@ -6820,7 +6831,7 @@ mod tests {
             u64::from(h),
         ];
         let mut atom = vec![0u8; ATOMIC_SIZE];
-        let flags = DRM_MODE_ATOMIC_ALLOW_MODESET | sv_drm::kms::DRM_MODE_PAGE_FLIP_EVENT;
+        let flags = DRM_MODE_ATOMIC_ALLOW_MODESET | dwsl_drm::kms::DRM_MODE_PAGE_FLIP_EVENT;
         atom[0..4].copy_from_slice(&flags.to_ne_bytes());
         atom[4..8].copy_from_slice(&(objs.len() as u32).to_ne_bytes());
         atom[8..16].copy_from_slice(&0x2000u64.to_ne_bytes());
@@ -7203,7 +7214,7 @@ mod tests {
                 Err(e) => panic!("unexpected read_events error: {e}"),
             }
         };
-        assert_eq!(ev_bytes.len(), sv_drm::kms::DRM_EVENT_VBLANK_SIZE);
+        assert_eq!(ev_bytes.len(), dwsl_drm::kms::DRM_EVENT_VBLANK_SIZE);
 
         // 2) Host window resizes to 1600x1000 while guest keeps rendering 1280x800:
         //    - pointer at (640, 400) on the 1280x800 displayed surface maps to

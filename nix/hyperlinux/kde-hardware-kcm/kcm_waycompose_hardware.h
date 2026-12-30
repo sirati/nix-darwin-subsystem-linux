@@ -8,6 +8,8 @@
 #include <QTimer>
 #include <QVariantMap>
 
+#include <cstdint>
+
 class WaycomposeHardwareKcm : public KQuickConfigModule
 {
     Q_OBJECT
@@ -92,14 +94,14 @@ private Q_SLOTS:
 private:
     void refreshHardwareCapabilities();
     void refreshBridgeState();
-    void applyCapabilitiesJson(const QString &rawJson);
+    bool applyCapabilitiesJson(const QString &rawJson);
     void setHardwareConnected(bool connected);
     void setBridgeConnected(bool connected);
     void setStatusMessage(const QString &msg);
     void setErrorMessage(const QString &msg);
     static double clampUnit(double value);
     static bool parseScopeIsPermanent(const QString &raw, bool soleWmFallback);
-    static void launchPermissionsFallback();
+    void launchPermissionsFallback();
 
     bool m_hardwareConnected = false;
     bool m_bridgeConnected = false;
@@ -127,6 +129,14 @@ private:
     double m_pendingKeyboardBacklightLevel = 0.0;
     QTimer m_nightShiftDebounce;
     QTimer m_keyboardBacklightDebounce;
+
+    std::uint64_t m_hardwareRefreshSeq = 0;
+    std::uint64_t m_trueToneSeq = 0;
+    std::uint64_t m_nightShiftSeq = 0;
+    std::uint64_t m_autoBrightnessSeq = 0;
+    std::uint64_t m_kbdBacklightSeq = 0;
+    std::uint64_t m_decorationsSeq = 0;
+    std::uint64_t m_soleWmSeq = 0;
 };
 
 #endif // KCM_WAYCOMPOSE_HARDWARE_H

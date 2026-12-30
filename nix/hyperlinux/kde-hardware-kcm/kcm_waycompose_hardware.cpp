@@ -38,33 +38,51 @@ const QString DBUS_PROPERTIES_IFACE = QStringLiteral("org.freedesktop.DBus.Prope
 
 bool readBoolWithFallback(const QJsonObject &obj, const QString &primary, const QString &secondary, bool defaultValue = false)
 {
-    if (obj.contains(primary)) {
-        return obj.value(primary).toBool(defaultValue);
+    const QJsonValue v1 = obj.value(primary);
+    if (v1.isBool()) {
+        return v1.toBool();
     }
-    if (!secondary.isEmpty() && obj.contains(secondary)) {
-        return obj.value(secondary).toBool(defaultValue);
+    if (!secondary.isEmpty()) {
+        const QJsonValue v2 = obj.value(secondary);
+        if (v2.isBool()) {
+            return v2.toBool();
+        }
     }
     return defaultValue;
 }
 
 double readDoubleWithFallback(const QJsonObject &obj, const QString &primary, const QString &secondary, double defaultValue = 0.0)
 {
-    if (obj.contains(primary)) {
-        return obj.value(primary).toDouble(defaultValue);
+    const QJsonValue v1 = obj.value(primary);
+    if (v1.isDouble()) {
+        const double d = v1.toDouble();
+        if (std::isfinite(d)) {
+            return d;
+        }
     }
-    if (!secondary.isEmpty() && obj.contains(secondary)) {
-        return obj.value(secondary).toDouble(defaultValue);
+    if (!secondary.isEmpty()) {
+        const QJsonValue v2 = obj.value(secondary);
+        if (v2.isDouble()) {
+            const double d = v2.toDouble();
+            if (std::isfinite(d)) {
+                return d;
+            }
+        }
     }
     return defaultValue;
 }
 
 QString readStringWithFallback(const QJsonObject &obj, const QString &primary, const QString &secondary)
 {
-    if (obj.contains(primary)) {
-        return obj.value(primary).toString();
+    const QJsonValue v1 = obj.value(primary);
+    if (v1.isString()) {
+        return v1.toString();
     }
-    if (!secondary.isEmpty() && obj.contains(secondary)) {
-        return obj.value(secondary).toString();
+    if (!secondary.isEmpty()) {
+        const QJsonValue v2 = obj.value(secondary);
+        if (v2.isString()) {
+            return v2.toString();
+        }
     }
     return {};
 }
@@ -177,12 +195,16 @@ void WaycomposeHardwareKcm::refreshHardwareCapabilities()
         return;
     }
 
+    const std::uint64_t seq = ++m_hardwareRefreshSeq;
     QDBusMessage call = QDBusMessage::createMethodCall(
         HARDWARE_SERVICE, HARDWARE_PATH, HARDWARE_DISPLAY_IFACE, QStringLiteral("GetHardwareCapabilities"));
     QDBusPendingCall pending = bus.asyncCall(call, HARDWARE_TIMEOUT_MS);
     auto *watcher = new QDBusPendingCallWatcher(pending, this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, seq](QDBusPendingCallWatcher *w) {
         w->deleteLater();
+        if (seq != m_hardwareRefreshSeq) {
+            return;
+        }
         QDBusPendingReply<QString> reply = *w;
         if (reply.isError()) {
             setHardwareConnected(false);
@@ -190,18 +212,23 @@ void WaycomposeHardwareKcm::refreshHardwareCapabilities()
             setErrorMessage(reply.error().message());
             return;
         }
-        applyCapabilitiesJson(reply.value());
+        if (!applyCapabilitiesJson(reply.value())) {
+            setHardwareConnected(false);
+            setStatusMessage(i18n("Waiting for org.waycompose.Hardware D-Bus service..."));
+            setErrorMessage(i18n("Received malformed hardware capabilities payload"));
+            return;
+        }
         setHardwareConnected(true);
         setErrorMessage({});
         setStatusMessage(i18n("Connected to Apple CoreBrightness bridge"));
     });
 }
 
-void WaycomposeHardwareKcm::applyCapabilitiesJson(const QString &rawJson)
+bool WaycomposeHardwareKcm::applyCapabilitiesJson(const QString &rawJson)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(rawJson.toUtf8());
     if (!doc.isObject()) {
-        return;
+        return false;
     }
     const QJsonObject obj = doc.object();
 
@@ -229,6 +256,7 @@ void WaycomposeHardwareKcm::applyCapabilitiesJson(const QString &rawJson)
     }
 
     Q_EMIT capabilitiesChanged();
+    return true;
 }
 
 void WaycomposeHardwareKcm::refreshBridgeState()
@@ -243,12 +271,16 @@ void WaycomposeHardwareKcm::refreshBridgeState()
     }
 
     {
+        const std::uint64_t seq = ++m_decorationsSeq;
         QDBusMessage call = QDBusMessage::createMethodCall(
             BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, QStringLiteral("GetMacosDecorations"));
         QDBusPendingCall pending = bus.asyncCall(call, BRIDGE_TIMEOUT_MS);
         auto *watcher = new QDBusPendingCallWatcher(pending, this);
-        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, seq](QDBusPendingCallWatcher *w) {
             w->deleteLater();
+            if (seq != m_decorationsSeq) {
+                return;
+            }
             QDBusPendingReply<bool> reply = *w;
             if (reply.isError()) {
                 m_decorationsAvailable = false;
@@ -265,12 +297,16 @@ void WaycomposeHardwareKcm::refreshBridgeState()
     }
 
     {
+        const std::uint64_t seq = ++m_soleWmSeq;
         QDBusMessage call = QDBusMessage::createMethodCall(
             BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, QStringLiteral("GetSoleWmMode"));
         QDBusPendingCall pending = bus.asyncCall(call, BRIDGE_TIMEOUT_MS);
         auto *watcher = new QDBusPendingCallWatcher(pending, this);
-        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, seq](QDBusPendingCallWatcher *w) {
             w->deleteLater();
+            if (seq != m_soleWmSeq) {
+                return;
+            }
             QDBusPendingReply<bool> reply = *w;
             if (reply.isError()) {
                 m_soleWmAvailable = false;
@@ -313,7 +349,12 @@ void WaycomposeHardwareKcm::onHardwarePropertiesChanged(const QString &interface
     auto updateDouble = [&](const QString &key, double &target) {
         const auto it = changedProperties.constFind(key);
         if (it != changedProperties.constEnd()) {
-            const double val = clampUnit(it.value().toDouble());
+            bool ok = false;
+            const double raw = it.value().toDouble(&ok);
+            if (!ok || !std::isfinite(raw)) {
+                return;
+            }
+            const double val = clampUnit(raw);
             if (std::abs(target - val) > 1e-6) {
                 target = val;
                 changed = true;
@@ -355,13 +396,17 @@ void WaycomposeHardwareKcm::setTrueTone(bool enabled)
         return;
     }
 
+    const std::uint64_t seq = ++m_trueToneSeq;
     QDBusMessage call = QDBusMessage::createMethodCall(
         HARDWARE_SERVICE, HARDWARE_PATH, HARDWARE_DISPLAY_IFACE, QStringLiteral("SetTrueTone"));
     call.setArguments({enabled});
     QDBusPendingCall pending = bus.asyncCall(call, HARDWARE_TIMEOUT_MS);
     auto *watcher = new QDBusPendingCallWatcher(pending, this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, seq](QDBusPendingCallWatcher *w) {
         w->deleteLater();
+        if (seq != m_trueToneSeq) {
+            return;
+        }
         QDBusPendingReply<bool> reply = *w;
         if (reply.isError()) {
             setErrorMessage(reply.error().message());
@@ -386,13 +431,17 @@ void WaycomposeHardwareKcm::setNightShift(bool enabled, double strength)
         return;
     }
 
+    const std::uint64_t seq = ++m_nightShiftSeq;
     QDBusMessage call = QDBusMessage::createMethodCall(
         HARDWARE_SERVICE, HARDWARE_PATH, HARDWARE_DISPLAY_IFACE, QStringLiteral("SetNightShift"));
     call.setArguments({enabled, clamped});
     QDBusPendingCall pending = bus.asyncCall(call, HARDWARE_TIMEOUT_MS);
     auto *watcher = new QDBusPendingCallWatcher(pending, this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, clamped](QDBusPendingCallWatcher *w) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, seq, clamped](QDBusPendingCallWatcher *w) {
         w->deleteLater();
+        if (seq != m_nightShiftSeq) {
+            return;
+        }
         QDBusPendingReply<bool> reply = *w;
         if (reply.isError()) {
             setErrorMessage(reply.error().message());
@@ -427,13 +476,17 @@ void WaycomposeHardwareKcm::setAutoBrightness(bool enabled)
         return;
     }
 
+    const std::uint64_t seq = ++m_autoBrightnessSeq;
     QDBusMessage call = QDBusMessage::createMethodCall(
         HARDWARE_SERVICE, HARDWARE_PATH, HARDWARE_DISPLAY_IFACE, QStringLiteral("SetAutoBrightness"));
     call.setArguments({enabled});
     QDBusPendingCall pending = bus.asyncCall(call, HARDWARE_TIMEOUT_MS);
     auto *watcher = new QDBusPendingCallWatcher(pending, this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, seq](QDBusPendingCallWatcher *w) {
         w->deleteLater();
+        if (seq != m_autoBrightnessSeq) {
+            return;
+        }
         QDBusPendingReply<bool> reply = *w;
         if (reply.isError()) {
             setErrorMessage(reply.error().message());
@@ -470,13 +523,17 @@ void WaycomposeHardwareKcm::setKeyboardBacklightLevel(double level)
         return;
     }
 
+    const std::uint64_t seq = ++m_kbdBacklightSeq;
     QDBusMessage call = QDBusMessage::createMethodCall(
         HARDWARE_SERVICE, HARDWARE_PATH, HARDWARE_DISPLAY_IFACE, QStringLiteral("SetKeyboardBacklight"));
     call.setArguments({clamped});
     QDBusPendingCall pending = bus.asyncCall(call, HARDWARE_TIMEOUT_MS);
     auto *watcher = new QDBusPendingCallWatcher(pending, this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, seq](QDBusPendingCallWatcher *w) {
         w->deleteLater();
+        if (seq != m_kbdBacklightSeq) {
+            return;
+        }
         QDBusPendingReply<double> reply = *w;
         if (reply.isError()) {
             setErrorMessage(reply.error().message());
@@ -498,13 +555,17 @@ void WaycomposeHardwareKcm::setExtraDecorations(bool enabled)
         return;
     }
 
+    const std::uint64_t seq = ++m_decorationsSeq;
     QDBusMessage call = QDBusMessage::createMethodCall(
         BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, QStringLiteral("SetMacosDecorations"));
     call.setArguments({enabled ? QStringLiteral("on") : QStringLiteral("off")});
     QDBusPendingCall pending = bus.asyncCall(call, BRIDGE_TIMEOUT_MS);
     auto *watcher = new QDBusPendingCallWatcher(pending, this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, seq](QDBusPendingCallWatcher *w) {
         w->deleteLater();
+        if (seq != m_decorationsSeq) {
+            return;
+        }
         QDBusPendingReply<bool> reply = *w;
         if (reply.isError()) {
             setErrorMessage(reply.error().message());
@@ -526,13 +587,17 @@ void WaycomposeHardwareKcm::setSoleWmMode(bool enabled)
         return;
     }
 
+    const std::uint64_t seq = ++m_soleWmSeq;
     QDBusMessage call = QDBusMessage::createMethodCall(
         BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, QStringLiteral("SetSoleWmMode"));
     call.setArguments({enabled});
     QDBusPendingCall pending = bus.asyncCall(call, BRIDGE_TIMEOUT_MS);
     auto *watcher = new QDBusPendingCallWatcher(pending, this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, seq](QDBusPendingCallWatcher *w) {
         w->deleteLater();
+        if (seq != m_soleWmSeq) {
+            return;
+        }
         QDBusPendingReply<bool> reply = *w;
         if (reply.isError()) {
             setErrorMessage(reply.error().message());
@@ -555,7 +620,9 @@ void WaycomposeHardwareKcm::launchPermissionsFallback()
     if (exe.isEmpty()) {
         exe = QStringLiteral("/usr/bin/waycompose-macos-apps-manager");
     }
-    QProcess::startDetached(exe, {QStringLiteral("--tab"), QStringLiteral("permissions")});
+    if (!QProcess::startDetached(exe, {QStringLiteral("--tab"), QStringLiteral("permissions")})) {
+        setErrorMessage(i18n("Failed to launch Waycompose permissions manager"));
+    }
 }
 
 void WaycomposeHardwareKcm::openPermissions()

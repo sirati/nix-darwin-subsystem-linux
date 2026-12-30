@@ -1,6 +1,8 @@
 from pathlib import Path
 import sys
-src,out=map(Path,sys.argv[1:]);out.mkdir(parents=True,exist_ok=True)
+if len(sys.argv) < 3:
+    raise SystemExit("usage: vfs-fd-authority-check.py PATCHED_SOURCE OUT")
+src,out=map(Path,sys.argv[1:3]);out.mkdir(parents=True,exist_ok=True)
 here=Path(__file__).parent
 s=(src/'src/syscall.h').read_text();a=s.index('#define FD_TABLE_SIZE');b=s.index('/* ---------- API ---------- */',a)
 (out/'portable.h').write_text('#define SYSCALL_H\n#include <stdint.h>\n'+s[a:b]+'''\n#define LINUX_O_CLOEXEC 02000000

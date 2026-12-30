@@ -222,6 +222,22 @@ PY
         python3 ${./bridge/test-bridge-protocol.py} ${bridgeHost}/bin/wc-android-ime-bridge | tee "$out"
       '';
 
+  javaUnitTest =
+    pkgs.runCommand "waycompose-android-ime-java-test"
+      {
+        nativeBuildInputs = [ jdk ];
+      }
+      ''
+        mkdir -p src/org/waycompose/ime classes
+        cp ${./app/src/org/waycompose/ime/JsonUtil.java} src/org/waycompose/ime/JsonUtil.java
+        cp ${./app/test/org/waycompose/ime/JsonUtilTest.java} src/org/waycompose/ime/JsonUtilTest.java
+        javac -source 11 -target 11 -encoding UTF-8 -Xlint:all,-options -Werror \
+          -d classes \
+          src/org/waycompose/ime/JsonUtil.java \
+          src/org/waycompose/ime/JsonUtilTest.java
+        java -cp classes org.waycompose.ime.JsonUtilTest | tee "$out"
+      '';
+
   all = pkgs.symlinkJoin {
     name = "waycompose-android-ime";
     paths = [
@@ -234,6 +250,7 @@ PY
         bridge
         bridgeHost
         protocolTest
+        javaUnitTest
         ;
     };
   };
@@ -244,6 +261,7 @@ in
     bridge
     bridgeHost
     protocolTest
+    javaUnitTest
     all
     ;
 }

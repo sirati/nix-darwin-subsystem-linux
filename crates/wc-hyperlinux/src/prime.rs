@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
-use sv_drm::token_wire::Token;
+use dwsl_drm::token_wire::Token;
 
 use crate::ffi_check;
 
@@ -19,6 +19,46 @@ fn validate(bytes: &[u8]) -> io::Result<Token> {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     Ok(token)
+}
+
+fn verify_peer_euid(fd: i32) -> io::Result<()> {
+    // SAFETY: `geteuid` takes no pointers and cannot fail.
+    let expected_uid = unsafe { libc::geteuid() };
+    #[cfg(target_os = "macos")]
+    {
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: `fd` is a connected Unix socket and `uid`/`gid` are writable.
+        let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+        if rc != 0 || uid != expected_uid {
+            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: libc::uid_t::MAX,
+            gid: libc::gid_t::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `fd` is a connected Unix socket and `cred`/`len` are valid writable storage.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0
+            || len as usize != std::mem::size_of::<libc::ucred>()
+            || cred.uid != expected_uid
+        {
+            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        }
+    }
+    Ok(())
 }
 
 /// # Safety
@@ -101,14 +141,19 @@ pub unsafe extern "C" fn wc_hl_prime_register(
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         #[cfg(target_os = "macos")]
         {
-            let (mut uid, mut gid) = (0, 0);
-            // SAFETY: `stream` is a live connected Unix socket and `uid`/`gid` are writable.
-            let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
-            // SAFETY: `geteuid` takes no pointers and cannot fail.
-            if rc != 0 || uid != unsafe { libc::geteuid() } {
-                return Err(io::Error::from_raw_os_error(libc::EACCES));
-            }
+            let one: libc::c_int = 1;
+            // SAFETY: `stream` is a live connected Unix socket and `one` is readable.
+            let _ = unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_NOSIGPIPE,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
         }
+        verify_peer_euid(stream.as_raw_fd())?;
         let mut request = [0u8; 452];
         request[..4].copy_from_slice(&(len as u32).to_le_bytes());
         request[4..4 + bytes.len()].copy_from_slice(bytes);
@@ -258,5 +303,15 @@ mod tests {
             wc_hl_prime_release(std::ptr::null_mut());
             wc_hl_prime_release(misaligned_handle);
         }
+    }
+
+    #[test]
+    fn verify_peer_euid_accepts_same_user_socket_and_rejects_bad_fd() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert!(verify_peer_euid(a.as_raw_fd()).is_ok());
+        assert_eq!(
+            verify_peer_euid(-1).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
     }
 }

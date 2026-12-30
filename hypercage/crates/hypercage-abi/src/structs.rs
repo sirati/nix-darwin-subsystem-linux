@@ -859,7 +859,8 @@ impl LinuxSysinfo {
     }
 }
 
-/// Linux `struct landlock_ruleset_attr` (up to 24 bytes; ABI v1 is 8 bytes).
+/// Linux `struct landlock_ruleset_attr` (extensible via `copy_struct_from_user`;
+/// ABI v1..v3 = 8 bytes, ABI v4..v5 = 16 bytes, ABI v6 = 24 bytes, ABI v10 = 48 bytes).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LandlockRulesetAttr {
     pub handled_access_fs: u64,
@@ -868,22 +869,76 @@ pub struct LandlockRulesetAttr {
 }
 
 impl LandlockRulesetAttr {
+    pub const MIN_SIZE: usize = 8;
+    /// Kernel-known struct size for Landlock ABI v5 (`handled_access_fs` + `handled_access_net`).
+    pub const ABI_V5_SIZE: usize = 16;
+    /// Kernel-known struct size for Landlock ABI v6 (`handled_access_fs` + `handled_access_net` + `scoped`).
+    pub const ABI_V6_SIZE: usize = 24;
+
     pub fn from_slice(data: &[u8]) -> Option<Self> {
-        if data.len() < 8 {
+        if data.len() < Self::MIN_SIZE || data.len() > 4096 {
             return None;
         }
-        let handled_access_fs = u64::from_le_bytes(data[0..8].try_into().ok()?);
-        let handled_access_net = if data.len() >= 16 {
-            u64::from_le_bytes(data[8..16].try_into().ok()?)
-        } else {
-            0
-        };
-        let scoped = if data.len() >= 24 {
-            u64::from_le_bytes(data[16..24].try_into().ok()?)
-        } else {
-            0
-        };
+        if data.len() > Self::ABI_V6_SIZE && data[Self::ABI_V6_SIZE..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let mut padded = [0u8; 24];
+        let copy_len = data.len().min(padded.len());
+        padded[..copy_len].copy_from_slice(&data[..copy_len]);
+        let handled_access_fs = u64::from_le_bytes(padded[0..8].try_into().ok()?);
+        let handled_access_net = u64::from_le_bytes(padded[8..16].try_into().ok()?);
+        let scoped = u64::from_le_bytes(padded[16..24].try_into().ok()?);
         Some(Self {
+            handled_access_fs,
+            handled_access_net,
+            scoped,
+        })
+    }
+
+    /// Parse `struct landlock_ruleset_attr` with Linux `copy_struct_from_user` semantics
+    /// for ABI v5 (bytes beyond `ABI_V5_SIZE` must be all-zero, otherwise `E2BIG`).
+    pub fn from_user_slice_abi_v5(data: &[u8]) -> Result<Self, i32> {
+        if data.len() < Self::MIN_SIZE {
+            return Err(crate::errno::EINVAL);
+        }
+        if data.len() > 4096 {
+            return Err(crate::errno::E2BIG);
+        }
+        if data.len() > Self::ABI_V5_SIZE && data[Self::ABI_V5_SIZE..].iter().any(|&b| b != 0) {
+            return Err(crate::errno::E2BIG);
+        }
+        let mut padded = [0u8; Self::ABI_V5_SIZE];
+        let copy_len = data.len().min(Self::ABI_V5_SIZE);
+        padded[..copy_len].copy_from_slice(&data[..copy_len]);
+        let handled_access_fs = u64::from_le_bytes(padded[0..8].try_into().unwrap());
+        let handled_access_net = u64::from_le_bytes(padded[8..16].try_into().unwrap());
+        Ok(Self {
+            handled_access_fs,
+            handled_access_net,
+            scoped: 0,
+        })
+    }
+
+    /// Parse `struct landlock_ruleset_attr` with Linux `copy_struct_from_user` semantics
+    /// for ABI v6 (`handled_access_fs` + `handled_access_net` + `scoped`; bytes beyond
+    /// `ABI_V6_SIZE` up to 4096 must be all-zero, otherwise `E2BIG`).
+    pub fn from_user_slice_abi_v6(data: &[u8]) -> Result<Self, i32> {
+        if data.len() < Self::MIN_SIZE {
+            return Err(crate::errno::EINVAL);
+        }
+        if data.len() > 4096 {
+            return Err(crate::errno::E2BIG);
+        }
+        if data.len() > Self::ABI_V6_SIZE && data[Self::ABI_V6_SIZE..].iter().any(|&b| b != 0) {
+            return Err(crate::errno::E2BIG);
+        }
+        let mut padded = [0u8; Self::ABI_V6_SIZE];
+        let copy_len = data.len().min(Self::ABI_V6_SIZE);
+        padded[..copy_len].copy_from_slice(&data[..copy_len]);
+        let handled_access_fs = u64::from_le_bytes(padded[0..8].try_into().unwrap());
+        let handled_access_net = u64::from_le_bytes(padded[8..16].try_into().unwrap());
+        let scoped = u64::from_le_bytes(padded[16..24].try_into().unwrap());
+        Ok(Self {
             handled_access_fs,
             handled_access_net,
             scoped,
@@ -905,6 +960,24 @@ impl LandlockPathBeneathAttr {
         Self {
             allowed_access: u64::from_le_bytes(b[0..8].try_into().unwrap()),
             parent_fd: i32::from_le_bytes(b[8..12].try_into().unwrap()),
+        }
+    }
+}
+
+/// Linux `struct landlock_net_port_attr` (16 bytes, ABI v4+).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LandlockNetPortAttr {
+    pub allowed_access: u64,
+    pub port: u64,
+}
+
+impl LandlockNetPortAttr {
+    pub const SIZE: usize = 16;
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        Self {
+            allowed_access: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            port: u64::from_le_bytes(b[8..16].try_into().unwrap()),
         }
     }
 }

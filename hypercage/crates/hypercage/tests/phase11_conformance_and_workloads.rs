@@ -24,10 +24,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hypercage::{
-    run_elf_with_ratchet, DaemonClient, DaemonConfig, DaemonRunRequest, HyperCageDaemon,
-    RunReport, SandboxConfig,
-};
+use hypercage::{run_elf_with_ratchet, FuseBroker, RunReport, SandboxConfig, WarmVmPool};
 use hypercage_abi::ratchet::NoopPrivilegeRatchet;
 use hypercage_abi::syscall::syscall_name;
 use hypercage_kernel::{MountSpec, StdioMode};
@@ -844,45 +841,42 @@ int main(void) {
         assert!(st.success(), "gcc failed on {}", src.display());
     }
 
-    let daemon = HyperCageDaemon::start(DaemonConfig {
-        socket_path: sock_path.clone(),
-        pool_size: 2,
-        default_ram_size: 32 * 1024 * 1024,
-    })
-    .expect("start HyperCageDaemon");
-    let broker = daemon.fuse_broker();
+    let pool = Arc::new(WarmVmPool::new(2, 32 * 1024 * 1024).expect("start WarmVmPool"));
+    let broker = Arc::new(FuseBroker::new());
+    let srv_bytes = std::fs::read(&srv_bin).expect("read fuse_srv");
+    let cli_bytes = std::fs::read(&cli_bin).expect("read fuse_cli");
 
-    let make_req = |bin: &Path, name: &str| DaemonRunRequest {
-        root_dir: root_dir.clone(),
-        transparent_root: false,
-        initial_cwd: PathBuf::from("/"),
-        root_writable: true,
-        ro_binds: vec![MountSpec {
+    let make_cfg = |name: &str, broker_ref: &Arc<FuseBroker>| {
+        let mut cfg = SandboxConfig::new(root_dir.clone());
+        cfg.initial_cwd = PathBuf::from("/");
+        cfg.root_writable = true;
+        cfg.ro_binds = vec![MountSpec {
             host_path: PathBuf::from("/nix/store"),
             guest_path: PathBuf::from("/nix/store"),
-        }],
-        no_net: true,
-        allow_vulkan_unsafe: false,
-        allow_audio: false,
-        allow_wayland: false,
-        allow_dbus: false,
-        drop_caps: false,
-        seccomp_vmm: false,
-        apply_initial_host_landlock: false,
-        ram_size: 32 * 1024 * 1024,
-        exe_path: format!("/bin/{name}"),
-        elf_path: Some(bin.to_path_buf()),
-        elf_bytes: Vec::new(),
-        argv: vec![format!("/bin/{name}")],
-        envp: vec!["PATH=/bin:/usr/bin".to_string()],
-        timeout: Some(Duration::from_secs(10)),
+        }];
+        cfg.no_net = true;
+        cfg.ram_size = 32 * 1024 * 1024;
+        cfg.stdio = StdioMode::Capture;
+        cfg.exe_path = Some(format!("/bin/{name}"));
+        cfg.timeout = Some(Duration::from_secs(10));
+        cfg.fuse_broker = Some(Arc::clone(broker_ref));
+        cfg
     };
 
-    let srv_req = make_req(&srv_bin, "fuse_srv");
-    let sock_for_srv = sock_path.clone();
-    let srv_thread = std::thread::spawn(move || DaemonClient::run(&sock_for_srv, &srv_req));
+    let srv_cfg = make_cfg("fuse_srv", &broker);
+    let pool_for_srv = Arc::clone(&pool);
+    let srv_thread = std::thread::spawn(move || {
+        let mut vm = pool_for_srv.acquire_lease(32 * 1024 * 1024)?;
+        vm.as_mut().run_elf(
+            &srv_bytes,
+            &["/bin/fuse_srv".to_string()],
+            &["PATH=/bin:/usr/bin".to_string()],
+            &srv_cfg,
+            NoopPrivilegeRatchet::default(),
+        )
+    });
 
-    // Wait for FUSE server guest (process #1) to mount `/mnt/p11fuse` and finish FUSE 7.48 INIT.
+    // Wait for FUSE server guest (VM #1) to mount `/mnt/p11fuse` and finish FUSE 7.48 INIT.
     let vfs = {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -898,26 +892,42 @@ int main(void) {
         .expect("FUSE 7.48 session INIT");
     assert_eq!((sess.major, sess.minor), (7, 48));
 
-    // Run FUSE client guest (process #2) via a second independent DaemonClient request!
-    let cli_resp = DaemonClient::run(&sock_path, &make_req(&cli_bin, "fuse_cli"))
-        .expect("FUSE client daemon run");
+    // Run FUSE client guest (VM #2) against the explicitly shared FuseBroker on WarmVmPool.
+    let cli_cfg = make_cfg("fuse_cli", &broker);
+    let mut cli_vm = pool.acquire_lease(32 * 1024 * 1024).expect("acquire cli vm");
+    let cli_resp = cli_vm
+        .as_mut()
+        .run_elf(
+            &cli_bytes,
+            &["/bin/fuse_cli".to_string()],
+            &["PATH=/bin:/usr/bin".to_string()],
+            &cli_cfg,
+            NoopPrivilegeRatchet::default(),
+        )
+        .expect("FUSE client run");
+    drop(cli_vm);
     assert_eq!(
         cli_resp.exit_code,
         0,
         "FUSE client failed (exit {}): stdout={} stderr={}",
         cli_resp.exit_code,
-        String::from_utf8_lossy(&cli_resp.stdout),
-        String::from_utf8_lossy(&cli_resp.stderr)
+        String::from_utf8_lossy(&cli_resp.captured_stdout),
+        String::from_utf8_lossy(&cli_resp.captured_stderr)
     );
-    assert!(String::from_utf8_lossy(&cli_resp.stdout).contains("FUSE_CLI_OK"));
+    assert!(String::from_utf8_lossy(&cli_resp.captured_stdout).contains("FUSE_CLI_OK"));
 
     let srv_resp = srv_thread
         .join()
         .expect("srv thread join")
-        .expect("FUSE server daemon run");
-    assert_eq!(srv_resp.exit_code, 0, "FUSE server exit={}", srv_resp.exit_code);
-    assert!(String::from_utf8_lossy(&srv_resp.stdout).contains("FUSE_SRV_OK"));
-    drop(daemon);
+        .expect("FUSE server run");
+    assert_eq!(
+        srv_resp.exit_code, 0,
+        "FUSE server exit={}",
+        srv_resp.exit_code
+    );
+    assert!(String::from_utf8_lossy(&srv_resp.captured_stdout).contains("FUSE_SRV_OK"));
+    drop(pool);
+    let _ = sock_path;
 }
 
 #[test]

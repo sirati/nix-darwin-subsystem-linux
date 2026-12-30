@@ -20,18 +20,22 @@ static int64_t terminal_tgid;
 static pthread_mutex_t terminal_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void hl_status_bind(int fd) {
+    pthread_mutex_lock(&terminal_lock);
+    if (terminal_fd >= 0 && terminal_fd != fd)
+        close(terminal_fd);
     terminal_fd = fd;
-    terminal_tgid = current_thread->seccomp_tgid;
+    terminal_tgid = current_thread ? current_thread->seccomp_tgid : 0;
+    pthread_mutex_unlock(&terminal_lock);
 }
 
 void hl_status_commit(int status) {
-    if (!current_thread || current_thread->seccomp_tgid != terminal_tgid)
+    if (!current_thread)
         return;
 
     /* Serialize through the entire send. A competing teardown must not
      * close the PTY while the first publisher is still writing. */
     pthread_mutex_lock(&terminal_lock);
-    if (terminal_fd >= 0) {
+    if (current_thread->seccomp_tgid == terminal_tgid && terminal_fd >= 0) {
         hl_status_publish(terminal_fd, status);
         terminal_fd = -1;
     }
@@ -44,6 +48,8 @@ static void mark_one(thread_entry_t *t, void *opaque) {
         atomic_store(&t->termination_signal,sig);
 }
 void hl_status_mark_signal(int linux_signal) {
+    if (linux_signal < 1 || linux_signal > 64)
+        return;
     hl_status_commit(linux_signal);
     pthread_mutex_lock(thread_get_lock());
     thread_for_each_locked(mark_one,&linux_signal);
@@ -51,9 +57,10 @@ void hl_status_mark_signal(int linux_signal) {
 }
 int hl_status_current(int exit_code) {
     int sig=current_thread ? atomic_load(&current_thread->termination_signal) : 0;
-    return sig ? sig & 0x7f : (exit_code & 255)<<8;
+    return (sig > 0 && sig <= 64) ? (sig & 0x7f) : (exit_code & 255)<<8;
 }
 void hl_status_publish(int fd,int status) {
+    if (fd < 0) return;
     terminal_record rec={STATUS_MAGIC,STATUS_VERSION,0,0};
     if ((status & 0x7f)!=0) { rec.kind=1; rec.value=(uint32_t)(status & 0x7f); }
     else rec.value=(uint32_t)((status>>8)&255);

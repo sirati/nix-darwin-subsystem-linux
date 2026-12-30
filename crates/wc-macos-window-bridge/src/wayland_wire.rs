@@ -103,30 +103,44 @@ impl<'a> WireReader<'a> {
         if len == 0 {
             return Ok(String::new());
         }
-        let padded = (len + 3) & !3;
-        if self.pos + padded > self.buf.len() {
+        let padded = len
+            .checked_add(3)
+            .map(|n| n & !3)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "wire string length overflow"))?;
+        let end = self
+            .pos
+            .checked_add(padded)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "wire string offset overflow"))?;
+        if end > self.buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated wire string",
             ));
         }
         let raw = &self.buf[self.pos..self.pos + len];
-        self.pos += padded;
+        self.pos = end;
         let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
         Ok(String::from_utf8_lossy(trimmed).into_owned())
     }
 
     pub fn get_array(&mut self) -> io::Result<Vec<u8>> {
         let len = self.get_u32()? as usize;
-        let padded = (len + 3) & !3;
-        if self.pos + padded > self.buf.len() {
+        let padded = len
+            .checked_add(3)
+            .map(|n| n & !3)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "wire array length overflow"))?;
+        let end = self
+            .pos
+            .checked_add(padded)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "wire array offset overflow"))?;
+        if end > self.buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated wire array",
             ));
         }
         let out = self.buf[self.pos..self.pos + len].to_vec();
-        self.pos += padded;
+        self.pos = end;
         Ok(out)
     }
 }
@@ -431,6 +445,7 @@ impl WaylandConnection {
     /// When `drain_until_wouldblock` is true (non-blocking mode), loops across
     /// `SCM_RIGHTS` boundaries until `WouldBlock`.
     pub fn pump_read(&mut self, drain_until_wouldblock: bool) -> io::Result<usize> {
+        const MAX_WAYLAND_RX_BUF: usize = 16 * 1024 * 1024;
         let mut total_read = 0usize;
         let mut chunk = [0u8; 4096];
         loop {
@@ -445,6 +460,12 @@ impl WaylandConnection {
                     break;
                 }
                 Ok(n) => {
+                    if self.rx_bytes.len().saturating_add(n) > MAX_WAYLAND_RX_BUF {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "wayland receive buffer exceeded limit",
+                        ));
+                    }
                     self.rx_bytes.extend_from_slice(&chunk[..n]);
                     total_read += n;
                     if !drain_until_wouldblock {
@@ -1102,4 +1123,18 @@ pub fn create_shm_fd_with_bytes(bytes: &[u8]) -> io::Result<OwnedFd> {
     let file = std::fs::File::from(create_zeroed_shm_fd(bytes.len())?);
     file.write_all_at(bytes, 0)?;
     Ok(file.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_reader_rejects_u32_max_string_and_array_lengths_without_overflow() {
+        let bad_len = u32::MAX.to_le_bytes();
+        let mut r1 = WireReader::new(&bad_len);
+        assert!(r1.get_string().is_err());
+        let mut r2 = WireReader::new(&bad_len);
+        assert!(r2.get_array().is_err());
+    }
 }

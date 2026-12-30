@@ -4,11 +4,15 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hypercage_abi::errno::{EACCES, EINVAL, ENOTTY, EPERM};
+use hypercage_abi::errno::{EACCES, EINVAL, ENOTTY, EPERM, ERANGE};
 use hypercage_abi::structs::LinuxStat;
-use hypercage_abi::syscall::{CAP_SETGID, CAP_SETUID, CAP_SYS_RESOURCE};
+use hypercage_abi::syscall::{CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN, CAP_SYS_RESOURCE};
+use hypercage_container::namespaces::ProcIdMapFile;
+use hypercage_container::ProcPidNamespaceMap;
 
 use crate::net::VirtNetContext;
 
@@ -368,12 +372,16 @@ impl UserNsState {
             let r_ok = ruid == u32::MAX || ruid == self.ruid || ruid == self.euid;
             let e_ok = euid == u32::MAX || euid == self.ruid || euid == self.euid || euid == self.suid;
             if r_ok && e_ok {
+                let old_ruid = self.ruid;
                 if ruid != u32::MAX {
                     self.ruid = ruid;
                 }
                 if euid != u32::MAX {
                     self.euid = euid;
                     self.fsuid = euid;
+                }
+                if ruid != u32::MAX || (euid != u32::MAX && euid != old_ruid) {
+                    self.suid = self.euid;
                 }
                 return Ok(());
             }
@@ -583,9 +591,10 @@ impl UserNsState {
 
     pub fn setfsuid(&mut self, fsuid: u32) -> u32 {
         let old = self.fsuid;
+        let is_priv = self.euid == 0 || self.has_virtual_cap();
         if fsuid != u32::MAX
             && self.is_uid_mapped(fsuid)
-            && (self.has_virtual_cap()
+            && (is_priv
                 || fsuid == self.ruid
                 || fsuid == self.euid
                 || fsuid == self.suid
@@ -598,9 +607,10 @@ impl UserNsState {
 
     pub fn setfsgid(&mut self, fsgid: u32) -> u32 {
         let old = self.fsgid;
+        let is_priv = self.euid == 0 || self.has_virtual_cap();
         if fsgid != u32::MAX
             && self.is_gid_mapped(fsgid)
-            && (self.has_virtual_cap()
+            && (is_priv
                 || fsgid == self.rgid
                 || fsgid == self.egid
                 || fsgid == self.sgid
@@ -612,13 +622,16 @@ impl UserNsState {
     }
 }
 
-/// Writable `/proc/self/*` virtual file kinds.
+/// Writable `/proc/self/*` and `/proc/<pid>/*` virtual file kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcWritableKind {
     OomScoreAdj,
     UidMap,
     GidMap,
     Setgroups,
+    PidUidMap(u32),
+    PidGidMap(u32),
+    PidSetgroups(u32),
     IoUringDisabled,
     PipeMaxSize,
     NrOpen,
@@ -632,6 +645,217 @@ pub enum ProcWritableKind {
     VmDropCaches,
     LeaseBreakTime,
     Msgmni,
+    MqueueQueuesMax,
+    MsgNextId,
+    ShmNextId,
+    ShmMax,
+    NsLastPid,
+    TimensOffsets,
+    EtcHostid,
+    EtcLocaltime,
+    VmMaxMapCount,
+    VmNrHugepages,
+    VmCompactMemory,
+    KeysGcDelay,
+    KeysRootMaxkeys,
+    KeysMaxkeys,
+    KeysRootMaxbytes,
+    KeysMaxbytes,
+}
+
+/// Pure-safe per-VM / per-timens guest-virtualized clock offsets and NTP/adjtimex state.
+/// Never reads or modifies any host kernel clock.
+#[derive(Debug, Clone)]
+pub struct VirtualTimeState {
+    /// Guest `CLOCK_REALTIME` delta relative to host `SystemTime::now()` in nanoseconds.
+    pub realtime_offset_ns: i64,
+    /// Active time-namespace offsets for `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` in nanoseconds.
+    pub mono_offset_ns: i64,
+    pub boottime_offset_ns: i64,
+    /// Pending `time_for_children` offsets configured via `/proc/self/timens_offsets`.
+    pub child_mono_offset_ns: i64,
+    pub child_boottime_offset_ns: i64,
+    /// True after `unshare(CLONE_NEWTIME)` creates a new child time namespace.
+    pub child_timens_pending: bool,
+    /// True once a child has entered the pending time namespace (locking offset writes).
+    pub child_timens_locked: bool,
+    /// Virtual namespace inode IDs for `/proc/self/ns/time` and `/proc/self/ns/time_for_children`.
+    pub time_ns_ino: u64,
+    pub time_for_children_ns_ino: u64,
+    /// Virtual NTP/adjtimex state (`adjtimex` / `clock_adjtime` / `leapsec01`).
+    pub timex_offset: i64,
+    pub timex_freq: i64,
+    pub timex_maxerror: i64,
+    pub timex_esterror: i64,
+    pub timex_status: i32,
+    pub timex_constant: i64,
+    pub timex_precision: i64,
+    pub timex_tolerance: i64,
+    pub timex_tick: i64,
+    pub timex_tai: i32,
+    /// Monotonic generation bumped on every `clock_settime`/`settimeofday`/`ADJ_SETOFFSET`.
+    pub realtime_set_gen: u64,
+}
+
+impl Default for VirtualTimeState {
+    fn default() -> Self {
+        Self {
+            realtime_offset_ns: 0,
+            mono_offset_ns: 0,
+            boottime_offset_ns: 0,
+            child_mono_offset_ns: 0,
+            child_boottime_offset_ns: 0,
+            child_timens_pending: false,
+            child_timens_locked: false,
+            time_ns_ino: 4026531834,
+            time_for_children_ns_ino: 4026531834,
+            timex_offset: 0,
+            timex_freq: 0,
+            timex_maxerror: 500_000,
+            timex_esterror: 500_000,
+            timex_status: 0,
+            timex_constant: 0,
+            timex_precision: 1,
+            timex_tolerance: 32_768_000,
+            timex_tick: 10_000,
+            timex_tai: 37,
+            realtime_set_gen: 0,
+        }
+    }
+}
+
+impl VirtualTimeState {
+    pub fn has_any_offset(&self) -> bool {
+        self.realtime_offset_ns != 0 || self.mono_offset_ns != 0 || self.boottime_offset_ns != 0
+    }
+
+    pub fn host_realtime_ns() -> i128 {
+        let d = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        (d.as_secs() as i128) * 1_000_000_000 + (d.subsec_nanos() as i128)
+    }
+
+    pub fn realtime_now_sec_nsec(&self) -> (i64, i64) {
+        let total = (Self::host_realtime_ns() + i128::from(self.realtime_offset_ns)).max(0);
+        ((total / 1_000_000_000) as i64, (total % 1_000_000_000) as i64)
+    }
+
+    pub fn realtime_now_dur(&self) -> Duration {
+        let (sec, nsec) = self.realtime_now_sec_nsec();
+        Duration::new(sec.max(0) as u64, nsec.clamp(0, 999_999_999) as u32)
+    }
+
+    pub fn set_realtime_sec_nsec(&mut self, sec: i64, nsec: i64) {
+        let target = i128::from(sec) * 1_000_000_000 + i128::from(nsec);
+        let delta = target - Self::host_realtime_ns();
+        self.realtime_offset_ns = delta.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        self.realtime_set_gen = self.realtime_set_gen.wrapping_add(1);
+    }
+
+    pub fn add_realtime_offset_ns(&mut self, delta_ns: i64) {
+        self.realtime_offset_ns = self.realtime_offset_ns.saturating_add(delta_ns);
+        self.realtime_set_gen = self.realtime_set_gen.wrapping_add(1);
+    }
+
+    pub fn apply_mono(&self, base_mono: Duration) -> (i64, i64) {
+        let base_ns = (base_mono.as_secs() as i128) * 1_000_000_000 + (base_mono.subsec_nanos() as i128);
+        let total = (base_ns + i128::from(self.mono_offset_ns)).max(0);
+        ((total / 1_000_000_000) as i64, (total % 1_000_000_000) as i64)
+    }
+
+    pub fn apply_boottime(&self, base_mono: Duration) -> (i64, i64) {
+        let base_ns = (base_mono.as_secs() as i128) * 1_000_000_000 + (base_mono.subsec_nanos() as i128);
+        let total = (base_ns + i128::from(self.boottime_offset_ns)).max(0);
+        ((total / 1_000_000_000) as i64, (total % 1_000_000_000) as i64)
+    }
+
+    pub fn unshare_newtime(&mut self) {
+        self.child_mono_offset_ns = 0;
+        self.child_boottime_offset_ns = 0;
+        self.child_timens_pending = true;
+        self.child_timens_locked = false;
+        self.time_for_children_ns_ino = self.time_for_children_ns_ino.wrapping_add(1);
+    }
+
+    pub fn enter_time_for_children(&mut self) {
+        self.mono_offset_ns = self.child_mono_offset_ns;
+        self.boottime_offset_ns = self.child_boottime_offset_ns;
+        self.time_ns_ino = self.time_for_children_ns_ino;
+        self.child_timens_locked = true;
+    }
+
+    pub fn child_fork_copy(&mut self) -> Self {
+        let mut child = self.clone();
+        if self.child_timens_pending {
+            self.child_timens_locked = true;
+            child.mono_offset_ns = self.child_mono_offset_ns;
+            child.boottime_offset_ns = self.child_boottime_offset_ns;
+            child.time_ns_ino = self.time_for_children_ns_ino;
+            child.child_timens_pending = true;
+            child.child_timens_locked = true;
+        }
+        child
+    }
+
+    pub fn read_timens_offsets(&self) -> Vec<u8> {
+        let (m_ns, b_ns) = if self.child_timens_pending {
+            (self.child_mono_offset_ns, self.child_boottime_offset_ns)
+        } else {
+            (self.mono_offset_ns, self.boottime_offset_ns)
+        };
+        let m_sec = m_ns.div_euclid(1_000_000_000);
+        let m_rem = m_ns.rem_euclid(1_000_000_000);
+        let b_sec = b_ns.div_euclid(1_000_000_000);
+        let b_rem = b_ns.rem_euclid(1_000_000_000);
+        format!("monotonic {m_sec} {m_rem}\nboottime {b_sec} {b_rem}\n").into_bytes()
+    }
+
+    pub fn write_timens_offsets(&mut self, data: &[u8]) -> Result<usize, i32> {
+        if !self.child_timens_pending || self.child_timens_locked {
+            return Err(EACCES);
+        }
+        let text = std::str::from_utf8(data).map_err(|_| EINVAL)?;
+        let mut new_mono = self.child_mono_offset_ns;
+        let mut new_boot = self.child_boottime_offset_ns;
+        let mut parsed_any = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if parts.len() != 3 {
+                return Err(EINVAL);
+            }
+            let sec: i64 = parts[1].parse().map_err(|_| EINVAL)?;
+            let nsec: i64 = parts[2].parse().map_err(|_| EINVAL)?;
+            if !(0..1_000_000_000).contains(&nsec) {
+                return Err(EINVAL);
+            }
+            // Prevent overflow (Linux rejects offsets exceeding ~ktime_t/2 range with ERANGE).
+            const KTIME_SEC_HALF_MAX: i64 = 4_611_686_018;
+            if sec.abs() > KTIME_SEC_HALF_MAX {
+                return Err(ERANGE);
+            }
+            let total_ns = sec
+                .checked_mul(1_000_000_000)
+                .and_then(|s| s.checked_add(nsec))
+                .ok_or(ERANGE)?;
+            match parts[0] {
+                "monotonic" | "1" => new_mono = total_ns,
+                "boottime" | "7" => new_boot = total_ns,
+                _ => return Err(EINVAL),
+            }
+            parsed_any = true;
+        }
+        if !parsed_any {
+            return Err(EINVAL);
+        }
+        self.child_mono_offset_ns = new_mono;
+        self.child_boottime_offset_ns = new_boot;
+        Ok(data.len())
+    }
 }
 
 /// Pure-Rust in-VMM virtual loopback block device state (`/dev/loop0..7`).
@@ -886,11 +1110,25 @@ pub struct VirtualFsState {
     pub net_ipv4_conf_default_tag: i32,
     pub lease_break_time: u32,
     pub msgmni: u32,
+    pub mqueue_queues_max: u32,
     pub loop_devices: Arc<Mutex<[LoopDeviceSlot; 8]>>,
     pub user_ns: Arc<Mutex<UserNsState>>,
+    pub proc_pid_maps: Arc<Mutex<ProcPidNamespaceMap>>,
     pub custom_devices: BTreeMap<PathBuf, Arc<dyn VirtualDeviceFactory>>,
     pub virt_net: Option<VirtNetContext>,
+    pub sysvipc: Option<Arc<crate::sysvipc::SysvIpcState>>,
     pub container_proc_bridge: Option<Arc<dyn ContainerProcBridge>>,
+    pub vtime: Arc<Mutex<VirtualTimeState>>,
+    pub next_child_pid: Arc<AtomicI32>,
+    pub guest_hostid: Arc<Mutex<Vec<u8>>>,
+    pub guest_localtime: Arc<Mutex<Option<Vec<u8>>>>,
+    pub known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
+    pub vm_max_map_count: Arc<AtomicU32>,
+    pub keys_gc_delay: Arc<AtomicU32>,
+    pub keys_root_maxkeys: Arc<AtomicU32>,
+    pub keys_maxkeys: Arc<AtomicU32>,
+    pub keys_root_maxbytes: Arc<AtomicU32>,
+    pub keys_maxbytes: Arc<AtomicU32>,
 }
 
 impl Clone for VirtualFsState {
@@ -910,11 +1148,25 @@ impl Clone for VirtualFsState {
             net_ipv4_conf_default_tag: self.net_ipv4_conf_default_tag,
             lease_break_time: self.lease_break_time,
             msgmni: self.msgmni,
+            mqueue_queues_max: self.mqueue_queues_max,
             loop_devices: Arc::clone(&self.loop_devices),
             user_ns: Arc::clone(&self.user_ns),
+            proc_pid_maps: Arc::clone(&self.proc_pid_maps),
             custom_devices: self.custom_devices.clone(),
             virt_net: self.virt_net.clone(),
+            sysvipc: self.sysvipc.clone(),
             container_proc_bridge: self.container_proc_bridge.clone(),
+            vtime: Arc::clone(&self.vtime),
+            next_child_pid: Arc::clone(&self.next_child_pid),
+            guest_hostid: Arc::clone(&self.guest_hostid),
+            guest_localtime: Arc::clone(&self.guest_localtime),
+            known_children: Arc::clone(&self.known_children),
+            vm_max_map_count: Arc::clone(&self.vm_max_map_count),
+            keys_gc_delay: Arc::clone(&self.keys_gc_delay),
+            keys_root_maxkeys: Arc::clone(&self.keys_root_maxkeys),
+            keys_maxkeys: Arc::clone(&self.keys_maxkeys),
+            keys_root_maxbytes: Arc::clone(&self.keys_root_maxbytes),
+            keys_maxbytes: Arc::clone(&self.keys_maxbytes),
         }
     }
 }
@@ -960,6 +1212,24 @@ impl VirtualFsState {
             ProcWritableKind::UidMap => self.user_ns.lock().unwrap().read_uid_map_bytes(),
             ProcWritableKind::GidMap => self.user_ns.lock().unwrap().read_gid_map_bytes(),
             ProcWritableKind::Setgroups => self.user_ns.lock().unwrap().read_setgroups_bytes(),
+            ProcWritableKind::PidUidMap(pid) => self
+                .proc_pid_maps
+                .lock()
+                .unwrap()
+                .read_file(pid, ProcIdMapFile::UidMap)
+                .unwrap_or_default(),
+            ProcWritableKind::PidGidMap(pid) => self
+                .proc_pid_maps
+                .lock()
+                .unwrap()
+                .read_file(pid, ProcIdMapFile::GidMap)
+                .unwrap_or_default(),
+            ProcWritableKind::PidSetgroups(pid) => self
+                .proc_pid_maps
+                .lock()
+                .unwrap()
+                .read_file(pid, ProcIdMapFile::Setgroups)
+                .unwrap_or_else(|_| b"allow\n".to_vec()),
             ProcWritableKind::IoUringDisabled => {
                 format!("{}\n", self.io_uring_disabled).into_bytes()
             }
@@ -1038,6 +1308,92 @@ impl VirtualFsState {
                 let v = if self.msgmni == 0 { 32000 } else { self.msgmni };
                 format!("{v}\n").into_bytes()
             }
+            ProcWritableKind::MqueueQueuesMax => {
+                let v = if self.mqueue_queues_max == 0 {
+                    256
+                } else {
+                    self.mqueue_queues_max
+                };
+                format!("{v}\n").into_bytes()
+            }
+            ProcWritableKind::MsgNextId => {
+                let v = self
+                    .sysvipc
+                    .as_ref()
+                    .map(|s| s.get_msg_next_id())
+                    .unwrap_or(-1);
+                format!("{v}\n").into_bytes()
+            }
+            ProcWritableKind::ShmNextId => {
+                let v = self
+                    .sysvipc
+                    .as_ref()
+                    .map(|s| s.get_shm_next_id())
+                    .unwrap_or(-1);
+                format!("{v}\n").into_bytes()
+            }
+            ProcWritableKind::ShmMax => {
+                let v = self
+                    .sysvipc
+                    .as_ref()
+                    .map(|s| s.get_shmmax())
+                    .unwrap_or(crate::sysvipc::SHMMAX);
+                format!("{v}\n").into_bytes()
+            }
+            ProcWritableKind::NsLastPid => {
+                let next = self.next_child_pid.load(Ordering::Acquire);
+                let last = if next > 1 { next - 1 } else { 1 };
+                format!("{last}\n").into_bytes()
+            }
+            ProcWritableKind::TimensOffsets => self.vtime.lock().unwrap().read_timens_offsets(),
+            ProcWritableKind::EtcHostid => {
+                let g = self.guest_hostid.lock().unwrap();
+                if g.is_empty() {
+                    vec![0u8; 4]
+                } else {
+                    g.clone()
+                }
+            }
+            ProcWritableKind::EtcLocaltime => {
+                let mut g = self.guest_localtime.lock().unwrap();
+                if g.is_none() {
+                    *g = Some(std::fs::read("/etc/localtime").unwrap_or_default());
+                }
+                g.clone().unwrap_or_default()
+            }
+            ProcWritableKind::VmMaxMapCount => {
+                let v = self.vm_max_map_count.load(Ordering::Acquire);
+                let eff = if v == 0 { 65530 } else { v };
+                format!("{eff}\n").into_bytes()
+            }
+            // HyperCage does not allocate host hugetlb pools: honestly report 0 hugepages.
+            ProcWritableKind::VmNrHugepages | ProcWritableKind::VmCompactMemory => b"0\n".to_vec(),
+            ProcWritableKind::KeysGcDelay => {
+                let v = self.keys_gc_delay.load(Ordering::Acquire);
+                // 0 is valid; encode unset as u32::MAX or default 300 if uninitialized (we init on demand via u32::MAX? Wait: Default is 0, so store `val + 1` or init!).
+                let eff = if v == 0 { 300 } else { v - 1 };
+                format!("{eff}\n").into_bytes()
+            }
+            ProcWritableKind::KeysRootMaxkeys => {
+                let v = self.keys_root_maxkeys.load(Ordering::Acquire);
+                let eff = if v == 0 { 1_000_000 } else { v };
+                format!("{eff}\n").into_bytes()
+            }
+            ProcWritableKind::KeysMaxkeys => {
+                let v = self.keys_maxkeys.load(Ordering::Acquire);
+                let eff = if v == 0 { 200 } else { v };
+                format!("{eff}\n").into_bytes()
+            }
+            ProcWritableKind::KeysRootMaxbytes => {
+                let v = self.keys_root_maxbytes.load(Ordering::Acquire);
+                let eff = if v == 0 { 25_000_000 } else { v };
+                format!("{eff}\n").into_bytes()
+            }
+            ProcWritableKind::KeysMaxbytes => {
+                let v = self.keys_maxbytes.load(Ordering::Acquire);
+                let eff = if v == 0 { 20_000 } else { v };
+                format!("{eff}\n").into_bytes()
+            }
         }
     }
 
@@ -1052,6 +1408,19 @@ impl VirtualFsState {
             ProcWritableKind::UidMap => self.user_ns.lock().unwrap().write_uid_map(data, cap_effective),
             ProcWritableKind::GidMap => self.user_ns.lock().unwrap().write_gid_map(data, cap_effective),
             ProcWritableKind::Setgroups => self.user_ns.lock().unwrap().write_setgroups(data),
+            ProcWritableKind::PidUidMap(pid) => {
+                self.proc_pid_maps.lock().unwrap().write_uid_map(pid, data)
+            }
+            ProcWritableKind::PidGidMap(pid) => {
+                let privileged = (cap_effective & (1u64 << CAP_SETGID)) != 0;
+                self.proc_pid_maps
+                    .lock()
+                    .unwrap()
+                    .write_gid_map(pid, data, privileged)
+            }
+            ProcWritableKind::PidSetgroups(pid) => {
+                self.proc_pid_maps.lock().unwrap().write_setgroups(pid, data)
+            }
             ProcWritableKind::IoUringDisabled => {
                 let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
                 let val: u8 = text.parse().map_err(|_| EINVAL)?;
@@ -1151,6 +1520,175 @@ impl VirtualFsState {
                 self.msgmni = val.max(1);
                 Ok(data.len())
             }
+            ProcWritableKind::MqueueQueuesMax => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u32 = text.parse().map_err(|_| EINVAL)?;
+                if val == 0 {
+                    return Err(EINVAL);
+                }
+                self.mqueue_queues_max = val;
+                Ok(data.len())
+            }
+            ProcWritableKind::MsgNextId => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: i32 = text.parse().map_err(|_| EINVAL)?;
+                if val < -1 {
+                    return Err(EINVAL);
+                }
+                if let Some(ref sysv) = self.sysvipc {
+                    sysv.set_msg_next_id(val);
+                }
+                Ok(data.len())
+            }
+            ProcWritableKind::ShmNextId => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: i32 = text.parse().map_err(|_| EINVAL)?;
+                if val < -1 {
+                    return Err(EINVAL);
+                }
+                if let Some(ref sysv) = self.sysvipc {
+                    sysv.set_shm_next_id(val);
+                }
+                Ok(data.len())
+            }
+            ProcWritableKind::ShmMax => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u64 = text.parse().map_err(|_| EINVAL)?;
+                let capped = (val as usize).min(crate::sysvipc::SHMMAX);
+                if let Some(ref sysv) = self.sysvipc {
+                    sysv.set_shmmax(capped);
+                }
+                Ok(data.len())
+            }
+            ProcWritableKind::NsLastPid => {
+                if (cap_effective & (1u64 << CAP_SYS_ADMIN)) == 0 {
+                    return Err(EPERM);
+                }
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: i32 = text.parse().map_err(|_| EINVAL)?;
+                let pid_max = if self.pid_max == 0 {
+                    4_194_304
+                } else {
+                    self.pid_max
+                };
+                if val < 0 || (val as u64) >= pid_max {
+                    return Err(EINVAL);
+                }
+                self.next_child_pid
+                    .store(val.saturating_add(1).max(1), Ordering::Release);
+                Ok(data.len())
+            }
+            ProcWritableKind::TimensOffsets => {
+                if (cap_effective & (1u64 << CAP_SYS_ADMIN)) == 0 {
+                    return Err(EPERM);
+                }
+                self.vtime.lock().unwrap().write_timens_offsets(data)
+            }
+            ProcWritableKind::EtcHostid => {
+                // CAP_DAC_OVERRIDE = 1
+                if (cap_effective & (1u64 << 1)) == 0 {
+                    return Err(EACCES);
+                }
+                *self.guest_hostid.lock().unwrap() = data.to_vec();
+                Ok(data.len())
+            }
+            ProcWritableKind::EtcLocaltime => {
+                // CAP_DAC_OVERRIDE = 1
+                if (cap_effective & (1u64 << 1)) == 0 {
+                    return Err(EACCES);
+                }
+                *self.guest_localtime.lock().unwrap() = Some(data.to_vec());
+                Ok(data.len())
+            }
+            ProcWritableKind::VmMaxMapCount => {
+                if (cap_effective & (1u64 << CAP_SYS_ADMIN)) == 0
+                    && (cap_effective & (1u64 << 1)) == 0
+                {
+                    return Err(EACCES);
+                }
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u32 = text.parse().map_err(|_| EINVAL)?;
+                if val == 0 {
+                    return Err(EINVAL);
+                }
+                self.vm_max_map_count.store(val, Ordering::Release);
+                Ok(data.len())
+            }
+            ProcWritableKind::VmNrHugepages | ProcWritableKind::VmCompactMemory => {
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let _val: u64 = text.parse().map_err(|_| EINVAL)?;
+                // Real Linux `mm/hugetlb.c` (`nr_hugepages_store_common`) accepts valid counts
+                // and leaves `nr_hugepages` at the actually allocated count (0 here).
+                Ok(data.len())
+            }
+            ProcWritableKind::KeysGcDelay => {
+                if (cap_effective & (1u64 << CAP_SYS_ADMIN)) == 0
+                    && (cap_effective & (1u64 << 1)) == 0
+                {
+                    return Err(EACCES);
+                }
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u32 = text.parse().map_err(|_| EINVAL)?;
+                self.keys_gc_delay
+                    .store(val.saturating_add(1), Ordering::Release);
+                Ok(data.len())
+            }
+            ProcWritableKind::KeysRootMaxkeys => {
+                if (cap_effective & (1u64 << CAP_SYS_ADMIN)) == 0
+                    && (cap_effective & (1u64 << 1)) == 0
+                {
+                    return Err(EACCES);
+                }
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u32 = text.parse().map_err(|_| EINVAL)?;
+                if val == 0 {
+                    return Err(EINVAL);
+                }
+                self.keys_root_maxkeys.store(val, Ordering::Release);
+                Ok(data.len())
+            }
+            ProcWritableKind::KeysMaxkeys => {
+                if (cap_effective & (1u64 << CAP_SYS_ADMIN)) == 0
+                    && (cap_effective & (1u64 << 1)) == 0
+                {
+                    return Err(EACCES);
+                }
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u32 = text.parse().map_err(|_| EINVAL)?;
+                if val == 0 {
+                    return Err(EINVAL);
+                }
+                self.keys_maxkeys.store(val, Ordering::Release);
+                Ok(data.len())
+            }
+            ProcWritableKind::KeysRootMaxbytes => {
+                if (cap_effective & (1u64 << CAP_SYS_ADMIN)) == 0
+                    && (cap_effective & (1u64 << 1)) == 0
+                {
+                    return Err(EACCES);
+                }
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u32 = text.parse().map_err(|_| EINVAL)?;
+                if val == 0 {
+                    return Err(EINVAL);
+                }
+                self.keys_root_maxbytes.store(val, Ordering::Release);
+                Ok(data.len())
+            }
+            ProcWritableKind::KeysMaxbytes => {
+                if (cap_effective & (1u64 << CAP_SYS_ADMIN)) == 0
+                    && (cap_effective & (1u64 << 1)) == 0
+                {
+                    return Err(EACCES);
+                }
+                let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+                let val: u32 = text.parse().map_err(|_| EINVAL)?;
+                if val == 0 {
+                    return Err(EINVAL);
+                }
+                self.keys_maxbytes.store(val, Ordering::Release);
+                Ok(data.len())
+            }
         }
     }
 }
@@ -1175,6 +1713,8 @@ pub enum VirtualTarget {
     /// Pure-Rust in-VMM `/dev/loop-control` and `/dev/loop0..7` virtual block devices.
     DevLoopControl,
     DevLoop(u8),
+    /// Pure-Rust in-VMM `/dev/userfaultfd` factory device (`USERFAULTFD_IOC_NEW`).
+    DevUserfaultFd,
     /// Pure-Rust in-VMM `/dev/ptmx` and `/dev/pts/<0..15>` virtual pseudoterminals.
     DevPtmx,
     DevPts(u8),
@@ -1270,6 +1810,7 @@ pub fn lookup_virtual_path(
                 (124, 8, "version".to_string()),
                 (125, 8, "stat".to_string()),
                 (126, 8, "mounts".to_string()),
+                (127, 8, "filesystems".to_string()),
             ];
             if vstate.virt_net.is_some() {
                 entries.push((105, 4, "net".to_string()));
@@ -1319,6 +1860,10 @@ pub fn lookup_virtual_path(
         )),
         "/proc/mounts" | "/proc/self/mounts" => Some(VirtualTarget::ReadOnlyFile(
             b"rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\nsysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\ntmpfs /tmp tmpfs rw,nosuid,nodev 0 0\ntmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n"
+                .to_vec(),
+        )),
+        "/proc/filesystems" => Some(VirtualTarget::ReadOnlyFile(
+            b"nodev\tsysfs\nnodev\ttmpfs\nnodev\tbdev\nnodev\tproc\nnodev\tcgroup\nnodev\tcgroup2\nnodev\tdevtmpfs\nnodev\tsockfs\nnodev\tpipefs\nnodev\tanon_inodefs\nnodev\tdevpts\nnodev\tmqueue\nnodev\tfuse\nnodev\toverlay\nnodev\tbpf\n"
                 .to_vec(),
         )),
         "/proc/self/mountinfo" => Some(VirtualTarget::ReadOnlyFile(
@@ -1377,6 +1922,7 @@ pub fn lookup_virtual_path(
             (130, 8, "uid_map".to_string()),
             (131, 8, "gid_map".to_string()),
             (132, 8, "setgroups".to_string()),
+            (149, 8, "timens_offsets".to_string()),
         ])),
         "/proc/self/fdinfo" => {
             let mut entries = vec![
@@ -1475,6 +2021,9 @@ pub fn lookup_virtual_path(
         "/proc/self/coredump_filter" => {
             Some(VirtualTarget::WritableProc(ProcWritableKind::CoredumpFilter))
         }
+        "/proc/self/timens_offsets" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::TimensOffsets))
+        }
         "/proc/self/ns" => Some(VirtualTarget::Directory(vec![
             (150, 4, ".".to_string()),
             (101, 4, "..".to_string()),
@@ -1485,15 +2034,44 @@ pub fn lookup_virtual_path(
             (155, 10, "net".to_string()),
             (156, 10, "ipc".to_string()),
             (157, 10, "cgroup".to_string()),
+            (158, 10, "time".to_string()),
+            (159, 10, "time_for_children".to_string()),
         ])),
         "/proc/self/ns/pid" => Some(VirtualTarget::ReadOnlyFile(b"pid:[4026531836]\n".to_vec())),
-        "/proc/self/ns/uts" => Some(VirtualTarget::ReadOnlyFile(b"uts:[4026531838]\n".to_vec())),
+        "/proc/self/ns/uts" => Some(VirtualTarget::ReadOnlyFile(
+            format!(
+                "uts:[4026531838]:{}\0{}\n",
+                proc_snap.uts_nodename, proc_snap.uts_domainname
+            )
+            .into_bytes(),
+        )),
         "/proc/self/ns/user" => Some(VirtualTarget::ReadOnlyFile(b"user:[4026531837]\n".to_vec())),
         "/proc/self/ns/mnt" => Some(VirtualTarget::ReadOnlyFile(b"mnt:[4026531840]\n".to_vec())),
         "/proc/self/ns/net" => Some(VirtualTarget::ReadOnlyFile(b"net:[4026531992]\n".to_vec())),
         "/proc/self/ns/ipc" => Some(VirtualTarget::ReadOnlyFile(b"ipc:[4026531839]\n".to_vec())),
         "/proc/self/ns/cgroup" => {
             Some(VirtualTarget::ReadOnlyFile(b"cgroup:[4026531835]\n".to_vec()))
+        }
+        "/proc/self/ns/time" => {
+            let vt = vstate.vtime.lock().unwrap();
+            Some(VirtualTarget::ReadOnlyFile(
+                format!(
+                    "time:[{}]:{}:{}\n",
+                    vt.time_ns_ino, vt.mono_offset_ns, vt.boottime_offset_ns
+                )
+                .into_bytes(),
+            ))
+        }
+        "/proc/self/ns/time_for_children" => {
+            let vt = vstate.vtime.lock().unwrap();
+            let (m, b) = if vt.child_timens_pending {
+                (vt.child_mono_offset_ns, vt.child_boottime_offset_ns)
+            } else {
+                (vt.mono_offset_ns, vt.boottime_offset_ns)
+            };
+            Some(VirtualTarget::ReadOnlyFile(
+                format!("time:[{}]:{m}:{b}\n", vt.time_for_children_ns_ino).into_bytes(),
+            ))
         }
         "/proc/self/uid_map" => Some(VirtualTarget::WritableProc(ProcWritableKind::UidMap)),
         "/proc/self/gid_map" => Some(VirtualTarget::WritableProc(ProcWritableKind::GidMap)),
@@ -1547,7 +2125,20 @@ pub fn lookup_virtual_path(
             (171, 8, "lease-break-time".to_string()),
             (172, 8, "pipe-user-pages-soft".to_string()),
             (173, 8, "pipe-user-pages-hard".to_string()),
+            (178, 4, "mqueue".to_string()),
         ])),
+        "/proc/sys/fs/mqueue" => Some(VirtualTarget::Directory(vec![
+            (178, 4, ".".to_string()),
+            (133, 4, "..".to_string()),
+            (179, 8, "queues_max".to_string()),
+            (180, 8, "msg_max".to_string()),
+            (181, 8, "msgsize_max".to_string()),
+        ])),
+        "/proc/sys/fs/mqueue/queues_max" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::MqueueQueuesMax))
+        }
+        "/proc/sys/fs/mqueue/msg_max" => Some(VirtualTarget::ReadOnlyFile(b"10\n".to_vec())),
+        "/proc/sys/fs/mqueue/msgsize_max" => Some(VirtualTarget::ReadOnlyFile(b"8192\n".to_vec())),
         "/proc/sys/fs/pipe-max-size" => {
             Some(VirtualTarget::WritableProc(ProcWritableKind::PipeMaxSize))
         }
@@ -1565,11 +2156,25 @@ pub fn lookup_virtual_path(
             (103, 4, "..".to_string()),
             (147, 8, "min_free_kbytes".to_string()),
             (170, 8, "drop_caches".to_string()),
+            (188, 8, "max_map_count".to_string()),
         ])),
         "/proc/sys/vm/min_free_kbytes" => Some(VirtualTarget::ReadOnlyFile(b"67584\n".to_vec())),
         "/proc/sys/vm/drop_caches" => {
             Some(VirtualTarget::WritableProc(ProcWritableKind::VmDropCaches))
         }
+        "/proc/sys/vm/max_map_count" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::VmMaxMapCount))
+        }
+        // HyperCage has 0 hugetlb pool pages: expose standard root-writable `/proc/sys/vm/*`
+        // sysctls that honestly always read back `0` (matching Linux `mm/hugetlb.c` when 0
+        // hugepages can be reserved, with strict `0644` root-only write DAC).
+        "/proc/sys/vm/nr_hugepages" | "/proc/sys/vm/nr_overcommit_hugepages" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::VmNrHugepages))
+        }
+        "/proc/sys/vm/compact_memory" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::VmCompactMemory))
+        }
+        "/proc/sys/vm/hugetlb_shm_group" => Some(VirtualTarget::ReadOnlyFile(b"0\n".to_vec())),
         "/proc/sys/fs/inotify" => Some(VirtualTarget::Directory(vec![
             (134, 4, ".".to_string()),
             (133, 4, "..".to_string()),
@@ -1606,7 +2211,35 @@ pub fn lookup_virtual_path(
             (182, 8, "msgmnb".to_string()),
             (183, 8, "msgmni".to_string()),
             (184, 8, "sem".to_string()),
+            (185, 8, "msg_next_id".to_string()),
+            (186, 8, "shm_next_id".to_string()),
+            (187, 8, "ns_last_pid".to_string()),
+            (189, 4, "keys".to_string()),
         ])),
+        "/proc/sys/kernel/keys" => Some(VirtualTarget::Directory(vec![
+            (189, 4, ".".to_string()),
+            (120, 4, "..".to_string()),
+            (190, 8, "gc_delay".to_string()),
+            (191, 8, "root_maxkeys".to_string()),
+            (192, 8, "maxkeys".to_string()),
+            (193, 8, "root_maxbytes".to_string()),
+            (194, 8, "maxbytes".to_string()),
+        ])),
+        "/proc/sys/kernel/keys/gc_delay" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::KeysGcDelay))
+        }
+        "/proc/sys/kernel/keys/root_maxkeys" => Some(VirtualTarget::WritableProc(
+            ProcWritableKind::KeysRootMaxkeys,
+        )),
+        "/proc/sys/kernel/keys/maxkeys" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::KeysMaxkeys))
+        }
+        "/proc/sys/kernel/keys/root_maxbytes" => Some(VirtualTarget::WritableProc(
+            ProcWritableKind::KeysRootMaxbytes,
+        )),
+        "/proc/sys/kernel/keys/maxbytes" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::KeysMaxbytes))
+        }
         "/proc/sys/kernel/random" => Some(VirtualTarget::Directory(vec![
             (167, 4, ".".to_string()),
             (120, 4, "..".to_string()),
@@ -1636,12 +2269,25 @@ pub fn lookup_virtual_path(
         "/proc/sys/kernel/version" => Some(VirtualTarget::ReadOnlyFile(
             b"#1 HyperCage Rust Sandbox\n".to_vec(),
         )),
-        "/proc/sys/kernel/shmmax" => Some(VirtualTarget::ReadOnlyFile(b"134217728\n".to_vec())),
+        "/proc/sys/kernel/shmmax" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::ShmMax))
+        }
         "/proc/sys/kernel/shmmni" => Some(VirtualTarget::ReadOnlyFile(b"4096\n".to_vec())),
         "/proc/sys/kernel/shmall" => Some(VirtualTarget::ReadOnlyFile(b"2097152\n".to_vec())),
         "/proc/sys/kernel/msgmax" => Some(VirtualTarget::ReadOnlyFile(b"8192\n".to_vec())),
         "/proc/sys/kernel/msgmnb" => Some(VirtualTarget::ReadOnlyFile(b"16384\n".to_vec())),
         "/proc/sys/kernel/msgmni" => Some(VirtualTarget::WritableProc(ProcWritableKind::Msgmni)),
+        "/proc/sys/kernel/msg_next_id" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::MsgNextId))
+        }
+        "/proc/sys/kernel/shm_next_id" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::ShmNextId))
+        }
+        "/proc/sys/kernel/ns_last_pid" => {
+            Some(VirtualTarget::WritableProc(ProcWritableKind::NsLastPid))
+        }
+        "/etc/hostid" => Some(VirtualTarget::WritableProc(ProcWritableKind::EtcHostid)),
+        "/etc/localtime" => Some(VirtualTarget::WritableProc(ProcWritableKind::EtcLocaltime)),
         "/proc/sys/kernel/sem" => {
             Some(VirtualTarget::ReadOnlyFile(b"32000\t1024000000\t500\t32000\n".to_vec()))
         }
@@ -1653,13 +2299,31 @@ pub fn lookup_virtual_path(
             (177, 8, "msg".to_string()),
         ])),
         "/proc/sysvipc/shm" => Some(VirtualTarget::ReadOnlyFile(
-            b"       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n".to_vec(),
+            vstate
+                .sysvipc
+                .as_ref()
+                .map(|s| s.render_proc_shm())
+                .unwrap_or_else(|| {
+                    b"       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n".to_vec()
+                }),
         )),
         "/proc/sysvipc/sem" => Some(VirtualTarget::ReadOnlyFile(
-            b"       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n".to_vec(),
+            vstate
+                .sysvipc
+                .as_ref()
+                .map(|s| s.render_proc_sem())
+                .unwrap_or_else(|| {
+                    b"       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n".to_vec()
+                }),
         )),
         "/proc/sysvipc/msg" => Some(VirtualTarget::ReadOnlyFile(
-            b"       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n".to_vec(),
+            vstate
+                .sysvipc
+                .as_ref()
+                .map(|s| s.render_proc_msg())
+                .unwrap_or_else(|| {
+                    b"       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n".to_vec()
+                }),
         )),
         "/proc/sys/kernel/hostname" => Some(VirtualTarget::ReadOnlyFile(
             format!("{}\n", proc_snap.uts_nodename).into_bytes(),
@@ -1808,6 +2472,7 @@ pub fn lookup_virtual_path(
             Some(VirtualTarget::Directory(entries))
         }
         "/dev/loop-control" => Some(VirtualTarget::DevLoopControl),
+        "/dev/userfaultfd" => Some(VirtualTarget::DevUserfaultFd),
         "/dev/loop0" => Some(VirtualTarget::DevLoop(0)),
         "/dev/loop1" => Some(VirtualTarget::DevLoop(1)),
         "/dev/loop2" => Some(VirtualTarget::DevLoop(2)),
@@ -1934,7 +2599,14 @@ pub fn lookup_virtual_path(
                     let is_parent = cpid > 0 && cpid as u32 == proc_snap.ppid;
                     let is_init = cpid == 1;
                     let is_live_tid = cpid > 0 && proc_snap.live_tids.contains(&(cpid as u32));
-                    if is_child || is_parent || is_init || is_live_tid {
+                    let is_tracked_pid_ns = cpid > 0
+                        && vstate
+                            .proc_pid_maps
+                            .lock()
+                            .unwrap()
+                            .read_file(cpid as u32, ProcIdMapFile::Setgroups)
+                            .is_ok();
+                    if is_child || is_parent || is_init || is_live_tid || is_tracked_pid_ns {
                         match sub_opt {
                             None => {
                                 return Some(VirtualTarget::Directory(vec![
@@ -1946,11 +2618,29 @@ pub fn lookup_virtual_path(
                                     (114, 8, "oom_score_adj".to_string()),
                                     (123, 4, "task".to_string()),
                                     (150, 4, "ns".to_string()),
+                                    (130, 8, "uid_map".to_string()),
+                                    (131, 8, "gid_map".to_string()),
+                                    (132, 8, "setgroups".to_string()),
                                 ]));
                             }
                             Some("oom_score_adj") => {
                                 return Some(VirtualTarget::WritableProc(
                                     ProcWritableKind::OomScoreAdj,
+                                ));
+                            }
+                            Some("uid_map") => {
+                                return Some(VirtualTarget::WritableProc(
+                                    ProcWritableKind::PidUidMap(cpid as u32),
+                                ));
+                            }
+                            Some("gid_map") => {
+                                return Some(VirtualTarget::WritableProc(
+                                    ProcWritableKind::PidGidMap(cpid as u32),
+                                ));
+                            }
+                            Some("setgroups") => {
+                                return Some(VirtualTarget::WritableProc(
+                                    ProcWritableKind::PidSetgroups(cpid as u32),
                                 ));
                             }
                             Some("task") => {
@@ -2157,9 +2847,9 @@ pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) 
             let len = vstate.read_writable_proc_bytes(*kind).len() as i64;
             let ino = match kind {
                 ProcWritableKind::OomScoreAdj => 114,
-                ProcWritableKind::UidMap => 130,
-                ProcWritableKind::GidMap => 131,
-                ProcWritableKind::Setgroups => 132,
+                ProcWritableKind::UidMap | ProcWritableKind::PidUidMap(_) => 130,
+                ProcWritableKind::GidMap | ProcWritableKind::PidGidMap(_) => 131,
+                ProcWritableKind::Setgroups | ProcWritableKind::PidSetgroups(_) => 132,
                 ProcWritableKind::IoUringDisabled => 142,
                 ProcWritableKind::PipeMaxSize => 143,
                 ProcWritableKind::NrOpen => 144,
@@ -2173,6 +2863,22 @@ pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) 
                 ProcWritableKind::VmDropCaches => 170,
                 ProcWritableKind::LeaseBreakTime => 171,
                 ProcWritableKind::Msgmni => 183,
+                ProcWritableKind::MqueueQueuesMax => 179,
+                ProcWritableKind::MsgNextId => 184,
+                ProcWritableKind::ShmNextId => 185,
+                ProcWritableKind::ShmMax => 178,
+                ProcWritableKind::NsLastPid => 186,
+                ProcWritableKind::TimensOffsets => 187,
+                ProcWritableKind::EtcHostid => 188,
+                ProcWritableKind::EtcLocaltime => 189,
+                ProcWritableKind::VmMaxMapCount => 190,
+                ProcWritableKind::VmNrHugepages => 196,
+                ProcWritableKind::VmCompactMemory => 197,
+                ProcWritableKind::KeysGcDelay => 191,
+                ProcWritableKind::KeysRootMaxkeys => 192,
+                ProcWritableKind::KeysMaxkeys => 193,
+                ProcWritableKind::KeysRootMaxbytes => 194,
+                ProcWritableKind::KeysMaxbytes => 195,
             };
             LinuxStat {
                 st_dev: 4,
@@ -2218,6 +2924,7 @@ pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) 
         VirtualTarget::DevFull => char_dev_stat(304, 1, 7),
         VirtualTarget::DevUrandom => char_dev_stat(303, 1, 9),
         VirtualTarget::DevLoopControl => char_dev_stat(360, 10, 237),
+        VirtualTarget::DevUserfaultFd => char_dev_stat(369, 10, 126),
         VirtualTarget::DevPtmx => char_dev_stat(358, 5, 2),
         VirtualTarget::DevPts(idx) => char_dev_stat(370 + u64::from(*idx), 136, u64::from(*idx)),
         VirtualTarget::DevLoop(idx) => LinuxStat {

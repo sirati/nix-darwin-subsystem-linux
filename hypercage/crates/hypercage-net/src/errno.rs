@@ -18,6 +18,7 @@ pub const EBUSY: i32 = 16;
 pub const EEXIST: i32 = 17;
 pub const ENODEV: i32 = 19;
 pub const EINVAL: i32 = 22;
+pub const EMFILE: i32 = 24;
 pub const ENOTTY: i32 = 25;
 pub const EPIPE: i32 = 32;
 pub const ENOSYS: i32 = 38;

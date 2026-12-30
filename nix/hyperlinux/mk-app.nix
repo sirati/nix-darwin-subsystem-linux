@@ -9,6 +9,12 @@
   defaultArgs ? [ ], timeout ? null }:
 assert pkgs.lib.assertMsg (builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" name != null)
   "Hyper Linux app name must be path-safe";
+assert pkgs.lib.assertMsg (builtins.match "[A-Za-z0-9_][A-Za-z0-9._-]*" waylandSocket != null && waylandSocket != "." && waylandSocket != "..")
+  "Hyper Linux waylandSocket must be a safe filename";
+assert pkgs.lib.assertMsg (builtins.match "[A-Za-z0-9_][A-Za-z0-9._-]*" gpuSocket != null && gpuSocket != "." && gpuSocket != "..")
+  "Hyper Linux gpuSocket must be a safe filename";
+assert pkgs.lib.assertMsg (timeout == null || (builtins.isInt timeout && timeout >= 0))
+  "Hyper Linux timeout must be null or a non-negative integer";
 assert pkgs.lib.assertMsg (guestPkgs.stdenv.hostPlatform.system == "aarch64-linux")
   "Hyper Linux applications require ARM64 Linux packages";
 let
@@ -123,16 +129,19 @@ let
       gid=$(id -g)
       user=$(id -un)
       group=$(id -gn)
-      [[ -d "$session" && -O "$session" ]]
+      [[ -d "$session" && ! -L "$session" && -O "$session" ]]
+      [[ ! -L "$session/tmp" && ! -L "$session/shm" ]]
       mkdir -p "$session/tmp" "$session/shm"
-      passwd_tmp="$session/passwd.$$"
+      passwd_tmp=$(mktemp "$session/.passwd.XXXXXX")
       printf 'root:x:0:0:root:/var/root:/bin/sh\n%s:x:%s:%s:%s:%s:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n' \
-        "$user" "$uid" "$gid" "$user" "$HOME" > "$passwd_tmp"
-      mv -f "$passwd_tmp" "$session/passwd"
-      group_tmp="$session/group.$$"
+        "$user" "$uid" "$gid" "$user" "$HOME" > "$passwd_tmp" || { rm -f -- "$passwd_tmp"; exit 1; }
+      chmod 644 "$passwd_tmp"
+      mv -f -- "$passwd_tmp" "$session/passwd"
+      group_tmp=$(mktemp "$session/.group.XXXXXX")
       printf 'root:x:0:\n%s:x:%s:%s\nnogroup:x:65534:\n' \
-        "$group" "$gid" "$user" > "$group_tmp"
-      mv -f "$group_tmp" "$session/group"
+        "$group" "$gid" "$user" > "$group_tmp" || { rm -f -- "$group_tmp"; exit 1; }
+      chmod 644 "$group_tmp"
+      mv -f -- "$group_tmp" "$session/group"
       guest_runtime="/run/user/$uid"
       guest_cwd="$PWD"
       if [[ "$guest_cwd" == /private/tmp || "$guest_cwd" == /private/tmp/* ]]; then
@@ -196,9 +205,9 @@ let
           mkdir -p "$real_xdg_config/mozilla" 2>/dev/null || true
         fi
         if [[ -d "$real_xdg_config" ]]; then
-          if [[ -d "$real_xdg_config/mozilla" && ! -L "$real_xdg_config/mozilla" ]]; then
-            [[ -L "$xdg_overlay/mozilla" ]] && rm -f "$xdg_overlay/mozilla"
-            mkdir -p "$xdg_overlay/mozilla"
+          if [[ -d "$real_xdg_config/mozilla" && ! -L "$real_xdg_config/mozilla" && "$real_xdg_config" != *:* ]]; then
+            [[ -L "$xdg_overlay/mozilla" ]] && rm -f -- "$xdg_overlay/mozilla"
+            mkdir -p -- "$xdg_overlay/mozilla"
             xdg_dir_binds+=(--bind "$real_xdg_config/mozilla:$guest_runtime/xdg-config/mozilla")
             xdg_dir_bind_count=$((xdg_dir_bind_count + 1))
           fi
@@ -208,22 +217,22 @@ let
             case "$base" in
               gtk-3.0|gtk-4.0) continue ;;
               mozilla)
-                if [[ -d "$real_xdg_config/mozilla" && ! -L "$real_xdg_config/mozilla" ]]; then
+                if [[ -d "$real_xdg_config/mozilla" && ! -L "$real_xdg_config/mozilla" && "$real_xdg_config" != *:* ]]; then
                   continue
                 fi
                 ;;
             esac
-            if [[ -d "$entry" && ! -L "$entry" && "$xdg_dir_bind_count" -lt 32 ]]; then
-              [[ -L "$xdg_overlay/$base" ]] && rm -f "$xdg_overlay/$base"
-              mkdir -p "$xdg_overlay/$base"
+            if [[ -d "$entry" && ! -L "$entry" && "$entry" != *:* && "$base" != *:* && "$xdg_dir_bind_count" -lt 32 ]]; then
+              [[ -L "$xdg_overlay/$base" ]] && rm -f -- "$xdg_overlay/$base"
+              mkdir -p -- "$xdg_overlay/$base"
               xdg_dir_binds+=(--bind "$entry:$guest_runtime/xdg-config/$base")
               xdg_dir_bind_count=$((xdg_dir_bind_count + 1))
             else
               if [[ -d "$xdg_overlay/$base" && ! -L "$xdg_overlay/$base" ]]; then
-                rmdir "$xdg_overlay/$base" 2>/dev/null || true
+                rmdir -- "$xdg_overlay/$base" 2>/dev/null || true
               fi
               if [[ ! -d "$xdg_overlay/$base" || -L "$xdg_overlay/$base" ]]; then
-                ln -sfn "$guest_real_xdg_config/$base" "$xdg_overlay/$base"
+                ln -sfn -- "$guest_real_xdg_config/$base" "$xdg_overlay/$base"
               fi
             fi
           done
@@ -237,13 +246,16 @@ let
               case "$base" in
                 gtk.css|settings.ini) continue ;;
               esac
-              ln -sfn "$guest_real_xdg_config/$gtk_ver/$base" "$xdg_overlay/$gtk_ver/$base"
+              ln -sfn -- "$guest_real_xdg_config/$gtk_ver/$base" "$xdg_overlay/$gtk_ver/$base"
             done
           fi
-          gtk_css_tmp="$xdg_overlay/$gtk_ver/.gtk.css.$$"
+          gtk_css_tmp=$(mktemp "$xdg_overlay/$gtk_ver/.gtk.css.XXXXXX")
           {
-            if [[ -f "$real_xdg_config/$gtk_ver/gtk.css" ]]; then
-              printf '@import url("file://%s");\n' "$guest_real_xdg_config/$gtk_ver/gtk.css"
+            if [[ -f "$real_xdg_config/$gtk_ver/gtk.css" && "$guest_real_xdg_config" != *$'\n'* ]]; then
+              css_import_path="$guest_real_xdg_config/$gtk_ver/gtk.css"
+              css_import_path="''${css_import_path//\\/\\\\}"
+              css_import_path="''${css_import_path//\"/\\\"}"
+              printf '@import url("file://%s");\n' "$css_import_path"
             fi
             printf '%s\n' \
               '/* waycompose: mac-tabs folded titlebar reservation (§82 / §103.8).' \
@@ -257,10 +269,11 @@ let
               'headerbar windowcontrols, headerbar .titlebutton {' \
               '  opacity: 0;' \
               '}'
-          } > "$gtk_css_tmp"
-          mv -f "$gtk_css_tmp" "$xdg_overlay/$gtk_ver/gtk.css"
+          } > "$gtk_css_tmp" || { rm -f -- "$gtk_css_tmp"; exit 1; }
+          chmod 644 "$gtk_css_tmp"
+          mv -f -- "$gtk_css_tmp" "$xdg_overlay/$gtk_ver/gtk.css"
 
-          settings_tmp="$xdg_overlay/$gtk_ver/.settings.ini.$$"
+          settings_tmp=$(mktemp "$xdg_overlay/$gtk_ver/.settings.ini.XXXXXX")
           if [[ -f "$real_xdg_config/$gtk_ver/settings.ini" ]]; then
             awk '
               BEGIN { wrote = 0 }
@@ -277,11 +290,12 @@ let
                   print "gtk-decoration-layout=:"
                 }
               }
-            ' "$real_xdg_config/$gtk_ver/settings.ini" > "$settings_tmp"
+            ' "$real_xdg_config/$gtk_ver/settings.ini" > "$settings_tmp" || { rm -f -- "$settings_tmp"; exit 1; }
           else
-            printf '[Settings]\ngtk-decoration-layout=:\n' > "$settings_tmp"
+            printf '[Settings]\ngtk-decoration-layout=:\n' > "$settings_tmp" || { rm -f -- "$settings_tmp"; exit 1; }
           fi
-          mv -f "$settings_tmp" "$xdg_overlay/$gtk_ver/settings.ini"
+          chmod 644 "$settings_tmp"
+          mv -f -- "$settings_tmp" "$xdg_overlay/$gtk_ver/settings.ini"
         done
         export XDG_CONFIG_HOME="$guest_runtime/xdg-config"
       fi
@@ -400,18 +414,19 @@ let
         for arg in "$@"; do
           if [[ "$prev_is_profile" == "1" ]]; then
             if [[ "$mac_tabs_active" == "1" || "$has_pulse" == "0" ]]; then
-              mkdir -p "$arg" 2>/dev/null || true
+              mkdir -p -- "$arg" 2>/dev/null || true
             fi
             ff_profiles+=("$arg")
             prev_is_profile=0
             continue
           fi
           case "$arg" in
+            --) break ;;
             -profile|--profile) prev_is_profile=1 ;;
             -profile=*|--profile=*)
               p="''${arg#*=}"
               if [[ "$mac_tabs_active" == "1" || "$has_pulse" == "0" ]]; then
-                mkdir -p "$p" 2>/dev/null || true
+                mkdir -p -- "$p" 2>/dev/null || true
               fi
               ff_profiles+=("$p")
               ;;
@@ -422,7 +437,8 @@ let
           if [[ -f "$ff_root/profiles.ini" ]]; then
             while IFS= read -r p; do
               [[ -n "$p" ]] && ff_profiles+=("$p")
-            done < <(awk -v root="$ff_root" '
+            done < <(FF_ROOT="$ff_root" awk '
+              BEGIN { root = ENVIRON["FF_ROOT"] }
               function emit() {
                 if (path != "") {
                   if (rel == "0" || substr(path, 1, 1) == "/") print path
@@ -447,9 +463,7 @@ let
         if [[ ''${#ff_profiles[@]} -gt 0 ]]; then
           for prof in "''${ff_profiles[@]}"; do
             [[ -d "$prof" ]] || continue
-            case "$seen_profiles" in
-              *"|$prof|"*) continue ;;
-            esac
+            [[ "$seen_profiles" == *"|$prof|"* ]] && continue
             seen_profiles="$seen_profiles$prof|"
             sync_firefox_profile "$prof" "$mac_tabs_active" "$has_pulse"
           done
@@ -480,7 +494,7 @@ let
       if [[ -r /private/var/run/resolv.conf && -s /private/var/run/resolv.conf ]]; then
         resolv_host="/private/var/run/resolv.conf"
       else
-        resolv_tmp="$session/resolv.conf.$$"
+        resolv_tmp=$(mktemp "$session/.resolv.conf.XXXXXX")
         if [[ -r /etc/resolv.conf && -s /etc/resolv.conf ]]; then
           cp /etc/resolv.conf "$resolv_tmp" 2>/dev/null || : > "$resolv_tmp"
         else
@@ -492,9 +506,10 @@ let
           fi
         fi
         if ! grep -q '^[[:space:]]*nameserver[[:space:]]' "$resolv_tmp" 2>/dev/null; then
-          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$resolv_tmp"
+          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$resolv_tmp" || { rm -f -- "$resolv_tmp"; exit 1; }
         fi
-        mv -f "$resolv_tmp" "$session/resolv.conf"
+        chmod 644 "$resolv_tmp"
+        mv -f -- "$resolv_tmp" "$session/resolv.conf"
         resolv_host="$session/resolv.conf"
       fi
       binds=(
@@ -524,11 +539,11 @@ let
       [[ -d /Users ]] && binds+=(--bind "/Users:/Users")
       [[ -d /Applications ]] && binds+=(--bind "/Applications:/Applications:ro")
       [[ -d /Volumes ]] && binds+=(--bind "/Volumes:/Volumes")
-      if [[ -d "$HOME" && "$HOME" != /tmp && "$HOME" != /tmp/* ]]; then
+      if [[ -d "$HOME" && "$HOME" != /tmp && "$HOME" != /tmp/* && "$HOME" != *:* ]]; then
         binds+=(--bind "$HOME:$HOME")
       fi
       dictation_host_dir="$HOME/Library/Application Support/org.dictationapi.dictation-api"
-      if [[ -d "$dictation_host_dir" ]]; then
+      if [[ -d "$dictation_host_dir" && "$dictation_host_dir" != *:* && ! -L "$session/dictation-api" ]]; then
         mkdir -p "$session/dictation-api"
         chmod 700 "$session/dictation-api" 2>/dev/null || true
         binds+=(--bind "$dictation_host_dir:$guest_runtime/dictation-api:ro")
@@ -554,7 +569,7 @@ let
       uid=$(id -u)
       session="$HOME/Library/Caches/waycompose/session-$uid"
       ${sessionServices}/bin/wc-macos-session-services --ensure
-      [[ -d "$session" && -O "$session" && -f "$session/ready" ]] || {
+      [[ -d "$session" && ! -L "$session" && -O "$session" && -f "$session/ready" ]] || {
         echo 'Hyper Linux native session services are not ready' >&2; exit 1;
       }
       ${compositor}/bin/wc-hl-compositor ensure "$session" ${lib.escapeShellArg waylandSocket} ${lib.escapeShellArg gpuSocket}

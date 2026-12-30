@@ -100,7 +100,13 @@ static ssize_t record_io(hl_open_file_t *of, int fd, struct msghdr *message, int
         message->msg_controllen = capacity;
         if (queue < 0) {
             watch = hl_wc_socket_state_watch(of);
-            if (watch < 0) break;
+            if (watch < 0) {
+                if (of && of->kind == FD_SOCKET && errno == EINVAL) {
+                    if (writing) { errno = EPIPE; result = -1; }
+                    else { result = 0; }
+                }
+                break;
+            }
             queue = kqueue();
             if (queue < 0) break;
             if (fcntl(queue, F_SETFD, FD_CLOEXEC) < 0) break;
@@ -137,6 +143,10 @@ static ssize_t record_io(hl_open_file_t *of, int fd, struct msghdr *message, int
     errno = saved; return result;
 }
 ssize_t hl_wc_seqpacket_send(hl_open_file_t *of, int fd, const struct msghdr *message, int flags) {
+    if (!of || !message || message->msg_iovlen < 0 ||
+        (message->msg_iovlen > 0 && !message->msg_iov)) {
+        errno = EINVAL; return -1;
+    }
     hl_wc_socket_reap_inflight();
     if (flags & (MSG_PEEK | MSG_OOB) || message->msg_name || message->msg_namelen) {
         errno = EOPNOTSUPP; return -1;
@@ -194,6 +204,10 @@ fail:
     result_errno = errno; close(backing); errno = result_errno; return -1;
 }
 ssize_t hl_wc_seqpacket_recv_cred(hl_open_file_t *of, int fd, struct msghdr *message, int flags, int full_length, hl_wc_ucred *sender) {
+    if (!of || !message || message->msg_iovlen < 0 ||
+        (message->msg_iovlen > 0 && !message->msg_iov)) {
+        errno = EINVAL; return -1;
+    }
     hl_wc_socket_reap_inflight();
     /* Darwin MSG_PEEK does not externalize SCM_RIGHTS. Refuse before receive. */
     if (flags & (MSG_PEEK | MSG_OOB)) { errno = EOPNOTSUPP; return -1; }

@@ -14,6 +14,8 @@ use hypercage_abi::syscall::{
 };
 
 pub const BPF_MAXINSNS: usize = 4096;
+/// Linux `MAX_INSNS_PER_PATH` cumulative filter instruction cap across stacked filters.
+pub const MAX_INSNS_PER_PATH: usize = 32_768;
 const SECCOMP_DATA_LEN: u32 = 64;
 
 // BPF instruction classes (code & 0x07)
@@ -179,6 +181,10 @@ impl GuestSeccompProgram {
             return Err(EINVAL);
         }
         for (pc, insn) in insns.iter().enumerate() {
+            // Classic BPF opcodes live strictly in bits 0..8; reject any stray upper bits.
+            if (insn.code & 0xFF00) != 0 {
+                return Err(EINVAL);
+            }
             let class = insn.code & 0x07;
             match class {
                 BPF_LD => {
@@ -221,8 +227,12 @@ impl GuestSeccompProgram {
                     let op = insn.code & BPF_OP_MASK;
                     let src = insn.code & BPF_SRC_MASK;
                     match op {
-                        BPF_ADD | BPF_SUB | BPF_MUL | BPF_OR | BPF_AND | BPF_LSH | BPF_RSH
-                        | BPF_XOR => {}
+                        BPF_ADD | BPF_SUB | BPF_MUL | BPF_OR | BPF_AND | BPF_XOR => {}
+                        BPF_LSH | BPF_RSH => {
+                            if src == BPF_K && insn.k >= 32 {
+                                return Err(EINVAL);
+                            }
+                        }
                         BPF_DIV | BPF_MOD => {
                             if src == BPF_K && insn.k == 0 {
                                 return Err(EINVAL);
@@ -238,8 +248,12 @@ impl GuestSeccompProgram {
                 }
                 BPF_JMP => {
                     let op = insn.code & BPF_OP_MASK;
+                    let src = insn.code & BPF_SRC_MASK;
                     match op {
                         BPF_JA => {
+                            if src != BPF_K {
+                                return Err(EINVAL);
+                            }
                             if pc.checked_add(1).and_then(|p| p.checked_add(insn.k as usize))
                                 .is_none_or(|dst| dst >= n)
                             {
@@ -258,7 +272,9 @@ impl GuestSeccompProgram {
                 }
                 BPF_RET => {
                     let rval = insn.code & BPF_RVAL_MASK;
-                    if rval != BPF_K && rval != BPF_A {
+                    if (insn.code & !(0x07 | BPF_RVAL_MASK)) != 0
+                        || (rval != BPF_K && rval != BPF_A)
+                    {
                         return Err(EINVAL);
                     }
                 }
@@ -331,7 +347,7 @@ impl GuestSeccompProgram {
                         BPF_LSH => a = a.wrapping_shl(operand),
                         BPF_RSH => a = a.wrapping_shr(operand),
                         BPF_XOR => a ^= operand,
-                        BPF_NEG => a = (-(a as i32)) as u32,
+                        BPF_NEG => a = (a as i32).wrapping_neg() as u32,
                         _ => return SECCOMP_RET_KILL_PROCESS,
                     }
                 }
@@ -402,6 +418,13 @@ impl SharedSeccompState {
         })
     }
 
+    /// Hold the internal threads table mutex across host `fork()` so no sibling
+    /// thread can leave `SharedSeccompState::threads` locked in the child.
+    pub fn with_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.threads.lock().unwrap();
+        f()
+    }
+
     pub fn register_child_thread(&self, parent_tid: u32, child_tid: u32) {
         let mut map = self.threads.lock().unwrap();
         let cloned = map.get(&parent_tid).cloned().unwrap_or_default();
@@ -467,9 +490,9 @@ impl SharedSeccompState {
 
     /// Push a filter onto `tid` (and synchronize all live sibling threads if `tsync` is true).
     ///
-    /// When `tsync` is true, enforces Linux ancestor-chain compatibility: if any sibling
-    /// thread holds a divergent filter chain that is not a prefix of `tid`'s existing chain,
-    /// returns `Err(divergent_tid)` without modifying any thread's filters.
+    /// Enforces Linux's cumulative `MAX_INSNS_PER_PATH` (32,768) instruction budget
+    /// (returning `Err(0)` to indicate `-ENOMEM`) and ancestor-chain compatibility on `tsync`
+    /// (returning `Err(divergent_tid)` when a sibling holds a non-prefix chain).
     pub fn push_filter(
         &self,
         tid: u32,
@@ -477,8 +500,19 @@ impl SharedSeccompState {
         tsync: bool,
     ) -> Result<(), u32> {
         let mut map = self.threads.lock().unwrap();
+        let caller_old = map.get(&tid).cloned().unwrap_or_default();
+        if let Some(ref new_prog) = prog {
+            let mut total_insns: usize = caller_old
+                .programs
+                .iter()
+                .map(|p| p.insns.len().saturating_add(4))
+                .sum();
+            total_insns = total_insns.saturating_add(new_prog.insns.len().saturating_add(4));
+            if total_insns > MAX_INSNS_PER_PATH {
+                return Err(0);
+            }
+        }
         if tsync {
-            let caller_old = map.get(&tid).cloned().unwrap_or_default();
             for (&other_tid, other_entry) in map.iter() {
                 if other_tid == tid {
                     continue;
@@ -515,7 +549,8 @@ impl SharedSeccompState {
     }
 
     /// Evaluate all stacked filters for `tid` in reverse (newest-to-oldest) order,
-    /// returning the strictest `SECCOMP_RET_*` action (or `SECCOMP_RET_ALLOW` if none).
+    /// returning the strictest `SECCOMP_RET_*` action (unknown actions fail closed
+    /// to `SECCOMP_RET_KILL_PROCESS`).
     pub fn evaluate(&self, tid: u32, data: &SeccompData) -> u32 {
         let progs: Vec<Arc<GuestSeccompProgram>> = {
             let map = self.threads.lock().unwrap();
@@ -530,7 +565,8 @@ impl SharedSeccompState {
         let mut best = SECCOMP_RET_ALLOW;
         let mut best_prio = action_precedence(SECCOMP_RET_ALLOW);
         for prog in progs.iter().rev() {
-            let ret = prog.evaluate(data);
+            let raw = prog.evaluate(data);
+            let ret = normalize_seccomp_action(raw);
             let prio = action_precedence(ret);
             if prio < best_prio {
                 best = ret;
@@ -538,6 +574,21 @@ impl SharedSeccompState {
             }
         }
         best
+    }
+}
+
+/// Normalize any unknown `SECCOMP_RET_*` action fail-closed to `SECCOMP_RET_KILL_PROCESS`.
+#[inline]
+const fn normalize_seccomp_action(ret: u32) -> u32 {
+    match ret & SECCOMP_RET_ACTION_FULL {
+        SECCOMP_RET_KILL_PROCESS
+        | SECCOMP_RET_KILL_THREAD
+        | SECCOMP_RET_TRAP
+        | SECCOMP_RET_ERRNO
+        | SECCOMP_RET_TRACE
+        | SECCOMP_RET_LOG
+        | SECCOMP_RET_ALLOW => ret,
+        _ => SECCOMP_RET_KILL_PROCESS,
     }
 }
 

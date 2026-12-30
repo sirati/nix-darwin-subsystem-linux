@@ -911,14 +911,18 @@ let
     uid=$(id -u)
     for holes in "''${WC_HOLES_SOCKET:-}" "/run/waycompose-host/wayland-0.holes" "$HOME/Library/Caches/waycompose/session-$uid/wayland-0.holes"; do
       if [[ -n "$holes" && -S "$holes" ]]; then
+        holes_esc="''${holes//\\/\\\\}"
+        holes_esc="''${holes_esc//,/\\,}"
         printf '{"cmd":"set_sole_wm","target":"cosmic","mode":"%s"}\n' "$mode" \
-          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$holes"
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$holes_esc"
         exit 0
       fi
     done
     for ctrl in "''${WC_CONTROL_SOCKET:-}" "/run/waycompose-host/wayland-0.control" "$HOME/Library/Caches/waycompose/session-$uid/wayland-0.control"; do
       if [[ -n "$ctrl" && -S "$ctrl" ]]; then
-        printf 'set-sole-wm %s\n' "$mode" | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$ctrl"
+        ctrl_esc="''${ctrl//\\/\\\\}"
+        ctrl_esc="''${ctrl_esc//,/\\,}"
+        printf 'set-sole-wm %s\n' "$mode" | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$ctrl_esc"
         exit 0
       fi
     done
@@ -944,8 +948,10 @@ let
       "''${XDG_RUNTIME_DIR:-/run/user/$uid}/cosmic-window-bridge.sock" \
       "$HOME/Library/Caches/waycompose/session-$uid/cosmic/runtime/cosmic-window-bridge.sock"; do
       if [[ -n "$sock" && -S "$sock" ]]; then
+        sock_esc="''${sock//\\/\\\\}"
+        sock_esc="''${sock_esc//,/\\,}"
         printf '{"cmd":"set_macos_decorations","mode":"%s"}\n' "$mode" \
-          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$sock"
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$sock_esc"
         exit 0
       fi
     done
@@ -969,7 +975,7 @@ let
     uid=$(id -u)
     if [[ -n "''${WC_HOST_COSMIC_SOCKET:-}" ]]; then
       sock_dir="$(dirname "$WC_HOST_COSMIC_SOCKET")"
-      if [[ -n "''${WAYLAND_DISPLAY:-}" && "$WAYLAND_DISPLAY" != /* ]]; then
+      if [[ -n "''${WAYLAND_DISPLAY:-}" && "$WAYLAND_DISPLAY" != */* && "$WAYLAND_DISPLAY" != "." && "$WAYLAND_DISPLAY" != ".." ]]; then
         exec ${hlContainerTools}/bin/wc-webkit-browser --wayland-socket "$sock_dir/$WAYLAND_DISPLAY" "$@"
       fi
       if [[ -S "$sock_dir/wayland-1" ]]; then
@@ -996,13 +1002,25 @@ let
     PW_METADATA = "${guestApps.pipewire}/bin/pw-metadata"
 
     stop_requested = False
+    current_proc = None
 
     def _on_term(_sig, _frame):
         global stop_requested
         stop_requested = True
+        p = current_proc
+        if p is not None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
 
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
+
+    def sanitize_meta_str(val):
+        if not isinstance(val, str):
+            return ""
+        return val.replace("\x00", "").replace("\r", " ").replace("\n", " ").strip()
 
     def run_cmd(args, timeout=5):
         try:
@@ -1014,10 +1032,12 @@ let
         return ""
 
     def infer_meta(kind, props, fallback_desc):
-        icon = (props.get("device.icon_name") or props.get("device.icon-name") or "").strip()
-        ff = (props.get("device.form_factor") or props.get("device.form-factor") or "").strip()
-        desc = (props.get("device.description") or fallback_desc or "").strip()
-        bus = (props.get("device.bus") or "").strip()
+        if not isinstance(props, dict):
+            props = {}
+        icon = sanitize_meta_str(props.get("device.icon_name") or props.get("device.icon-name") or "")
+        ff = sanitize_meta_str(props.get("device.form_factor") or props.get("device.form-factor") or "")
+        desc = sanitize_meta_str(props.get("device.description") or fallback_desc or "")
+        bus = sanitize_meta_str(props.get("device.bus") or "")
         low = desc.lower()
         if not ff:
             if kind == "source":
@@ -1057,8 +1077,9 @@ let
         if info_txt:
             try:
                 info = json.loads(info_txt)
-                def_sink = info.get("default_sink_name") or ""
-                def_source = info.get("default_source_name") or ""
+                if isinstance(info, dict):
+                    def_sink = info.get("default_sink_name") or ""
+                    def_source = info.get("default_source_name") or ""
             except Exception:
                 pass
         if not def_sink and not def_source:
@@ -1079,13 +1100,16 @@ let
                 items = json.loads(raw)
             except Exception:
                 continue
+            if not isinstance(items, list):
+                continue
+            dict_items = [it for it in items if isinstance(it, dict)]
             chosen = None
-            for it in items:
+            for it in dict_items:
                 if it.get("name") == default_name:
                     chosen = it
                     break
-            if chosen is None and items:
-                chosen = items[0]
+            if chosen is None and dict_items:
+                chosen = dict_items[0]
             if chosen is not None:
                 result[node_name] = infer_meta(kind, chosen.get("properties") or {}, chosen.get("description") or "")
         return result
@@ -1098,14 +1122,20 @@ let
             objs = json.loads(raw)
         except Exception:
             return {}
+        if not isinstance(objs, list):
+            return {}
         ids = {}
         for obj in objs:
-            if obj.get("type") != "PipeWire:Interface:Node":
+            if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Node":
                 continue
-            props = (obj.get("info") or {}).get("props") or {}
+            info = obj.get("info")
+            props = info.get("props") if isinstance(info, dict) else None
+            if not isinstance(props, dict):
+                continue
             name = props.get("node.name")
-            if name in ("macos-coreaudio-sink", "macos-coreaudio-source"):
-                ids[name] = obj.get("id")
+            nid = obj.get("id")
+            if name in ("macos-coreaudio-sink", "macos-coreaudio-source") and isinstance(nid, int) and not isinstance(nid, bool) and nid >= 0:
+                ids[name] = nid
         return ids
 
     last_applied = {}
@@ -1123,10 +1153,11 @@ let
             if last_applied.get(node_name) == sig:
                 continue
             for k, v in meta.items():
-                run_cmd([PW_METADATA, "-n", "default", str(nid), k, v])
+                run_cmd([PW_METADATA, "-n", "default", "--", str(nid), k, v])
             last_applied[node_name] = sig
 
     def main():
+        global current_proc
         for _ in range(40):
             if stop_requested:
                 return 0
@@ -1146,14 +1177,16 @@ let
             except Exception:
                 time.sleep(2.0)
                 continue
+            current_proc = proc
             try:
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    if stop_requested:
-                        break
-                    if any(tok in line for tok in ("on server", "on sink", "on source")):
-                        sync_once()
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        if stop_requested:
+                            break
+                        if any(tok in line for tok in ("on server", "on sink", "on source")):
+                            sync_once()
             finally:
+                current_proc = None
                 try:
                     proc.terminate()
                     proc.wait(timeout=1)
@@ -1184,7 +1217,7 @@ let
       local title="Logout cancelled — unsaved changes"
       local body="Save or close unsaved macOS applications before logging out: $apps"
       if command -v notify-send >/dev/null 2>&1; then
-        notify-send -u critical -i dialog-warning "$title" "$body" >/dev/null 2>&1 || true
+        notify-send -u critical -i dialog-warning -- "$title" "$body" >/dev/null 2>&1 || true
       else
         ${guestApps.dbus}/bin/dbus-send --session --type=method_call \
           --dest=org.freedesktop.Notifications \
@@ -1201,12 +1234,14 @@ let
       "$runtime/cosmic-window-bridge.sock" \
       "$HOME/Library/Caches/waycompose/session-$uid/cosmic/runtime/cosmic-window-bridge.sock"; do
       if [[ -n "$bridge_sock" && -S "$bridge_sock" ]]; then
-        if [[ -n "''${WC_SESSION_ID:-}" ]]; then
+        if [[ "''${WC_SESSION_ID:-}" =~ ^[A-Za-z0-9._-]+$ ]]; then
           payload=$(printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID")
         else
           payload='{"cmd":"session_logout"}'
         fi
-        reply="$(printf '%s\n' "$payload" | ${guestApps.socat}/bin/socat -T 5 -t 5 - "UNIX-CONNECT:$bridge_sock" 2>/dev/null || true)"
+        bridge_esc="''${bridge_sock//\\/\\\\}"
+        bridge_esc="''${bridge_esc//,/\\,}"
+        reply="$(printf '%s\n' "$payload" | ${guestApps.socat}/bin/socat -T 5 -t 5 - "UNIX-CONNECT:$bridge_esc" 2>/dev/null || true)"
         if [[ -n "$reply" ]]; then
           blocked_apps="$(${guestApps.python3}/bin/python3 -c '
     import json, sys
@@ -1218,7 +1253,7 @@ let
         data = json.loads(line)
     except Exception:
         sys.exit(0)
-    if data.get("blocked") is True:
+    if isinstance(data, dict) and data.get("blocked") is True:
         apps = []
         for item in data.get("blocking_apps") or []:
             if isinstance(item, dict):
@@ -1331,7 +1366,7 @@ let
 
     function spawnCmd(argv) {
       try {
-        GLib.spawn_async(null, argv, null, GLib.SpawnFlags.SEARCH_PATH, null);
+        GLib.spawn_async(null, argv, null, GLib.SpawnFlags.DEFAULT, null);
       } catch (_e) {}
     }
 
@@ -1369,45 +1404,62 @@ let
       get Version() { return 3; },
       get Status() { return "normal"; },
       GetLayout(_parentId, _depth, _props) {
-        return [1, [0, { "children-display": new GLib.Variant("s", "submenu") }, ITEMS.map(itemVariant)]];
+        try {
+          return [1, [0, { "children-display": new GLib.Variant("s", "submenu") }, ITEMS.map(itemVariant)]];
+        } catch (_e) {
+          return [1, [0, {}, []]];
+        }
       },
       GetGroupProperties(ids, _props) {
-        const wanted = new Set(ids);
-        return ITEMS.filter((it) => wanted.has(it.id)).map((it) => [
-          it.id,
-          {
-            label: new GLib.Variant("s", it.label),
-            enabled: new GLib.Variant("b", true),
-            visible: new GLib.Variant("b", true),
-          },
-        ]);
+        try {
+          if (!Array.isArray(ids)) return [];
+          const wanted = new Set(ids);
+          return ITEMS.filter((it) => wanted.has(it.id)).map((it) => [
+            it.id,
+            {
+              label: new GLib.Variant("s", it.label),
+              enabled: new GLib.Variant("b", true),
+              visible: new GLib.Variant("b", true),
+            },
+          ]);
+        } catch (_e) {
+          return [];
+        }
       },
       Event(id, eventId, _data, _ts) {
-        if (eventId !== "clicked") return;
-        const found = ITEMS.find((it) => it.id === id);
-        if (found) spawnCmd(found.cmd);
+        try {
+          if (eventId !== "clicked") return;
+          const found = ITEMS.find((it) => it.id === id);
+          if (found) spawnCmd(found.cmd);
+        } catch (_e) {}
       },
       AboutToShow(_id) { return false; },
     });
     menuObj.export(bus, "/MenuBar");
 
     function registerWatcher(dest) {
-      bus.call(
-        dest,
-        "/StatusNotifierWatcher",
-        "org.kde.StatusNotifierWatcher",
-        "RegisterStatusNotifierItem",
-        new GLib.Variant("(s)", [busName]),
-        null,
-        Gio.DBusCallFlags.NONE,
-        3000,
-        null,
-        () => {},
-      );
+      try {
+        bus.call(
+          dest,
+          "/StatusNotifierWatcher",
+          "org.kde.StatusNotifierWatcher",
+          "RegisterStatusNotifierItem",
+          new GLib.Variant("(s)", [busName]),
+          null,
+          Gio.DBusCallFlags.NO_AUTO_START,
+          3000,
+          null,
+          (conn, res) => {
+            try {
+              conn.call_finish(res);
+            } catch (_e) {}
+          },
+        );
+      } catch (_e) {}
     }
 
     const loop = new GLib.MainLoop(null, false);
-    Gio.bus_own_name_on_connection(
+    const ownId = Gio.bus_own_name_on_connection(
       bus,
       busName,
       Gio.BusNameOwnerFlags.NONE,
@@ -1417,16 +1469,20 @@ let
       },
       () => {},
     );
-    Gio.bus_watch_name_on_connection(
+    const watchId = Gio.bus_watch_name_on_connection(
       bus,
       "com.system76.CosmicStatusNotifierWatcher",
       Gio.BusNameWatcherFlags.NONE,
       () => registerWatcher("com.system76.CosmicStatusNotifierWatcher"),
       () => {},
     );
-    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 15, () => { loop.quit(); return false; });
-    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 2, () => { loop.quit(); return false; });
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 15, () => { loop.quit(); return GLib.SOURCE_REMOVE; });
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 2, () => { loop.quit(); return GLib.SOURCE_REMOVE; });
     loop.run();
+    try { Gio.bus_unwatch_name(watchId); } catch (_e) {}
+    try { Gio.bus_unown_name(ownId); } catch (_e) {}
+    try { menuObj.unexport(); } catch (_e) {}
+    try { sniObj.unexport(); } catch (_e) {}
     EOF
     chmod +x "$out/usr/bin/waycompose-cosmic-hw-tray.mjs"
 
@@ -1579,7 +1635,7 @@ let
     # Zero-window click-to-launch latency probe + AT-SPI2 automated UI test suite.
     cat > "$out/usr/bin/waycompose-launch-probe" <<'EOF'
     #!${guestApps.python3}/bin/python3 -S
-    import json, os, sys, time
+    import json, os, sys, tempfile, time
     out = os.environ.get("WC_LAUNCH_PROBE_OUT") or "/tmp/wc-launch-probe.json"
     payload = {
         "clock_monotonic_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC),
@@ -1587,10 +1643,20 @@ let
         "pid": os.getpid(),
         "argv": sys.argv,
     }
-    tmp = out + ".tmp." + str(os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f)
-    os.replace(tmp, out)
+    out_dir = os.path.dirname(os.path.abspath(out))
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out_dir, prefix=".wc-launch-probe.", delete=False) as f:
+            tmp = f.name
+            json.dump(payload, f)
+        os.replace(tmp, out)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     EOF
     chmod +x "$out/usr/bin/waycompose-launch-probe"
     cat > "$out/usr/share/applications/waycompose-launch-probe.desktop" <<'EOF'
@@ -1753,23 +1819,27 @@ let
     if (mode === "passthrough" && appPath.endsWith(".app") && bundleId && !bundleId.startsWith("drm-hole-punch:")) {
       bundleId = "drm-hole-punch:" + bundleId;
     }
-    const candidates = [
+    const xdgRuntime = GLib.getenv("XDG_RUNTIME_DIR") || "";
+    const rawCandidates = [
       socketOverride,
       GLib.getenv("HL_CONTAINER_SOCKET"),
       "/run/waycompose-host/wc-hl-cosmic.mgr.sock",
-      GLib.getenv("XDG_RUNTIME_DIR") ? (GLib.getenv("XDG_RUNTIME_DIR") + "/wc-hl-cosmic.mgr.sock") : null,
+      xdgRuntime ? (xdgRuntime + "/wc-hl-cosmic.mgr.sock") : null,
     ].filter(Boolean);
-    const sockPath = candidates.find(p => GLib.file_test(p, GLib.FileTest.EXISTS)) || candidates[0];
-    if (!sockPath) {
+    const candidates = [...new Set(rawCandidates)];
+    if (candidates.length === 0) {
       printerr("wc-macos-app-launch: HL_CONTAINER_SOCKET is not set");
       imports.system.exit(1);
     }
+    const existingCandidates = candidates.filter(p => GLib.file_test(p, GLib.FileTest.EXISTS));
+    const tryPaths = existingCandidates.length > 0 ? existingCandidates : candidates;
     const waylandDisplay = waylandOverride ?? (GLib.getenv("WAYLAND_DISPLAY") || "");
     const envVpid = Number.parseInt(GLib.getenv("HL_CALLER_VPID") || "", 10);
     const selfVpid = new Gio.Credentials().get_unix_pid();
-    const callerVpid = Number.isFinite(callerVpidOverride)
+    const isValidVpid = v => Number.isInteger(v) && v >= 0 && v <= 0x7fffffff;
+    const callerVpid = isValidVpid(callerVpidOverride)
       ? callerVpidOverride
-      : (Number.isFinite(envVpid) && envVpid > 0 ? envVpid : selfVpid);
+      : (isValidVpid(envVpid) && envVpid > 0 ? envVpid : (isValidVpid(selfVpid) ? selfVpid : 0));
     const enc = new TextEncoder();
     const parts = [];
     const pushU16 = v => { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, v, true); parts.push(b); };
@@ -1788,25 +1858,61 @@ let
     new DataView(frame.buffer).setUint32(0, bodyLen, true);
     let off = 4;
     for (const p of parts) { frame.set(p, off); off += p.length; }
+    const MAX_REPLY_BYTES = 1048576;
+    function readExact(ins, total) {
+      const out = new Uint8Array(total);
+      let got = 0;
+      while (got < total) {
+        const chunk = ins.read_bytes(total - got, null).toArray();
+        if (chunk.length === 0) return null;
+        out.set(chunk, got);
+        got += chunk.length;
+      }
+      return out;
+    }
     const client = new Gio.SocketClient();
-    const conn = client.connect(Gio.UnixSocketAddress.new(sockPath), null);
-    conn.get_output_stream().write_all(frame, null);
-    const ins = conn.get_input_stream();
-    const hdr = ins.read_bytes(4, null).toArray();
-    if (hdr.length < 4) { printerr("wc-macos-app-launch: truncated reply"); imports.system.exit(1); }
-    const replyLen = new DataView(hdr.buffer, hdr.byteOffset, 4).getUint32(0, true);
-    const reply = ins.read_bytes(replyLen, null).toArray();
-    const dv = new DataView(reply.buffer, reply.byteOffset, reply.byteLength);
-    const status = dv.getInt32(0, true);
-    if (status !== 0) {
-      printerr("wc-macos-app-launch: failed to launch " + appPath + ": errno=" + status);
+    let conn = null;
+    let lastErr = null;
+    for (const p of tryPaths) {
+      try {
+        conn = client.connect(Gio.UnixSocketAddress.new(p), null);
+        break;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    if (!conn) {
+      printerr("wc-macos-app-launch: failed to connect to " + tryPaths.join(", ") + ": " + (lastErr ? lastErr.message : "no socket"));
       imports.system.exit(1);
     }
-    if (verbose && reply.byteLength >= 12) {
-      const hostPid = dv.getInt32(8, true);
-      print("launched pid=" + hostPid);
+    try {
+      conn.get_output_stream().write_all(frame, null);
+      const ins = conn.get_input_stream();
+      const hdr = readExact(ins, 4);
+      if (!hdr) { printerr("wc-macos-app-launch: truncated reply header"); imports.system.exit(1); }
+      const replyLen = new DataView(hdr.buffer, hdr.byteOffset, 4).getUint32(0, true);
+      if (replyLen < 4 || replyLen > MAX_REPLY_BYTES) {
+        printerr("wc-macos-app-launch: invalid reply length " + replyLen);
+        imports.system.exit(1);
+      }
+      const reply = readExact(ins, replyLen);
+      if (!reply) { printerr("wc-macos-app-launch: truncated reply body"); imports.system.exit(1); }
+      const dv = new DataView(reply.buffer, reply.byteOffset, reply.byteLength);
+      const status = dv.getInt32(0, true);
+      if (status !== 0) {
+        printerr("wc-macos-app-launch: failed to launch " + appPath + ": errno=" + status);
+        imports.system.exit(1);
+      }
+      if (verbose && reply.byteLength >= 12) {
+        const hostPid = dv.getInt32(8, true);
+        print("launched pid=" + hostPid);
+      }
+    } catch (e) {
+      printerr("wc-macos-app-launch: IPC error: " + (e && e.message ? e.message : e));
+      imports.system.exit(1);
+    } finally {
+      try { conn.close(null); } catch (_e) {}
     }
-    conn.close(null);
     EOF
     cat > "$out/usr/bin/wc-macos-app-launch" <<'EOF'
     #!${guestApps.bashInteractive}/bin/bash
@@ -2182,7 +2288,11 @@ let
     import GLibUnix from 'gi://GLibUnix';
 
     const [uidStr, outPath] = ARGV;
-    const uid = Number.parseInt(uidStr, 10);
+    const uid = Number.parseInt(uidStr || "", 10);
+    if (!/^[0-9]+$/.test(uidStr || "") || !Number.isInteger(uid) || uid < 0 || uid > 0xffffffff || !outPath) {
+      printerr("wc-logind-session: usage: wc-logind-session.mjs <uid> <out-path>");
+      imports.system.exit(2);
+    }
     const bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, null);
     const params = new GLib.Variant('(uusssssussbssa(sv))', [
       uid, 0, "waycompose", "wayland", "user", "cosmic", "seat0",
@@ -2302,12 +2412,21 @@ let
       </interface>
     </node>`;
 
+    const MAX_UNIT_NAME_LEN = 256;
+    const MAX_UNITS = 1024;
+    const utf8Enc = new TextEncoder();
+
+    function isValidUnitName(name) {
+      return typeof name === "string" && name.length > 0 && name.length <= MAX_UNIT_NAME_LEN && !name.includes("\0");
+    }
+
     function unitPathFromName(name) {
       let out = "/org/freedesktop/systemd1/unit/";
-      for (let i = 0; i < name.length; i++) {
-        const c = name.charCodeAt(i);
+      const bytes = utf8Enc.encode(name);
+      for (let i = 0; i < bytes.length; i++) {
+        const c = bytes[i];
         const isAlnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
-        if (isAlnum) out += name[i];
+        if (isAlnum) out += String.fromCharCode(c);
         else out += "_" + c.toString(16).padStart(2, "0");
       }
       return out;
@@ -2315,7 +2434,28 @@ let
 
     const bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, null);
     let nextJobId = 1;
+    function allocJobId() {
+      const id = nextJobId;
+      nextJobId = nextJobId >= 0xffffffff ? 1 : nextJobId + 1;
+      return id;
+    }
     const units = new Map();
+    const STATIC_UNITS = new Set([
+      "poweroff.target",
+      "reboot.target",
+      "halt.target",
+      "kexec.target",
+      "soft-reboot.target",
+      "suspend.target",
+      "hibernate.target",
+      "hybrid-sleep.target",
+      "suspend-then-hibernate.target",
+      "sleep.target",
+      "shutdown.target",
+      "exit.target",
+      "graphical.target",
+      "multi-user.target",
+    ]);
     let mgrExported = null;
 
     const HOST_POWER_DISABLED_MSG =
@@ -2346,11 +2486,32 @@ let
       return parseEnvBool(GLib.getenv("WC_MAC_SOLE_WM")) === true;
     }
 
+    function removeUnit(name) {
+      if (STATIC_UNITS.has(name)) return;
+      const u = units.get(name);
+      if (!u) return;
+      units.delete(name);
+      for (const exp of u.exports) {
+        try { exp.unexport(); } catch (_e) {}
+      }
+      u.exports.length = 0;
+    }
+
     function ensureUnit(name, active) {
+      if (!isValidUnitName(name)) return null;
       let u = units.get(name);
       if (u) {
         u.active = active;
         return u;
+      }
+      if (units.size >= MAX_UNITS) {
+        for (const [k, v] of Array.from(units.entries())) {
+          if (!v.active && !STATIC_UNITS.has(k)) {
+            removeUnit(k);
+            if (units.size < MAX_UNITS) break;
+          }
+        }
+        if (units.size >= MAX_UNITS) return null;
       }
       const path = unitPathFromName(name);
       u = { name, path, active, exports: [] };
@@ -2376,16 +2537,18 @@ let
 
     function emitJobDone(jobId, jobPath, unitName, removedPath) {
       GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-        mgrExported.emit_signal(
-          "JobRemoved",
-          new GLib.Variant("(uoss)", [jobId, jobPath, unitName, "done"]),
-        );
-        if (removedPath) {
+        try {
           mgrExported.emit_signal(
-            "UnitRemoved",
-            new GLib.Variant("(so)", [unitName, removedPath]),
+            "JobRemoved",
+            new GLib.Variant("(uoss)", [jobId, jobPath, unitName, "done"]),
           );
-        }
+          if (removedPath) {
+            mgrExported.emit_signal(
+              "UnitRemoved",
+              new GLib.Variant("(so)", [unitName, removedPath]),
+            );
+          }
+        } catch (_e) {}
         return GLib.SOURCE_REMOVE;
       });
     }
@@ -2401,6 +2564,10 @@ let
       ResetFailed() {},
       ResetFailedUnit(_name) {},
       StartUnitAsync([name, _mode], invocation) {
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
         if (POWER_TARGETS.has(name)) {
           bus.call(
             "org.waycompose.Hardware",
@@ -2416,7 +2583,7 @@ let
               try {
                 conn.call_finish(res);
                 ensureUnit(name, true);
-                const jobId = nextJobId++;
+                const jobId = allocJobId();
                 const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
                 invocation.return_value(new GLib.Variant("(o)", [jobPath]));
                 emitJobDone(jobId, jobPath, name, null);
@@ -2443,27 +2610,52 @@ let
           );
           return;
         }
-        ensureUnit(name, true);
-        const jobId = nextJobId++;
+        const u = ensureUnit(name, true);
+        if (!u) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.Failed", "Unit table limit reached.");
+          return;
+        }
+        const jobId = allocJobId();
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
         invocation.return_value(new GLib.Variant("(o)", [jobPath]));
         emitJobDone(jobId, jobPath, name, null);
       },
       StartTransientUnitAsync([name, _mode, _props, _aux], invocation) {
-        ensureUnit(name, true);
-        const jobId = nextJobId++;
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
+        const u = ensureUnit(name, true);
+        if (!u) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.Failed", "Unit table limit reached.");
+          return;
+        }
+        const jobId = allocJobId();
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
         invocation.return_value(new GLib.Variant("(o)", [jobPath]));
         emitJobDone(jobId, jobPath, name, null);
       },
       StopUnitAsync([name, _mode], invocation) {
-        const u = ensureUnit(name, false);
-        const jobId = nextJobId++;
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
+        const u = units.get(name);
+        const removedPath = u ? u.path : unitPathFromName(name);
+        if (u) {
+          u.active = false;
+          removeUnit(name);
+        }
+        const jobId = allocJobId();
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
         invocation.return_value(new GLib.Variant("(o)", [jobPath]));
-        emitJobDone(jobId, jobPath, name, u.path);
+        emitJobDone(jobId, jobPath, name, removedPath);
       },
       GetUnitAsync([name], invocation) {
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
         const u = units.get(name);
         if (!u || !u.active) {
           invocation.return_dbus_error(
@@ -2475,8 +2667,16 @@ let
         invocation.return_value(new GLib.Variant("(o)", [u.path]));
       },
       LoadUnitAsync([name], invocation) {
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
         const u = units.get(name);
         const ensured = ensureUnit(name, u ? u.active : false);
+        if (!ensured) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.Failed", "Unit table limit reached.");
+          return;
+        }
         invocation.return_value(new GLib.Variant("(o)", [ensured.path]));
       },
       ListUnitsAsync(_params, invocation) {
@@ -2529,6 +2729,10 @@ let
       }
       if (sessionUidStr && sessionOutPath) {
         const uid = Number.parseInt(sessionUidStr, 10);
+        if (!/^[0-9]+$/.test(sessionUidStr) || !Number.isInteger(uid) || uid < 0 || uid > 0xffffffff) {
+          printerr("wc-systemd1-shim: invalid session uid: " + sessionUidStr);
+          return;
+        }
         const params = new GLib.Variant("(uusssssussbssa(sv))", [
           uid, 0, "waycompose", "wayland", "user", sessionDesktop, "seat0",
           0, "", "", false, "", "", [],
@@ -2720,6 +2924,22 @@ let
       perl_bin=/usr/bin/perl
       [[ -x "$perl_bin" ]] || perl_bin=$(command -v perl 2>/dev/null || true)
 
+      ere_escape() {
+        printf '%s' "$1" | sed 's/[][\.^$*+?{}|()\\]/\\&/g'
+      }
+
+      atomic_write_line() {
+        local dest="$1" val="$2" dir tmp
+        dir=$(dirname -- "$dest")
+        tmp=$(mktemp "$dir/.wc-tmp.XXXXXX") || return 1
+        if printf '%s\n' "$val" > "$tmp"; then
+          mv -f -- "$tmp" "$dest"
+        else
+          rm -f -- "$tmp"
+          return 1
+        fi
+      }
+
       probe_unix_sockets() {
         [[ -n "$perl_bin" ]] || return 1
         "$perl_bin" -MIO::Socket::UNIX -e '
@@ -2786,6 +3006,13 @@ let
       # height_px >= 1601 and >= 220 DPI thresholds in scale_from_dpi() so 200%
       # HiDPI scaling is selected natively without overrides.
       cosmic_res="''${HL_COSMIC_RES:-1312x820}"
+      if [[ ! "$cosmic_res" =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]]; then
+        echo "darwin-subsystem-linux-cosmic: invalid HL_COSMIC_RES='$cosmic_res' (expected WxH)" >&2
+        exit 2
+      fi
+      cosmic_root_re="$(ere_escape "$cosmic_root")"
+      mgr_sock_re="$(ere_escape "$mgr_sock")"
+      bridge_sock_re="$(ere_escape "$bridge_sock")"
       # Tear down any stale COSMIC-scoped processes left by an interrupted prior run
       # before starting a fresh session (strictly scoped to $cosmic_root).
       if [[ -d "$cosmic_root" && ( -s "$cosmic_root/wc-hl-cosmic.mgr.pid" || -S "$mgr_sock" || -S "$bridge_sock" || -S "$cosmic_root/run/dbus/system_bus_socket" ) ]]; then
@@ -2793,28 +3020,28 @@ let
         stale_pids=()
         if [[ -s "$cosmic_root/wc-hl-cosmic.mgr.pid" ]]; then
           old_mgr="$(tr -d '\r\n' < "$cosmic_root/wc-hl-cosmic.mgr.pid" 2>/dev/null || true)"
-          [[ "$old_mgr" =~ ^[0-9]+$ ]] && kill -0 "$old_mgr" 2>/dev/null && stale_pids+=("$old_mgr")
+          [[ "$old_mgr" =~ ^[1-9][0-9]*$ && "$old_mgr" != "1" && "$old_mgr" != "$$" ]] && kill -0 -- "$old_mgr" 2>/dev/null && stale_pids+=("$old_mgr")
         fi
-        stale_pat="^/[^ ]*/bin/hl(-c|-rust)? .*$cosmic_root/|wc-hl-manager.*$mgr_sock|wc-macos-window-bridge.*$bridge_sock|wc-macos-hw-dbus.*$cosmic_root/run/dbus/system_bus_socket|wc-macos-hw-helper.*$cosmic_root/run/hw-sidecar.sock"
+        stale_pat="^/[^ ]*/bin/hl(-c|-rust)? .*''${cosmic_root_re}/|wc-hl-manager.*''${mgr_sock_re}|wc-macos-window-bridge.*''${bridge_sock_re}|wc-macos-hw-dbus.*''${cosmic_root_re}/run/dbus/system_bus_socket|wc-macos-hw-helper.*''${cosmic_root_re}/run/hw-sidecar\\.sock"
         while IFS= read -r spid; do
-          [[ -n "$spid" && "$spid" != "$$" ]] && stale_pids+=("$spid")
+          [[ "$spid" =~ ^[1-9][0-9]*$ && "$spid" != "1" && "$spid" != "$$" ]] && stale_pids+=("$spid")
         done < <(
           {
-            pgrep -f "$stale_pat" 2>/dev/null || true
+            pgrep -u "$uid" -f "$stale_pat" 2>/dev/null || true
             find_container_env_pids "$mgr_sock"
           } | sort -u
         )
         if (( ''${#stale_pids[@]} )); then
-          kill -TERM "''${stale_pids[@]}" 2>/dev/null || true
+          kill -TERM -- "''${stale_pids[@]}" 2>/dev/null || true
           for _ in $(seq 1 15); do
             still=0
             for spid in "''${stale_pids[@]}"; do
-              kill -0 "$spid" 2>/dev/null && { still=1; break; }
+              kill -0 -- "$spid" 2>/dev/null && { still=1; break; }
             done
             [[ "$still" == "0" ]] && break
             sleep 0.05
           done
-          kill -KILL "''${stale_pids[@]}" 2>/dev/null || true
+          kill -KILL -- "''${stale_pids[@]}" 2>/dev/null || true
         fi
       fi
       mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME/.config"
@@ -2927,9 +3154,12 @@ let
         unset HL_CONTAINER_SOCKET
         # Notify wc-macos-window-bridge of session logout so session-launched
         # macOS apps tagged with WC_SESSION_ID are cleaned up before teardown.
-        if [[ -n "$bridge_pid" ]] && kill -0 "$bridge_pid" 2>/dev/null && [[ -S "$bridge_sock" ]]; then
-          /usr/bin/perl -MIO::Socket::UNIX -e '
+        if [[ -n "$bridge_pid" ]] && kill -0 "$bridge_pid" 2>/dev/null && [[ -S "$bridge_sock" && -n "$perl_bin" ]]; then
+          "$perl_bin" -MIO::Socket::UNIX -e '
             my ($sock, $sid) = @ARGV;
+            $sid =~ s/[\r\n]//g;
+            $sid =~ s/\\/\\\\/g;
+            $sid =~ s/"/\\"/g;
             alarm 1;
             my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $sock, Timeout => 1) or exit 0;
             print $s qq({"cmd":"session_logout","session_id":"$sid"}\n);
@@ -2978,41 +3208,43 @@ let
         local -a leftovers=()
         local pat lpid
         while IFS= read -r lpid; do
-          [[ -n "$lpid" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
+          [[ "$lpid" =~ ^[1-9][0-9]*$ && "$lpid" != "1" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
         done < <(
           {
             for pat in \
-              "^/[^ ]*/bin/hl(-c|-rust)? .*$cosmic_root/" \
-              "wc-hl-manager.*$mgr_sock" \
-              "wc-macos-window-bridge.*$bridge_sock" \
-              "wc-macos-hw-dbus.*$cosmic_root/run/dbus/system_bus_socket"; do
-              pgrep -f "$pat" 2>/dev/null || true
+              "^/[^ ]*/bin/hl(-c|-rust)? .*''${cosmic_root_re}/" \
+              "wc-hl-manager.*''${mgr_sock_re}" \
+              "wc-macos-window-bridge.*''${bridge_sock_re}" \
+              "wc-macos-hw-dbus.*''${cosmic_root_re}/run/dbus/system_bus_socket"; do
+              pgrep -u "$uid" -f -- "$pat" 2>/dev/null || true
             done
             find_container_env_pids "$mgr_sock"
           } | sort -u
         )
         if (( ''${#leftovers[@]} )); then
-          kill -TERM "''${leftovers[@]}" 2>/dev/null || true
+          kill -TERM -- "''${leftovers[@]}" 2>/dev/null || true
           sleep 0.2
-          kill -KILL "''${leftovers[@]}" 2>/dev/null || true
+          kill -KILL -- "''${leftovers[@]}" 2>/dev/null || true
         fi
         if [[ "$(uname -s)" == "Darwin" ]]; then
           for _ in $(seq 1 10); do
-            pgrep -f "wc-macos-hw-helper.*$cosmic_root/run/hw-sidecar.sock" >/dev/null 2>&1 || break
+            pgrep -u "$uid" -f -- "wc-macos-hw-helper.*''${cosmic_root_re}/run/hw-sidecar\\.sock" >/dev/null 2>&1 || break
             sleep 0.05
           done
-          if pgrep -f "wc-macos-hw-helper.*$cosmic_root/run/hw-sidecar.sock" >/dev/null 2>&1; then
-            pkill -TERM -f "wc-macos-hw-helper.*$cosmic_root/run/hw-sidecar.sock" 2>/dev/null || true
+          if pgrep -u "$uid" -f -- "wc-macos-hw-helper.*''${cosmic_root_re}/run/hw-sidecar\\.sock" >/dev/null 2>&1; then
+            pkill -u "$uid" -TERM -f -- "wc-macos-hw-helper.*''${cosmic_root_re}/run/hw-sidecar\\.sock" 2>/dev/null || true
             sleep 0.2
-            pkill -KILL -f "wc-macos-hw-helper.*$cosmic_root/run/hw-sidecar.sock" 2>/dev/null || true
+            pkill -u "$uid" -KILL -f -- "wc-macos-hw-helper.*''${cosmic_root_re}/run/hw-sidecar\\.sock" 2>/dev/null || true
           fi
         fi
         # Clean ONLY COSMIC's isolated container subdir, leaving host $session, $session/gnome, and $session/kde intact.
-        chmod -R u+rwx -- "$cosmic_root" 2>/dev/null || true
-        rm -rf -- "$cosmic_root/run" "$cosmic_root/tmp" "$cosmic_root/shm" "$cosmic_root/runtime" "$cosmic_root/binfmt"
-        rm -f "$cosmic_root/wc-hl-cosmic.mgr.pid" "$mgr_sock" "$bridge_sock"
-        if [[ "$status" == "0" ]]; then
-          rm -rf -- "$cosmic_root"
+        if [[ -d "$cosmic_root" && ! -L "$cosmic_root" ]]; then
+          chmod -R u+rwx -- "$cosmic_root" 2>/dev/null || true
+          rm -rf -- "$cosmic_root/run" "$cosmic_root/tmp" "$cosmic_root/shm" "$cosmic_root/runtime" "$cosmic_root/binfmt"
+          rm -f -- "$cosmic_root/wc-hl-cosmic.mgr.pid" "$mgr_sock" "$bridge_sock"
+          if [[ "$status" == "0" ]]; then
+            rm -rf -- "$cosmic_root"
+          fi
         fi
         exit "$status"
       }
@@ -3104,6 +3336,7 @@ let
           mkdir -p "$hw_helper_dir"
           if [[ ! -s "$hw_helper_pem" ]]; then
             hw_helper_tmp_dir=$(mktemp -d "$hw_helper_dir/.signing.XXXXXX")
+            trap 'if [[ -n "''${hw_helper_tmp_dir:-}" ]]; then rm -rf -- "$hw_helper_tmp_dir" || true; fi' EXIT
             chmod 700 "$hw_helper_tmp_dir"
             cat > "$hw_helper_tmp_dir/openssl.cnf" <<'OPENSSL_EOF'
       [req]
@@ -3131,7 +3364,9 @@ let
             else
               echo "darwin-subsystem-linux-cosmic: warning: failed to generate persistent signing certificate at $hw_helper_pem" >&2
             fi
-            rm -rf "$hw_helper_tmp_dir"
+            rm -rf -- "$hw_helper_tmp_dir"
+            hw_helper_tmp_dir=""
+            trap - EXIT
           fi
           hw_helper_needs_install=0
           if [[ ! -x "$hw_helper_bin" ]]; then
@@ -3149,14 +3384,14 @@ let
                 if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
                   hw_helper_needs_install=1
                 else
-                  printf '%s\n' "$hw_helper_stamp" > "$hw_helper_verified_file"
+                  atomic_write_line "$hw_helper_verified_file" "$hw_helper_stamp"
                 fi
               fi
             fi
           fi
           if [[ "$hw_helper_needs_install" == "1" ]]; then
             if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
-              chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+              [[ ! -L "$hw_helper_app" ]] && chmod -R u+w -- "$hw_helper_app" 2>/dev/null || true
               find "$hw_helper_app" -depth -delete
             fi
             cp -R "$hw_helper_src" "$hw_helper_app"
@@ -3167,12 +3402,12 @@ let
               if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
                 echo "darwin-subsystem-linux-cosmic: warning: unexpected designated requirement on $hw_helper_app: $hw_helper_dr" >&2
               else
-                printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+                atomic_write_line "$hw_helper_rev_file" "$hw_helper_rev"
                 hw_helper_mtime="$(stat -f '%m:%z' "$hw_helper_bin" "$hw_helper_plist" 2>/dev/null | tr '\n' ':' || echo 0)"
-                printf '%s\n' "''${hw_helper_rev}:''${hw_helper_mtime}" > "$hw_helper_verified_file"
+                atomic_write_line "$hw_helper_verified_file" "''${hw_helper_rev}:''${hw_helper_mtime}"
               fi
             else
-              printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+              atomic_write_line "$hw_helper_rev_file" "$hw_helper_rev"
             fi
           fi
           hw_dbus_env+=(
@@ -3523,11 +3758,17 @@ let
     wc_check_live_idle_cpu() {
       local label="''${1:?idle-cpu label}"
       if [[ -n "''${WC_IDLE_CPU_REQUEST_FILE:-}" && -n "''${WC_IDLE_CPU_RESULT_FILE:-}" ]]; then
-        local req_tmp="''${WC_IDLE_CPU_REQUEST_FILE}.tmp.$$"
-        rm -f "$WC_IDLE_CPU_RESULT_FILE" "$req_tmp"
-        printf '%s\n' "$label" > "$req_tmp"
-        mv -f "$req_tmp" "$WC_IDLE_CPU_REQUEST_FILE"
+        local req_dir req_tmp
+        req_dir=$(dirname -- "$WC_IDLE_CPU_REQUEST_FILE")
+        rm -f -- "$WC_IDLE_CPU_RESULT_FILE"
+        req_tmp=$(mktemp "$req_dir/.idle-cpu-req.XXXXXX")
+        printf '%s\n' "$label" > "$req_tmp" || { rm -f -- "$req_tmp"; return 1; }
+        mv -f -- "$req_tmp" "$WC_IDLE_CPU_REQUEST_FILE"
         local wait_secs="''${WC_IDLE_CPU_WAIT_SECS:-60}"
+        if [[ ! "$wait_secs" =~ ^[0-9]+$ ]]; then
+          echo "[live-idle-cpu] ERROR: invalid WC_IDLE_CPU_WAIT_SECS='$wait_secs'" >&2
+          return 1
+        fi
         local deadline=$((SECONDS + wait_secs))
         while [[ ! -f "$WC_IDLE_CPU_RESULT_FILE" ]]; do
           if (( SECONDS >= deadline )); then
@@ -3635,14 +3876,14 @@ let
           kill -KILL -- "-$systemd_u" "$systemd_u" 2>/dev/null || true
         fi
         local -a leftovers=()
-        local lpid
+        local lpid t_re="''${T//./\\.}"
         while IFS= read -r lpid; do
-          [[ -n "$lpid" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
-        done < <(pgrep -f "^/[^ ]*/bin/hl .*$T/" 2>/dev/null || true)
+          [[ "$lpid" =~ ^[1-9][0-9]*$ && "$lpid" != "1" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
+        done < <(pgrep -u "$uid" -f -- "^/[^ ]*/bin/hl(-c|-rust)? .*''${t_re}/" 2>/dev/null || true)
         if (( ''${#leftovers[@]} )); then
-          kill -TERM "''${leftovers[@]}" 2>/dev/null || true
+          kill -TERM -- "''${leftovers[@]}" 2>/dev/null || true
           sleep 0.2
-          kill -KILL "''${leftovers[@]}" 2>/dev/null || true
+          kill -KILL -- "''${leftovers[@]}" 2>/dev/null || true
         fi
 
         # Stage 2: stop sv-guest ($comp) only after all container guests & manager have exited.
@@ -3652,12 +3893,12 @@ let
 
         if [[ "$(uname -s)" == "Darwin" ]]; then
           for _ in $(seq 1 20); do
-            pgrep -f "wc-macos-hw-helper.*$T/run/hw-sidecar.sock" >/dev/null 2>&1 || break
+            pgrep -u "$uid" -f -- "wc-macos-hw-helper.*''${t_re}/run/hw-sidecar\\.sock" >/dev/null 2>&1 || break
             sleep 0.05
           done
-          if pgrep -f "wc-macos-hw-helper.*$T/run/hw-sidecar.sock" >/dev/null 2>&1; then
+          if pgrep -u "$uid" -f -- "wc-macos-hw-helper.*''${t_re}/run/hw-sidecar\\.sock" >/dev/null 2>&1; then
             echo "WARNING: lingering wc-macos-hw-helper for $T/run/hw-sidecar.sock" >&2
-            pkill -TERM -f "wc-macos-hw-helper.*$T/run/hw-sidecar.sock" 2>/dev/null || true
+            pkill -u "$uid" -TERM -f -- "wc-macos-hw-helper.*''${t_re}/run/hw-sidecar\\.sock" 2>/dev/null || true
           fi
         fi
         if [[ $status -ne 0 ]]; then
@@ -3669,8 +3910,10 @@ let
             tail -n 80 "$T/run/cosmic/runtime/hl-cosmic.log"
           fi
         fi
-        chmod -R u+rwx -- "$T" 2>/dev/null || true
-        rm -rf -- "$T"
+        if [[ -n "$T" && "$T" == /tmp/hl-cosmic-test.* && ! -L "$T" ]]; then
+          chmod -R u+rwx -- "$T" 2>/dev/null || true
+          rm -rf -- "$T"
+        fi
         exit "$status"
       }
       trap cleanup EXIT
@@ -3962,9 +4205,11 @@ let
           kill -KILL "$app_pid" 2>/dev/null || true
           wait "$app_pid" 2>/dev/null || true
         fi
-        pkill -TERM -f "$bin_path" 2>/dev/null || true
+        local bin_re
+        bin_re=$(printf '%s' "$bin_path" | sed 's/[][\.^$*+?{}|()\\]/\\&/g')
+        pkill -u "$uid" -TERM -f -- "$bin_re" 2>/dev/null || true
         sleep 0.2
-        pkill -KILL -f "$bin_path" 2>/dev/null || true
+        pkill -u "$uid" -KILL -f -- "$bin_re" 2>/dev/null || true
         app_pid=
         if [[ "$found" != "1" ]]; then
           echo "COSMIC app $label ($app_id) did not appear in lswt --custom a" >&2

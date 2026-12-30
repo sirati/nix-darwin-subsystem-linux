@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_sealed_token_cannot_be_rewritten_nor_mapped_writable() {
-        for tok in [t("/dev/shm/x"), t2("/dev/shm/x")] {
+        for tok in [t("/dev/shm/sv-shared-1-0-00"), t2("/dev/shm/sv-shared-1-0-00")] {
             let c = create(&tok).unwrap();
             // SAFETY: pwrite on our fd, expected to fail.
             let n = unsafe { libc::pwrite(c.fd.as_raw_fd(), b"XX".as_ptr().cast(), 2, 0) };
@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(page.load(), 5, "monotonic");
         assert_eq!(c.marked(), 5);
         // A version-1 token has no page, and marking it does nothing.
-        let c1 = create(&t("/dev/shm/x")).unwrap();
+        let c1 = create(&t("/dev/shm/sv-shared-1-1-00")).unwrap();
         assert!(SyncPage::open(c1.fd.as_fd()).unwrap().is_none());
         c1.mark(9);
         assert_eq!(c1.marked(), 0);
@@ -293,7 +293,7 @@ mod tests {
         // SAFETY: test-only syscalls.
         let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_ALLOW_SEALING) };
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let hdr = t("/dev/shm/x").encode();
+        let hdr = t("/dev/shm/sv-shared-1-2-00").encode();
         unsafe { libc::pwrite(fd.as_raw_fd(), hdr.as_ptr().cast(), hdr.len(), 0) };
         assert!(matches!(read(fd.as_fd()), Err(TokenError::Unsealed)));
         // Shrink, grow and seal but no write seal: refused too.
@@ -305,25 +305,71 @@ mod tests {
 
     #[test]
     fn names_that_could_escape_are_refused() {
-        for bad in ["", "/dev/shm/../etc/passwd", "a b", "x;y", &"a".repeat(201), "Local\\x\0y"] {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "/tmp/evil-fifo",
+            "/dev/shm/other",
+            "/dev/shm/sub/sv-shared-1",
+            "/dev/shm/../etc/passwd",
+            "Local\\other",
+            "Local\\sv-shared-a\\b",
+            "a b",
+            "x;y",
+            &format!("/dev/shm/sv-shared-{}", "a".repeat(201)),
+            "Local\\sv-shared-x\0y",
+        ] {
             assert!(!name_ok(bad), "{bad:?}");
+            assert!(!shared_name_ok(bad), "{bad:?}");
             assert!(create(&t(bad)).is_err());
         }
-        let mut h = t("/ok").encode();
+        assert!(!shared_name_ok("/tmp/sv-prime-test"), "shared_name_ok rejects /tmp paths");
+        for good in [
+            "/dev/shm/sv-shared-1-2-0011223344556677",
+            "/sv-shared-1-2-00112233",
+            "Local\\sv-shared-412-3-a1b2c3d4e5f60718",
+            "Local\\sv-tex-412-3-a1b2c3d4e5f60718",
+            "ios.123.4.aabbccdd",
+            "sv-iosurface.3.2.0123456789abcdef",
+        ] {
+            assert!(shared_name_ok(good), "{good:?}");
+            assert!(name_ok(good), "{good:?}");
+        }
+        for bad_ios in ["sv-iosurface.", "sv-iosurface.../etc/passwd", "sv-iosurface.a/b"] {
+            assert!(!shared_name_ok(bad_ios), "{bad_ios:?}");
+            assert!(!name_ok(bad_ios), "{bad_ios:?}");
+        }
+        // sv-iosurface.* tokens must also round-trip through sealed memfd creation/read.
+        let ios_tok = t("sv-iosurface.3.2.0123456789abcdef");
+        let ios_created = create(&ios_tok).unwrap();
+        assert_eq!(read(ios_created.fd.as_fd()).unwrap(), ios_tok);
+        let mut h = t("/dev/shm/sv-shared-1-0-ok").encode();
         let n = h.len();
         h[n - 1] = b' ';
         assert!(matches!(Token::decode(&h), Err(TokenError::BadName)));
-        // A record must be a fence record.
-        for bad in ["/dev/shm/sv-shared-1", "/etc/passwd", "Local\\other"] {
+        // A record must be a fence record in an authorized namespace.
+        for bad in [
+            "/dev/shm/sv-shared-1",
+            "/etc/passwd",
+            "/tmp/sv-fence-1-0-ab",
+            "/home/user/sv-fence-1",
+            "/dev/shm/sub/sv-fence-1",
+            "Local\\other",
+        ] {
             assert!(!record_name_ok(bad), "{bad:?}");
-            assert!(create(&Token { record: bad.into(), ..t("/ok") }).is_err());
+            assert!(create(&Token { record: bad.into(), ..t("/dev/shm/sv-shared-1-0-ok") }).is_err());
         }
         assert!(record_name_ok("Local\\sv-fence-412-0-ab"));
+        assert!(record_name_ok("/dev/shm/sv-fence-412-0-ab"));
+        assert!(record_name_ok("/sv-fence-412-0-ab"));
     }
 
     #[test]
     fn truncated_or_lying_headers_are_refused() {
-        for h in [t("/dev/shm/abc").encode(), t2("/dev/shm/abc").encode()] {
+        for h in [
+            t("/dev/shm/sv-shared-1-0-abc").encode(),
+            t2("/dev/shm/sv-shared-1-0-abc").encode(),
+        ] {
             for cut in 0..h.len() {
                 assert!(Token::decode(&h[..cut]).is_err(), "cut {cut}");
             }
@@ -332,7 +378,7 @@ mod tests {
             assert!(Token::decode(&h2).is_err());
         }
         // A version-2 header that claims version 1 has a length that lies.
-        let mut h = t2("/dev/shm/abc").encode();
+        let mut h = t2("/dev/shm/sv-shared-1-0-abc").encode();
         h[8] = 1;
         assert!(Token::decode(&h).is_err());
     }

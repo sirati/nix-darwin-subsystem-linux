@@ -280,6 +280,9 @@ pub unsafe extern "C" fn wc_hl_container_register(
     comm: *const libc::c_char,
     exe: *const libc::c_char,
 ) -> i32 {
+    if host_pid <= 0 {
+        return -libc::EINVAL;
+    }
     guard_i32(|| {
         // SAFETY: caller guarantees `comm` and `exe` are valid NUL-terminated C strings.
         let comm = unsafe { ffi_check::cstr_in(comm, ffi_check::MAX_STR_LEN)? };
@@ -391,6 +394,17 @@ pub extern "C" fn wc_hl_container_resolve_pid(vpid: i32) -> i32 {
     guard_i32(|| with_client(|c| c.resolve_host_pid(vpid)))
 }
 
+/// Non-disclosing PID-namespace liveness check (`OP_PID_EXISTS`).
+/// Returns `0` if `vpid` is alive and visible to this process's PID namespace,
+/// or a negative host errno (`-ESRCH`, `-ENOTCONN`, etc.). Never discloses host PID.
+#[unsafe(no_mangle)]
+pub extern "C" fn wc_hl_container_pid_exists(vpid: i32) -> i32 {
+    guard_i32(|| {
+        with_client(|c| c.pid_exists(vpid))?;
+        Ok(0)
+    })
+}
+
 /// # Safety
 /// `source`, `target`, `fstype`, and `options` must be valid C strings.
 #[unsafe(no_mangle)]
@@ -500,6 +514,9 @@ pub unsafe extern "C" fn wc_hl_container_get_peer_cred(
     out_uid: *mut u32,
     out_gid: *mut u32,
 ) -> i32 {
+    if host_pid <= 0 {
+        return -libc::EINVAL;
+    }
     let ranges = match (
         ffi_check::byte_range(out_vpid.cast_const(), 1),
         ffi_check::byte_range(out_uid.cast_const(), 1),
@@ -592,6 +609,28 @@ pub unsafe extern "C" fn wc_hl_cgroup_stat(
     })
 }
 
+fn validate_copy_out_args(buf: *mut u8, cap: usize, out_len: *mut usize) -> Result<(), i32> {
+    if out_len.is_null()
+        || !out_len.is_aligned()
+        || (out_len as usize)
+            .checked_add(std::mem::size_of::<usize>())
+            .is_none()
+    {
+        return Err(-libc::EINVAL);
+    }
+    if cap > 0 {
+        if buf.is_null()
+            || !buf.is_aligned()
+            || cap > ffi_check::MAX_IO_BUF_LEN
+            || (buf as usize).checked_add(cap).is_none()
+        {
+            return Err(-libc::EINVAL);
+        }
+        ffi_check::non_overlapping(buf.cast_const(), cap, out_len.cast_const(), 1)?;
+    }
+    Ok(())
+}
+
 /// # Safety
 /// `out_len` must be aligned and writable; `buf` must have `cap` writable bytes
 /// disjoint from `out_len` when `cap > 0`.
@@ -601,11 +640,11 @@ unsafe fn copy_out(
     cap: usize,
     out_len: *mut usize,
 ) -> Result<i32, i32> {
-    ffi_check::non_overlapping(buf.cast_const(), cap, out_len.cast_const(), 1)?;
-    // SAFETY: `non_overlapping` proved `buf` and `out_len` are disjoint;
+    validate_copy_out_args(buf, cap, out_len)?;
+    // SAFETY: `validate_copy_out_args` proved `buf` and `out_len` are valid and disjoint;
     // helpers check non-null, alignment, and bounded `cap`.
     let len_slot = unsafe { ffi_check::out_mut(out_len)? };
-    // SAFETY: `non_overlapping` proved `buf` is disjoint from `len_slot`.
+    // SAFETY: `validate_copy_out_args` proved `buf` is disjoint from `len_slot`.
     let out_buf = unsafe { ffi_check::slice_out(buf, cap, ffi_check::MAX_IO_BUF_LEN)? };
     let n = data.len().min(out_buf.len());
     out_buf[..n].copy_from_slice(&data[..n]);
@@ -623,6 +662,9 @@ pub unsafe extern "C" fn wc_hl_cgroup_read(
     cap: usize,
     out_len: *mut usize,
 ) -> i32 {
+    if let Err(e) = validate_copy_out_args(buf, cap, out_len) {
+        return e;
+    }
     guard_i32(|| {
         // SAFETY: caller guarantees `rel_path` is a valid C string.
         let p = unsafe { ffi_check::cstr_in(rel_path, ffi_check::MAX_PATH_LEN)? };
@@ -664,7 +706,10 @@ pub unsafe extern "C" fn wc_hl_cgroup_write(
         // SAFETY: disjoint from `slice` and `count_slot`; null/alignment/bounds checked.
         let kill_slice =
             unsafe { ffi_check::slice_out(kill_pids_out, kill_cap, ffi_check::MAX_LIST_CAP)? };
-        let kills = with_client(|c| c.cgroup_write(caller_vpid, p, slice))?;
+        let kills: Vec<i32> = with_client(|c| c.cgroup_write(caller_vpid, p, slice))?
+            .into_iter()
+            .filter(|&pid| pid > 0)
+            .collect();
         if let Some(slot) = count_slot {
             *slot = kills.len();
         }
@@ -767,6 +812,9 @@ pub unsafe extern "C" fn wc_hl_proc_read(
     cap: usize,
     out_len: *mut usize,
 ) -> i32 {
+    if let Err(e) = validate_copy_out_args(buf, cap, out_len) {
+        return e;
+    }
     guard_i32(|| {
         // SAFETY: caller guarantees `path` is a valid C string.
         let p = unsafe { ffi_check::cstr_in(path, ffi_check::MAX_PATH_LEN)? };
@@ -806,6 +854,9 @@ pub unsafe extern "C" fn wc_hl_proc_readlink(
     cap: usize,
     out_len: *mut usize,
 ) -> i32 {
+    if let Err(e) = validate_copy_out_args(buf, cap, out_len) {
+        return e;
+    }
     guard_i32(|| {
         // SAFETY: caller guarantees `path` is a valid C string.
         let p = unsafe { ffi_check::cstr_in(path, ffi_check::MAX_PATH_LEN)? };
@@ -909,16 +960,12 @@ pub unsafe extern "C" fn wc_hl_eventfd_create(
     *handle_slot = std::ptr::null_mut();
     *poll_slot = -1;
     guard_i32(|| {
-        // Use container manager registry if connected, otherwise local host-backed eventfd.
-        let (id, efd) = match with_client(|c| c.eventfd_create(initval, flags)) {
-            Ok(pair) => pair,
-            Err(e) if e == -libc::ENOTCONN => {
-                let local = CrossEventFd::new(initval, flags)
-                    .map_err(|ioe| -ioe.raw_os_error().unwrap_or(libc::ENOMEM))?;
-                (0u64, local)
-            }
-            Err(e) => return Err(e),
-        };
+        // Always create CrossEventFd locally inside `hl` with zero RPCs to
+        // `wc-hl-manager`. A unique non-zero ID is stamped into the backing
+        // page so direct 3-FD SCM_RIGHTS and Binder transfers self-identify.
+        let efd = CrossEventFd::new_local(initval, flags)
+            .map_err(|ioe| -ioe.raw_os_error().unwrap_or(libc::ENOMEM))?;
+        let id = efd.id();
         let poll_fd = efd.poll_fd();
         let boxed = Box::new(efd);
         *poll_slot = poll_fd;
@@ -930,11 +977,13 @@ pub unsafe extern "C" fn wc_hl_eventfd_create(
     })
 }
 
+/// Retired central lookup entry point (returns `-ENOSYS`).
+///
 /// # Safety
 /// `out_handle` and `out_poll_fd` must be aligned, writable, and non-overlapping.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wc_hl_eventfd_lookup(
-    id: u64,
+    _id: u64,
     out_handle: *mut *mut CrossEventFd,
     out_poll_fd: *mut i32,
 ) -> i32 {
@@ -952,14 +1001,7 @@ pub unsafe extern "C" fn wc_hl_eventfd_lookup(
     };
     *handle_slot = std::ptr::null_mut();
     *poll_slot = -1;
-    guard_i32(|| {
-        let efd = with_client(|c| c.eventfd_lookup(id))?;
-        let poll_fd = efd.poll_fd();
-        let boxed = Box::new(efd);
-        *poll_slot = poll_fd;
-        *handle_slot = Box::into_raw(boxed);
-        Ok(0)
-    })
+    -libc::ENOSYS
 }
 
 /// # Safety
@@ -1029,9 +1071,120 @@ pub unsafe extern "C" fn wc_hl_eventfd_export_fd(handle: *const CrossEventFd) ->
     })
 }
 
-/// Inspect a host fd received over `SCM_RIGHTS`. Returns `1` if it was a
-/// registered `CrossEventFd` backing file (populating `out_handle` and
-/// `out_poll_fd`), `0` if it is a normal fd, or negative errno on error.
+/// Export all three CLOEXEC host descriptors `[backing_fd, read_fd, write_fd]`
+/// for direct peer-to-peer `SCM_RIGHTS` or Binder transfer. Returns `0` on
+/// success or negative host errno.
+///
+/// # Safety
+/// `handle` must be a live `CrossEventFd` and `out_fds` must be aligned,
+/// writable for 3 `i32` elements, and disjoint from `handle`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wc_hl_eventfd_export_fds(
+    handle: *const CrossEventFd,
+    out_fds: *mut i32,
+) -> i32 {
+    if let Err(e) = ffi_check::non_overlapping(handle, 1, out_fds.cast_const(), 3) {
+        return e;
+    }
+    // SAFETY: `non_overlapping` proved disjointness; `in_ref` and `slice_out` validate alignment/null.
+    let (efd, slots) = match (unsafe { ffi_check::in_ref(handle) }, unsafe {
+        ffi_check::slice_out(out_fds, 3, 3)
+    }) {
+        (Ok(h), Ok(s)) => (h, s),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    slots[0] = -1;
+    slots[1] = -1;
+    slots[2] = -1;
+    guard_i32(|| {
+        if efd.id() == 0 {
+            return Err(-libc::EOPNOTSUPP);
+        }
+        let (b_fd, r_fd, w_fd) = efd
+            .try_clone_fds()
+            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
+        slots[0] = b_fd.into_raw_fd();
+        slots[1] = r_fd.into_raw_fd();
+        slots[2] = w_fd.into_raw_fd();
+        Ok(0)
+    })
+}
+
+/// Probe whether `raw_fd` is a `CrossEventFd` backing file (`EVENTFD_MAGIC` +
+/// non-zero ID). Returns `1` if matched, `0` otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn wc_hl_eventfd_probe_backing_fd(raw_fd: i32) -> i32 {
+    if raw_fd < 0 {
+        return 0;
+    }
+    i32::from(CrossEventFd::probe_backing_fd(raw_fd).is_some())
+}
+
+/// Adopt a peer-to-peer `CrossEventFd` from `[backing_fd, read_fd, write_fd]`
+/// locally with zero `wc-hl-manager` RPCs. Duplicates all three descriptors
+/// internally (caller retains ownership of the passed descriptors).
+/// Returns `1` on match (writing `*out_handle` and `*out_poll_fd`), `0` if
+/// `backing_fd` is not a `CrossEventFd` backing file, or negative host errno.
+///
+/// # Safety
+/// `out_handle` and `out_poll_fd` must be aligned, writable, and non-overlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wc_hl_eventfd_adopt_fds(
+    backing_fd: i32,
+    read_fd: i32,
+    write_fd: i32,
+    out_handle: *mut *mut CrossEventFd,
+    out_poll_fd: *mut i32,
+) -> i32 {
+    if let Err(e) =
+        ffi_check::non_overlapping(out_handle.cast_const(), 1, out_poll_fd.cast_const(), 1)
+    {
+        return e;
+    }
+    // SAFETY: `non_overlapping` proved outputs are disjoint; `out_mut` checks null/alignment.
+    let (handle_slot, poll_slot) = match (unsafe { ffi_check::out_mut(out_handle) }, unsafe {
+        ffi_check::out_mut(out_poll_fd)
+    }) {
+        (Ok(h), Ok(p)) => (h, p),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    *handle_slot = std::ptr::null_mut();
+    *poll_slot = -1;
+    // SAFETY: `borrow_fd` rejects negative descriptors with `-EBADF`.
+    let (b_ref, r_ref, w_ref) = match (
+        unsafe { ffi_check::borrow_fd(backing_fd) },
+        unsafe { ffi_check::borrow_fd(read_fd) },
+        unsafe { ffi_check::borrow_fd(write_fd) },
+    ) {
+        (Ok(b), Ok(r), Ok(w)) => (b, r, w),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+    };
+    guard_i32(|| {
+        if CrossEventFd::probe_backing_fd(b_ref.as_raw_fd()).is_none() {
+            return Ok(0);
+        }
+        let b_dup = b_ref
+            .try_clone_to_owned()
+            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
+        let r_dup = r_ref
+            .try_clone_to_owned()
+            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
+        let w_dup = w_ref
+            .try_clone_to_owned()
+            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
+        let efd = CrossEventFd::from_fds(b_dup, r_dup, w_dup)
+            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EINVAL))?;
+        let poll_fd = efd.poll_fd();
+        let boxed = Box::new(efd);
+        *poll_slot = poll_fd;
+        *handle_slot = Box::into_raw(boxed);
+        Ok(1)
+    })
+}
+
+/// Legacy 1-FD adoption entry point (retired in favor of peer-to-peer 3-FD
+/// [`wc_hl_eventfd_adopt_fds`]). Returns `0` for non-eventfds, `-ENOSYS` if
+/// given a `CrossEventFd` backing fd without its pipe ends.
 ///
 /// # Safety
 /// `out_handle` and `out_poll_fd` must be aligned, writable, and non-overlapping.
@@ -1061,15 +1214,10 @@ pub unsafe extern "C" fn wc_hl_eventfd_adopt_fd(
         Err(e) => return e,
     };
     guard_i32(|| {
-        let Some(id) = CrossEventFd::probe_backing_fd(borrowed.as_raw_fd()) else {
+        if CrossEventFd::probe_backing_fd(borrowed.as_raw_fd()).is_none() {
             return Ok(0);
-        };
-        let efd = with_client(|c| c.eventfd_lookup(id))?;
-        let poll_fd = efd.poll_fd();
-        let boxed = Box::new(efd);
-        *poll_slot = poll_fd;
-        *handle_slot = Box::into_raw(boxed);
-        Ok(1)
+        }
+        Err(-libc::ENOSYS)
     })
 }
 
@@ -1507,6 +1655,119 @@ pub unsafe extern "C" fn wc_hl_binder_reply_v2(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn binder_recv_v2_inner(
+    domain: u8,
+    client_id: u64,
+    vpid: i32,
+    vtid: i32,
+    out_meta: *mut WcHlBinderRecvV2,
+    out_async_token: *mut u64,
+    payload_buf: *mut u8,
+    payload_cap: usize,
+    offsets_buf: *mut u64,
+    offsets_cap: usize,
+    sg_buf: *mut u8,
+    sg_cap: usize,
+    fds_buf: *mut i32,
+    fds_cap: usize,
+    ref_events_buf: *mut WcHlBinderRefEvent,
+    ref_events_cap: usize,
+) -> i32 {
+    let ranges = match (
+        ffi_check::byte_range(out_meta.cast_const(), 1),
+        ffi_check::opt_ptr_range(out_async_token.cast_const()),
+        ffi_check::byte_range(payload_buf.cast_const(), payload_cap),
+        ffi_check::byte_range(offsets_buf.cast_const(), offsets_cap),
+        ffi_check::byte_range(sg_buf.cast_const(), sg_cap),
+        ffi_check::byte_range(fds_buf.cast_const(), fds_cap),
+        ffi_check::byte_range(ref_events_buf.cast_const(), ref_events_cap),
+    ) {
+        (Ok(r0), Ok(r1), Ok(r2), Ok(r3), Ok(r4), Ok(r5), Ok(r6)) => [r0, r1, r2, r3, r4, r5, r6],
+        (Err(e), _, _, _, _, _, _)
+        | (_, Err(e), _, _, _, _, _)
+        | (_, _, Err(e), _, _, _, _)
+        | (_, _, _, Err(e), _, _, _)
+        | (_, _, _, _, Err(e), _, _)
+        | (_, _, _, _, _, Err(e), _)
+        | (_, _, _, _, _, _, Err(e)) => return e,
+    };
+    if let Err(e) = ffi_check::non_overlapping_ranges(&ranges) {
+        return e;
+    }
+    // SAFETY: `non_overlapping_ranges` proved all output regions are disjoint;
+    // helpers validate non-null, alignment, and bounded capacities.
+    let (meta_slot, mut token_slot, pl_out, offs_out, sg_out, fds_out, refs_out) = match (
+        unsafe { ffi_check::out_mut(out_meta) },
+        unsafe { ffi_check::opt_out_mut(out_async_token) },
+        unsafe { ffi_check::slice_out(payload_buf, payload_cap, MAX_FRAME_LEN) },
+        unsafe { ffi_check::slice_out(offsets_buf, offsets_cap, MAX_BINDER_OFFSETS) },
+        unsafe { ffi_check::slice_out(sg_buf, sg_cap, MAX_FRAME_LEN) },
+        unsafe { ffi_check::slice_out(fds_buf, fds_cap, MAX_FDS_PER_MSG) },
+        unsafe { ffi_check::slice_out(ref_events_buf, ref_events_cap, ffi_check::MAX_LIST_CAP) },
+    ) {
+        (Ok(m), Ok(t), Ok(p), Ok(o), Ok(s), Ok(f), Ok(r)) => (m, t, p, o, s, f, r),
+        (Err(e), _, _, _, _, _, _)
+        | (_, Err(e), _, _, _, _, _)
+        | (_, _, Err(e), _, _, _, _)
+        | (_, _, _, Err(e), _, _, _)
+        | (_, _, _, _, Err(e), _, _)
+        | (_, _, _, _, _, Err(e), _)
+        | (_, _, _, _, _, _, Err(e)) => return e,
+    };
+    if let Some(slot) = token_slot.as_deref_mut() {
+        *slot = 0;
+    }
+    guard_i32(|| {
+        let dom = BinderDomain::from_u8(domain)?;
+        let Some(msg) = with_client(|c| c.binder_recv_v2(dom, client_id, vpid, vtid))? else {
+            return Ok(0);
+        };
+        let plen = msg.payload.len().min(pl_out.len());
+        pl_out[..plen].copy_from_slice(&msg.payload[..plen]);
+        let olen = msg.offsets.len().min(offs_out.len());
+        offs_out[..olen].copy_from_slice(&msg.offsets[..olen]);
+        let slen = msg.sg_buf.len().min(sg_out.len());
+        sg_out[..slen].copy_from_slice(&msg.sg_buf[..slen]);
+        let flen = msg.fds.len().min(fds_out.len());
+        for (dst, fd) in fds_out.iter_mut().zip(msg.fds.into_iter().take(flen)) {
+            *dst = fd.into_raw_fd();
+        }
+        let rlen = msg.ref_events.len().min(refs_out.len());
+        for (dst, ev) in refs_out.iter_mut().zip(msg.ref_events.iter().take(rlen)) {
+            *dst = WcHlBinderRefEvent {
+                binder_ptr: ev.binder_ptr,
+                cookie: ev.cookie,
+                strong: u8::from(ev.strong),
+                _pad: [0; 7],
+            };
+        }
+        if let Some(slot) = token_slot.as_deref_mut() {
+            *slot = msg.async_token;
+        }
+        *meta_slot = WcHlBinderRecvV2 {
+            kind: msg.kind as u8,
+            is_reply: u8::from(msg.is_reply),
+            has_more: u8::from(msg.has_more),
+            spawn_looper: u8::from(msg.spawn_looper),
+            sender_vpid: msg.sender_vpid,
+            sender_uid: msg.sender_uid,
+            code: msg.code,
+            flags: msg.flags,
+            _pad: 0,
+            target_ptr: msg.target_ptr,
+            cookie: msg.cookie,
+            death_cookie: msg.death_cookie,
+            payload_len: plen,
+            offsets_count: olen,
+            sg_len: slen,
+            fds_count: flen,
+            ref_events_count: rlen,
+        };
+        Ok(1)
+    })
+}
+
 /// Pop one pending Binder message for `(client_id, vtid)`. Returns `1` if a
 /// message was copied, `0` if empty, or negative errno.
 ///
@@ -1532,93 +1793,163 @@ pub unsafe extern "C" fn wc_hl_binder_recv_v2(
     ref_events_buf: *mut WcHlBinderRefEvent,
     ref_events_cap: usize,
 ) -> i32 {
-    let ranges = match (
-        ffi_check::byte_range(out_meta.cast_const(), 1),
-        ffi_check::byte_range(payload_buf.cast_const(), payload_cap),
-        ffi_check::byte_range(offsets_buf.cast_const(), offsets_cap),
-        ffi_check::byte_range(sg_buf.cast_const(), sg_cap),
-        ffi_check::byte_range(fds_buf.cast_const(), fds_cap),
-        ffi_check::byte_range(ref_events_buf.cast_const(), ref_events_cap),
-    ) {
-        (Ok(r0), Ok(r1), Ok(r2), Ok(r3), Ok(r4), Ok(r5)) => [r0, r1, r2, r3, r4, r5],
-        (Err(e), _, _, _, _, _)
-        | (_, Err(e), _, _, _, _)
-        | (_, _, Err(e), _, _, _)
-        | (_, _, _, Err(e), _, _)
-        | (_, _, _, _, Err(e), _)
-        | (_, _, _, _, _, Err(e)) => return e,
-    };
-    if let Err(e) = ffi_check::non_overlapping_ranges(&ranges) {
-        return e;
+    // SAFETY: caller guarantees output buffers match `binder_recv_v2_inner` preconditions.
+    unsafe {
+        binder_recv_v2_inner(
+            domain,
+            client_id,
+            vpid,
+            vtid,
+            out_meta,
+            std::ptr::null_mut(),
+            payload_buf,
+            payload_cap,
+            offsets_buf,
+            offsets_cap,
+            sg_buf,
+            sg_cap,
+            fds_buf,
+            fds_cap,
+            ref_events_buf,
+            ref_events_cap,
+        )
     }
-    // SAFETY: `non_overlapping_ranges` proved all six output regions are disjoint;
-    // helpers validate non-null, alignment, and bounded capacities.
-    let (meta_slot, pl_out, offs_out, sg_out, fds_out, refs_out) = match (
-        unsafe { ffi_check::out_mut(out_meta) },
-        unsafe { ffi_check::slice_out(payload_buf, payload_cap, MAX_FRAME_LEN) },
-        unsafe { ffi_check::slice_out(offsets_buf, offsets_cap, MAX_BINDER_OFFSETS) },
-        unsafe { ffi_check::slice_out(sg_buf, sg_cap, MAX_FRAME_LEN) },
-        unsafe { ffi_check::slice_out(fds_buf, fds_cap, MAX_FDS_PER_MSG) },
-        unsafe { ffi_check::slice_out(ref_events_buf, ref_events_cap, ffi_check::MAX_LIST_CAP) },
-    ) {
-        (Ok(m), Ok(p), Ok(o), Ok(s), Ok(f), Ok(r)) => (m, p, o, s, f, r),
-        (Err(e), _, _, _, _, _)
-        | (_, Err(e), _, _, _, _)
-        | (_, _, Err(e), _, _, _)
-        | (_, _, _, Err(e), _, _)
-        | (_, _, _, _, Err(e), _)
-        | (_, _, _, _, _, Err(e)) => return e,
-    };
+}
+
+/// Pop one pending Binder message for `(client_id, vtid)` and write its
+/// per-node `TF_ONE_WAY` serialization token to `out_async_token` (0 for
+/// non-async messages). Keeps `wc_hl_binder_msg_v2` ABI unchanged.
+///
+/// # Safety
+/// Output buffers must be aligned, non-overlapping, and writable for their
+/// given capacities.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn wc_hl_binder_recv_v2_ex(
+    domain: u8,
+    client_id: u64,
+    vpid: i32,
+    vtid: i32,
+    out_meta: *mut WcHlBinderRecvV2,
+    out_async_token: *mut u64,
+    payload_buf: *mut u8,
+    payload_cap: usize,
+    offsets_buf: *mut u64,
+    offsets_cap: usize,
+    sg_buf: *mut u8,
+    sg_cap: usize,
+    fds_buf: *mut i32,
+    fds_cap: usize,
+    ref_events_buf: *mut WcHlBinderRefEvent,
+    ref_events_cap: usize,
+) -> i32 {
+    // SAFETY: caller guarantees output buffers match `binder_recv_v2_inner` preconditions.
+    unsafe {
+        binder_recv_v2_inner(
+            domain,
+            client_id,
+            vpid,
+            vtid,
+            out_meta,
+            out_async_token,
+            payload_buf,
+            payload_cap,
+            offsets_buf,
+            offsets_cap,
+            sg_buf,
+            sg_cap,
+            fds_buf,
+            fds_cap,
+            ref_events_buf,
+            ref_events_cap,
+        )
+    }
+}
+
+/// Notify `wc-hl-manager` that the active `TF_ONE_WAY` transaction identified
+/// by `async_token` has finished (`BC_FREE_BUFFER` or delivery abort), releasing
+/// the next serialized oneway transaction queued on that Binder node.
+#[unsafe(no_mangle)]
+pub extern "C" fn wc_hl_binder_async_done(
+    domain: u8,
+    client_id: u64,
+    async_token: u64,
+) -> i32 {
     guard_i32(|| {
         let dom = BinderDomain::from_u8(domain)?;
-        let Some(msg) = with_client(|c| c.binder_recv_v2(dom, client_id, vpid, vtid))? else {
-            return Ok(0);
-        };
-        let plen = msg.payload.len().min(pl_out.len());
-        pl_out[..plen].copy_from_slice(&msg.payload[..plen]);
-        let olen = msg.offsets.len().min(offs_out.len());
-        offs_out[..olen].copy_from_slice(&msg.offsets[..olen]);
-        let slen = msg.sg_buf.len().min(sg_out.len());
-        sg_out[..slen].copy_from_slice(&msg.sg_buf[..slen]);
-        let flen = msg.fds.len().min(fds_out.len());
-        for (dst, fd) in fds_out.iter_mut().zip(msg.fds.into_iter().take(flen)) {
-            *dst = fd.into_raw_fd();
-        }
-        let rlen = msg.ref_events.len().min(refs_out.len());
-        for (dst, ev) in refs_out.iter_mut().zip(msg.ref_events.iter().take(rlen)) {
-            *dst = WcHlBinderRefEvent {
-                binder_ptr: ev.binder_ptr,
-                cookie: ev.cookie,
-                strong: u8::from(ev.strong),
-                _pad: [0; 7],
-            };
-        }
-        *meta_slot = WcHlBinderRecvV2 {
-            kind: msg.kind as u8,
-            is_reply: u8::from(msg.is_reply),
-            has_more: u8::from(msg.has_more),
-            spawn_looper: u8::from(msg.spawn_looper),
-            sender_vpid: msg.sender_vpid,
-            sender_uid: msg.sender_uid,
-            code: msg.code,
-            flags: msg.flags,
-            _pad: 0,
-            target_ptr: msg.target_ptr,
-            cookie: msg.cookie,
-            death_cookie: msg.death_cookie,
-            payload_len: plen,
-            offsets_count: olen,
-            sg_len: slen,
-            fds_count: flen,
-            ref_events_count: rlen,
-        };
-        Ok(1)
+        with_client(|c| c.binder_async_done(dom, client_id, async_token))?;
+        Ok(0)
+    })
+}
+
+/// Apply strong/weak handle reference count deltas (`BC_INCREFS`, `BC_ACQUIRE`,
+/// `BC_RELEASE`, `BC_DECREFS`) so handles and dead nodes are reclaimed cleanly.
+#[unsafe(no_mangle)]
+pub extern "C" fn wc_hl_binder_handle_ref(
+    domain: u8,
+    client_id: u64,
+    vpid: i32,
+    handle: u32,
+    strong_delta: i32,
+    weak_delta: i32,
+) -> i32 {
+    guard_i32(|| {
+        let dom = BinderDomain::from_u8(domain)?;
+        with_client(|c| {
+            c.binder_handle_ref(dom, client_id, vpid, handle, strong_delta, weak_delta)
+        })?;
+        Ok(0)
+    })
+}
+
+/// Abort the top in-flight synchronous transaction on `(client_id, vtid)` when
+/// guest delivery fails irrecoverably, returning `BR_FAILED_REPLY` to the caller.
+#[unsafe(no_mangle)]
+pub extern "C" fn wc_hl_binder_abort_txn(
+    domain: u8,
+    client_id: u64,
+    vpid: i32,
+    vtid: i32,
+) -> i32 {
+    guard_i32(|| {
+        let dom = BinderDomain::from_u8(domain)?;
+        with_client(|c| c.binder_abort_txn(dom, client_id, vpid, vtid))?;
+        Ok(0)
     })
 }
 
 // ---------------------------------------------------------------------------
 // Container-manager-backed native macOS Mach-O host-exec helpers
 // ---------------------------------------------------------------------------
+
+pub(crate) fn validate_c_string_out_args(
+    buf: *mut libc::c_char,
+    cap: usize,
+    out_len: *mut usize,
+) -> Result<(), i32> {
+    if out_len.is_null()
+        || !out_len.is_aligned()
+        || (out_len as usize)
+            .checked_add(std::mem::size_of::<usize>())
+            .is_none()
+    {
+        return Err(-libc::EINVAL);
+    }
+    if buf.is_null() {
+        return if cap == 0 {
+            Ok(())
+        } else {
+            Err(-libc::EINVAL)
+        };
+    }
+    if cap > ffi_check::MAX_IO_BUF_LEN
+        || !buf.is_aligned()
+        || (buf as usize).checked_add(cap).is_none()
+    {
+        return Err(-libc::EINVAL);
+    }
+    ffi_check::non_overlapping(buf.cast_const(), cap, out_len.cast_const(), 1)
+}
 
 /// # Safety
 /// `out_len` must be aligned and writable; when `buf` is non-null it must have
@@ -1629,21 +1960,22 @@ pub(crate) unsafe fn write_c_string_out(
     cap: usize,
     out_len: *mut usize,
 ) -> Result<i32, i32> {
-    ffi_check::non_overlapping(buf.cast_const(), cap, out_len.cast_const(), 1)?;
-    // SAFETY: `non_overlapping` proved `out_len` and `buf` are disjoint;
-    // `out_mut` checks non-null and alignment.
-    let len_slot = unsafe { ffi_check::out_mut(out_len)? };
     let bytes = text.as_bytes();
-    *len_slot = bytes.len();
-    if buf.is_null() {
-        if cap == 0 {
-            return Ok(0);
-        }
+    if bytes.contains(&0) {
         return Err(-libc::EINVAL);
     }
-    // SAFETY: `non_overlapping` proved `buf` is disjoint from `len_slot`;
+    validate_c_string_out_args(buf, cap, out_len)?;
+    // SAFETY: `validate_c_string_out_args` proved `out_len` and `buf` are valid and disjoint;
+    // `out_mut` checks non-null and alignment.
+    let len_slot = unsafe { ffi_check::out_mut(out_len)? };
+    if buf.is_null() {
+        *len_slot = bytes.len();
+        return Ok(0);
+    }
+    // SAFETY: `validate_c_string_out_args` proved `buf` is disjoint from `len_slot`;
     // `slice_out` validates alignment and bounded `cap`.
     let out_buf = unsafe { ffi_check::slice_out(buf, cap, ffi_check::MAX_IO_BUF_LEN)? };
+    *len_slot = bytes.len();
     if out_buf.len() <= bytes.len() {
         return Err(-libc::ERANGE);
     }
@@ -1689,6 +2021,9 @@ pub unsafe extern "C" fn wc_hl_container_host_exec_sbpl(
     cap: usize,
     out_len: *mut usize,
 ) -> i32 {
+    if let Err(e) = validate_c_string_out_args(buf, cap, out_len) {
+        return e;
+    }
     guard_i32(|| {
         // SAFETY: caller guarantees `target_binary` is null or a valid C string.
         let target = unsafe { ffi_check::opt_cstr_in(target_binary, ffi_check::MAX_PATH_LEN)? };
@@ -1726,6 +2061,9 @@ pub unsafe extern "C" fn wc_hl_container_register_native_child(
     comm: *const libc::c_char,
     exe: *const libc::c_char,
 ) -> i32 {
+    if child_host_pid <= 0 {
+        return -libc::EINVAL;
+    }
     guard_i32(|| {
         // SAFETY: caller guarantees `comm` is a valid C string.
         let comm = unsafe { ffi_check::cstr_in(comm, ffi_check::MAX_STR_LEN)? };
@@ -1855,7 +2193,68 @@ pub unsafe extern "C" fn wc_hl_evdev_open(
     })
 }
 
-/// Attach to an existing virtual evdev handle `id` transferred via `SCM_RIGHTS`.
+/// Attach to an existing virtual evdev handle `id` proving possession of
+/// `transfer_fd` received via `SCM_RIGHTS`. Locally duplicates `transfer_fd`
+/// (`FD_CLOEXEC`) into `*out_transfer_fd` so subsequent re-transfers keep
+/// working without retaining `transfer_fd` inside `wc-hl-manager`.
+///
+/// # Safety
+/// `out_kind`, `out_wake_fd`, and `out_transfer_fd` must be aligned, writable,
+/// and non-overlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wc_hl_evdev_attach_fd(
+    id: u64,
+    transfer_fd: i32,
+    out_kind: *mut u8,
+    out_wake_fd: *mut i32,
+    out_transfer_fd: *mut i32,
+) -> i32 {
+    let ranges = match (
+        ffi_check::byte_range(out_kind.cast_const(), 1),
+        ffi_check::byte_range(out_wake_fd.cast_const(), 1),
+        ffi_check::byte_range(out_transfer_fd.cast_const(), 1),
+    ) {
+        (Ok(r0), Ok(r1), Ok(r2)) => [r0, r1, r2],
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+    };
+    if let Err(e) = ffi_check::non_overlapping_ranges(&ranges) {
+        return e;
+    }
+    // SAFETY: `non_overlapping_ranges` proved all outputs are disjoint; `out_mut` checks null/alignment.
+    let (kind_slot, wake_slot, xfer_slot) = match (
+        unsafe { ffi_check::out_mut(out_kind) },
+        unsafe { ffi_check::out_mut(out_wake_fd) },
+        unsafe { ffi_check::out_mut(out_transfer_fd) },
+    ) {
+        (Ok(k), Ok(w), Ok(x)) => (k, w, x),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+    };
+    *kind_slot = 0;
+    *wake_slot = -1;
+    *xfer_slot = -1;
+    // SAFETY: `borrow_fd` rejects negative descriptors with `-EBADF`.
+    let borrowed = match unsafe { ffi_check::borrow_fd(transfer_fd) } {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    guard_i32(|| {
+        // Duplicate `transfer_fd` locally BEFORE incrementing broker refcount so
+        // EMFILE never leaks a daemon ref and callers retain a live transfer_fd
+        // for future re-transfers (Trap #7/#8).
+        let local_xfer = borrowed
+            .try_clone_to_owned()
+            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
+        let (kind, wake_fd) =
+            with_client(|c| c.evdev_attach_with_fd(id, borrowed.as_raw_fd()))?;
+        *kind_slot = kind as u8;
+        *wake_slot = wake_fd.into_raw_fd();
+        *xfer_slot = local_xfer.into_raw_fd();
+        Ok(0)
+    })
+}
+
+/// Attach to an existing virtual evdev handle `id` (same-connection only; cross-
+/// connection callers must use [`wc_hl_evdev_attach_fd`] with `transfer_fd`).
 ///
 /// # Safety
 /// `out_kind`, `out_wake_fd`, and `out_transfer_fd` must be aligned, writable,
@@ -1891,10 +2290,10 @@ pub unsafe extern "C" fn wc_hl_evdev_attach(
     *wake_slot = -1;
     *xfer_slot = -1;
     guard_i32(|| {
-        let (kind, wake_fd, transfer_fd) = with_client(|c| c.evdev_attach(id))?;
+        let (kind, wake_fd) = with_client(|c| c.evdev_attach(id))?;
         *kind_slot = kind as u8;
         *wake_slot = wake_fd.into_raw_fd();
-        *xfer_slot = transfer_fd.into_raw_fd();
+        *xfer_slot = -1;
         Ok(0)
     })
 }
@@ -2262,5 +2661,421 @@ mod tests {
             unsafe { wc_hl_container_get_peer_cred(1, &mut vpid, &mut uid, std::ptr::null_mut()) },
             -libc::EINVAL
         );
+    }
+
+    #[test]
+    fn non_positive_host_pid_is_rejected_at_ffi_boundary() {
+        let mut vpid = 0i32;
+        let mut uid = 0u32;
+        let mut gid = 0u32;
+        for bad_pid in [0, -1, -42, i32::MIN] {
+            assert_eq!(
+                // SAFETY: valid C strings; non-positive `host_pid` is rejected before RPC.
+                unsafe {
+                    wc_hl_container_register(bad_pid, 0, 0, c"init".as_ptr(), c"/sbin/init".as_ptr())
+                },
+                -libc::EINVAL
+            );
+            assert_eq!(
+                // SAFETY: valid C strings; non-positive `child_host_pid` is rejected before RPC.
+                unsafe {
+                    wc_hl_container_register_native_child(
+                        1,
+                        bad_pid,
+                        c"helper".as_ptr(),
+                        c"/usr/bin/true".as_ptr(),
+                    )
+                },
+                -libc::EINVAL
+            );
+            assert_eq!(
+                // SAFETY: valid disjoint out pointers; non-positive `host_pid` is rejected before RPC.
+                unsafe { wc_hl_container_get_peer_cred(bad_pid, &mut vpid, &mut uid, &mut gid) },
+                -libc::EINVAL
+            );
+        }
+    }
+
+    #[test]
+    fn write_c_string_out_rejects_embedded_nul_and_invalid_buf_without_clobbering_out_len() {
+        let mut out_len = 0x5555usize;
+        let mut buf = [0 as libc::c_char; 16];
+        // Embedded NUL must be rejected without mutating `out_len`.
+        assert_eq!(
+            // SAFETY: `buf` and `out_len` are valid disjoint writable outputs.
+            unsafe { write_c_string_out("abc\0def", buf.as_mut_ptr(), buf.len(), &mut out_len) },
+            Err(-libc::EINVAL)
+        );
+        assert_eq!(out_len, 0x5555);
+
+        // Null `buf` with non-zero `cap` must return -EINVAL without mutating `out_len`.
+        assert_eq!(
+            // SAFETY: null `buf` with non-zero `cap` is rejected before dereference.
+            unsafe { write_c_string_out("abc", std::ptr::null_mut(), 8, &mut out_len) },
+            Err(-libc::EINVAL)
+        );
+        assert_eq!(out_len, 0x5555);
+
+        // Pre-RPC output validation rejects invalid pointers before hitting ENOTCONN.
+        assert_eq!(
+            // SAFETY: null `out_len` is rejected before dereference or RPC.
+            unsafe {
+                wc_hl_cgroup_read(c"cgroup.procs".as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut())
+            },
+            -libc::EINVAL
+        );
+        assert_eq!(
+            // SAFETY: null `buf` with non-zero `cap` is rejected before dereference or RPC.
+            unsafe {
+                wc_hl_proc_read(1, c"/proc/1/stat".as_ptr(), std::ptr::null_mut(), 16, &mut out_len)
+            },
+            -libc::EINVAL
+        );
+        assert_eq!(
+            // SAFETY: null `out_len` is rejected before dereference or RPC.
+            unsafe {
+                wc_hl_proc_readlink(1, c"/proc/1/exe".as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut())
+            },
+            -libc::EINVAL
+        );
+    }
+
+    #[test]
+    fn eventfd_adopt_fd_passes_backing_proof_for_unrelated_process() {
+        use std::ffi::CString;
+        use wc_hl_container::daemon::ContainerDaemon;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wc-hl-ffi-efd-adopt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("mgr.sock");
+        let daemon = ContainerDaemon::spawn("ffi-efd-adopt".into(), sock.clone()).unwrap();
+
+        // Root daemon process (e.g. PipeWire) registers in container and creates
+        // a local peer-to-peer CrossEventFd with zero manager RPCs.
+        let mut pipewire = ContainerClient::connect(&sock).unwrap();
+        let pw_vpid = pipewire
+            .register_process(51_001, None, 0, "pipewire", "/usr/bin/pipewire", &[])
+            .unwrap();
+        assert_eq!(pw_vpid, 1);
+        let mut pw_handle: *mut CrossEventFd = std::ptr::null_mut();
+        let mut pw_poll = -1i32;
+        let mut pw_id = 0u64;
+        // SAFETY: disjoint writable output pointers.
+        assert_eq!(
+            unsafe { wc_hl_eventfd_create(42, 0, &mut pw_handle, &mut pw_poll, &mut pw_id) },
+            0
+        );
+        assert!(!pw_handle.is_null() && pw_poll >= 0 && pw_id != 0);
+
+        let mut exported = [-1i32; 3];
+        // SAFETY: `pw_handle` is live and `exported` has room for 3 descriptors.
+        assert_eq!(
+            unsafe { wc_hl_eventfd_export_fds(pw_handle, exported.as_mut_ptr()) },
+            0
+        );
+        assert!(exported.iter().all(|&fd| fd >= 0));
+        assert_eq!(wc_hl_eventfd_probe_backing_fd(exported[0]), 1);
+        assert_eq!(wc_hl_eventfd_probe_backing_fd(exported[1]), 0);
+
+        // Unrelated unprivileged client connects via FFI (thread-local client) and drops to uid 1000.
+        let c_sock = CString::new(sock.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated C path string.
+        assert_eq!(unsafe { wc_hl_container_connect(c_sock.as_ptr()) }, 1);
+        // SAFETY: valid C strings and positive host_pid.
+        let client_vpid = unsafe {
+            wc_hl_container_register(51_002, 0, 0, c"audio-app".as_ptr(), c"/usr/bin/app".as_ptr())
+        };
+        assert!(client_vpid > pw_vpid);
+        assert_eq!(
+            wc_hl_container_set_cred(client_vpid, 1000, 1000, 1000, 1000, 1000, 1000),
+            0
+        );
+
+        // Unprivileged uid=1000 gets -EPERM on OP_RESOLVE_PID(1) but 0 on OP_PID_EXISTS(1)!
+        assert_eq!(wc_hl_container_resolve_pid(pw_vpid), -libc::EPERM);
+        assert_eq!(wc_hl_container_pid_exists(pw_vpid), 0);
+        assert_eq!(wc_hl_container_pid_exists(999_999), -libc::ESRCH);
+
+        // Adopting peer-to-peer 3-FD triplet succeeds locally without any manager RPC!
+        let mut adopted: *mut CrossEventFd = std::ptr::null_mut();
+        let mut poll_fd = -1i32;
+        // SAFETY: disjoint valid output pointers and open exported triplet.
+        let rc = unsafe {
+            wc_hl_eventfd_adopt_fds(
+                exported[0],
+                exported[1],
+                exported[2],
+                &mut adopted,
+                &mut poll_fd,
+            )
+        };
+        assert_eq!(rc, 1);
+        assert!(!adopted.is_null());
+        assert!(poll_fd >= 0);
+
+        let mut val = 0u64;
+        // SAFETY: `adopted` was returned by `wc_hl_eventfd_adopt_fds` and `val` is writable.
+        assert_eq!(unsafe { wc_hl_eventfd_read(adopted, 1, &mut val) }, 0);
+        assert_eq!(val, 42);
+
+        // Bidirectional write on adopted handle wakes original handle.
+        // SAFETY: `adopted` and `pw_handle` are live.
+        assert_eq!(unsafe { wc_hl_eventfd_write(adopted, 7) }, 0);
+        assert_eq!(unsafe { wc_hl_eventfd_read(pw_handle, 1, &mut val) }, 0);
+        assert_eq!(val, 7);
+
+        // Legacy 1-FD adopt returns -ENOSYS on an eventfd backing fd, 0 on a plain file.
+        let mut legacy_h: *mut CrossEventFd = std::ptr::null_mut();
+        let mut legacy_p = -1i32;
+        // SAFETY: disjoint outputs and live backing fd.
+        assert_eq!(
+            unsafe { wc_hl_eventfd_adopt_fd(exported[0], &mut legacy_h, &mut legacy_p) },
+            -libc::ENOSYS
+        );
+        // SAFETY: close caller-owned exported triplet descriptors.
+        for fd in exported {
+            unsafe { libc::close(fd) };
+        }
+
+        // Non-eventfd regular file returns 0 cleanly.
+        let plain_path = dir.join("plain.bin");
+        std::fs::write(&plain_path, b"not-an-eventfd").unwrap();
+        let plain = std::fs::File::open(&plain_path).unwrap();
+        let mut plain_handle: *mut CrossEventFd = std::ptr::null_mut();
+        let mut plain_poll = -1i32;
+        // SAFETY: disjoint valid output pointers and open regular fd.
+        let plain_rc = unsafe {
+            wc_hl_eventfd_adopt_fd(plain.as_raw_fd(), &mut plain_handle, &mut plain_poll)
+        };
+        assert_eq!(plain_rc, 0);
+        assert!(plain_handle.is_null());
+        assert_eq!(plain_poll, -1);
+
+        // SAFETY: releasing our unique handles once.
+        unsafe { wc_hl_eventfd_release(adopted) };
+        unsafe { wc_hl_eventfd_release(pw_handle) };
+        wc_hl_container_disconnect();
+        drop(pipewire);
+        daemon.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binder_v2_ex_async_done_handle_ref_and_abort_ffi_roundtrip() {
+        use std::ffi::CString;
+        use wc_hl_container::binder::{BINDER_TYPE_BINDER, FLAT_BINDER_OBJ_SIZE, TF_ONE_WAY};
+        use wc_hl_container::daemon::ContainerDaemon;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wc-hl-binder-ex-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("mgr.sock");
+        let daemon = ContainerDaemon::spawn("binder-ex-ffi".into(), sock.clone()).unwrap();
+
+        let c_sock = CString::new(sock.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { wc_hl_container_connect(c_sock.as_ptr()) }, 1);
+        // SAFETY: valid C strings.
+        let vpid = unsafe {
+            wc_hl_container_register(52_001, 0, 0, c"servicemanager".as_ptr(), c"/system/bin/servicemanager".as_ptr())
+        };
+        assert!(vpid > 0);
+
+        let mut cid = 0u64;
+        let mut wake_fd = -1i32;
+        // SAFETY: disjoint valid output slots.
+        assert_eq!(unsafe { wc_hl_binder_open_v2(0, vpid, &mut cid, &mut wake_fd) }, 0);
+        assert!(cid != 0 && wake_fd >= 0);
+        assert_eq!(wc_hl_binder_set_context_mgr_v2(0, cid, vpid), 0);
+        assert_eq!(wc_hl_binder_looper(0, cid, vpid, 1, 0), 0);
+        assert_eq!(wc_hl_binder_looper(0, cid, vpid, 2, 0), 0);
+
+        // Send 2 TF_ONE_WAY transactions to handle 0 (context manager).
+        let payload1 = b"create";
+        let payload2 = b"bind";
+        // SAFETY: valid payload slices.
+        assert!(
+            unsafe {
+                wc_hl_binder_transact_v2(
+                    0,
+                    cid,
+                    vpid,
+                    3,
+                    0,
+                    0,
+                    11,
+                    TF_ONE_WAY,
+                    payload1.as_ptr(),
+                    payload1.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                )
+            } >= 0
+        );
+        assert!(
+            unsafe {
+                wc_hl_binder_transact_v2(
+                    0,
+                    cid,
+                    vpid,
+                    3,
+                    0,
+                    0,
+                    12,
+                    TF_ONE_WAY,
+                    payload2.as_ptr(),
+                    payload2.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                )
+            } >= 0
+        );
+
+        let mut meta = WcHlBinderRecvV2::default();
+        let mut tok = 0u64;
+        let mut pl_buf = [0u8; 64];
+        // SAFETY: disjoint valid output buffers.
+        assert_eq!(
+            unsafe {
+                wc_hl_binder_recv_v2_ex(
+                    0,
+                    cid,
+                    vpid,
+                    1,
+                    &mut meta,
+                    &mut tok,
+                    pl_buf.as_mut_ptr(),
+                    pl_buf.len(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            1
+        );
+        assert_eq!(meta.code, 11);
+        assert_ne!(tok, 0);
+
+        // Looper 2 sees empty (0) until async_done fires!
+        let mut tok2 = 999u64;
+        // SAFETY: disjoint valid output buffers.
+        assert_eq!(
+            unsafe {
+                wc_hl_binder_recv_v2_ex(
+                    0,
+                    cid,
+                    vpid,
+                    2,
+                    &mut meta,
+                    &mut tok2,
+                    pl_buf.as_mut_ptr(),
+                    pl_buf.len(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            0
+        );
+        assert_eq!(tok2, 0);
+
+        // Complete async token -> looper 2 receives txn 12!
+        assert_eq!(wc_hl_binder_async_done(0, cid, tok), 0);
+        // SAFETY: disjoint valid output buffers.
+        assert_eq!(
+            unsafe {
+                wc_hl_binder_recv_v2_ex(
+                    0,
+                    cid,
+                    vpid,
+                    2,
+                    &mut meta,
+                    &mut tok2,
+                    pl_buf.as_mut_ptr(),
+                    pl_buf.len(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            1
+        );
+        assert_eq!(meta.code, 12);
+        assert_ne!(tok2, 0);
+        assert_eq!(wc_hl_binder_async_done(0, cid, tok2), 0);
+
+        // Handle ref and abort_txn FFI entrypoints succeed cleanly.
+        assert_eq!(wc_hl_binder_handle_ref(0, cid, vpid, 0, -1, 0), 0);
+        assert_eq!(wc_hl_binder_abort_txn(0, cid, vpid, 1), 0);
+        // Overlapping meta & token rejected with -EINVAL.
+        let overlap_tok = (&raw mut meta).cast::<u64>();
+        // SAFETY: overlapping pointers are rejected before dereference.
+        assert_eq!(
+            unsafe {
+                wc_hl_binder_recv_v2_ex(
+                    0,
+                    cid,
+                    vpid,
+                    1,
+                    &mut meta,
+                    overlap_tok,
+                    pl_buf.as_mut_ptr(),
+                    pl_buf.len(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            -libc::EINVAL
+        );
+
+        // Export dummy flat_binder_object size check to keep import used.
+        assert_eq!(FLAT_BINDER_OBJ_SIZE, 24);
+        assert_ne!(BINDER_TYPE_BINDER, 0);
+
+        // SAFETY: closing wake_fd returned by wc_hl_binder_open_v2.
+        unsafe { libc::close(wake_fd) };
+        assert_eq!(wc_hl_binder_close_v2(0, cid), 0);
+        wc_hl_container_disconnect();
+        daemon.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

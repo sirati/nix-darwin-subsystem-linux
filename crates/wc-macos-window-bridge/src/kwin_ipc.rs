@@ -1432,15 +1432,18 @@ fn parse_update_backdrop_obj(obj: &BTreeMap<String, JsonValue>) -> Result<IpcMes
         .or_else(|| obj.get("h"))
         .and_then(JsonValue::as_i32)
         .unwrap_or(0);
-    let stride = obj
-        .get("stride")
-        .and_then(JsonValue::as_i32)
-        .unwrap_or_else(|| pw.saturating_mul(4));
+    let stride = match obj.get("stride").and_then(JsonValue::as_i32) {
+        Some(s) => s,
+        None => pw.checked_mul(4).unwrap_or(-1),
+    };
     if !clear {
         if shm_path.is_none() && iosurface_id == 0 {
             return Err("update_backdrop requires 'shm_path' or positive 'iosurface_id'".into());
         }
-        if pw <= 0 || ph <= 0 || stride < pw.saturating_mul(4) {
+        let Some(min_stride) = pw.checked_mul(4) else {
+            return Err("update_backdrop 'pw' overflows stride".into());
+        };
+        if pw <= 0 || ph <= 0 || stride < min_stride {
             return Err(
                 "update_backdrop requires positive 'pw', 'ph', and 'stride' >= pw * 4".into(),
             );
@@ -1516,6 +1519,13 @@ mod backdrop_ipc_tests {
         );
 
         assert!(IpcMessage::parse_line(r#"{"cmd":"update_backdrop","cg_window_id":42}"#).is_err());
+        assert!(
+            IpcMessage::parse_line(
+                r#"{"cmd":"update_backdrop","cg_window_id":42,"shm_path":"/tmp/bg.bgra","pw":600000000,"ph":1,"stride":2147483647}"#
+            )
+            .is_err(),
+            "overflowing pw * 4 must not pass stride validation via saturating_mul"
+        );
     }
 
     #[test]

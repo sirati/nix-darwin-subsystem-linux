@@ -24,7 +24,7 @@ fn map_err(e: hypercage_x86_pt::PageTableError) -> MemoryError {
 
 /// Thin wrapper over [`hypercage_x86_pt::PageTableManager`] accepting
 /// `hypercage_abi::memory::PagePerms` and enforcing W^X via `hypercage-safety`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PageTableManager {
     pub pml4_gpa: u64,
     inner: hypercage_x86_pt::PageTableManager,

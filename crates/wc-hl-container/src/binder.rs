@@ -21,14 +21,15 @@
 //!   `BC_CLEAR_DEATH_NOTIFICATION`, `BR_DEAD_BINDER`) fired on client close or
 //!   process exit/crash.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 #[cfg(test)]
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::{Arc, Mutex};
 #[cfg(not(test))]
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static DUMP_INFLIGHT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -183,6 +184,76 @@ pub const FLAT_BINDER_OBJ_SIZE: usize = 24;
 pub const BINDER_FD_ARRAY_OBJ_SIZE: usize = 32;
 pub const BINDER_BUFFER_OBJ_SIZE: usize = 40;
 pub const MAX_BINDER_OFFSETS: usize = 4096;
+/// Per-destination incoming queue caps preventing a stalled target from being
+/// used to OOM `wc-hl-manager` or exhaust `RLIMIT_NOFILE` with queued `SCM_RIGHTS` FDs.
+pub const MAX_INCOMING_MSGS: usize = 1024;
+pub const MAX_INCOMING_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_INCOMING_FDS: usize = 128;
+/// Bounded per-node `TF_ONE_WAY` backlog caps so async bursts return `-EAGAIN`
+/// backpressure to senders instead of growing unboundedly.
+pub const MAX_NODE_ASYNC_TODO_MSGS: usize = MAX_INCOMING_MSGS;
+pub const MAX_NODE_ASYNC_TODO_BYTES: usize = MAX_INCOMING_BYTES;
+/// Global cap on queued `SCM_RIGHTS` FDs across all three Binder domains
+/// (`/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder`) inside `wc-hl-manager`.
+pub const MAX_TOTAL_BINDER_QUEUED_FDS: usize = 1024;
+/// Maximum global queued Binder FDs available to `transact_v2` (75% of budget),
+/// reserving the top 25% exclusively for synchronous `reply_v2` responses.
+pub const MAX_TRANSACT_BINDER_QUEUED_FDS: usize = (MAX_TOTAL_BINDER_QUEUED_FDS * 3) / 4;
+/// Maximum queued FDs one sender client may hold in flight across all targets.
+pub const MAX_SENDER_QUEUED_FDS: usize = 128;
+pub const MAX_BINDER_CLIENTS_PER_CONN: usize = 64;
+pub const MAX_BINDER_CLIENTS_TOTAL: usize = 1024;
+pub const ROOT_RESERVED_BINDER_CLIENTS: usize = 64;
+pub const MAX_UNPRIV_BINDER_CLIENTS_PER_OWNER: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BinderQuotaOwner {
+    Privileged,
+    Uid(u32),
+}
+
+#[derive(Default, Debug)]
+pub struct BinderClientBudget {
+    total: usize,
+    per_owner: BTreeMap<BinderQuotaOwner, usize>,
+}
+
+impl BinderClientBudget {
+    fn try_reserve(&mut self, owner: BinderQuotaOwner) -> Result<(), i32> {
+        if self.total >= MAX_BINDER_CLIENTS_TOTAL {
+            return Err(-libc::EMFILE);
+        }
+        if owner != BinderQuotaOwner::Privileged {
+            let unpriv_cap = MAX_BINDER_CLIENTS_TOTAL.saturating_sub(ROOT_RESERVED_BINDER_CLIENTS);
+            if self.total >= unpriv_cap {
+                return Err(-libc::EMFILE);
+            }
+            let count = self.per_owner.get(&owner).copied().unwrap_or(0);
+            if count >= MAX_UNPRIV_BINDER_CLIENTS_PER_OWNER {
+                return Err(-libc::EMFILE);
+            }
+        }
+        self.total += 1;
+        *self.per_owner.entry(owner).or_insert(0) += 1;
+        Ok(())
+    }
+
+    fn release(&mut self, owner: BinderQuotaOwner) {
+        self.total = self.total.saturating_sub(1);
+        if let Some(count) = self.per_owner.get_mut(&owner) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.per_owner.remove(&owner);
+            }
+        }
+    }
+}
+pub const MAX_DEATH_SUBS_PER_CLIENT: usize = 4096;
+pub const MAX_THREADS_PER_CLIENT: usize = 256;
+pub const MAX_NODES_PER_CLIENT: usize = 16384;
+pub const MAX_NODES_PER_DOMAIN: usize = 65536;
+pub const MAX_HANDLES_PER_CLIENT: usize = 16384;
+pub const MAX_PENDING_REF_EVENTS: usize = 1024;
 /// Maximum number of `BinderRefEvent`s returned per `recv_v2` call.
 /// Matches `BINDER_MAX_REF_EVENTS` in `hl_container.c` so FFI truncation
 /// never drops `BR_INCREFS` / `BR_ACQUIRE` notifications.
@@ -290,6 +361,10 @@ pub struct BinderMsg {
     pub has_more: bool,
     pub spawn_looper: bool,
     pub death_cookie: u64,
+    /// Non-zero token for active `TF_ONE_WAY` transactions serialized per node.
+    /// The receiving process returns this token via `OP_BINDER_ASYNC_DONE` on
+    /// `BC_FREE_BUFFER` (or delivery abort) to release the next queued oneway.
+    pub async_token: u64,
     pub ref_events: Vec<BinderRefEvent>,
 }
 
@@ -311,6 +386,29 @@ impl BinderMsg {
             has_more: false,
             spawn_looper: false,
             death_cookie: 0,
+            async_token: 0,
+            ref_events: Vec::new(),
+        }
+    }
+
+    fn failed_reply(sender_vpid: i32) -> Self {
+        Self {
+            kind: BinderMsgKind::DeadReply,
+            is_reply: true,
+            sender_vpid,
+            sender_uid: 0,
+            target_ptr: 0,
+            cookie: 0,
+            code: 1,
+            flags: 0,
+            payload: Vec::new(),
+            offsets: Vec::new(),
+            sg_buf: Vec::new(),
+            fds: Vec::new(),
+            has_more: false,
+            spawn_looper: false,
+            death_cookie: 0,
+            async_token: 0,
             ref_events: Vec::new(),
         }
     }
@@ -332,6 +430,7 @@ impl BinderMsg {
             has_more: false,
             spawn_looper: false,
             death_cookie,
+            async_token: 0,
             ref_events: Vec::new(),
         }
     }
@@ -353,6 +452,7 @@ impl BinderMsg {
             has_more: false,
             spawn_looper: false,
             death_cookie: 0,
+            async_token: 0,
             ref_events,
         }
     }
@@ -364,14 +464,110 @@ struct ReplyTarget {
     vtid: i32,
 }
 
+#[derive(Debug, Default)]
+struct TrackedBinderFds {
+    fds: Vec<OwnedFd>,
+    global_counter: Option<Arc<AtomicUsize>>,
+    sender_counter: Option<Arc<AtomicUsize>>,
+}
+
+impl TrackedBinderFds {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn try_reserve(
+        fds: Vec<OwnedFd>,
+        global_counter: &Arc<AtomicUsize>,
+        global_limit: usize,
+        sender_counter: Option<&Arc<AtomicUsize>>,
+        sender_limit: usize,
+    ) -> Result<Self, i32> {
+        let count = fds.len();
+        if count == 0 {
+            return Ok(Self::empty());
+        }
+        if global_counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next = cur.checked_add(count)?;
+                (next <= global_limit).then_some(next)
+            })
+            .is_err()
+        {
+            return Err(-libc::EAGAIN);
+        }
+        if let Some(sc) = sender_counter
+            && sc
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    let next = cur.checked_add(count)?;
+                    (next <= sender_limit).then_some(next)
+                })
+                .is_err()
+        {
+            global_counter.fetch_sub(count, Ordering::AcqRel);
+            return Err(-libc::EAGAIN);
+        }
+        Ok(Self {
+            fds,
+            global_counter: Some(Arc::clone(global_counter)),
+            sender_counter: sender_counter.map(Arc::clone),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.fds.len()
+    }
+
+    fn take_fds(&mut self) -> Vec<OwnedFd> {
+        let count = self.fds.len();
+        let out = std::mem::take(&mut self.fds);
+        if count > 0 {
+            if let Some(ref g) = self.global_counter {
+                g.fetch_sub(count, Ordering::AcqRel);
+            }
+            if let Some(ref s) = self.sender_counter {
+                s.fetch_sub(count, Ordering::AcqRel);
+            }
+        }
+        self.global_counter = None;
+        self.sender_counter = None;
+        out
+    }
+}
+
+impl Drop for TrackedBinderFds {
+    fn drop(&mut self) {
+        let count = self.fds.len();
+        if count > 0 {
+            if let Some(ref g) = self.global_counter {
+                g.fetch_sub(count, Ordering::AcqRel);
+            }
+            if let Some(ref s) = self.sender_counter {
+                s.fetch_sub(count, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct QueuedMsg {
     msg: BinderMsg,
+    fds: TrackedBinderFds,
     sync_caller: Option<ReplyTarget>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl QueuedMsg {
+    fn into_msg(mut self) -> BinderMsg {
+        let fds = self.fds.take_fds();
+        let mut msg = self.msg;
+        msg.fds = fds;
+        msg
+    }
+}
+
+#[derive(Debug)]
 struct BinderNode {
+    #[allow(dead_code)]
     id: u64,
     owner_client_id: u64,
     owner_vpid: i32,
@@ -386,9 +582,14 @@ struct BinderNode {
     /// handle to them so passing a dead `BINDER_TYPE_HANDLE` inside a parcel to
     /// a living server succeeds instead of failing with `-ENOENT`/`BR_DEAD_REPLY`.
     dead: bool,
+    /// Per-node `TF_ONE_WAY` FIFO serialization state matching Linux
+    /// `binder_node.has_async_transaction` / `binder_node.async_todo`.
+    has_async_transaction: bool,
+    active_async_token: u64,
+    async_todo: VecDeque<QueuedMsg>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct DeathSubscription {
     subscriber_client_id: u64,
     handle: u32,
@@ -417,6 +618,7 @@ struct BinderThread {
 
 struct BinderClient {
     vpid: i32,
+    quota_owner: BinderQuotaOwner,
     max_threads: u32,
     requested_threads: u32,
     requested_threads_started: u32,
@@ -431,7 +633,12 @@ struct BinderClient {
     handle_to_node: BTreeMap<u32, u64>,
     /// Reverse map node_id -> handle for deduplicating handle assignment.
     node_to_handle: BTreeMap<u64, u32>,
+    /// Per-handle `(strong, weak)` reference counts tracked across parcel
+    /// translations and `BC_INCREFS`/`BC_ACQUIRE`/`BC_RELEASE`/`BC_DECREFS`.
+    handle_refs: BTreeMap<u32, (u32, u32)>,
     next_handle: u32,
+    death_sub_count: usize,
+    sent_queued_fds: Arc<AtomicUsize>,
 }
 
 impl BinderClient {
@@ -487,15 +694,44 @@ impl BinderClient {
         }
     }
 
-    fn alloc_handle_for_node(&mut self, node_id: u64) -> (u32, bool) {
+    fn ensure_thread_mut(&mut self, vtid: i32) -> Result<&mut BinderThread, i32> {
+        if !self.threads.contains_key(&vtid) && self.threads.len() >= MAX_THREADS_PER_CLIENT {
+            return Err(-libc::ENOMEM);
+        }
+        Ok(self.threads.entry(vtid).or_default())
+    }
+
+    fn push_ref_event_bounded(queue: &mut VecDeque<BinderRefEvent>, ev: BinderRefEvent) {
+        if queue.contains(&ev) {
+            return;
+        }
+        if queue.len() < MAX_PENDING_REF_EVENTS {
+            queue.push_back(ev);
+        }
+    }
+
+    fn alloc_handle_for_node(&mut self, node_id: u64) -> Result<(u32, bool), i32> {
         if let Some(&h) = self.node_to_handle.get(&node_id) {
-            return (h, false);
+            return Ok((h, false));
+        }
+        if self.handle_to_node.len() >= MAX_HANDLES_PER_CLIENT {
+            return Err(-libc::ENOMEM);
         }
         let h = self.next_handle;
         self.next_handle = self.next_handle.saturating_add(1);
         self.handle_to_node.insert(h, node_id);
         self.node_to_handle.insert(node_id, h);
-        (h, true)
+        self.handle_refs.entry(h).or_insert((0, 0));
+        Ok((h, true))
+    }
+
+    fn inc_handle_ref(&mut self, handle: u32, strong: bool) {
+        let entry = self.handle_refs.entry(handle).or_insert((0, 0));
+        if strong {
+            entry.0 = entry.0.saturating_add(1);
+        } else {
+            entry.1 = entry.1.saturating_add(1);
+        }
     }
 
     fn has_any_looper(&self) -> bool {
@@ -518,23 +754,98 @@ impl BinderClient {
                 .values()
                 .any(|t| !t.direct_queue.is_empty() || !t.pending_ref_events.is_empty())
     }
+
+    fn queued_usage(&self) -> (usize, usize, usize) {
+        let mut msgs = self.incoming.len();
+        let mut bytes: usize = 0;
+        let mut fds: usize = 0;
+        for qm in &self.incoming {
+            bytes = bytes
+                .saturating_add(qm.msg.payload.len())
+                .saturating_add(qm.msg.offsets.len().saturating_mul(8))
+                .saturating_add(qm.msg.sg_buf.len());
+            fds = fds.saturating_add(qm.fds.len());
+        }
+        for t in self.threads.values() {
+            msgs = msgs.saturating_add(t.direct_queue.len());
+            for qm in &t.direct_queue {
+                bytes = bytes
+                    .saturating_add(qm.msg.payload.len())
+                    .saturating_add(qm.msg.offsets.len().saturating_mul(8))
+                    .saturating_add(qm.msg.sg_buf.len());
+                fds = fds.saturating_add(qm.fds.len());
+            }
+        }
+        (msgs, bytes, fds)
+    }
 }
 
 #[derive(Default)]
 struct BinderDomainState {
     context_mgr_client: Option<u64>,
+    ctx_mgr_has_async_transaction: bool,
+    ctx_mgr_active_async_token: u64,
+    ctx_mgr_async_todo: VecDeque<QueuedMsg>,
     virtual_media_client_id: Option<u64>,
     clients: BTreeMap<u64, BinderClient>,
     vpid_to_clients: BTreeMap<i32, Vec<u64>>,
     nodes: BTreeMap<u64, BinderNode>,
     owner_ptr_to_node: BTreeMap<(u64, u64), u64>,
     /// Keyed by target node owner's `client_id`.
-    death_subs: BTreeMap<u64, Vec<DeathSubscription>>,
+    death_subs: BTreeMap<u64, BTreeSet<DeathSubscription>>,
+    /// Maps active `async_token` -> `(owner_client_id, Option<node_id>)`, where
+    /// `None` denotes the domain context manager (handle 0).
+    active_async_tokens: BTreeMap<u64, (u64, Option<u64>)>,
     next_client_id: u64,
     next_node_id: u64,
+    next_async_token: u64,
+}
+
+fn queue_usage(q: &VecDeque<QueuedMsg>) -> (usize, usize, usize) {
+    let msgs = q.len();
+    let mut bytes: usize = 0;
+    let mut fds: usize = 0;
+    for qm in q {
+        bytes = bytes
+            .saturating_add(qm.msg.payload.len())
+            .saturating_add(qm.msg.offsets.len().saturating_mul(8))
+            .saturating_add(qm.msg.sg_buf.len());
+        fds = fds.saturating_add(qm.fds.len());
+    }
+    (msgs, bytes, fds)
 }
 
 impl BinderDomainState {
+    fn alloc_async_token(&mut self) -> u64 {
+        self.next_async_token = self.next_async_token.wrapping_add(1);
+        if self.next_async_token == 0 {
+            self.next_async_token = 1;
+        }
+        self.next_async_token
+    }
+
+    fn client_queued_usage(&self, cid: u64) -> (usize, usize, usize) {
+        let Some(client) = self.clients.get(&cid) else {
+            return (0, 0, 0);
+        };
+        let (mut msgs, mut bytes, mut fds) = client.queued_usage();
+        if self.context_mgr_client == Some(cid) {
+            let (cm, cb, cf) = queue_usage(&self.ctx_mgr_async_todo);
+            msgs = msgs.saturating_add(cm);
+            bytes = bytes.saturating_add(cb);
+            fds = fds.saturating_add(cf);
+        }
+        for node in self.nodes.values() {
+            if node.owner_client_id == cid && !node.async_todo.is_empty() {
+                let (nm, nb, nf) = queue_usage(&node.async_todo);
+                msgs = msgs.saturating_add(nm);
+                bytes = bytes.saturating_add(nb);
+                fds = fds.saturating_add(nf);
+            }
+        }
+        (msgs, bytes, fds)
+    }
+
     fn is_virtual_client(&self, cid: u64) -> bool {
         self.virtual_media_client_id == Some(cid)
     }
@@ -553,16 +864,21 @@ impl BinderDomainState {
                 cid
             }
         };
-        let node_id = self.get_or_create_node(
+        let Ok(node_id) = self.get_or_create_node(
             virt_cid,
             0,
             VIRTUAL_MEDIA_PLAYER_PTR,
             VIRTUAL_MEDIA_PLAYER_COOKIE,
-        );
+        ) else {
+            return;
+        };
         let Some(mgr) = self.clients.get_mut(&mgr_cid) else {
             return;
         };
-        let (handle, _) = mgr.alloc_handle_for_node(node_id);
+        let Ok((handle, _)) = mgr.alloc_handle_for_node(node_id) else {
+            return;
+        };
+        mgr.inc_handle_ref(handle, true);
         let (payload, offsets) = build_add_service_parcel(MEDIA_PLAYER_SERVICE_NAME, handle);
         mgr.incoming.push_back(QueuedMsg {
             msg: BinderMsg {
@@ -581,8 +897,10 @@ impl BinderDomainState {
                 has_more: false,
                 spawn_looper: false,
                 death_cookie: 0,
+                async_token: 0,
                 ref_events: Vec::new(),
             },
+            fds: TrackedBinderFds::empty(),
             sync_caller: Some(ReplyTarget {
                 client_id: virt_cid,
                 vtid: 1,
@@ -615,16 +933,45 @@ impl BinderDomainState {
         owner_vpid: i32,
         binder_ptr: u64,
         cookie: u64,
-    ) -> u64 {
+    ) -> Result<u64, i32> {
+        let mut replacing_same_ptr = false;
         if let Some(&id) = self.owner_ptr_to_node.get(&(owner_client_id, binder_ptr)) {
             if let Some(existing) = self.nodes.get(&id)
                 && !existing.dead
                 && existing.cookie == cookie
             {
-                return id;
+                return Ok(id);
             }
             if let Some(old) = self.nodes.get_mut(&id) {
                 old.dead = true;
+                old.has_async_transaction = false;
+                if old.active_async_token != 0 {
+                    self.active_async_tokens.remove(&old.active_async_token);
+                    old.active_async_token = 0;
+                }
+                old.async_todo.clear();
+            }
+            replacing_same_ptr = true;
+        }
+        if !replacing_same_ptr {
+            let owner_nodes = self
+                .owner_ptr_to_node
+                .range((owner_client_id, 0)..=(owner_client_id, u64::MAX))
+                .count();
+            if owner_nodes >= MAX_NODES_PER_CLIENT {
+                return Err(-libc::ENOMEM);
+            }
+        }
+        if self.nodes.len() >= MAX_NODES_PER_DOMAIN {
+            self.nodes.retain(|node_id, node| {
+                !node.dead
+                    || self
+                        .clients
+                        .values()
+                        .any(|c| c.node_to_handle.contains_key(node_id))
+            });
+            if self.nodes.len() >= MAX_NODES_PER_DOMAIN {
+                return Err(-libc::ENOMEM);
             }
         }
         self.next_node_id += 1;
@@ -642,11 +989,14 @@ impl BinderDomainState {
                 has_strong_ref: false,
                 has_weak_ref: false,
                 dead: false,
+                has_async_transaction: false,
+                active_async_token: 0,
+                async_todo: VecDeque::new(),
             },
         );
         self.owner_ptr_to_node
             .insert((owner_client_id, binder_ptr), id);
-        id
+        Ok(id)
     }
 
     fn note_node_ref(
@@ -750,13 +1100,44 @@ fn make_nonblock_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     crate::drm::create_nonblock_pipe()
 }
 
-#[derive(Default)]
 pub struct BinderBroker {
     domains: BTreeMap<BinderDomain, BinderDomainState>,
     enable_android_media_stub: bool,
+    total_queued_fds: Arc<AtomicUsize>,
+    client_budget: Arc<Mutex<BinderClientBudget>>,
+}
+
+impl Default for BinderBroker {
+    fn default() -> Self {
+        Self::with_fd_budget(Arc::new(AtomicUsize::new(0)))
+    }
 }
 
 impl BinderBroker {
+    /// Construct a Binder broker sharing a global queued-FD budget across
+    /// all three Binder domains (`/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder`).
+    pub fn with_fd_budget(total_queued_fds: Arc<AtomicUsize>) -> Self {
+        Self::with_budgets(total_queued_fds, Arc::new(Mutex::new(BinderClientBudget::default())))
+    }
+
+    /// Construct a Binder broker sharing both global queued-FD and client-slot
+    /// budgets across all three Binder domains.
+    pub fn with_budgets(
+        total_queued_fds: Arc<AtomicUsize>,
+        client_budget: Arc<Mutex<BinderClientBudget>>,
+    ) -> Self {
+        Self {
+            domains: BTreeMap::new(),
+            enable_android_media_stub: false,
+            total_queued_fds,
+            client_budget,
+        }
+    }
+
+    /// Return the current global queued FD count tracked by this broker's budget.
+    pub fn total_queued_fds(&self) -> usize {
+        self.total_queued_fds.load(Ordering::Acquire)
+    }
     /// Enable the built-in pure-Rust virtual `media.player` (`IMediaPlayerService`)
     /// responder on `BinderDomain::Binder`. When `servicemanager` becomes context
     /// manager (or immediately if it already has), the broker registers `media.player`
@@ -774,12 +1155,44 @@ impl BinderBroker {
     /// duplicate opens of `/dev/*binder` in the same process never clobber
     /// each other. Returns `(client_id, wake_read_fd)`.
     pub fn open_client(&mut self, domain: BinderDomain, vpid: i32) -> Result<(u64, OwnedFd), i32> {
+        self.open_client_with_owner(domain, vpid, BinderQuotaOwner::Privileged)
+    }
+
+    /// Open a binder domain for `vpid` under `quota_owner`, reserving
+    /// `ROOT_RESERVED_BINDER_CLIENTS` slots for privileged callers and
+    /// enforcing `MAX_UNPRIV_BINDER_CLIENTS_PER_OWNER` per unprivileged UID.
+    pub fn open_client_with_owner(
+        &mut self,
+        domain: BinderDomain,
+        vpid: i32,
+        quota_owner: BinderQuotaOwner,
+    ) -> Result<(u64, OwnedFd), i32> {
         #[cfg(not(test))]
         install_sigusr1_dump_handler();
-        let wake =
-            wc_unix_ipc::WakePipe::new().map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
-        let rfd = wc_unix_ipc::dup_cloexec(wake.read_fd())
-            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
+        self.client_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_reserve(quota_owner)?;
+        let wake = match wc_unix_ipc::WakePipe::new() {
+            Ok(w) => w,
+            Err(e) => {
+                self.client_budget
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .release(quota_owner);
+                return Err(-e.raw_os_error().unwrap_or(libc::EMFILE));
+            }
+        };
+        let rfd = match wc_unix_ipc::dup_cloexec(wake.read_fd()) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.client_budget
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .release(quota_owner);
+                return Err(-e.raw_os_error().unwrap_or(libc::EMFILE));
+            }
+        };
         let dom = self.domains.entry(domain).or_default();
         dom.next_client_id = dom.next_client_id.saturating_add(1);
         let client_id = dom.next_client_id;
@@ -787,6 +1200,7 @@ impl BinderBroker {
             client_id,
             BinderClient {
                 vpid,
+                quota_owner,
                 max_threads: 15,
                 requested_threads: 0,
                 requested_threads_started: 0,
@@ -797,7 +1211,10 @@ impl BinderBroker {
                 threads: BTreeMap::new(),
                 handle_to_node: BTreeMap::new(),
                 node_to_handle: BTreeMap::new(),
+                handle_refs: BTreeMap::new(),
                 next_handle: 1,
+                death_sub_count: 0,
+                sent_queued_fds: Arc::new(AtomicUsize::new(0)),
             },
         );
         dom.vpid_to_clients.entry(vpid).or_default().push(client_id);
@@ -807,6 +1224,22 @@ impl BinderBroker {
     /// Legacy v1 open keyed by `vpid`. Returns the readable wake pipe fd.
     pub fn open(&mut self, domain: BinderDomain, vpid: i32) -> Result<OwnedFd, i32> {
         self.open_client(domain, vpid).map(|(_, rfd)| rfd)
+    }
+
+    /// Returns `true` if `client_id` currently exists in `domain`.
+    pub fn has_client(&self, domain: BinderDomain, client_id: u64) -> bool {
+        self.domains
+            .get(&domain)
+            .is_some_and(|dom| dom.clients.contains_key(&client_id))
+    }
+
+    /// Returns `true` if any live client is registered for `vpid` in `domain`.
+    pub fn has_any_client_for_vpid(&self, domain: BinderDomain, vpid: i32) -> bool {
+        self.domains.get(&domain).is_some_and(|dom| {
+            dom.vpid_to_clients
+                .get(&vpid)
+                .is_some_and(|list| list.iter().any(|cid| dom.clients.contains_key(cid)))
+        })
     }
 
     /// Close a specific open binder client by `client_id`, delivering
@@ -819,6 +1252,10 @@ impl BinderBroker {
         let Some(removed) = dom.clients.remove(&client_id) else {
             return;
         };
+        self.client_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(removed.quota_owner);
 
         if let Some(list) = dom.vpid_to_clients.get_mut(&removed.vpid) {
             list.retain(|&id| id != client_id);
@@ -828,6 +1265,13 @@ impl BinderBroker {
         }
         if dom.context_mgr_client == Some(client_id) {
             dom.context_mgr_client = None;
+            dom.ctx_mgr_has_async_transaction = false;
+            if dom.ctx_mgr_active_async_token != 0 {
+                dom.active_async_tokens
+                    .remove(&dom.ctx_mgr_active_async_token);
+                dom.ctx_mgr_active_async_token = 0;
+            }
+            dom.ctx_mgr_async_todo.clear();
         }
 
         // Collect all synchronous callers awaiting replies from this dead client
@@ -853,6 +1297,7 @@ impl BinderBroker {
             {
                 wt.direct_queue.push_back(QueuedMsg {
                     msg: BinderMsg::dead_reply(removed.vpid),
+                    fds: TrackedBinderFds::empty(),
                     sync_caller: None,
                 });
                 w.signal_wake();
@@ -868,15 +1313,21 @@ impl BinderBroker {
         }
 
         // Mark nodes owned by this client as dead (matching Linux `binder_dead_nodes`
-        // where `node->proc = NULL`), detach them from `owner_ptr_to_node`, and only
-        // garbage-collect dead nodes once no living client holds a handle to them.
+        // where `node->proc = NULL`), detach them from `owner_ptr_to_node`, drain any
+        // queued `async_todo` transactions (reclaiming their inflight FDs via RAII),
+        // and only garbage-collect dead nodes once no living client holds a handle to them.
         dom.owner_ptr_to_node
             .retain(|&(owner, _), _| owner != client_id);
         for node in dom.nodes.values_mut() {
             if node.owner_client_id == client_id {
                 node.dead = true;
+                node.has_async_transaction = false;
+                node.active_async_token = 0;
+                node.async_todo.clear();
             }
         }
+        dom.active_async_tokens
+            .retain(|_, (owner_cid, _)| *owner_cid != client_id);
         dom.nodes.retain(|node_id, node| {
             !node.dead
                 || dom
@@ -895,7 +1346,10 @@ impl BinderBroker {
         if let Some(subs) = dom.death_subs.remove(&client_id) {
             for sub in subs {
                 if let Some(subscriber) = dom.clients.get_mut(&sub.subscriber_client_id) {
-                    subscriber.death_notifications.push_back(sub.cookie);
+                    subscriber.death_sub_count = subscriber.death_sub_count.saturating_sub(1);
+                    if subscriber.death_notifications.len() < MAX_DEATH_SUBS_PER_CLIENT {
+                        subscriber.death_notifications.push_back(sub.cookie);
+                    }
                     subscriber.signal_wake();
                 }
             }
@@ -994,12 +1448,15 @@ impl BinderBroker {
         match op {
             BinderLooperOp::Enter => {
                 let c = dom.clients.get_mut(&cid).ok_or(-libc::EBADF)?;
-                let t = c.threads.entry(vtid).or_default();
+                let t = c.ensure_thread_mut(vtid)?;
                 t.is_looper = true;
                 t.busy = !t.reply_stack.is_empty();
             }
             BinderLooperOp::Register => {
                 let c = dom.clients.get_mut(&cid).ok_or(-libc::EBADF)?;
+                if !c.threads.contains_key(&vtid) && c.threads.len() >= MAX_THREADS_PER_CLIENT {
+                    return Err(-libc::ENOMEM);
+                }
                 let was_reg = c
                     .threads
                     .get(&vtid)
@@ -1045,7 +1502,9 @@ impl BinderBroker {
                             }
                         }
                         if !t.pending_ref_events.is_empty() {
-                            c.pending_ref_events.extend(t.pending_ref_events);
+                            for ev in t.pending_ref_events {
+                                BinderClient::push_ref_event_bounded(&mut c.pending_ref_events, ev);
+                            }
                             moved_refs = true;
                         }
                     }
@@ -1063,6 +1522,7 @@ impl BinderBroker {
                     {
                         wt.direct_queue.push_back(QueuedMsg {
                             msg: BinderMsg::dead_reply(dead_vpid),
+                            fds: TrackedBinderFds::empty(),
                             sync_caller: None,
                         });
                         w.signal_wake();
@@ -1104,17 +1564,33 @@ impl BinderBroker {
         };
 
         if let Some(owner_cid) = owner_cid_opt {
-            let subs = dom.death_subs.entry(owner_cid).or_default();
             let sub = DeathSubscription {
                 subscriber_client_id: sub_cid,
                 handle,
                 cookie,
             };
-            if !subs.contains(&sub) {
-                subs.push(sub);
+            let already_present = dom
+                .death_subs
+                .get(&owner_cid)
+                .is_some_and(|subs| subs.contains(&sub));
+            if !already_present {
+                let current_count = dom
+                    .clients
+                    .get(&sub_cid)
+                    .map_or(MAX_DEATH_SUBS_PER_CLIENT, |c| c.death_sub_count);
+                if current_count >= MAX_DEATH_SUBS_PER_CLIENT {
+                    return Err(-libc::ENOMEM);
+                }
+                dom.death_subs.entry(owner_cid).or_default().insert(sub);
+                if let Some(sub_client) = dom.clients.get_mut(&sub_cid) {
+                    sub_client.death_sub_count = sub_client.death_sub_count.saturating_add(1);
+                }
             }
         } else if let Some(sub_client) = dom.clients.get_mut(&sub_cid) {
             // Target node/process is already dead -> deliver BR_DEAD_BINDER immediately.
+            if sub_client.death_notifications.len() >= MAX_DEATH_SUBS_PER_CLIENT {
+                return Err(-libc::ENOMEM);
+            }
             sub_client.death_notifications.push_back(cookie);
             sub_client.signal_wake();
         }
@@ -1132,13 +1608,20 @@ impl BinderBroker {
     ) -> Result<(), i32> {
         let dom = self.domains.get_mut(&domain).ok_or(-libc::EBADF)?;
         let sub_cid = dom.resolve_client(client_id, vpid)?;
+        let target = DeathSubscription {
+            subscriber_client_id: sub_cid,
+            handle,
+            cookie,
+        };
+        let mut removed_count = 0usize;
         for subs in dom.death_subs.values_mut() {
-            subs.retain(|s| {
-                !(s.subscriber_client_id == sub_cid && s.handle == handle && s.cookie == cookie)
-            });
+            if subs.remove(&target) {
+                removed_count += 1;
+            }
         }
         dom.death_subs.retain(|_, subs| !subs.is_empty());
         if let Some(sub_client) = dom.clients.get_mut(&sub_cid) {
+            sub_client.death_sub_count = sub_client.death_sub_count.saturating_sub(removed_count);
             sub_client.death_notifications.retain(|&c| c != cookie);
             sub_client.sync_wake();
         }
@@ -1162,20 +1645,181 @@ impl BinderBroker {
         if offsets.len() > MAX_BINDER_OFFSETS {
             return Err(-libc::EINVAL);
         }
-        let mut fd_index: u32 = 0;
-        let mut sg_cursor: usize = 0;
-        let mut ptr_spans: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-        let mut seen_offsets: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-        let mut pending_refs: Vec<(u64, bool, bool)> = Vec::new();
-
-        for (idx, &off_u64) in offsets.iter().enumerate() {
+        // Pass 1: validate alignment, bounds, and non-overlap of every object
+        // span BEFORE performing any in-place translation or handle allocation.
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(offsets.len());
+        for &off_u64 in offsets {
             let off = usize::try_from(off_u64).map_err(|_| -libc::EINVAL)?;
-            if !seen_offsets.insert(off) {
+            if !off.is_multiple_of(std::mem::align_of::<u32>()) {
                 return Err(-libc::EINVAL);
             }
             if off.checked_add(4).is_none_or(|end| end > payload.len()) {
                 return Err(-libc::EINVAL);
             }
+            let obj_type = u32::from_le_bytes(
+                payload[off..off + 4]
+                    .try_into()
+                    .map_err(|_| -libc::EINVAL)?,
+            );
+            let obj_size = match obj_type {
+                BINDER_TYPE_BINDER
+                | BINDER_TYPE_WEAK_BINDER
+                | BINDER_TYPE_HANDLE
+                | BINDER_TYPE_WEAK_HANDLE
+                | BINDER_TYPE_FD => FLAT_BINDER_OBJ_SIZE,
+                BINDER_TYPE_PTR => BINDER_BUFFER_OBJ_SIZE,
+                BINDER_TYPE_FDA => BINDER_FD_ARRAY_OBJ_SIZE,
+                _ => 4,
+            };
+            let end = off.checked_add(obj_size).ok_or(-libc::EINVAL)?;
+            if end > payload.len() {
+                return Err(-libc::EINVAL);
+            }
+            spans.push((off, end));
+        }
+        spans.sort_unstable_by_key(|&(start, _)| start);
+        for pair in spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(-libc::EINVAL);
+            }
+        }
+
+        // Pass 1b: full read-only validation of ALL objects (handles, FD counts,
+        // scatter-gather buffer spans, parent references) BEFORE mutating any
+        // node, handle table, payload, or sg_buf so partial failures never leak
+        // nodes or handles.
+        if !dom.clients.contains_key(&sender_cid) {
+            return Err(-libc::EBADF);
+        }
+        if !dom.clients.contains_key(&dst_cid) {
+            return Err(-libc::ENOENT);
+        }
+        {
+            let mut sim_fd_index: usize = 0;
+            let mut sim_sg_cursor: usize = 0;
+            let mut sim_ptr_spans: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+            for (idx, &off_u64) in offsets.iter().enumerate() {
+                let off = usize::try_from(off_u64).map_err(|_| -libc::EINVAL)?;
+                let obj_type = u32::from_le_bytes(
+                    payload[off..off + 4]
+                        .try_into()
+                        .map_err(|_| -libc::EINVAL)?,
+                );
+                match obj_type {
+                    BINDER_TYPE_HANDLE | BINDER_TYPE_WEAK_HANDLE => {
+                        let val_u64 = u64::from_le_bytes(
+                            payload[off + 8..off + 16]
+                                .try_into()
+                                .map_err(|_| -libc::EINVAL)?,
+                        );
+                        let handle = val_u64 as u32;
+                        if handle != 0 {
+                            let node_id = dom
+                                .clients
+                                .get(&sender_cid)
+                                .and_then(|c| c.handle_to_node.get(&handle).copied())
+                                .ok_or(-libc::EINVAL)?;
+                            if !dom.nodes.contains_key(&node_id) {
+                                return Err(-libc::EINVAL);
+                            }
+                        }
+                    }
+                    BINDER_TYPE_FD => {
+                        if sim_fd_index >= fds_count {
+                            return Err(-libc::EINVAL);
+                        }
+                        sim_fd_index = sim_fd_index.checked_add(1).ok_or(-libc::EINVAL)?;
+                    }
+                    BINDER_TYPE_PTR => {
+                        let buf_flags = u32::from_le_bytes(
+                            payload[off + 4..off + 8]
+                                .try_into()
+                                .map_err(|_| -libc::EINVAL)?,
+                        );
+                        let length = usize::try_from(u64::from_le_bytes(
+                            payload[off + 16..off + 24]
+                                .try_into()
+                                .map_err(|_| -libc::EINVAL)?,
+                        ))
+                        .map_err(|_| -libc::EINVAL)?;
+                        let parent = usize::try_from(u64::from_le_bytes(
+                            payload[off + 24..off + 32]
+                                .try_into()
+                                .map_err(|_| -libc::EINVAL)?,
+                        ))
+                        .map_err(|_| -libc::EINVAL)?;
+                        let parent_offset = usize::try_from(u64::from_le_bytes(
+                            payload[off + 32..off + 40]
+                                .try_into()
+                                .map_err(|_| -libc::EINVAL)?,
+                        ))
+                        .map_err(|_| -libc::EINVAL)?;
+
+                        let sg_off = align8(sim_sg_cursor).ok_or(-libc::EINVAL)?;
+                        let sg_end = sg_off.checked_add(length).ok_or(-libc::EINVAL)?;
+                        if sg_end > sg_buf.len() {
+                            return Err(-libc::EINVAL);
+                        }
+                        if (buf_flags & BINDER_BUFFER_FLAG_HAS_PARENT) != 0 {
+                            let &(_, parent_len) =
+                                sim_ptr_spans.get(&parent).ok_or(-libc::EINVAL)?;
+                            if parent_offset
+                                .checked_add(8)
+                                .is_none_or(|end| end > parent_len)
+                            {
+                                return Err(-libc::EINVAL);
+                            }
+                        }
+                        sim_ptr_spans.insert(idx, (sg_off, length));
+                        sim_sg_cursor = sg_end;
+                    }
+                    BINDER_TYPE_FDA => {
+                        let num_fds = usize::try_from(u64::from_le_bytes(
+                            payload[off + 8..off + 16]
+                                .try_into()
+                                .map_err(|_| -libc::EINVAL)?,
+                        ))
+                        .map_err(|_| -libc::EINVAL)?;
+                        let parent = usize::try_from(u64::from_le_bytes(
+                            payload[off + 16..off + 24]
+                                .try_into()
+                                .map_err(|_| -libc::EINVAL)?,
+                        ))
+                        .map_err(|_| -libc::EINVAL)?;
+                        let parent_offset = usize::try_from(u64::from_le_bytes(
+                            payload[off + 24..off + 32]
+                                .try_into()
+                                .map_err(|_| -libc::EINVAL)?,
+                        ))
+                        .map_err(|_| -libc::EINVAL)?;
+
+                        let &(_, parent_len) =
+                            sim_ptr_spans.get(&parent).ok_or(-libc::EINVAL)?;
+                        let fd_bytes = num_fds.checked_mul(4).ok_or(-libc::EINVAL)?;
+                        if parent_offset
+                            .checked_add(fd_bytes)
+                            .is_none_or(|end| end > parent_len)
+                        {
+                            return Err(-libc::EINVAL);
+                        }
+                        let next_fd_idx = sim_fd_index.checked_add(num_fds).ok_or(-libc::EINVAL)?;
+                        if next_fd_idx > fds_count {
+                            return Err(-libc::EINVAL);
+                        }
+                        sim_fd_index = next_fd_idx;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut fd_index: u32 = 0;
+        let mut sg_cursor: usize = 0;
+        let mut ptr_spans: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        let mut pending_refs: Vec<(u64, bool, bool)> = Vec::new();
+
+        for (idx, &off_u64) in offsets.iter().enumerate() {
+            let off = usize::try_from(off_u64).map_err(|_| -libc::EINVAL)?;
             let obj_type = u32::from_le_bytes(
                 payload[off..off + 4]
                     .try_into()
@@ -1205,11 +1849,13 @@ impl BinderBroker {
                         continue;
                     }
                     let sender_vpid = dom.clients.get(&sender_cid).ok_or(-libc::EBADF)?.vpid;
-                    let node_id = dom.get_or_create_node(sender_cid, sender_vpid, val_u64, cookie);
+                    let node_id =
+                        dom.get_or_create_node(sender_cid, sender_vpid, val_u64, cookie)?;
                     if dst_cid != sender_cid {
                         let dst = dom.clients.get_mut(&dst_cid).ok_or(-libc::ENOENT)?;
-                        let (handle, is_new) = dst.alloc_handle_for_node(node_id);
+                        let (handle, is_new) = dst.alloc_handle_for_node(node_id)?;
                         let strong = obj_type == BINDER_TYPE_BINDER;
+                        dst.inc_handle_ref(handle, strong);
                         pending_refs.push((node_id, strong, is_new));
                         let new_type = if strong {
                             BINDER_TYPE_HANDLE
@@ -1252,10 +1898,18 @@ impl BinderBroker {
                             .get(&sender_cid)
                             .and_then(|c| c.handle_to_node.get(&handle).copied())
                             .ok_or(-libc::EINVAL)?;
-                        let node = *dom.nodes.get(&node_id).ok_or(-libc::EINVAL)?;
+                        let (node_dead, node_owner_cid, node_binder_ptr, node_cookie) = {
+                            let node = dom.nodes.get(&node_id).ok_or(-libc::EINVAL)?;
+                            (
+                                node.dead,
+                                node.owner_client_id,
+                                node.binder_ptr,
+                                node.cookie,
+                            )
+                        };
                         let owner_alive =
-                            !node.dead && dom.is_client_alive(node.owner_client_id);
-                        if owner_alive && node.owner_client_id == dst_cid {
+                            !node_dead && dom.is_client_alive(node_owner_cid);
+                        if owner_alive && node_owner_cid == dst_cid {
                             let new_type = if strong {
                                 BINDER_TYPE_BINDER
                             } else {
@@ -1263,16 +1917,17 @@ impl BinderBroker {
                             };
                             payload[off..off + 4].copy_from_slice(&new_type.to_le_bytes());
                             payload[off + 8..off + 16]
-                                .copy_from_slice(&node.binder_ptr.to_le_bytes());
+                                .copy_from_slice(&node_binder_ptr.to_le_bytes());
                             payload[off + 16..off + 24]
-                                .copy_from_slice(&node.cookie.to_le_bytes());
+                                .copy_from_slice(&node_cookie.to_le_bytes());
                         } else {
                             // Living third-party node or dead node (`node.dead == true`):
                             // mint/reuse a handle in `dst_cid` so transactions to a living
                             // server carrying handles to a dead peer (e.g. InputWindowInfo
                             // tokens after systemui dies) succeed like Linux binder_translate_handle.
                             let dst = dom.clients.get_mut(&dst_cid).ok_or(-libc::ENOENT)?;
-                            let (dst_handle, is_new) = dst.alloc_handle_for_node(node_id);
+                            let (dst_handle, is_new) = dst.alloc_handle_for_node(node_id)?;
+                            dst.inc_handle_ref(dst_handle, strong);
                             if owner_alive {
                                 pending_refs.push((node_id, strong, is_new));
                             }
@@ -1410,14 +2065,13 @@ impl BinderBroker {
                     // Self-exported node ref events MUST go strictly to sender_vtid
                     // so sibling looper threads cannot steal them before sender_vtid
                     // receives BR_INCREFS / BR_ACQUIRE ahead of BR_TRANSACTION_COMPLETE.
-                    owner
-                        .threads
-                        .entry(sender_vtid)
-                        .or_default()
-                        .pending_ref_events
-                        .push_back(ev);
+                    if let Ok(t) = owner.ensure_thread_mut(sender_vtid) {
+                        BinderClient::push_ref_event_bounded(&mut t.pending_ref_events, ev);
+                    } else {
+                        BinderClient::push_ref_event_bounded(&mut owner.pending_ref_events, ev);
+                    }
                 } else {
-                    owner.pending_ref_events.push_back(ev);
+                    BinderClient::push_ref_event_bounded(&mut owner.pending_ref_events, ev);
                 }
                 owner.signal_wake();
             }
@@ -1535,17 +2189,17 @@ impl BinderBroker {
         let sender_cid = dom.resolve_client(sender_client_id, sender_vpid)?;
         let effective_sender_vpid = dom.clients.get(&sender_cid).ok_or(-libc::EBADF)?.vpid;
 
-        let (dst_cid, dst_vpid, target_ptr, cookie) = if target_handle == 0 {
+        let (dst_cid, dst_vpid, target_ptr, cookie, target_node_id) = if target_handle == 0 {
             let mgr_cid = dom.context_mgr_client.ok_or(-libc::ENOENT)?;
             let mgr_vpid = dom.clients.get(&mgr_cid).ok_or(-libc::ENOENT)?.vpid;
-            (mgr_cid, mgr_vpid, 0u64, 0u64)
+            (mgr_cid, mgr_vpid, 0u64, 0u64, None)
         } else {
             let sender = dom.clients.get(&sender_cid).ok_or(-libc::EBADF)?;
             let node_id = *sender
                 .handle_to_node
                 .get(&target_handle)
                 .ok_or(-libc::ENOENT)?;
-            let node = *dom.nodes.get(&node_id).ok_or(-libc::ENOENT)?;
+            let node = dom.nodes.get(&node_id).ok_or(-libc::ENOENT)?;
             if node.dead {
                 return Err(-libc::ENOENT);
             }
@@ -1554,6 +2208,7 @@ impl BinderBroker {
                 node.owner_vpid,
                 node.binder_ptr,
                 node.cookie,
+                Some(node_id),
             )
         };
 
@@ -1562,7 +2217,7 @@ impl BinderBroker {
             if is_sync {
                 let (reply_flags, reply_payload) = build_virtual_media_player_reply(code);
                 let sender = dom.clients.get_mut(&sender_cid).ok_or(-libc::EBADF)?;
-                let st = sender.threads.entry(sender_vtid).or_default();
+                let st = sender.ensure_thread_mut(sender_vtid)?;
                 st.pending_sync_replies = st.pending_sync_replies.saturating_add(1);
                 st.direct_queue.push_back(QueuedMsg {
                     msg: BinderMsg {
@@ -1581,21 +2236,73 @@ impl BinderBroker {
                         has_more: false,
                         spawn_looper: false,
                         death_cookie: 0,
+                        async_token: 0,
                         ref_events: Vec::new(),
                     },
+                    fds: TrackedBinderFds::empty(),
                     sync_caller: None,
                 });
                 sender.signal_wake();
             } else if let Some(sender) = dom.clients.get_mut(&sender_cid) {
-                let st = sender.threads.entry(sender_vtid).or_default();
+                let st = sender.ensure_thread_mut(sender_vtid)?;
                 st.skip_proc_work_once = true;
             }
             return Ok(0);
         }
 
+        // Enforce sender thread table cap before translating objects or queuing work.
+        let sender_fd_counter = {
+            let sender = dom.clients.get(&sender_cid).ok_or(-libc::EBADF)?;
+            if !sender.threads.contains_key(&sender_vtid)
+                && sender.threads.len() >= MAX_THREADS_PER_CLIENT
+            {
+                return Err(-libc::ENOMEM);
+            }
+            Arc::clone(&sender.sent_queued_fds)
+        };
+
+        let msg_bytes = payload
+            .len()
+            .saturating_add(offsets.len().saturating_mul(8))
+            .saturating_add(sg_buf.len());
+        let msg_fds = fds.len();
         if !dom.clients.contains_key(&dst_cid) {
             return Err(-libc::ENOENT);
         }
+        let (cur_msgs, cur_bytes, cur_fds) = dom.client_queued_usage(dst_cid);
+        if cur_msgs >= MAX_INCOMING_MSGS
+            || cur_bytes.saturating_add(msg_bytes) > MAX_INCOMING_BYTES
+            || cur_fds.saturating_add(msg_fds) > MAX_INCOMING_FDS
+        {
+            // Dropping `fds` on error immediately closes all incoming SCM_RIGHTS FDs.
+            return Err(-libc::EAGAIN);
+        }
+
+        let is_sync = (flags & TF_ONE_WAY) == 0;
+        if !is_sync {
+            let (node_msgs, node_bytes, _) = match target_node_id {
+                Some(nid) => dom
+                    .nodes
+                    .get(&nid)
+                    .map_or((0, 0, 0), |n| queue_usage(&n.async_todo)),
+                None => queue_usage(&dom.ctx_mgr_async_todo),
+            };
+            if node_msgs >= MAX_NODE_ASYNC_TODO_MSGS
+                || node_bytes.saturating_add(msg_bytes) > MAX_NODE_ASYNC_TODO_BYTES
+            {
+                return Err(-libc::EAGAIN);
+            }
+        }
+
+        // Reserve global (75% transact cap, leaving top 25% for sync replies)
+        // and per-sender (128) queued-FD budgets using RAII drop accounting.
+        let tracked_fds = TrackedBinderFds::try_reserve(
+            fds,
+            &self.total_queued_fds,
+            MAX_TRANSACT_BINDER_QUEUED_FDS,
+            Some(&sender_fd_counter),
+            MAX_SENDER_QUEUED_FDS,
+        )?;
 
         Self::translate_objects(
             dom,
@@ -1605,10 +2312,9 @@ impl BinderBroker {
             &mut payload,
             &offsets,
             &mut sg_buf,
-            fds.len(),
+            tracked_fds.len(),
         )?;
 
-        let is_sync = (flags & TF_ONE_WAY) == 0;
         let nested_target_vtid = if is_sync {
             dom.find_nested_target_thread(sender_cid, sender_vtid, dst_cid)
         } else {
@@ -1625,6 +2331,8 @@ impl BinderBroker {
             st.skip_proc_work_once = true;
         }
 
+        let async_token = if is_sync { 0 } else { dom.alloc_async_token() };
+
         let qm = QueuedMsg {
             msg: BinderMsg {
                 kind: BinderMsgKind::Transaction,
@@ -1638,12 +2346,14 @@ impl BinderBroker {
                 payload,
                 offsets,
                 sg_buf,
-                fds,
+                fds: Vec::new(),
                 has_more: false,
                 spawn_looper: false,
                 death_cookie: 0,
+                async_token,
                 ref_events: Vec::new(),
             },
+            fds: tracked_fds,
             sync_caller: if is_sync {
                 Some(ReplyTarget {
                     client_id: sender_cid,
@@ -1654,18 +2364,255 @@ impl BinderBroker {
             },
         };
 
-        let dst = dom.clients.get_mut(&dst_cid).ok_or(-libc::ENOENT)?;
-        if let Some(target_vtid) = nested_target_vtid {
-            dst.threads
-                .entry(target_vtid)
-                .or_default()
-                .direct_queue
-                .push_back(qm);
+        if !is_sync {
+            match target_node_id {
+                Some(nid) => {
+                    let node = dom.nodes.get_mut(&nid).ok_or(-libc::ENOENT)?;
+                    if node.has_async_transaction {
+                        node.async_todo.push_back(qm);
+                    } else {
+                        node.has_async_transaction = true;
+                        node.active_async_token = async_token;
+                        dom.active_async_tokens
+                            .insert(async_token, (dst_cid, Some(nid)));
+                        let dst = dom.clients.get_mut(&dst_cid).ok_or(-libc::ENOENT)?;
+                        dst.incoming.push_back(qm);
+                        dst.signal_wake();
+                    }
+                }
+                None => {
+                    if dom.ctx_mgr_has_async_transaction {
+                        dom.ctx_mgr_async_todo.push_back(qm);
+                    } else {
+                        dom.ctx_mgr_has_async_transaction = true;
+                        dom.ctx_mgr_active_async_token = async_token;
+                        dom.active_async_tokens.insert(async_token, (dst_cid, None));
+                        let dst = dom.clients.get_mut(&dst_cid).ok_or(-libc::ENOENT)?;
+                        dst.incoming.push_back(qm);
+                        dst.signal_wake();
+                    }
+                }
+            }
         } else {
-            dst.incoming.push_back(qm);
+            let dst = dom.clients.get_mut(&dst_cid).ok_or(-libc::ENOENT)?;
+            if let Some(target_vtid) = nested_target_vtid {
+                dst.threads
+                    .entry(target_vtid)
+                    .or_default()
+                    .direct_queue
+                    .push_back(qm);
+            } else {
+                dst.incoming.push_back(qm);
+            }
+            dst.signal_wake();
         }
-        dst.signal_wake();
         Ok(dst_vpid)
+    }
+
+    /// Complete the active `TF_ONE_WAY` transaction identified by `async_token`
+    /// (called on `BC_FREE_BUFFER` or delivery abort). Verifies that `client_id`
+    /// owns the target node, then promotes the next queued `async_todo` message
+    /// (if any) into `incoming` and wakes the client.
+    pub fn complete_async(
+        &mut self,
+        domain: BinderDomain,
+        client_id: u64,
+        async_token: u64,
+    ) -> Result<(), i32> {
+        let dom = self.domains.get_mut(&domain).ok_or(-libc::EBADF)?;
+        if !dom.clients.contains_key(&client_id) {
+            return Err(-libc::EBADF);
+        }
+        if async_token == 0 {
+            return Err(-libc::EINVAL);
+        }
+        let &(owner_cid, target_node_opt) = dom
+            .active_async_tokens
+            .get(&async_token)
+            .ok_or(-libc::ENOENT)?;
+        if owner_cid != client_id {
+            return Err(-libc::EPERM);
+        }
+        dom.active_async_tokens.remove(&async_token);
+
+        match target_node_opt {
+            None => {
+                if dom.context_mgr_client == Some(client_id)
+                    && dom.ctx_mgr_active_async_token == async_token
+                {
+                    if let Some(next_qm) = dom.ctx_mgr_async_todo.pop_front() {
+                        let next_token = next_qm.msg.async_token;
+                        dom.ctx_mgr_has_async_transaction = true;
+                        dom.ctx_mgr_active_async_token = next_token;
+                        dom.active_async_tokens
+                            .insert(next_token, (client_id, None));
+                        if let Some(dst) = dom.clients.get_mut(&client_id) {
+                            dst.incoming.push_back(next_qm);
+                            dst.signal_wake();
+                        }
+                    } else {
+                        dom.ctx_mgr_has_async_transaction = false;
+                        dom.ctx_mgr_active_async_token = 0;
+                    }
+                }
+            }
+            Some(nid) => {
+                let next_opt = if let Some(node) = dom.nodes.get_mut(&nid) {
+                    if !node.dead
+                        && node.owner_client_id == client_id
+                        && node.active_async_token == async_token
+                    {
+                        if let Some(next_qm) = node.async_todo.pop_front() {
+                            let next_token = next_qm.msg.async_token;
+                            node.has_async_transaction = true;
+                            node.active_async_token = next_token;
+                            Some((next_token, next_qm))
+                        } else {
+                            node.has_async_transaction = false;
+                            node.active_async_token = 0;
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((next_token, next_qm)) = next_opt {
+                    dom.active_async_tokens
+                        .insert(next_token, (client_id, Some(nid)));
+                    if let Some(dst) = dom.clients.get_mut(&client_id) {
+                        dst.incoming.push_back(next_qm);
+                        dst.signal_wake();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply strong/weak reference count deltas (`BC_INCREFS`, `BC_ACQUIRE`,
+    /// `BC_RELEASE`, `BC_DECREFS`) to `handle` in `client_id`'s handle table.
+    /// When both strong and weak refcounts reach 0, removes the handle and
+    /// garbage-collects dead unreferenced nodes immediately.
+    pub fn update_handle_ref(
+        &mut self,
+        domain: BinderDomain,
+        client_id: u64,
+        vpid: i32,
+        handle: u32,
+        strong_delta: i32,
+        weak_delta: i32,
+    ) -> Result<(), i32> {
+        let dom = self.domains.get_mut(&domain).ok_or(-libc::EBADF)?;
+        let cid = dom.resolve_client(client_id, vpid)?;
+        if handle == 0 {
+            return Ok(());
+        }
+        let node_id = match dom
+            .clients
+            .get(&cid)
+            .and_then(|c| c.handle_to_node.get(&handle).copied())
+        {
+            Some(nid) => nid,
+            None => {
+                if strong_delta <= 0 && weak_delta <= 0 {
+                    return Ok(());
+                }
+                return Err(-libc::EINVAL);
+            }
+        };
+
+        let mut drop_handle = false;
+        if let Some(client) = dom.clients.get_mut(&cid) {
+            let entry = client.handle_refs.entry(handle).or_insert((0, 0));
+            if strong_delta >= 0 {
+                entry.0 = entry.0.saturating_add(strong_delta as u32);
+            } else {
+                entry.0 = entry.0.saturating_sub(strong_delta.unsigned_abs());
+            }
+            if weak_delta >= 0 {
+                entry.1 = entry.1.saturating_add(weak_delta as u32);
+            } else {
+                entry.1 = entry.1.saturating_sub(weak_delta.unsigned_abs());
+            }
+            if entry.0 == 0 && entry.1 == 0 {
+                client.handle_refs.remove(&handle);
+                client.handle_to_node.remove(&handle);
+                client.node_to_handle.remove(&node_id);
+                drop_handle = true;
+            }
+        }
+
+        if drop_handle {
+            // Remove any death subscriptions attached to this released handle.
+            let mut removed_subs = 0usize;
+            for subs in dom.death_subs.values_mut() {
+                let before = subs.len();
+                subs.retain(|s| !(s.subscriber_client_id == cid && s.handle == handle));
+                removed_subs += before - subs.len();
+            }
+            dom.death_subs.retain(|_, subs| !subs.is_empty());
+            if removed_subs > 0
+                && let Some(client) = dom.clients.get_mut(&cid)
+            {
+                client.death_sub_count = client.death_sub_count.saturating_sub(removed_subs);
+            }
+
+            if let Some(node) = dom.nodes.get_mut(&node_id) {
+                node.strong_refs = node.strong_refs.saturating_sub(1);
+                node.weak_refs = node.weak_refs.saturating_sub(1);
+            }
+            let can_gc_dead = dom.nodes.get(&node_id).is_some_and(|n| n.dead)
+                && !dom
+                    .clients
+                    .values()
+                    .any(|c| c.node_to_handle.contains_key(&node_id));
+            if can_gc_dead {
+                dom.nodes.remove(&node_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Abort the top in-flight synchronous transaction on `(client_id, vtid)`
+    /// when the receiving process fails irrecoverably before delivering
+    /// `BR_TRANSACTION` to guest userspace, popping `reply_stack` and waking
+    /// the waiting caller with `BR_FAILED_REPLY`.
+    pub fn abort_txn(
+        &mut self,
+        domain: BinderDomain,
+        client_id: u64,
+        vpid: i32,
+        vtid: i32,
+    ) -> Result<(), i32> {
+        let dom = self.domains.get_mut(&domain).ok_or(-libc::EBADF)?;
+        let cid = dom.resolve_client(client_id, vpid)?;
+        let (sender_vpid, target_opt) = {
+            let client = dom.clients.get_mut(&cid).ok_or(-libc::EBADF)?;
+            let vpid = client.vpid;
+            let popped = client.threads.get_mut(&vtid).and_then(|t| {
+                let top = t.reply_stack.pop();
+                t.busy = !t.reply_stack.is_empty();
+                top
+            });
+            client.sync_wake();
+            (vpid, popped)
+        };
+        if let Some(target) = target_opt
+            && !dom.is_virtual_client(target.client_id)
+            && let Some(dst) = dom.clients.get_mut(&target.client_id)
+            && let Some(dt) = dst.threads.get_mut(&target.vtid)
+            && dt.pending_sync_replies > 0
+        {
+            dt.direct_queue.push_back(QueuedMsg {
+                msg: BinderMsg::failed_reply(sender_vpid),
+                fds: TrackedBinderFds::empty(),
+                sync_caller: None,
+            });
+            dst.signal_wake();
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1716,18 +2663,77 @@ impl BinderBroker {
         let dom = self.domains.get_mut(&domain).ok_or(-libc::EBADF)?;
         let sender_cid = dom.resolve_client(sender_client_id, sender_vpid)?;
         let (effective_sender_vpid, target) = {
-            let sender = dom.clients.get_mut(&sender_cid).ok_or(-libc::EBADF)?;
-            let thread = sender.threads.get_mut(&sender_vtid).ok_or(-libc::EINVAL)?;
-            let target = thread.reply_stack.pop().ok_or(-libc::EINVAL)?;
-            thread.busy = !thread.reply_stack.is_empty();
+            let sender = dom.clients.get(&sender_cid).ok_or(-libc::EBADF)?;
+            let thread = sender.threads.get(&sender_vtid).ok_or(-libc::EINVAL)?;
+            let target = *thread.reply_stack.last().ok_or(-libc::EINVAL)?;
             (sender.vpid, target)
         };
 
         if dom.is_virtual_client(target.client_id) {
+            if let Some(sender) = dom.clients.get_mut(&sender_cid)
+                && let Some(thread) = sender.threads.get_mut(&sender_vtid)
+            {
+                let _ = thread.reply_stack.pop();
+                thread.busy = !thread.reply_stack.is_empty();
+            }
             return Ok(0);
         }
 
-        let dst_vpid = dom.clients.get(&target.client_id).ok_or(-libc::ENOENT)?.vpid;
+        let target_alive = dom
+            .clients
+            .get(&target.client_id)
+            .is_some_and(|dst| dst.threads.contains_key(&target.vtid));
+        if !target_alive {
+            // Pop the dead caller from `reply_stack` so the server looper thread
+            // is never permanently wedged after a caller disconnects mid-transaction.
+            if let Some(sender) = dom.clients.get_mut(&sender_cid) {
+                if let Some(thread) = sender.threads.get_mut(&sender_vtid) {
+                    let _ = thread.reply_stack.pop();
+                    thread.busy = !thread.reply_stack.is_empty();
+                }
+                sender.sync_wake();
+            }
+            drop(fds);
+            return Err(-libc::ENOENT);
+        }
+
+        let msg_bytes = payload
+            .len()
+            .saturating_add(offsets.len().saturating_mul(8))
+            .saturating_add(sg_buf.len());
+        let msg_fds = fds.len();
+        let dst_vpid = {
+            let dst = dom.clients.get(&target.client_id).ok_or(-libc::ENOENT)?;
+            let vpid = dst.vpid;
+            let (cur_msgs, cur_bytes, cur_fds) = dom.client_queued_usage(target.client_id);
+            if cur_msgs >= MAX_INCOMING_MSGS
+                || cur_bytes.saturating_add(msg_bytes) > MAX_INCOMING_BYTES
+                || cur_fds.saturating_add(msg_fds) > MAX_INCOMING_FDS
+            {
+                // Dropping `fds` on error immediately closes all incoming SCM_RIGHTS FDs,
+                // while leaving `target` on `reply_stack` so the sender can retry after drain.
+                return Err(-libc::EAGAIN);
+            }
+            vpid
+        };
+
+        // Reserve from the full 100% global budget (including the top 25%
+        // reserved exclusively for synchronous replies) before popping reply_stack.
+        let tracked_fds = TrackedBinderFds::try_reserve(
+            fds,
+            &self.total_queued_fds,
+            MAX_TOTAL_BINDER_QUEUED_FDS,
+            None,
+            0,
+        )?;
+
+        {
+            let sender = dom.clients.get_mut(&sender_cid).ok_or(-libc::EBADF)?;
+            let thread = sender.threads.get_mut(&sender_vtid).ok_or(-libc::EINVAL)?;
+            let _ = thread.reply_stack.pop();
+            thread.busy = !thread.reply_stack.is_empty();
+            sender.sync_wake();
+        }
 
         if let Err(err) = Self::translate_objects(
             dom,
@@ -1737,7 +2743,7 @@ impl BinderBroker {
             &mut payload,
             &offsets,
             &mut sg_buf,
-            fds.len(),
+            tracked_fds.len(),
         ) {
             // `target` was already popped from `reply_stack`: wake the waiting
             // caller with `BR_DEAD_REPLY` so it never hangs forever waiting on
@@ -1748,6 +2754,7 @@ impl BinderBroker {
             {
                 dt.direct_queue.push_back(QueuedMsg {
                     msg: BinderMsg::dead_reply(effective_sender_vpid),
+                    fds: TrackedBinderFds::empty(),
                     sync_caller: None,
                 });
                 dst.signal_wake();
@@ -1773,12 +2780,14 @@ impl BinderBroker {
                 payload,
                 offsets,
                 sg_buf,
-                fds,
+                fds: Vec::new(),
                 has_more: false,
                 spawn_looper: false,
                 death_cookie: 0,
+                async_token: 0,
                 ref_events: Vec::new(),
             },
+            fds: tracked_fds,
             sync_caller: None,
         });
         dst.signal_wake();
@@ -1840,15 +2849,59 @@ impl BinderBroker {
         let cid = dom.resolve_client(client_id, vpid)?;
         let client = dom.clients.get_mut(&cid).ok_or(-libc::EBADF)?;
 
+        if !client.threads.contains_key(&vtid) && client.threads.len() >= MAX_THREADS_PER_CLIENT {
+            return Err(-libc::ENOMEM);
+        }
+
+        // Prioritize BR_DEAD_BINDER delivery ahead of standalone RefNotify
+        // bursts when this thread is eligible for process work and has no
+        // direct reply pending, so ref floods cannot starve death notifications.
+        let has_any_looper = client.has_any_looper();
+        let (thread_ref_count, can_deliver_death_now) = {
+            let (refs, waiting, stack_empty, is_looper, skip, has_direct) = client
+                .threads
+                .get(&vtid)
+                .map_or((0, false, true, false, false, false), |t| {
+                    (
+                        t.pending_ref_events.len(),
+                        t.pending_sync_replies > 0,
+                        t.reply_stack.is_empty(),
+                        t.is_looper,
+                        t.skip_proc_work_once,
+                        !t.direct_queue.is_empty(),
+                    )
+                });
+            let can_proc = !waiting && !skip && stack_empty && (is_looper || !has_any_looper);
+            (
+                refs,
+                can_proc && !has_direct && !client.death_notifications.is_empty(),
+            )
+        };
+        if can_deliver_death_now && let Some(cookie) = client.death_notifications.pop_front() {
+            let mut msg = BinderMsg::dead_binder(cookie);
+            let mut refs: Vec<BinderRefEvent> = Vec::new();
+            if let Some(t) = client.threads.get_mut(&vtid)
+                && !t.pending_ref_events.is_empty()
+            {
+                let take_n = t.pending_ref_events.len().min(MAX_PIGGYBACK_REF_EVENTS);
+                refs.extend(t.pending_ref_events.drain(..take_n));
+            }
+            let rem = MAX_PIGGYBACK_REF_EVENTS.saturating_sub(refs.len());
+            if rem > 0 && !client.pending_ref_events.is_empty() {
+                let take_n = client.pending_ref_events.len().min(rem);
+                refs.extend(client.pending_ref_events.drain(..take_n));
+            }
+            msg.ref_events = refs;
+            msg.has_more = client.has_any_pending_work();
+            client.sync_wake();
+            return Ok(Some(msg));
+        }
+
         // If this thread has more self-exported ref events than can safely
         // piggyback alongside BR_TRANSACTION_COMPLETE + a Transaction/Reply in
         // libbinder's 256-byte read buffer, deliver a standalone RefNotify
         // batch first without popping direct_queue / incoming or consuming
         // skip_proc_work_once.
-        let thread_ref_count = client
-            .threads
-            .get(&vtid)
-            .map_or(0, |t| t.pending_ref_events.len());
         if thread_ref_count > MAX_PIGGYBACK_REF_EVENTS {
             let take_n = thread_ref_count.min(MAX_REF_EVENTS_PER_RECV);
             let refs: Vec<BinderRefEvent> = client
@@ -1863,8 +2916,6 @@ impl BinderBroker {
             client.sync_wake();
             return Ok(Some(msg));
         }
-
-        let has_any_looper = client.has_any_looper();
         let (thread_waiting, reply_stack_empty, is_looper, skip_proc_work, direct_item) = {
             let t = client.threads.entry(vtid).or_default();
             if t.reply_stack.is_empty() {
@@ -1910,7 +2961,7 @@ impl BinderBroker {
                 }
                 _ => {}
             }
-            out_msg = Some(qm.msg);
+            out_msg = Some(qm.into_msg());
         } else if can_take_proc_work {
             if let Some(cookie) = client.death_notifications.pop_front() {
                 out_msg = Some(BinderMsg::dead_binder(cookie));
@@ -1931,7 +2982,7 @@ impl BinderBroker {
                     client.requested_threads = client.requested_threads.saturating_add(1);
                     spawn_looper = true;
                 }
-                out_msg = Some(qm.msg);
+                out_msg = Some(qm.into_msg());
             }
         }
 
@@ -1939,7 +2990,10 @@ impl BinderBroker {
             let mut refs: Vec<BinderRefEvent> = client
                 .threads
                 .get_mut(&vtid)
-                .map(|t| t.pending_ref_events.drain(..).collect())
+                .map(|t| {
+                    let take_n = t.pending_ref_events.len().min(MAX_PIGGYBACK_REF_EVENTS);
+                    t.pending_ref_events.drain(..take_n).collect()
+                })
                 .unwrap_or_default();
             let rem = MAX_PIGGYBACK_REF_EVENTS.saturating_sub(refs.len());
             if rem > 0 && !client.pending_ref_events.is_empty() {
@@ -2448,11 +3502,11 @@ mod tests {
                 BinderDomain::Binder,
                 cli_cid,
                 200,
-                2001,
+                2001 + i as i32,
                 1000,
                 0,
                 50 + i,
-                TF_ONE_WAY,
+                0,
                 vec![],
                 vec![],
                 vec![],
@@ -3463,6 +4517,8 @@ mod tests {
         .unwrap();
         let m1 = b.recv_v2(BinderDomain::Binder, mgr_cid, 10, 101).unwrap().unwrap();
         let mgr_h1 = u64::from_le_bytes(m1.payload[8..16].try_into().unwrap()) as u32;
+        b.complete_async(BinderDomain::Binder, mgr_cid, m1.async_token)
+            .unwrap();
         let _ = b.recv_v2(BinderDomain::Binder, sf_cid, 60, 601).unwrap().unwrap();
 
         // Now SF frees BBinder #1 and allocates BBinder #2 at the SAME ptr=0x7000, cookie=0x2222.
@@ -3915,6 +4971,8 @@ mod tests {
             .unwrap();
         let a_handle_to_b =
             u64::from_le_bytes(a_got_b.payload[8..16].try_into().unwrap()) as u32;
+        b.complete_async(BinderDomain::Binder, a_cid, a_got_b.async_token)
+            .unwrap();
 
         // Client C thread 301 exports a WEAK binder (ptr=0xc000, cookie=0xc001) to A.
         let c_weak = make_binder_obj(BINDER_TYPE_WEAK_BINDER, 0xc000, 0xc001);
@@ -4571,6 +5629,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let sys_handle_in_srv = u32::from_ne_bytes(reg_msg.payload[8..12].try_into().unwrap());
+            if reg_msg.async_token != 0 {
+                b.complete_async(BinderDomain::Binder, srv_cid, reg_msg.async_token)
+                    .unwrap();
+            }
             // Drain self-exported ref events on `sys_cid` thread 299.
             let _ = b.recv_v2(BinderDomain::Binder, sys_cid, 20, 299).unwrap();
 
@@ -4755,6 +5817,11 @@ mod tests {
                             "looper vtid={vtid} got corrupted payload: {body}"
                         );
                         l_seen.lock().unwrap().push(m.code);
+                        if m.async_token != 0 {
+                            let mut b = l_broker.lock().unwrap();
+                            b.complete_async(BinderDomain::Binder, sys_cid, m.async_token)
+                                .unwrap();
+                        }
                     } else {
                         let mut pfd = libc::pollfd {
                             fd: sys_wake_fd,
@@ -4916,5 +5983,1393 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, -libc::EINVAL);
+    }
+
+    #[test]
+    fn transact_v2_enforces_incoming_msg_byte_and_fd_caps_and_closes_rejected_fds() {
+        let mut broker = BinderBroker::default();
+        let (srv_cid, _srv_wake) = broker.open_client(BinderDomain::Binder, 10).unwrap();
+        broker
+            .set_context_mgr_client(BinderDomain::Binder, srv_cid, 10)
+            .unwrap();
+        let (cli_cid, _cli_wake) = broker.open_client(BinderDomain::Binder, 20).unwrap();
+
+        // 1. Message count cap (MAX_INCOMING_MSGS = 256).
+        for i in 0..MAX_INCOMING_MSGS {
+            broker
+                .transact_v2(
+                    BinderDomain::Binder,
+                    cli_cid,
+                    20,
+                    20,
+                    1000,
+                    0,
+                    i as u32,
+                    TF_ONE_WAY,
+                    vec![0xAA; 16],
+                    vec![],
+                    vec![],
+                    vec![],
+                )
+                .unwrap();
+        }
+        let (rfd_extra, wfd_extra) = make_nonblock_pipe().unwrap();
+        let err = broker
+            .transact_v2(
+                BinderDomain::Binder,
+                cli_cid,
+                20,
+                20,
+                1000,
+                0,
+                999,
+                TF_ONE_WAY,
+                make_binder_obj(BINDER_TYPE_FD, 0, 0).to_vec(),
+                vec![0],
+                vec![],
+                vec![rfd_extra],
+            )
+            .unwrap_err();
+        assert_eq!(err, -libc::EAGAIN);
+        // Rejected FD must have been dropped/closed immediately (peer write gets EPIPE).
+        let byte = [1u8];
+        // SAFETY: Valid single-byte buffer written to open pipe write end.
+        let rc = unsafe { libc::write(wfd_extra.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        assert_eq!(rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPIPE));
+        drop(wfd_extra);
+
+        // Drain all MAX_INCOMING_MSGS serialized oneway messages.
+        for _ in 0..MAX_INCOMING_MSGS {
+            let msg = broker
+                .recv_v2(BinderDomain::Binder, srv_cid, 10, 10)
+                .unwrap()
+                .expect("expected queued oneway message");
+            assert!(msg.async_token != 0);
+            broker
+                .complete_async(BinderDomain::Binder, srv_cid, msg.async_token)
+                .unwrap();
+        }
+
+        // 2. Byte cap (MAX_INCOMING_BYTES = 16 MiB).
+        let chunk = 4 * 1024 * 1024;
+        for i in 0..4 {
+            broker
+                .transact_v2(
+                    BinderDomain::Binder,
+                    cli_cid,
+                    20,
+                    20,
+                    1000,
+                    0,
+                    i,
+                    TF_ONE_WAY,
+                    vec![0x55; chunk],
+                    vec![],
+                    vec![],
+                    vec![],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            broker
+                .transact_v2(
+                    BinderDomain::Binder,
+                    cli_cid,
+                    20,
+                    20,
+                    1000,
+                    0,
+                    5,
+                    TF_ONE_WAY,
+                    vec![1u8],
+                    vec![],
+                    vec![],
+                    vec![],
+                )
+                .unwrap_err(),
+            -libc::EAGAIN
+        );
+        for _ in 0..4 {
+            let msg = broker
+                .recv_v2(BinderDomain::Binder, srv_cid, 10, 10)
+                .unwrap()
+                .expect("expected queued 4 MiB oneway chunk");
+            assert!(msg.async_token != 0);
+            broker
+                .complete_async(BinderDomain::Binder, srv_cid, msg.async_token)
+                .unwrap();
+        }
+
+        // 3. FD cap (MAX_INCOMING_FDS = 128).
+        let fd_obj = make_binder_obj(BINDER_TYPE_FD, 0, 0);
+        let mut writers = Vec::new();
+        for i in 0..MAX_INCOMING_FDS {
+            let (r, w) = make_nonblock_pipe().unwrap();
+            writers.push(w);
+            broker
+                .transact_v2(
+                    BinderDomain::Binder,
+                    cli_cid,
+                    20,
+                    20,
+                    1000,
+                    0,
+                    i as u32,
+                    TF_ONE_WAY,
+                    fd_obj.to_vec(),
+                    vec![0],
+                    vec![],
+                    vec![r],
+                )
+                .unwrap();
+        }
+        let (r_over, w_over) = make_nonblock_pipe().unwrap();
+        assert_eq!(
+            broker
+                .transact_v2(
+                    BinderDomain::Binder,
+                    cli_cid,
+                    20,
+                    20,
+                    1000,
+                    0,
+                    999,
+                    TF_ONE_WAY,
+                    fd_obj.to_vec(),
+                    vec![0],
+                    vec![],
+                    vec![r_over],
+                )
+                .unwrap_err(),
+            -libc::EAGAIN
+        );
+        // SAFETY: Valid single-byte buffer written to open pipe write end.
+        let rc = unsafe { libc::write(w_over.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        assert_eq!(rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPIPE));
+        drop(w_over);
+        drop(writers);
+    }
+
+    #[test]
+    fn translate_objects_rejects_misaligned_and_overlapping_offsets_without_mutation() {
+        let mut broker = BinderBroker::default();
+        let (srv_cid, _srv_wake) = broker.open_client(BinderDomain::Binder, 10).unwrap();
+        broker
+            .set_context_mgr_client(BinderDomain::Binder, srv_cid, 10)
+            .unwrap();
+        let (cli_cid, _cli_wake) = broker.open_client(BinderDomain::Binder, 20).unwrap();
+
+        // 1. Misaligned offset (off = 2) -> -EINVAL.
+        let mut mis = vec![0u8; 32];
+        mis[2..26].copy_from_slice(&make_binder_obj(BINDER_TYPE_BINDER, 0x1000, 0x2000));
+        assert_eq!(
+            broker
+                .transact_v2(
+                    BinderDomain::Binder,
+                    cli_cid,
+                    20,
+                    20,
+                    1000,
+                    0,
+                    1,
+                    TF_ONE_WAY,
+                    mis,
+                    vec![2],
+                    vec![],
+                    vec![],
+                )
+                .unwrap_err(),
+            -libc::EINVAL
+        );
+
+        // 2. Overlapping 24-byte flat_binder_objects at offsets [0, 12] -> -EINVAL
+        //    BEFORE any handle allocation occurs.
+        let mut overlap = vec![0u8; 40];
+        overlap[0..24].copy_from_slice(&make_binder_obj(BINDER_TYPE_BINDER, 0x1111, 0x2222));
+        overlap[12..16].copy_from_slice(&BINDER_TYPE_BINDER.to_le_bytes());
+        assert_eq!(
+            broker
+                .transact_v2(
+                    BinderDomain::Binder,
+                    cli_cid,
+                    20,
+                    20,
+                    1000,
+                    0,
+                    2,
+                    TF_ONE_WAY,
+                    overlap,
+                    vec![0, 12],
+                    vec![],
+                    vec![],
+                )
+                .unwrap_err(),
+            -libc::EINVAL
+        );
+        // No nodes or handles may have been allocated in the failed translation.
+        assert!(
+            broker.domains[&BinderDomain::Binder].nodes.is_empty(),
+            "failed overlapping translation must not allocate binder nodes"
+        );
+
+        // 3. Adjacent non-overlapping 4-byte-aligned objects at [0, 24] succeed.
+        let mut ok_buf = vec![0u8; 48];
+        ok_buf[0..24].copy_from_slice(&make_binder_obj(BINDER_TYPE_BINDER, 0x3333, 0x4444));
+        ok_buf[24..48].copy_from_slice(&make_binder_obj(BINDER_TYPE_BINDER, 0x5555, 0x6666));
+        broker
+            .transact_v2(
+                BinderDomain::Binder,
+                cli_cid,
+                20,
+                20,
+                1000,
+                0,
+                3,
+                TF_ONE_WAY,
+                ok_buf,
+                vec![24, 0],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn binder_caps_clients_and_death_subs_and_keeps_translate_objects_atomic_on_error() {
+        let mut broker = BinderBroker::default();
+        let (mgr_cid, _mw) = broker.open_client(BinderDomain::Binder, 1).unwrap();
+        broker
+            .set_context_mgr_client(BinderDomain::Binder, mgr_cid, 1)
+            .unwrap();
+        let (cli_cid, _cw) = broker.open_client(BinderDomain::Binder, 2).unwrap();
+
+        // 1. Atomic translate_objects: valid BINDER_TYPE_BINDER followed by BINDER_TYPE_FD
+        //    with zero attached FDs must fail with -EINVAL and leak ZERO nodes or handles.
+        let mut payload = vec![0u8; FLAT_BINDER_OBJ_SIZE * 2];
+        payload[0..FLAT_BINDER_OBJ_SIZE]
+            .copy_from_slice(&make_binder_obj(BINDER_TYPE_BINDER, 0xdead_beef, 0xcafe));
+        payload[FLAT_BINDER_OBJ_SIZE..FLAT_BINDER_OBJ_SIZE * 2]
+            .copy_from_slice(&make_binder_obj(BINDER_TYPE_FD, 0, 0));
+        assert_eq!(
+            broker.transact_v2(
+                BinderDomain::Binder,
+                cli_cid,
+                2,
+                2,
+                1000,
+                0,
+                1,
+                TF_ONE_WAY,
+                payload,
+                vec![0, FLAT_BINDER_OBJ_SIZE as u64],
+                vec![],
+                vec![],
+            ),
+            Err(-libc::EINVAL)
+        );
+        let dom = &broker.domains[&BinderDomain::Binder];
+        assert!(dom.nodes.is_empty(), "partial failure must not leak nodes");
+        assert!(
+            dom.owner_ptr_to_node.is_empty(),
+            "partial failure must not leak owner_ptr_to_node"
+        );
+        assert!(
+            dom.clients[&mgr_cid].handle_to_node.is_empty(),
+            "partial failure must not leak dst handles"
+        );
+
+        // 2. Death subscriptions cap at MAX_DEATH_SUBS_PER_CLIENT (-ENOMEM) with O(log N) dedup.
+        for i in 0..MAX_DEATH_SUBS_PER_CLIENT as u64 {
+            broker
+                .request_death_notification(BinderDomain::Binder, cli_cid, 2, 0, i + 1)
+                .unwrap();
+        }
+        // Duplicate subscription is idempotent even at cap.
+        broker
+            .request_death_notification(BinderDomain::Binder, cli_cid, 2, 0, 1)
+            .unwrap();
+        // One more distinct subscription exceeds cap -> -ENOMEM.
+        assert_eq!(
+            broker.request_death_notification(
+                BinderDomain::Binder,
+                cli_cid,
+                2,
+                0,
+                MAX_DEATH_SUBS_PER_CLIENT as u64 + 99
+            ),
+            Err(-libc::ENOMEM)
+        );
+        // Clearing one allows adding one again.
+        broker
+            .clear_death_notification(BinderDomain::Binder, cli_cid, 2, 0, 1)
+            .unwrap();
+        broker
+            .request_death_notification(
+                BinderDomain::Binder,
+                cli_cid,
+                2,
+                0,
+                MAX_DEATH_SUBS_PER_CLIENT as u64 + 99,
+            )
+            .unwrap();
+
+        // 3. Global client cap enforces MAX_BINDER_CLIENTS_TOTAL (-EMFILE).
+        let mut extras = Vec::new();
+        for i in 2..MAX_BINDER_CLIENTS_TOTAL {
+            let (cid, _w) = broker
+                .open_client(BinderDomain::Binder, (i + 10) as i32)
+                .unwrap();
+            extras.push(cid);
+        }
+        assert_eq!(
+            broker.open_client(BinderDomain::Binder, 9999).err(),
+            Some(-libc::EMFILE)
+        );
+        for cid in extras {
+            broker.close_client(BinderDomain::Binder, cid);
+        }
+    }
+
+    #[test]
+    fn binder_enforces_thread_node_handle_ref_caps_and_prioritizes_dead_binder() {
+        let mut broker = BinderBroker::default();
+        let (mgr_cid, _mgr_w) = broker.open_client(BinderDomain::Binder, 1).unwrap();
+        broker
+            .set_context_mgr_client(BinderDomain::Binder, mgr_cid, 1)
+            .unwrap();
+        let (cli_cid, _cli_w) = broker.open_client(BinderDomain::Binder, 2).unwrap();
+        let (peer_cid, _peer_w) = broker.open_client(BinderDomain::Binder, 3).unwrap();
+
+        // 1. Thread table cap enforces MAX_THREADS_PER_CLIENT (-ENOMEM).
+        for t in 0..MAX_THREADS_PER_CLIENT as i32 {
+            broker
+                .looper_ctl(BinderDomain::Binder, cli_cid, 2, 1000 + t, BinderLooperOp::Enter)
+                .unwrap();
+        }
+        assert_eq!(
+            broker.looper_ctl(
+                BinderDomain::Binder,
+                cli_cid,
+                2,
+                1000 + MAX_THREADS_PER_CLIENT as i32,
+                BinderLooperOp::Enter,
+            ),
+            Err(-libc::ENOMEM)
+        );
+
+        // 2. Pending ref events are bounded and BR_DEAD_BINDER is never starved by RefNotify floods.
+        broker
+            .request_death_notification(BinderDomain::Binder, peer_cid, 3, 0, 0xDEAD_BEEFu64)
+            .unwrap();
+        // Export > MAX_PIGGYBACK_REF_EVENTS nodes from peer_cid to mgr_cid on vtid=300.
+        for i in 0..16u64 {
+            let obj = make_binder_obj(BINDER_TYPE_BINDER, 0x1000 + i * 0x10, 0x2000 + i);
+            broker
+                .transact_v2(
+                    BinderDomain::Binder,
+                    peer_cid,
+                    3,
+                    300,
+                    1000,
+                    0,
+                    1,
+                    TF_ONE_WAY,
+                    obj.to_vec(),
+                    vec![0],
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        // Clear skip_proc_work_once by draining one RefNotify or registering peer_cid as idle looper.
+        broker
+            .looper_ctl(BinderDomain::Binder, peer_cid, 3, 300, BinderLooperOp::Enter)
+            .unwrap();
+        // Clear skip_proc_work_once without draining all refs (16 nodes -> 32 refs queued).
+        {
+            let dom = broker.domains.get_mut(&BinderDomain::Binder).unwrap();
+            let c = dom.clients.get_mut(&peer_cid).unwrap();
+            c.threads.get_mut(&300).unwrap().skip_proc_work_once = false;
+        }
+        // Now kill mgr_cid -> enqueues BR_DEAD_BINDER(0xDEAD_BEEF) on peer_cid.
+        broker.close_client(BinderDomain::Binder, mgr_cid);
+
+        // First recv_v2 on peer_cid MUST deliver BR_DEAD_BINDER immediately ahead of RefNotify flood!
+        let msg = broker
+            .recv_v2(BinderDomain::Binder, peer_cid, 3, 300)
+            .unwrap()
+            .expect("expected BR_DEAD_BINDER");
+        assert_eq!(msg.kind, BinderMsgKind::DeadBinder);
+        assert_eq!(msg.death_cookie, 0xDEAD_BEEFu64);
+        assert!(msg.ref_events.len() <= MAX_PIGGYBACK_REF_EVENTS);
+
+        // 3. Node / handle cap enforces MAX_NODES_PER_CLIENT / MAX_HANDLES_PER_CLIENT (-ENOMEM).
+        let (srv_cid, _srv_w) = broker.open_client(BinderDomain::Binder, 4).unwrap();
+        broker
+            .set_context_mgr_client(BinderDomain::Binder, srv_cid, 4)
+            .unwrap();
+        let (exp_cid, _exp_w) = broker.open_client(BinderDomain::Binder, 5).unwrap();
+        // Batch 32 nodes per transaction (64 transactions = 2048 nodes), draining srv_cid incoming.
+        for batch in 0..(MAX_NODES_PER_CLIENT / 32) {
+            let mut payload = Vec::with_capacity(32 * FLAT_BINDER_OBJ_SIZE);
+            let mut offsets = Vec::with_capacity(32);
+            for j in 0..32usize {
+                let idx = (batch * 32 + j) as u64;
+                offsets.push(payload.len() as u64);
+                payload.extend_from_slice(&make_binder_obj(
+                    BINDER_TYPE_BINDER,
+                    0x50_0000 + idx * 8,
+                    idx,
+                ));
+            }
+            broker
+                .transact_v2(
+                    BinderDomain::Binder,
+                    exp_cid,
+                    5,
+                    500,
+                    1000,
+                    0,
+                    1,
+                    TF_ONE_WAY,
+                    payload,
+                    offsets,
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap();
+            if let Some(m) = broker.recv_v2(BinderDomain::Binder, srv_cid, 4, 400).unwrap()
+                && m.async_token != 0
+            {
+                broker
+                    .complete_async(BinderDomain::Binder, srv_cid, m.async_token)
+                    .unwrap();
+            }
+        }
+        // Pending ref events on exp_cid must be strictly bounded <= MAX_PENDING_REF_EVENTS.
+        {
+            let dom = broker.domains.get(&BinderDomain::Binder).unwrap();
+            let exp = &dom.clients[&exp_cid];
+            assert!(exp.pending_ref_events.len() <= MAX_PENDING_REF_EVENTS);
+            assert!(
+                exp.threads[&500].pending_ref_events.len() <= MAX_PENDING_REF_EVENTS,
+                "thread pending_ref_events exceeded cap"
+            );
+        }
+        // One more distinct node exceeds MAX_NODES_PER_CLIENT -> -ENOMEM.
+        let extra = make_binder_obj(BINDER_TYPE_BINDER, 0x9999_0000, 9999);
+        assert_eq!(
+            broker.transact_v2(
+                BinderDomain::Binder,
+                exp_cid,
+                5,
+                500,
+                1000,
+                0,
+                1,
+                TF_ONE_WAY,
+                extra.to_vec(),
+                vec![0],
+                Vec::new(),
+                Vec::new(),
+            ),
+            Err(-libc::ENOMEM)
+        );
+    }
+
+    #[test]
+    fn reply_v2_enforces_incoming_queue_byte_cap_without_dropping_reply_stack() {
+        let mut broker = BinderBroker::default();
+        let (srv_cid, _sw) = broker.open_client(BinderDomain::Binder, 10).unwrap();
+        broker
+            .set_context_mgr_client(BinderDomain::Binder, srv_cid, 10)
+            .unwrap();
+        let (cli_cid, _cw) = broker.open_client(BinderDomain::Binder, 11).unwrap();
+
+        // Client sends a synchronous request to server so server has a pending reply_stack target.
+        broker
+            .transact_v2(
+                BinderDomain::Binder,
+                cli_cid,
+                11,
+                110,
+                1000,
+                0,
+                1,
+                0,
+                b"req".to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let _ = broker
+            .recv_v2(BinderDomain::Binder, srv_cid, 10, 100)
+            .unwrap()
+            .unwrap();
+
+        // Oversized reply exceeding MAX_INCOMING_BYTES returns -EAGAIN and keeps reply_stack intact.
+        let huge = vec![0xAAu8; MAX_INCOMING_BYTES + 1];
+        assert_eq!(
+            broker.reply_v2(
+                BinderDomain::Binder,
+                srv_cid,
+                10,
+                100,
+                0,
+                0,
+                0,
+                huge,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            Err(-libc::EAGAIN)
+        );
+
+        // Normal-sized reply succeeds on retry because reply_stack was preserved.
+        assert_eq!(
+            broker.reply_v2(
+                BinderDomain::Binder,
+                srv_cid,
+                10,
+                100,
+                0,
+                0,
+                0,
+                b"ok".to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            Ok(11)
+        );
+        let rep = broker
+            .recv_v2(BinderDomain::Binder, cli_cid, 11, 110)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep.payload, b"ok");
+    }
+
+    #[test]
+    fn round8_reply_v2_pops_dead_caller_and_unwedges_server_looper() {
+        let mut broker = BinderBroker::default();
+        let (srv_cid, _sw) = broker.open_client(BinderDomain::Binder, 20).unwrap();
+        broker
+            .set_context_mgr_client(BinderDomain::Binder, srv_cid, 20)
+            .unwrap();
+        broker
+            .looper_ctl(BinderDomain::Binder, srv_cid, 20, 200, BinderLooperOp::Enter)
+            .unwrap();
+
+        let (caller_a, _aw) = broker.open_client(BinderDomain::Binder, 21).unwrap();
+        let (caller_b, _bw) = broker.open_client(BinderDomain::Binder, 22).unwrap();
+
+        // Caller A sends a synchronous request and Server receives it (pushing A onto reply_stack).
+        broker
+            .transact_v2(
+                BinderDomain::Binder,
+                caller_a,
+                21,
+                210,
+                1000,
+                0,
+                1,
+                0,
+                b"from-a".to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let msg_a = broker
+            .recv_v2(BinderDomain::Binder, srv_cid, 20, 200)
+            .unwrap()
+            .expect("server receives caller A");
+        assert_eq!(msg_a.payload, b"from-a");
+
+        // Caller A disconnects while Server is processing A's request.
+        broker.close_client(BinderDomain::Binder, caller_a);
+
+        // Caller B sends a synchronous request while Server is finishing A.
+        broker
+            .transact_v2(
+                BinderDomain::Binder,
+                caller_b,
+                22,
+                220,
+                1001,
+                0,
+                2,
+                0,
+                b"from-b".to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        // Server replies to dead Caller A: returns -ENOENT AND pops dead entry from reply_stack.
+        assert_eq!(
+            broker.reply_v2(
+                BinderDomain::Binder,
+                srv_cid,
+                20,
+                200,
+                0,
+                0,
+                0,
+                b"reply-a".to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            Err(-libc::ENOENT)
+        );
+
+        // Server looper thread must NOT be deadlocked: recv_v2 immediately delivers Caller B.
+        let msg_b = broker
+            .recv_v2(BinderDomain::Binder, srv_cid, 20, 200)
+            .unwrap()
+            .expect("server must receive caller B after dead caller A pop");
+        assert_eq!(msg_b.payload, b"from-b");
+        assert_eq!(msg_b.sender_vpid, 22);
+
+        // Server replies to Caller B cleanly.
+        assert_eq!(
+            broker.reply_v2(
+                BinderDomain::Binder,
+                srv_cid,
+                20,
+                200,
+                0,
+                0,
+                0,
+                b"reply-b".to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            Ok(22)
+        );
+        let rep_b = broker
+            .recv_v2(BinderDomain::Binder, caller_b, 22, 220)
+            .unwrap()
+            .expect("caller B receives reply");
+        assert_eq!(rep_b.payload, b"reply-b");
+    }
+
+    #[test]
+    fn p1_3_global_1024_fd_budget_25pct_reply_reserve_per_sender_quota_and_raii_drop() {
+        // Raise soft RLIMIT_NOFILE up to hard limit (capped at 16384) so opening
+        // real pipe FDs alongside parallel tests never hits default 1024 soft cap.
+        // SAFETY: `libc::rlimit` is valid when zero-initialized.
+        let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: `getrlimit`/`setrlimit` operate on valid local `rlimit` storage.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
+            let target = rl.rlim_max.min(16_384);
+            if rl.rlim_cur < target {
+                rl.rlim_cur = target;
+                // SAFETY: raising soft limit within rlim_max.
+                let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) };
+            }
+        }
+
+        let shared_budget = Arc::new(AtomicUsize::new(0));
+        let mut b_main = BinderBroker::with_fd_budget(Arc::clone(&shared_budget));
+        let mut b_hw = BinderBroker::with_fd_budget(Arc::clone(&shared_budget));
+        let mut b_vnd = BinderBroker::with_fd_budget(Arc::clone(&shared_budget));
+
+        let (base_r, _base_w) = make_nonblock_pipe().unwrap();
+        let make_fd_parcel = |count: usize| -> (Vec<u8>, Vec<u64>, Vec<OwnedFd>) {
+            let mut payload = Vec::with_capacity(count * FLAT_BINDER_OBJ_SIZE);
+            let mut offsets = Vec::with_capacity(count);
+            let mut fds = Vec::with_capacity(count);
+            for i in 0..count {
+                offsets.push((i * FLAT_BINDER_OBJ_SIZE) as u64);
+                payload.extend_from_slice(&make_binder_obj(BINDER_TYPE_FD, 0, 0));
+                fds.push(base_r.try_clone().unwrap());
+            }
+            (payload, offsets, fds)
+        };
+
+        // 1. Per-sender quota (MAX_SENDER_QUEUED_FDS = 128) and RAII drop on close_client.
+        let (mgr_a, _) = b_main.open_client(BinderDomain::Binder, 1).unwrap();
+        b_main
+            .set_context_mgr_client(BinderDomain::Binder, mgr_a, 1)
+            .unwrap();
+        let (sender_one, _) = b_main.open_client(BinderDomain::Binder, 3).unwrap();
+        let (p64, o64, f64) = make_fd_parcel(64);
+        b_main
+            .transact_v2(
+                BinderDomain::Binder,
+                sender_one,
+                3,
+                30,
+                1000,
+                0,
+                1,
+                TF_ONE_WAY,
+                p64,
+                o64,
+                Vec::new(),
+                f64,
+            )
+            .unwrap();
+        let (p64b, o64b, f64b) = make_fd_parcel(64);
+        b_main
+            .transact_v2(
+                BinderDomain::Binder,
+                sender_one,
+                3,
+                30,
+                1000,
+                0,
+                2,
+                TF_ONE_WAY,
+                p64b,
+                o64b,
+                Vec::new(),
+                f64b,
+            )
+            .unwrap();
+        assert_eq!(shared_budget.load(Ordering::Acquire), 128);
+        let (p1, o1, f1) = make_fd_parcel(1);
+        assert_eq!(
+            b_main.transact_v2(
+                BinderDomain::Binder,
+                sender_one,
+                3,
+                30,
+                1000,
+                0,
+                3,
+                TF_ONE_WAY,
+                p1,
+                o1,
+                Vec::new(),
+                f1,
+            ),
+            Err(-libc::EAGAIN)
+        );
+        // Closing mgr_a immediately reclaims all 128 queued FDs via RAII TrackedBinderFds drop!
+        b_main.close_client(BinderDomain::Binder, mgr_a);
+        b_main.close_client(BinderDomain::Binder, sender_one);
+        assert_eq!(shared_budget.load(Ordering::Acquire), 0);
+
+        // 2. Global 1024-FD budget shared across all 3 Binder domains:
+        //    - 75% (768) cap for TF_ONE_WAY / transact_v2
+        //    - Top 25% (256) headroom reserved exclusively for synchronous reply_v2
+        let (sync_srv, _) = b_main.open_client(BinderDomain::Binder, 10).unwrap();
+        b_main
+            .set_context_mgr_client(BinderDomain::Binder, sync_srv, 10)
+            .unwrap();
+        let (sync_cli, _) = b_main.open_client(BinderDomain::Binder, 11).unwrap();
+        b_main
+            .transact_v2(
+                BinderDomain::Binder,
+                sync_cli,
+                11,
+                110,
+                1000,
+                0,
+                77,
+                0, // synchronous
+                b"ping".to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let req = b_main
+            .recv_v2(BinderDomain::Binder, sync_srv, 10, 100)
+            .unwrap()
+            .expect("sync_srv receives request");
+        assert_eq!(req.code, 77);
+
+        // Pre-seed 576 in-flight FDs + enqueue 192 real FDs across all 3 domains
+        // (64 on Binder + 64 on HwBinder + 64 on VndBinder) to reach exact
+        // MAX_TRANSACT_BINDER_QUEUED_FDS = 768 while staying gentle on sandbox NOFILE.
+        const PRESEED: usize = MAX_TRANSACT_BINDER_QUEUED_FDS - 192;
+        shared_budget.store(PRESEED, Ordering::Release);
+
+        let (hw_mgr, _) = b_hw.open_client(BinderDomain::HwBinder, 20).unwrap();
+        b_hw.set_context_mgr_client(BinderDomain::HwBinder, hw_mgr, 20)
+            .unwrap();
+        let (hw_snd, _) = b_hw.open_client(BinderDomain::HwBinder, 21).unwrap();
+        let (vnd_mgr, _) = b_vnd.open_client(BinderDomain::VndBinder, 30).unwrap();
+        b_vnd
+            .set_context_mgr_client(BinderDomain::VndBinder, vnd_mgr, 30)
+            .unwrap();
+        let (vnd_snd, _) = b_vnd.open_client(BinderDomain::VndBinder, 31).unwrap();
+        let (main_snd, _) = b_main.open_client(BinderDomain::Binder, 12).unwrap();
+
+        let (pm, om, fm) = make_fd_parcel(64);
+        b_main
+            .transact_v2(
+                BinderDomain::Binder,
+                main_snd,
+                12,
+                120,
+                1000,
+                0,
+                1,
+                TF_ONE_WAY,
+                pm,
+                om,
+                Vec::new(),
+                fm,
+            )
+            .unwrap();
+        let (ph, oh, fh) = make_fd_parcel(64);
+        b_hw.transact_v2(
+            BinderDomain::HwBinder,
+            hw_snd,
+            21,
+            210,
+            1000,
+            0,
+            1,
+            TF_ONE_WAY,
+            ph,
+            oh,
+            Vec::new(),
+            fh,
+        )
+        .unwrap();
+        let (pv, ov, fv) = make_fd_parcel(64);
+        b_vnd
+            .transact_v2(
+                BinderDomain::VndBinder,
+                vnd_snd,
+                31,
+                310,
+                1000,
+                0,
+                1,
+                TF_ONE_WAY,
+                pv,
+                ov,
+                Vec::new(),
+                fv,
+            )
+            .unwrap();
+        assert_eq!(
+            shared_budget.load(Ordering::Acquire),
+            MAX_TRANSACT_BINDER_QUEUED_FDS
+        );
+
+        // Fresh sender attempting even 1 more TF_ONE_WAY FD must be rejected with -EAGAIN!
+        let (extra_snd, _) = b_main.open_client(BinderDomain::Binder, 999).unwrap();
+        let (p1, o1, f1) = make_fd_parcel(1);
+        assert_eq!(
+            b_main.transact_v2(
+                BinderDomain::Binder,
+                extra_snd,
+                999,
+                9990,
+                1000,
+                0,
+                88,
+                TF_ONE_WAY,
+                p1,
+                o1,
+                Vec::new(),
+                f1,
+            ),
+            Err(-libc::EAGAIN)
+        );
+        assert_eq!(
+            shared_budget.load(Ordering::Acquire),
+            MAX_TRANSACT_BINDER_QUEUED_FDS
+        );
+
+        // Synchronous reply_v2 carrying 64 FDs MUST SUCCEED using the reserved top 25% headroom!
+        let (rp, ro, rf) = make_fd_parcel(64);
+        assert_eq!(
+            b_main.reply_v2(
+                BinderDomain::Binder,
+                sync_srv,
+                10,
+                100,
+                0,
+                0,
+                0,
+                rp,
+                ro,
+                Vec::new(),
+                rf,
+            ),
+            Ok(11)
+        );
+        assert_eq!(
+            shared_budget.load(Ordering::Acquire),
+            MAX_TRANSACT_BINDER_QUEUED_FDS + 64
+        );
+
+        // Receiving the reply immediately releases its 64 FDs from the global budget.
+        let rep = b_main
+            .recv_v2(BinderDomain::Binder, sync_cli, 11, 110)
+            .unwrap()
+            .expect("sync_cli receives reply with 64 FDs");
+        assert_eq!(rep.fds.len(), 64);
+        assert_eq!(
+            shared_budget.load(Ordering::Acquire),
+            MAX_TRANSACT_BINDER_QUEUED_FDS
+        );
+
+        // Closing all three unread servers immediately reclaims all 192 queued FDs via RAII drop!
+        b_main.close_client(BinderDomain::Binder, sync_srv);
+        b_hw.close_client(BinderDomain::HwBinder, hw_mgr);
+        b_vnd.close_client(BinderDomain::VndBinder, vnd_mgr);
+        assert_eq!(shared_budget.load(Ordering::Acquire), PRESEED);
+        shared_budget.store(0, Ordering::Release);
+        assert_eq!(b_main.total_queued_fds(), 0);
+        assert_eq!(b_hw.total_queued_fds(), 0);
+        assert_eq!(b_vnd.total_queued_fds(), 0);
+    }
+
+    #[test]
+    fn per_node_oneway_fifo_serialization_auth_and_death_fd_reclaim() {
+        let mut b = BinderBroker::default();
+        let (mgr_cid, _mgr_wake) = b.open_client(BinderDomain::Binder, 10).unwrap();
+        b.set_context_mgr_client(BinderDomain::Binder, mgr_cid, 10)
+            .unwrap();
+        let (srv_cid, srv_wake) = b.open_client(BinderDomain::Binder, 20).unwrap();
+        let (cli_cid, _cli_wake) = b.open_client(BinderDomain::Binder, 30).unwrap();
+
+        // Register 2 idle looper threads on srv (vtid=1 and vtid=2).
+        b.looper_ctl(BinderDomain::Binder, srv_cid, 20, 1, BinderLooperOp::Enter)
+            .unwrap();
+        b.looper_ctl(BinderDomain::Binder, srv_cid, 20, 2, BinderLooperOp::Enter)
+            .unwrap();
+
+        // Export two distinct nodes (A and B) from srv to cli via a sync call to mgr/cli.
+        let mut export_payload = Vec::new();
+        export_payload.extend_from_slice(&make_binder_obj(BINDER_TYPE_BINDER, 0xA000, 0xA1));
+        export_payload.extend_from_slice(&make_binder_obj(BINDER_TYPE_BINDER, 0xB000, 0xB1));
+        b.transact_v2(
+            BinderDomain::Binder,
+            srv_cid,
+            20,
+            3,
+            1000,
+            0,
+            10,
+            0,
+            export_payload,
+            vec![0, FLAT_BINDER_OBJ_SIZE as u64],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let reg = b.recv_v2(BinderDomain::Binder, mgr_cid, 10, 101).unwrap().unwrap();
+        let mgr_ha = u64::from_le_bytes(reg.payload[8..16].try_into().unwrap()) as u32;
+        let mgr_hb = u64::from_le_bytes(
+            reg.payload[FLAT_BINDER_OBJ_SIZE + 8..FLAT_BINDER_OBJ_SIZE + 16]
+                .try_into()
+                .unwrap(),
+        ) as u32;
+        b.reply_v2(
+            BinderDomain::Binder,
+            mgr_cid,
+            10,
+            101,
+            0,
+            0,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let _ = b.recv_v2(BinderDomain::Binder, srv_cid, 20, 3).unwrap();
+
+        // Client fetches both handles from mgr.
+        b.transact_v2(
+            BinderDomain::Binder,
+            cli_cid,
+            30,
+            301,
+            1000,
+            0,
+            11,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let _ = b.recv_v2(BinderDomain::Binder, mgr_cid, 10, 101).unwrap().unwrap();
+        let mut hand_pl = Vec::new();
+        hand_pl.extend_from_slice(&make_binder_obj(BINDER_TYPE_HANDLE, mgr_ha as u64, 0));
+        hand_pl.extend_from_slice(&make_binder_obj(BINDER_TYPE_HANDLE, mgr_hb as u64, 0));
+        b.reply_v2(
+            BinderDomain::Binder,
+            mgr_cid,
+            10,
+            101,
+            0,
+            0,
+            0,
+            hand_pl,
+            vec![0, FLAT_BINDER_OBJ_SIZE as u64],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let cli_rep = b.recv_v2(BinderDomain::Binder, cli_cid, 30, 301).unwrap().unwrap();
+        let cli_ha = u64::from_le_bytes(cli_rep.payload[8..16].try_into().unwrap()) as u32;
+        let cli_hb = u64::from_le_bytes(
+            cli_rep.payload[FLAT_BINDER_OBJ_SIZE + 8..FLAT_BINDER_OBJ_SIZE + 16]
+                .try_into()
+                .unwrap(),
+        ) as u32;
+
+        // Send 3 TF_ONE_WAY transactions to node A (scheduleCreateService, scheduleBindService, txn3)
+        // and 1 TF_ONE_WAY transaction to node B concurrently.
+        for code in [1u32, 2, 3] {
+            b.transact_v2(
+                BinderDomain::Binder,
+                cli_cid,
+                30,
+                301,
+                1000,
+                cli_ha,
+                code,
+                TF_ONE_WAY,
+                format!("nodeA-{code}").into_bytes(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        }
+        b.transact_v2(
+            BinderDomain::Binder,
+            cli_cid,
+            30,
+            301,
+            1000,
+            cli_hb,
+            99,
+            TF_ONE_WAY,
+            b"nodeB-concurrent".to_vec(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        // Looper 1 receives nodeA txn1 with non-zero async_token.
+        let m1 = b.recv_v2(BinderDomain::Binder, srv_cid, 20, 1).unwrap().unwrap();
+        assert_eq!(m1.target_ptr, 0xA000);
+        assert_eq!(m1.code, 1);
+        assert_ne!(m1.async_token, 0);
+
+        // Looper 2 MUST NOT receive nodeA txn2 yet — it immediately receives nodeB's concurrent oneway!
+        let mb = b.recv_v2(BinderDomain::Binder, srv_cid, 20, 2).unwrap().unwrap();
+        assert_eq!(mb.target_ptr, 0xB000);
+        assert_eq!(mb.code, 99);
+        assert_ne!(mb.async_token, 0);
+        assert_ne!(mb.async_token, m1.async_token);
+
+        // Looper 2 polling again MUST get Ok(None) while nodeA txn1 is still active.
+        assert!(b.recv_v2(BinderDomain::Binder, srv_cid, 20, 2).unwrap().is_none());
+
+        // Spoofed complete_async from non-owner (cli_cid) MUST fail with -EPERM and leave txn2 blocked!
+        assert_eq!(
+            b.complete_async(BinderDomain::Binder, cli_cid, m1.async_token),
+            Err(-libc::EPERM)
+        );
+        assert!(b.recv_v2(BinderDomain::Binder, srv_cid, 20, 2).unwrap().is_none());
+
+        // Invalid token 0 -> -EINVAL; unknown token -> -ENOENT.
+        assert_eq!(
+            b.complete_async(BinderDomain::Binder, srv_cid, 0),
+            Err(-libc::EINVAL)
+        );
+        assert_eq!(
+            b.complete_async(BinderDomain::Binder, srv_cid, 0xDEAD_BEEF),
+            Err(-libc::ENOENT)
+        );
+
+        // Owner completes txn1 -> signals wake_fd and promotes ONLY txn2 (FIFO).
+        b.complete_async(BinderDomain::Binder, srv_cid, m1.async_token)
+            .unwrap();
+        let mut pfd = [wc_unix_ipc::PollEntry::new(srv_wake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 50).unwrap(), 1);
+        let m2 = b.recv_v2(BinderDomain::Binder, srv_cid, 20, 2).unwrap().unwrap();
+        assert_eq!(m2.target_ptr, 0xA000);
+        assert_eq!(m2.code, 2);
+        assert_ne!(m2.async_token, 0);
+        assert_ne!(m2.async_token, m1.async_token);
+        // txn3 is still held in nodeA.async_todo until txn2 completes.
+        assert!(b.recv_v2(BinderDomain::Binder, srv_cid, 20, 1).unwrap().is_none());
+
+        // Enqueue a 4th oneway carrying 4 real pipe FDs into nodeA.async_todo while txn2 is active.
+        let mut fd_payload = Vec::new();
+        let mut fd_offsets = Vec::new();
+        let mut send_fds = Vec::new();
+        let mut writers = Vec::new();
+        for _ in 0..4 {
+            let (r, w) = make_nonblock_pipe().unwrap();
+            fd_offsets.push(fd_payload.len() as u64);
+            fd_payload.extend_from_slice(&make_binder_obj(BINDER_TYPE_FD, 0, 0));
+            send_fds.push(r);
+            writers.push(w);
+        }
+        b.transact_v2(
+            BinderDomain::Binder,
+            cli_cid,
+            30,
+            301,
+            1000,
+            cli_ha,
+            4,
+            TF_ONE_WAY | TF_ACCEPT_FDS,
+            fd_payload,
+            fd_offsets,
+            Vec::new(),
+            send_fds,
+        )
+        .unwrap();
+        assert_eq!(b.total_queued_fds(), 4);
+
+        // Complete txn2 -> releases txn3 (code=3), while txn4 with its 4 FDs remains in async_todo.
+        b.complete_async(BinderDomain::Binder, srv_cid, m2.async_token)
+            .unwrap();
+        let m3 = b.recv_v2(BinderDomain::Binder, srv_cid, 20, 1).unwrap().unwrap();
+        assert_eq!(m3.code, 3);
+        assert_eq!(b.total_queued_fds(), 4);
+
+        // Server death MUST drain nodeA.async_todo and reclaim all 4 inflight FDs immediately!
+        b.close_client(BinderDomain::Binder, srv_cid);
+        assert_eq!(b.total_queued_fds(), 0);
+        drop(writers);
+    }
+
+    #[test]
+    fn bc_release_decrefs_handle_cleanup_dead_node_gc_and_abort_txn() {
+        let mut b = BinderBroker::default();
+        let (mgr_cid, _mgr_wake) = b.open_client(BinderDomain::Binder, 10).unwrap();
+        b.set_context_mgr_client(BinderDomain::Binder, mgr_cid, 10)
+            .unwrap();
+        let (svc_cid, _svc_wake) = b.open_client(BinderDomain::Binder, 20).unwrap();
+        let (cli_cid, _cli_wake) = b.open_client(BinderDomain::Binder, 30).unwrap();
+
+        // Export a node from svc -> mgr -> cli.
+        let obj = make_binder_obj(BINDER_TYPE_BINDER, 0xCAFE, 0xBEEF);
+        b.transact_v2(
+            BinderDomain::Binder,
+            svc_cid,
+            20,
+            201,
+            1000,
+            0,
+            1,
+            TF_ONE_WAY,
+            obj.to_vec(),
+            vec![0],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let reg = b.recv_v2(BinderDomain::Binder, mgr_cid, 10, 101).unwrap().unwrap();
+        let mgr_h = u64::from_le_bytes(reg.payload[8..16].try_into().unwrap()) as u32;
+        b.complete_async(BinderDomain::Binder, mgr_cid, reg.async_token)
+            .unwrap();
+        // Drain svc_cid's self-exported BR_INCREFS / BR_ACQUIRE on vtid=201 so
+        // skip_proc_work_once is cleared before receiving the sync request below.
+        let _ = b.recv_v2(BinderDomain::Binder, svc_cid, 20, 201).unwrap();
+
+        // Forward handle to cli via reply.
+        b.transact_v2(
+            BinderDomain::Binder,
+            cli_cid,
+            30,
+            301,
+            1000,
+            0,
+            2,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let _ = b.recv_v2(BinderDomain::Binder, mgr_cid, 10, 101).unwrap().unwrap();
+        let h_obj = make_binder_obj(BINDER_TYPE_HANDLE, mgr_h as u64, 0);
+        b.reply_v2(
+            BinderDomain::Binder,
+            mgr_cid,
+            10,
+            101,
+            0,
+            0,
+            0,
+            h_obj.to_vec(),
+            vec![0],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let cli_rep = b.recv_v2(BinderDomain::Binder, cli_cid, 30, 301).unwrap().unwrap();
+        let cli_h = u64::from_le_bytes(cli_rep.payload[8..16].try_into().unwrap()) as u32;
+
+        // Simulate Android libbinder BpBinder acquisition:
+        // parcel translation gave strong=1; BpBinder sends BC_INCREFS (+1w), BC_ACQUIRE (+1s),
+        // then Parcel::readStrongBinder drops kernel implicit ref with BC_RELEASE (-1s).
+        b.update_handle_ref(BinderDomain::Binder, cli_cid, 30, cli_h, 0, 1)
+            .unwrap();
+        b.update_handle_ref(BinderDomain::Binder, cli_cid, 30, cli_h, 1, 0)
+            .unwrap();
+        b.update_handle_ref(BinderDomain::Binder, cli_cid, 30, cli_h, -1, 0)
+            .unwrap();
+
+        // Handle MUST still be alive (strong=1, weak=1): sync txn succeeds and abort_txn sends BR_FAILED_REPLY!
+        b.transact_v2(
+            BinderDomain::Binder,
+            cli_cid,
+            30,
+            301,
+            1000,
+            cli_h,
+            77,
+            0,
+            b"hello".to_vec(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let svc_req = b.recv_v2(BinderDomain::Binder, svc_cid, 20, 201).unwrap().unwrap();
+        assert_eq!(svc_req.code, 77);
+        b.abort_txn(BinderDomain::Binder, svc_cid, 20, 201).unwrap();
+        let abort_rep = b.recv_v2(BinderDomain::Binder, cli_cid, 30, 301).unwrap().unwrap();
+        assert_eq!(abort_rep.kind, BinderMsgKind::DeadReply);
+        assert_eq!(abort_rep.code, 1); // BR_FAILED_REPLY sentinel
+
+        // Release mgr's ref so only cli holds a handle, then kill svc -> dead node stays while cli holds weak ref.
+        b.update_handle_ref(BinderDomain::Binder, mgr_cid, 10, mgr_h, -1, 0)
+            .unwrap();
+        b.update_handle_ref(BinderDomain::Binder, cli_cid, 30, cli_h, -1, 0)
+            .unwrap(); // strong=0, weak=1 -> handle retained
+        b.close_client(BinderDomain::Binder, svc_cid);
+        {
+            let dom = b.domains.get(&BinderDomain::Binder).unwrap();
+            assert!(dom.clients[&cli_cid].handle_to_node.contains_key(&cli_h));
+            assert_eq!(dom.nodes.len(), 1);
+        }
+
+        // Final BC_DECREFS brings (strong=0, weak=0) -> removes handle AND GCs dead node immediately!
+        b.update_handle_ref(BinderDomain::Binder, cli_cid, 30, cli_h, 0, -1)
+            .unwrap();
+        {
+            let dom = b.domains.get(&BinderDomain::Binder).unwrap();
+            assert!(!dom.clients[&cli_cid].handle_to_node.contains_key(&cli_h));
+            assert!(dom.nodes.is_empty(), "dead unreferenced node must be GC'd");
+        }
+    }
+
+    #[test]
+    fn round19_defect4_binder_client_budget_reserves_root_slots_and_caps_per_uid() {
+        let fd_budget = Arc::new(AtomicUsize::new(0));
+        let client_budget = Arc::new(Mutex::new(BinderClientBudget::default()));
+        let mut b_main = BinderBroker::with_budgets(Arc::clone(&fd_budget), Arc::clone(&client_budget));
+        let mut b_hw = BinderBroker::with_budgets(Arc::clone(&fd_budget), Arc::clone(&client_budget));
+
+        // 1. Single unprivileged UID hits MAX_UNPRIV_BINDER_CLIENTS_PER_OWNER (256) across domains.
+        // Open real clients on both domains + fill remaining per-owner budget to keep test FD usage low.
+        let (c_main, _w1) = b_main
+            .open_client_with_owner(BinderDomain::Binder, 1000, BinderQuotaOwner::Uid(1000))
+            .unwrap();
+        let (c_hw, _w2) = b_hw
+            .open_client_with_owner(BinderDomain::HwBinder, 1001, BinderQuotaOwner::Uid(1000))
+            .unwrap();
+        {
+            let mut b = client_budget.lock().unwrap();
+            for _ in 2..MAX_UNPRIV_BINDER_CLIENTS_PER_OWNER {
+                b.try_reserve(BinderQuotaOwner::Uid(1000)).unwrap();
+            }
+        }
+        assert_eq!(
+            b_main
+                .open_client_with_owner(BinderDomain::Binder, 9001, BinderQuotaOwner::Uid(1000))
+                .err(),
+            Some(-libc::EMFILE)
+        );
+        assert_eq!(
+            b_hw
+                .open_client_with_owner(BinderDomain::HwBinder, 9002, BinderQuotaOwner::Uid(1000))
+                .err(),
+            Some(-libc::EMFILE)
+        );
+
+        // 2. Multiple unprivileged UIDs combined stop at MAX_BINDER_CLIENTS_TOTAL - ROOT_RESERVED_BINDER_CLIENTS (960).
+        let unpriv_total_cap = MAX_BINDER_CLIENTS_TOTAL - ROOT_RESERVED_BINDER_CLIENTS;
+        let mut synthetic_owners = Vec::new();
+        {
+            let mut b = client_budget.lock().unwrap();
+            let mut uid = 1001u32;
+            while b.total < unpriv_total_cap {
+                for _ in 0..MAX_UNPRIV_BINDER_CLIENTS_PER_OWNER {
+                    if b.total >= unpriv_total_cap {
+                        break;
+                    }
+                    b.try_reserve(BinderQuotaOwner::Uid(uid)).unwrap();
+                    synthetic_owners.push(BinderQuotaOwner::Uid(uid));
+                }
+                uid += 1;
+            }
+        }
+        assert_eq!(
+            b_main
+                .open_client_with_owner(BinderDomain::Binder, 9999, BinderQuotaOwner::Uid(9999))
+                .err(),
+            Some(-libc::EMFILE)
+        );
+
+        // 3. All ROOT_RESERVED_BINDER_CLIENTS (64) reserved slots succeed for Privileged callers!
+        let (root_cid, _rw) = b_hw
+            .open_client_with_owner(BinderDomain::HwBinder, 5000, BinderQuotaOwner::Privileged)
+            .unwrap();
+        {
+            let mut b = client_budget.lock().unwrap();
+            for _ in 1..ROOT_RESERVED_BINDER_CLIENTS {
+                b.try_reserve(BinderQuotaOwner::Privileged).unwrap();
+            }
+        }
+        // Global hard cap (1024) enforced even for Privileged.
+        assert_eq!(
+            b_hw
+                .open_client_with_owner(BinderDomain::HwBinder, 6000, BinderQuotaOwner::Privileged)
+                .err(),
+            Some(-libc::EMFILE)
+        );
+
+        // Closing frees slots accurately back to zero.
+        b_main.close_client(BinderDomain::Binder, c_main);
+        b_hw.close_client(BinderDomain::HwBinder, c_hw);
+        b_hw.close_client(BinderDomain::HwBinder, root_cid);
+        {
+            let mut b = client_budget.lock().unwrap();
+            for _ in 2..MAX_UNPRIV_BINDER_CLIENTS_PER_OWNER {
+                b.release(BinderQuotaOwner::Uid(1000));
+            }
+            for owner in synthetic_owners {
+                b.release(owner);
+            }
+            for _ in 1..ROOT_RESERVED_BINDER_CLIENTS {
+                b.release(BinderQuotaOwner::Privileged);
+            }
+        }
+        assert_eq!(client_budget.lock().unwrap().total, 0);
+        assert!(client_budget.lock().unwrap().per_owner.is_empty());
     }
 }

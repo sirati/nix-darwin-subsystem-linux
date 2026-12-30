@@ -370,10 +370,23 @@ def test_wayland_bridge(bridge_bin: str):
                 assert msgs[2] == {"op": "preedit", "text": "", "cursor_begin": 0, "cursor_end": 0}, msgs
                 assert msgs[3] == {"op": "done"}, msgs
 
-                # 5. Android sends disable
-                cli.sendall(b'{"op":"disable"}\n')
+                # 5. Audit #7: oversized >64KiB line is discarded cleanly through its
+                #    terminating newline without desynchronizing the following command,
+                #    and extreme 64-bit cursor dimensions clamp cleanly instead of wrapping.
+                oversized = b'{"op":"enable","package":"' + (b"A" * 70000) + b'"}\n'
+                valid_after = b'{"op":"cursor","x":400,"y":600,"w":4294967296,"h":80}\n'
+                cli.sendall(oversized + valid_after)
                 commits = comp.wait_commits(3)
-                assert commits[2]["enabled"] is False, commits[2]
+                # Scale=2 divides (400,600,INT32_MAX,80) -> (200,300,1073741824,40)
+                assert commits[2]["cursor_rect"][0] == 200, commits[2]
+                assert commits[2]["cursor_rect"][1] == 300, commits[2]
+                assert commits[2]["cursor_rect"][2] >= 1, commits[2]
+                assert commits[2]["cursor_rect"][3] == 40, commits[2]
+
+                # 6. Android sends disable
+                cli.sendall(b'{"op":"disable"}\n')
+                commits = comp.wait_commits(4)
+                assert commits[3]["enabled"] is False, commits[3]
             finally:
                 cli.close()
         finally:

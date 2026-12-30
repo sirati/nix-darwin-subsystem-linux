@@ -107,7 +107,10 @@ fn test_milestone5l_virtfs_sysvipc_and_grandchild_proc_paths() {
     };
 
     check_ro("/proc/sys/kernel/version", "#1 HyperCage Rust Sandbox\n");
-    check_ro("/proc/sys/kernel/shmmax", "134217728\n");
+    assert!(matches!(
+        lookup_virtual_path(Path::new("/proc/sys/kernel/shmmax"), &snap, &vstate),
+        Some(VirtualTarget::WritableProc(_))
+    ));
     check_ro("/proc/sys/kernel/shmmni", "4096\n");
     check_ro("/proc/sys/kernel/shmall", "2097152\n");
     check_ro("/proc/sys/fs/pipe-user-pages-soft", "16384\n");

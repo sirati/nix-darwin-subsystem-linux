@@ -1010,6 +1010,12 @@ fn handle_canonical_dbusmenu(
                 let end = r.position().checked_add(byte_len).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "EventGroup length overflow")
                 })?;
+                if end > r.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated EventGroup array",
+                    ));
+                }
                 let mut evs = Vec::new();
                 while r.position() < end {
                     r.align(8)?;
@@ -1018,6 +1024,12 @@ fn handle_canonical_dbusmenu(
                     r.skip_variant()?;
                     let _ts = r.get_u32()?;
                     evs.push((id, event_id));
+                }
+                if r.position() != end {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "EventGroup array boundary mismatch",
+                    ));
                 }
                 Ok(evs)
             })();

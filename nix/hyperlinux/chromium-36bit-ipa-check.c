@@ -26,6 +26,7 @@
 
 #define HL_SPARSE_VA_BASE    0x0000020000000000ULL
 #define HL_SPARSE_VA_LIMIT   0x0000700000000000ULL
+#define GUEST_USER_VA_MAX    0x0000FFFFFFFFFFFFULL
 #define HL_SPARSE_VA_MIN_LEN (16ULL * 1024 * 1024)
 #define GUEST_MAX_SPARSE_VAS 4096
 #define GUEST_MAX_REGIONS    128
@@ -138,6 +139,11 @@ static int guest_control_gpa_overlap(const guest_t *g, uint64_t off, uint64_t le
     return range_overlaps(off, len, 0, BLOCK_2MB) ||
            range_overlaps(off, len, shim_data, g->guest_size);
 }
+static int guest_control_va_overlap(const guest_t *g, uint64_t va, uint64_t len) {
+    uint64_t shim_data = g->ipa_base + SHIM_DATA_BASE_FOR(g->guest_size);
+    return range_overlaps(va, len, g->ipa_base, g->ipa_base + BLOCK_2MB) ||
+           range_overlaps(va, len, shim_data, g->ipa_base + g->guest_size);
+}
 static void guest_zero_backing_page(guest_t *g, uint64_t gpa) {
     (void)g; (void)gpa;
 }
@@ -228,6 +234,14 @@ static void test_36bit_ipa_gigacage_and_v8(void) {
     g->ipa_base = 0;
     g->interp_base = g->guest_size - 0x100000000ULL; /* 60 GiB */
     g->mmap_limit = g->guest_size - 0x300000000ULL;  /* 52 GiB (only 44 GiB low VA) */
+    /* Audit #8: guest_map_high_va_commit rejects non-canonical, control-VA, and OOB GPA. */
+    assert(guest_map_high_va_commit(g, 0xFFFF000000000000ULL, BLOCK_2MB * 2,
+                                    0xFFFF000000000000ULL, 0xFFFF000000000000ULL + PAGE_SIZE,
+                                    MEM_PERM_RW) == -1);
+    assert(guest_map_high_va_commit(g, 0, BLOCK_2MB * 2, 0, PAGE_SIZE, MEM_PERM_RW) == -1);
+    assert(guest_map_high_va_commit(g, HL_SPARSE_VA_BASE, g->guest_size,
+                                    HL_SPARSE_VA_BASE, HL_SPARSE_VA_BASE + PAGE_SIZE,
+                                    MEM_PERM_RW) == -1);
     sim_pt_base = g->guest_size - PT_POOL_SIZE;
     sim_pt_allocs = 0;
     g->ttbr0 = pt_alloc_page(g);
@@ -248,6 +262,12 @@ static void test_36bit_ipa_gigacage_and_v8(void) {
         guest_sparse_va_remove(g, reg_raw, reg_aligned);
     guest_sparse_va_remove(g, reg_aligned + 16 * gib, reg_raw + 32 * gib - PAGE_SIZE);
     assert(guest_sparse_va_range_covered(g, reg_aligned, 16 * gib) == 1);
+
+    /* 1b. Adversarial 64-bit wraparound probes must NEVER report covered! */
+    assert(guest_sparse_va_range_covered(g, 0, UINT64_MAX - 100ULL) == 0);
+    assert(guest_sparse_va_range_covered(g, UINT64_MAX - 4095ULL, 4096ULL) == 0);
+    assert(guest_sparse_va_range_covered(g, 4096ULL, UINT64_MAX - 4096ULL) == 0);
+    assert(guest_sparse_va_range_covered(g, reg_aligned, UINT64_MAX - reg_aligned) == 0);
 
     /* 2. PartitionAlloc BRPPool: 32 GiB probe while RegularPool holds 16 GiB (48 GiB peak > 44 GiB) */
     uint64_t brp_raw = guest_sparse_va_find_gap(g, 32 * gib - PAGE_SIZE, 0,

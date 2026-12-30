@@ -6,11 +6,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -35,14 +32,24 @@ final class BridgeClient {
         void onBridgeDisconnected();
     }
 
+    private static final class Connection {
+        final LocalSocket socket;
+        final OutputStream out;
+
+        Connection(LocalSocket socket, OutputStream out) {
+            this.socket = socket;
+            this.out = out;
+        }
+    }
+
     private final String mSocketPath;
     private final Listener mListener;
     private final Handler mMainHandler;
     private final LinkedBlockingQueue<String> mOutQueue = new LinkedBlockingQueue<>(256);
 
+    private final Object mLifecycleLock = new Object();
     private volatile boolean mRunning;
-    private volatile LocalSocket mSocket;
-    private volatile OutputStream mOut;
+    private volatile Connection mConn;
 
     // Last active input state so reconnects immediately re-sync the host bridge.
     private final Object mStateLock = new Object();
@@ -62,28 +69,40 @@ final class BridgeClient {
     }
 
     void start() {
-        if (mRunning) return;
-        mRunning = true;
-        mReaderThread = new Thread(this::readerLoop, "WaycomposeImeReader");
-        mReaderThread.setDaemon(true);
-        mReaderThread.start();
+        synchronized (mLifecycleLock) {
+            if (mRunning) return;
+            mRunning = true;
+            mReaderThread = new Thread(this::readerLoop, "WaycomposeImeReader");
+            mReaderThread.setDaemon(true);
+            mReaderThread.start();
 
-        mWriterThread = new Thread(this::writerLoop, "WaycomposeImeWriter");
-        mWriterThread.setDaemon(true);
-        mWriterThread.start();
+            mWriterThread = new Thread(this::writerLoop, "WaycomposeImeWriter");
+            mWriterThread.setDaemon(true);
+            mWriterThread.start();
+        }
     }
 
     void stop() {
-        mRunning = false;
-        closeSocketQuietly(mSocket);
-        mSocket = null;
-        mOut = null;
-        mOutQueue.clear();
-        if (mReaderThread != null) {
-            mReaderThread.interrupt();
+        Connection conn;
+        Thread reader;
+        Thread writer;
+        synchronized (mLifecycleLock) {
+            mRunning = false;
+            conn = mConn;
+            mConn = null;
+            reader = mReaderThread;
+            writer = mWriterThread;
+            mReaderThread = null;
+            mWriterThread = null;
         }
-        if (mWriterThread != null) {
-            mWriterThread.interrupt();
+        closeSocketQuietly(conn != null ? conn.socket : null);
+        mOutQueue.clear();
+        mMainHandler.removeCallbacksAndMessages(null);
+        if (reader != null) {
+            reader.interrupt();
+        }
+        if (writer != null) {
+            writer.interrupt();
         }
     }
 
@@ -93,8 +112,8 @@ final class BridgeClient {
             mInputEnabled = true;
             mLastEnableJson = msg;
             mLastCursorJson = null;
+            enqueue(msg);
         }
-        enqueue(msg);
     }
 
     void sendCursor(int x, int y, int w, int h) {
@@ -102,8 +121,8 @@ final class BridgeClient {
         synchronized (mStateLock) {
             if (!mInputEnabled) return;
             mLastCursorJson = msg;
+            enqueue(msg);
         }
-        enqueue(msg);
     }
 
     void sendDisable() {
@@ -112,8 +131,8 @@ final class BridgeClient {
             mInputEnabled = false;
             mLastEnableJson = null;
             mLastCursorJson = null;
+            enqueue(msg);
         }
-        enqueue(msg);
     }
 
     private void enqueue(String msg) {
@@ -128,19 +147,28 @@ final class BridgeClient {
         long backoffMs = 200;
         while (mRunning) {
             LocalSocket sock = null;
+            Connection conn = null;
             try {
                 sock = new LocalSocket(LocalSocket.SOCKET_STREAM);
                 sock.connect(new LocalSocketAddress(
                         mSocketPath, LocalSocketAddress.Namespace.FILESYSTEM));
-                mSocket = sock;
-                mOut = sock.getOutputStream();
+                OutputStream out = sock.getOutputStream();
+                synchronized (mLifecycleLock) {
+                    if (!mRunning) {
+                        closeSocketQuietly(sock);
+                        sock = null;
+                        break;
+                    }
+                    conn = new Connection(sock, out);
+                    mConn = conn;
+                }
                 backoffMs = 200;
                 Log.i(TAG, "Connected to IME bridge at " + mSocketPath);
 
                 resyncStateLocked();
 
-                BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+                JsonUtil.BoundedLineReader reader = new JsonUtil.BoundedLineReader(
+                        sock.getInputStream(), JsonUtil.MAX_LINE_BYTES);
                 String line;
                 while (mRunning && (line = reader.readLine()) != null) {
                     if (!line.isEmpty()) {
@@ -153,12 +181,18 @@ final class BridgeClient {
                             + e.getMessage());
                 }
             } finally {
-                boolean wasConnected = (mSocket != null);
-                mOut = null;
-                mSocket = null;
+                boolean wasConnected = false;
+                synchronized (mLifecycleLock) {
+                    if (conn != null && mConn == conn) {
+                        mConn = null;
+                        wasConnected = true;
+                    } else if (conn != null) {
+                        wasConnected = true;
+                    }
+                }
                 closeSocketQuietly(sock);
                 if (wasConnected && mRunning) {
-                    mMainHandler.post(mListener::onBridgeDisconnected);
+                    postIfRunning(mListener::onBridgeDisconnected);
                 }
             }
 
@@ -173,16 +207,13 @@ final class BridgeClient {
     }
 
     private void resyncStateLocked() {
-        String enableMsg;
-        String cursorMsg;
         synchronized (mStateLock) {
+            mOutQueue.clear();
             if (!mInputEnabled || mLastEnableJson == null) return;
-            enableMsg = mLastEnableJson;
-            cursorMsg = mLastCursorJson;
-        }
-        enqueue(enableMsg);
-        if (cursorMsg != null) {
-            enqueue(cursorMsg);
+            enqueue(mLastEnableJson);
+            if (mLastCursorJson != null) {
+                enqueue(mLastCursorJson);
+            }
         }
     }
 
@@ -191,18 +222,32 @@ final class BridgeClient {
             try {
                 String msg = mOutQueue.poll(500, TimeUnit.MILLISECONDS);
                 if (msg == null) continue;
-                OutputStream out = mOut;
-                if (out == null) continue;
+                Connection conn = mConn;
+                if (conn == null) continue;
                 try {
-                    out.write(JsonUtil.toUtf8(msg));
-                    out.flush();
+                    conn.out.write(JsonUtil.toUtf8(msg));
+                    conn.out.flush();
                 } catch (IOException e) {
-                    closeSocketQuietly(mSocket);
+                    synchronized (mLifecycleLock) {
+                        if (mConn == conn) {
+                            mConn = null;
+                        }
+                    }
+                    closeSocketQuietly(conn.socket);
                 }
             } catch (InterruptedException e) {
                 if (!mRunning) break;
             }
         }
+    }
+
+    private void postIfRunning(Runnable action) {
+        if (!mRunning) return;
+        mMainHandler.post(() -> {
+            if (mRunning) {
+                action.run();
+            }
+        });
     }
 
     private void handleIncomingLine(String line) {
@@ -213,30 +258,32 @@ final class BridgeClient {
 
         switch (op) {
             case "preedit": {
-                final String text = JsonUtil.getString(obj, "text", "");
+                final String text = JsonUtil.stripNul(JsonUtil.getString(obj, "text", ""));
                 final int cursorBegin = JsonUtil.getInt(obj, "cursor_begin", 0);
                 final int cursorEnd = JsonUtil.getInt(obj, "cursor_end", cursorBegin);
-                mMainHandler.post(() -> mListener.onPreedit(text, cursorBegin, cursorEnd));
+                postIfRunning(() -> mListener.onPreedit(text, cursorBegin, cursorEnd));
                 break;
             }
             case "commit": {
-                final String text = JsonUtil.getString(obj, "text", "");
-                mMainHandler.post(() -> mListener.onCommit(text));
+                final String text = JsonUtil.stripNul(JsonUtil.getString(obj, "text", ""));
+                postIfRunning(() -> mListener.onCommit(text));
                 break;
             }
             case "delete_surrounding": {
-                final int before = Math.max(0, JsonUtil.getInt(obj, "before", 0));
-                final int after = Math.max(0, JsonUtil.getInt(obj, "after", 0));
-                mMainHandler.post(() -> mListener.onDeleteSurrounding(before, after));
+                final int before = JsonUtil.clamp(
+                        JsonUtil.getInt(obj, "before", 0), 0, JsonUtil.MAX_DELETE_SURROUNDING_BYTES);
+                final int after = JsonUtil.clamp(
+                        JsonUtil.getInt(obj, "after", 0), 0, JsonUtil.MAX_DELETE_SURROUNDING_BYTES);
+                postIfRunning(() -> mListener.onDeleteSurrounding(before, after));
                 break;
             }
             case "done": {
-                mMainHandler.post(mListener::onDone);
+                postIfRunning(mListener::onDone);
                 break;
             }
             case "show_bar": {
                 final boolean show = JsonUtil.getBool(obj, "show", false);
-                mMainHandler.post(() -> mListener.onShowBar(show));
+                postIfRunning(() -> mListener.onShowBar(show));
                 break;
             }
             default:

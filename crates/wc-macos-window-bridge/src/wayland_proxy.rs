@@ -1282,17 +1282,25 @@ impl WaylandProxyClient {
         };
         let w = width.max(1);
         let h = height.max(1);
-        let stride = w.saturating_mul(4);
-        if argb_bytes.len() < (stride as usize).saturating_mul(h as usize) {
+        let stride = w
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "manager stride overflow"))?;
+        let needed = (stride as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "manager frame size overflow"))?;
+        if argb_bytes.len() < needed {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "manager frame buffer shorter than width * height * 4",
             ));
         }
+        let pool_size = i32::try_from(argb_bytes.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "manager frame exceeds wl_shm i32 size")
+        })?;
         let fd = create_shm_fd_with_bytes(argb_bytes)?;
         let pool_id =
             self.conn
-                .shm_create_pool(self.globals.shm_id, fd.as_raw_fd(), argb_bytes.len() as i32)?;
+                .shm_create_pool(self.globals.shm_id, fd.as_raw_fd(), pool_size)?;
         let buf_id = self.conn.shm_pool_create_buffer(
             pool_id,
             0,
@@ -2029,20 +2037,25 @@ impl WaylandProxyClient {
             )
         };
 
-        let w = paint_state.width;
-        let h = paint_state.height;
+        let w = paint_state.width.clamp(1, crate::csd::MAX_CSD_SURFACE_DIM);
+        let h = paint_state.height.clamp(1, crate::csd::MAX_CSD_SURFACE_DIM);
 
         if self.decorations_enabled && mode == DecorationMode::ClientSide {
             if !needs_csd_repaint {
                 return Ok(());
             }
             let bytes = render_adwaita_csd_argb8888(&paint_state);
-            let stride = w.saturating_mul(4);
+            let stride = w
+                .checked_mul(4)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CSD stride overflow"))?;
+            let pool_size = i32::try_from(bytes.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "CSD buffer exceeds wl_shm i32 size")
+            })?;
             let fd = create_shm_fd_with_bytes(&bytes)?;
             let pool_id = self.conn.shm_create_pool(
                 self.globals.shm_id,
                 fd.as_raw_fd(),
-                bytes.len() as i32,
+                pool_size,
             )?;
             let buf_id = self.conn.shm_pool_create_buffer(
                 pool_id,
@@ -2163,16 +2176,25 @@ impl WaylandProxyClient {
                         height.max(1),
                     )
                 } else {
-                    let size = stride.max(4).saturating_mul(height.max(1));
+                    let w = width.max(1);
+                    let h = height.max(1);
+                    let min_stride = w.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?;
+                    if stride < min_stride {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "capture dmabuf fallback stride < width * 4",
+                        ));
+                    }
+                    let size = stride.checked_mul(h).ok_or(io::ErrorKind::InvalidInput)?;
                     let pool = self
                         .conn
                         .shm_create_pool(self.globals.shm_id, fd.as_raw_fd(), size)?;
                     let buf_id = self.conn.shm_pool_create_buffer(
                         pool,
                         0,
-                        width.max(1),
-                        height.max(1),
-                        stride.max(4),
+                        w,
+                        h,
+                        stride,
                         opcodes::WL_SHM_FORMAT_ARGB8888,
                     )?;
                     (
@@ -2181,8 +2203,8 @@ impl WaylandProxyClient {
                             shm_pool_id: Some(pool),
                             _backing_fd: Some(fd),
                         },
-                        width.max(1),
-                        height.max(1),
+                        w,
+                        h,
                     )
                 }
             }
@@ -2194,18 +2216,33 @@ impl WaylandProxyClient {
                 stride,
                 format,
             } => {
-                let size = offset
-                    .saturating_add(stride.max(4).saturating_mul(height.max(1)))
-                    .max(4);
+                if offset < 0 || width <= 0 || height <= 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid capture shm buffer dimensions or offset",
+                    ));
+                }
+                let min_stride = width.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?;
+                if stride < min_stride {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "capture shm stride < width * 4",
+                    ));
+                }
+                let size = stride
+                    .checked_mul(height)
+                    .and_then(|bytes| bytes.checked_add(offset))
+                    .filter(|&total| total > 0)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
                 let pool = self
                     .conn
                     .shm_create_pool(self.globals.shm_id, fd.as_raw_fd(), size)?;
                 let buf_id = self.conn.shm_pool_create_buffer(
                     pool,
                     offset,
-                    width.max(1),
-                    height.max(1),
-                    stride.max(4),
+                    width,
+                    height,
+                    stride,
                     format,
                 )?;
                 (
@@ -2214,8 +2251,8 @@ impl WaylandProxyClient {
                         shm_pool_id: Some(pool),
                         _backing_fd: Some(fd),
                     },
-                    width.max(1),
-                    height.max(1),
+                    width,
+                    height,
                 )
             }
             CaptureBuffer::Iosurface {
@@ -3102,7 +3139,8 @@ impl WaylandProxyClient {
                             .get(&output_id)
                             .map_or((0, 0), |m| m.origin);
                         if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
-                            entry.pending_geometry = Some((x + ox, y + oy, width, height));
+                            entry.pending_geometry =
+                                Some((x.saturating_add(ox), y.saturating_add(oy), width, height));
                             entry.dirty = true;
                         }
                     }
@@ -6408,5 +6446,43 @@ mod decoration_toggle_tests {
         assert_eq!(input_map::evdev_to_macos_keycode(86), Some(10)); // ISO 102nd
         assert_eq!(input_map::evdev_to_macos_keycode(98), Some(75)); // KP/
         assert_eq!(input_map::evdev_to_macos_keycode(117), Some(81)); // KP=
+    }
+
+    #[test]
+    fn attach_capture_frame_rejects_negative_offset_and_stride_overflow() {
+        let (mut proxy, comp, _state) = spawn_mini_proxy();
+        proxy
+            .create_window(42, "macos-com.apple.Safari", "Safari", 400, 300)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        proxy.poll_events().unwrap();
+
+        let bad_offset = CapturedFrame {
+            cg_window_id: 42,
+            sequence: 1,
+            buffer: CaptureBuffer::ShmFd {
+                fd: crate::wayland_wire::create_zeroed_shm_fd(64).unwrap(),
+                offset: -4,
+                width: 4,
+                height: 4,
+                stride: 16,
+                format: opcodes::WL_SHM_FORMAT_ARGB8888,
+            },
+        };
+        assert!(proxy.attach_capture_frame(bad_offset).is_err());
+
+        let overflow = CapturedFrame {
+            cg_window_id: 42,
+            sequence: 2,
+            buffer: CaptureBuffer::ShmFd {
+                fd: crate::wayland_wire::create_zeroed_shm_fd(64).unwrap(),
+                offset: i32::MAX - 8,
+                width: 4,
+                height: 4,
+                stride: 16,
+                format: opcodes::WL_SHM_FORMAT_ARGB8888,
+            },
+        };
+        assert!(proxy.attach_capture_frame(overflow).is_err());
     }
 }

@@ -63,21 +63,51 @@ impl From<io::Error> for TokenError {
     }
 }
 
-/// The name rule: an absolute unix path (local runs, the compositor under Wine
-/// maps it through `Z:`), or a Windows section name. Nothing that could escape a
-/// path or a namespace in a way the two openers do not already allow.
-pub fn name_ok(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_NAME
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-./\\".contains(&b))
-        && !name.contains("..")
+fn safe_component(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        && !s.contains("..")
 }
 
-/// A fence record's name: the section rule, and a basename that starts with
-/// `sv-fence-`, so that a token cannot make a consumer open any other object
-/// as a record.
+/// Strict shared-allocation name rule for Wayland dma-buf / compositor import:
+/// only `sv-drm` / `sv-gpu-server` namespaces (`Local\sv-shared-*`,
+/// `Local\sv-tex-*`, `/dev/shm/sv-shared-*`, POSIX shm `/sv-shared-*`, and
+/// macOS IOSurface `ios.*` / `sv-iosurface.*`). Never arbitrary host paths.
+pub fn shared_name_ok(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME {
+        return false;
+    }
+    name.strip_prefix("Local\\sv-shared-").is_some_and(safe_component)
+        || name.strip_prefix("Local\\sv-tex-").is_some_and(safe_component)
+        || name.strip_prefix("/dev/shm/sv-shared-").is_some_and(safe_component)
+        || name.strip_prefix("/sv-shared-").is_some_and(safe_component)
+        || name.strip_prefix("ios.").is_some_and(safe_component)
+        || name.strip_prefix("sv-iosurface.").is_some_and(safe_component)
+}
+
+/// The token name rule: an authorized `sv-drm` shared-memory, texture,
+/// IOSurface, or PRIME token namespace. Rejects arbitrary host paths such as
+/// `/etc/passwd`, user directories, or path traversal.
+pub fn name_ok(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME {
+        return false;
+    }
+    shared_name_ok(name)
+        || name.strip_prefix("/dev/shm/sv-").is_some_and(safe_component)
+        || name.strip_prefix("/sv-").is_some_and(safe_component)
+        || name.strip_prefix("/tmp/sv-").is_some_and(safe_component)
+}
+
+/// A fence record's name: restricted to authorized `sv-fence-*` namespaces
+/// (`Local\sv-fence-*`, `/dev/shm/sv-fence-*`, or POSIX shm `/sv-fence-*`),
+/// so that a token cannot make a consumer open any other object or path.
 pub fn record_name_ok(name: &str) -> bool {
-    name_ok(name) && name.rsplit(['/', '\\']).next().is_some_and(|b| b.starts_with("sv-fence-"))
+    if name.is_empty() || name.len() > MAX_NAME {
+        return false;
+    }
+    name.strip_prefix("Local\\sv-fence-").is_some_and(safe_component)
+        || name.strip_prefix("/dev/shm/sv-fence-").is_some_and(safe_component)
+        || name.strip_prefix("/sv-fence-").is_some_and(safe_component)
 }
 
 impl Token {

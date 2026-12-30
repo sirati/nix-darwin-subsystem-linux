@@ -2,8 +2,17 @@
 //! wiring `hypercage-fuse` (ABI 7.45–7.48) directly into `hypercage-kernel`.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::fs::{DirBuilder, File, Permissions};
+use std::io;
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hypercage_abi::errno::{EFAULT, EINVAL, ENOTCONN, ENOTTY};
 use hypercage_abi::structs::LinuxStat;
@@ -11,7 +20,11 @@ use hypercage_fuse::abi::{
     FuseAttr, FuseIoUringCmd, FuseUringCmdReq, FuseUringReqHeader,
     FUSE_URING_ENT_FLAG_BUFPOOL_SLOT,
 };
-use hypercage_fuse::{FuseBroker, FuseTransport, FuseVfs, FuseVfsConfig, PassthroughTable};
+use hypercage_fuse::{
+    errno as fuse_errno, FuseBroker, FuseError, FuseResult, FuseTransport, FuseVfs, FuseVfsConfig,
+    PassthroughTable, RemoteFuseClient, RemoteFuseServer, UnixAncillaryConnector,
+    UnixAncillaryTransport,
+};
 use hypercage_uring::{IoUringEngine, IoUringSqe, RingMemory};
 
 use crate::virtfs::{VirtualCharDevice, VirtualDeviceFactory};
@@ -28,11 +41,21 @@ pub struct FuseCharDevice {
 
 impl FuseCharDevice {
     /// Construct a fresh `/dev/fuse` session handle backed by its own transport,
-    /// passthrough backing table, and `FuseVfs` instance.
+    /// `RLIMIT_NOFILE`-scaled passthrough backing table, and `FuseVfs` instance.
     pub fn new_session() -> Self {
+        let (cur_nofile, _) = hypercage_container::host_nofile_limits();
+        Self::new_session_with_nofile(cur_nofile)
+    }
+
+    /// Construct a fresh `/dev/fuse` session handle with an explicit `RLIMIT_NOFILE`
+    /// budget for its process-scaled [`PassthroughTable`].
+    pub fn new_session_with_nofile(rlimit_nofile: u64) -> Self {
         let config = FuseVfsConfig::default();
         let transport = Arc::new(FuseTransport::new());
-        let passthrough = Arc::new(PassthroughTable::new(config.max_stack_depth));
+        let passthrough = Arc::new(PassthroughTable::from_rlimit_nofile(
+            config.max_stack_depth,
+            rlimit_nofile,
+        ));
         let vfs = Arc::new(FuseVfs::new(
             Arc::clone(&transport),
             Arc::clone(&passthrough),
@@ -288,4 +311,497 @@ pub fn exec_fuse_uring_cmd(
     }
 
     0
+}
+
+// ---------------------------------------------------------------------------
+// Tier-1-Backed Pure-Safe `UnixAncillaryTransport` & Per-Mount `DaemonSocket`
+// ---------------------------------------------------------------------------
+
+fn map_unix_io_error(err: io::Error) -> FuseError {
+    match err.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::ConnectionRefused => FuseError::Aborted,
+        _ => {
+            if let Some(raw) = err.raw_os_error() {
+                if matches!(raw, 32 | 53 | 54 | 57 | 61 | 103 | 104 | 107 | 111) {
+                    return FuseError::Aborted;
+                }
+            }
+            FuseError::from(err)
+        }
+    }
+}
+
+/// Pure-safe `AF_UNIX` + `SCM_RIGHTS` transport delegating raw `sendmsg`/`recvmsg`
+/// syscalls to Tier-1 `hypercage-sys` (via `hypercage-container::{send_frame, recv_frame}`).
+pub struct HostUnixAncillaryTransport {
+    stream: UnixStream,
+}
+
+impl HostUnixAncillaryTransport {
+    pub fn new(stream: UnixStream) -> Self {
+        Self { stream }
+    }
+
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let (a, b) = UnixStream::pair()?;
+        Ok((Self { stream: a }, Self { stream: b }))
+    }
+}
+
+impl UnixAncillaryTransport for HostUnixAncillaryTransport {
+    fn send_frame(&self, payload: &[u8], file: Option<&File>) -> FuseResult<()> {
+        let fd_slice: [i32; 1];
+        let fds: &[i32] = if let Some(f) = file {
+            fd_slice = [f.as_raw_fd()];
+            &fd_slice
+        } else {
+            &[]
+        };
+        hypercage_container::send_frame(self.stream.as_raw_fd(), payload, fds)
+            .map_err(map_unix_io_error)
+    }
+
+    fn recv_frame(&self) -> FuseResult<(Vec<u8>, Option<File>)> {
+        let (payload, mut files) =
+            hypercage_container::recv_frame_with_max_fds(self.stream.as_raw_fd(), 1)
+                .map_err(map_unix_io_error)?;
+        if files.len() > 1 {
+            drop(files);
+            return Err(FuseError::Errno(fuse_errno::EINVAL));
+        }
+        let file = files.pop();
+        if let Some(ref f) = file {
+            let meta = f.metadata().map_err(FuseError::from)?;
+            if !meta.is_file() {
+                return Err(FuseError::Errno(fuse_errno::EINVAL));
+            }
+        }
+        Ok((payload, file))
+    }
+
+    fn shutdown(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// Pure-safe peer-UID-verified `AF_UNIX` connector for decentralized FUSE `DaemonSocket` mounts.
+#[derive(Debug, Clone, Copy)]
+pub struct HostUnixAncillaryConnector {
+    expected_uid: u32,
+}
+
+impl HostUnixAncillaryConnector {
+    pub fn new(expected_uid: u32) -> Self {
+        Self { expected_uid }
+    }
+
+    pub fn new_current_user() -> Self {
+        let (euid, _) = hypercage_container::host_euid_egid();
+        Self { expected_uid: euid }
+    }
+}
+
+impl UnixAncillaryConnector for HostUnixAncillaryConnector {
+    fn connect(&self, socket_path: &Path) -> FuseResult<Arc<dyn UnixAncillaryTransport>> {
+        let stream = UnixStream::connect(socket_path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => FuseError::Aborted,
+            _ => map_unix_io_error(e),
+        })?;
+        let cred = hypercage_container::unix_get_peercred(stream.as_raw_fd());
+        hypercage_container::verify_peer_uid(self.expected_uid, cred)
+            .map_err(|_| FuseError::Errno(fuse_errno::EPERM))?;
+        Ok(Arc::new(HostUnixAncillaryTransport::new(stream)))
+    }
+}
+
+/// Verify that `dir` is an existing non-symlink `0o700` directory owned by `host_euid`.
+pub fn ensure_verified_fuse_socket_dir(dir: &Path) -> io::Result<PathBuf> {
+    let (host_euid, _) = hypercage_container::host_euid_egid();
+    if !dir.exists() {
+        DirBuilder::new().mode(0o700).create(dir)?;
+        let _ = std::fs::set_permissions(dir, Permissions::from_mode(0o700));
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_dir() || meta.uid() != host_euid || (meta.mode() & 0o077) != 0 {
+        return Err(io::Error::from_raw_os_error(hypercage_abi::errno::EPERM));
+    }
+    Ok(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+}
+
+/// Allocate a fresh `0o700` UID-verified runtime directory for per-mount FUSE daemon sockets.
+/// Kept short (< 60 bytes) to respect Darwin's 104-byte `sockaddr_un.sun_path` limit.
+pub fn create_private_fuse_socket_dir() -> io::Result<PathBuf> {
+    static NEXT_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    let (host_euid, _) = hypercage_container::host_euid_egid();
+    let base = Path::new("/tmp");
+    for _ in 0..32 {
+        let seq = NEXT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let nonce = (now_ns ^ ((pid as u64) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            & 0xFFFF_FFFF;
+        let candidate = base.join(format!(".hc-fd-{pid}-{seq}-{nonce:08x}"));
+        match DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => {
+                let _ = std::fs::set_permissions(&candidate, Permissions::from_mode(0o700));
+                let meta = match std::fs::symlink_metadata(&candidate) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        let _ = std::fs::remove_dir(&candidate);
+                        continue;
+                    }
+                };
+                let ft = meta.file_type();
+                if ft.is_symlink()
+                    || !ft.is_dir()
+                    || meta.uid() != host_euid
+                    || (meta.mode() & 0o077) != 0
+                {
+                    if !ft.is_symlink() && ft.is_dir() {
+                        let _ = std::fs::remove_dir(&candidate);
+                    }
+                    continue;
+                }
+                return Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate private FUSE socket directory",
+    ))
+}
+
+/// Maximum concurrent remote client connections accepted by a single
+/// [`FuseDaemonSocketListener`] before excess connections are closed immediately.
+pub const MAX_FUSE_DAEMON_CONNS: usize = 64;
+
+/// Default per-client read/write socket timeout on accepted [`FuseDaemonSocketListener`]
+/// connections so stalled half-header Slowloris clients cannot pin worker threads indefinitely.
+pub const FUSE_DAEMON_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct ConnSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnSlotGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>, max_conns: usize) -> Option<Self> {
+        let mut cur = active.load(Ordering::Acquire);
+        loop {
+            if cur >= max_conns {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Active per-mount `AF_UNIX` listener owned by a FUSE daemon VMM process.
+///
+/// Serves remote clients directly from the daemon's local [`FuseTransport`] and
+/// [`PassthroughTable`], sending `SCM_RIGHTS` backing FDs directly from daemon to
+/// client with zero central broker backing FDs.
+pub struct FuseDaemonSocketListener {
+    socket_path: PathBuf,
+    server: Arc<RemoteFuseServer>,
+    stop: Arc<AtomicBool>,
+    active_conn_count: Arc<AtomicUsize>,
+    active_conns: Arc<Mutex<Vec<Weak<HostUnixAncillaryTransport>>>>,
+    accept_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl FuseDaemonSocketListener {
+    /// Bind a `0o600` per-mount `AF_UNIX` socket inside the `0o700` UID-verified
+    /// `socket_dir` and start serving `SO_PEERCRED`-verified remote clients.
+    pub fn bind(
+        socket_dir: &Path,
+        mountpoint: &str,
+        transport: Arc<FuseTransport>,
+        passthrough: Arc<PassthroughTable>,
+        vfs: &FuseVfs,
+    ) -> io::Result<Self> {
+        Self::bind_with_limits(
+            socket_dir,
+            mountpoint,
+            transport,
+            passthrough,
+            vfs,
+            MAX_FUSE_DAEMON_CONNS,
+            FUSE_DAEMON_CLIENT_IO_TIMEOUT,
+        )
+    }
+
+    /// Bind a per-mount `AF_UNIX` socket with explicit concurrent-connection cap and
+    /// per-client socket I/O timeout.
+    pub fn bind_with_limits(
+        socket_dir: &Path,
+        mountpoint: &str,
+        transport: Arc<FuseTransport>,
+        passthrough: Arc<PassthroughTable>,
+        vfs: &FuseVfs,
+        max_conns: usize,
+        io_timeout: Duration,
+    ) -> io::Result<Self> {
+        static NEXT_SOCK_SEQ: AtomicU64 = AtomicU64::new(1);
+        let verified_dir = ensure_verified_fuse_socket_dir(socket_dir)?;
+        let (host_euid, _) = hypercage_container::host_euid_egid();
+
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in mountpoint.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let seq = NEXT_SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let socket_path = verified_dir.join(format!("m-{seq}-{:08x}.sock", h as u32));
+        if socket_path.exists() {
+            let _ = std::fs::remove_file(&socket_path);
+        }
+
+        let listener = UnixListener::bind(&socket_path)?;
+        std::fs::set_permissions(&socket_path, Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+
+        let server = Arc::new(RemoteFuseServer::new(transport, passthrough));
+        if let Some(raw_init) = vfs.raw_init_reply() {
+            server.seed_init_reply(raw_init);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_conn_count = Arc::new(AtomicUsize::new(0));
+        let active_conns: Arc<Mutex<Vec<Weak<HostUnixAncillaryTransport>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        let srv_bg = Arc::clone(&server);
+        let stop_bg = Arc::clone(&stop);
+        let count_bg = Arc::clone(&active_conn_count);
+        let conns_bg = Arc::clone(&active_conns);
+        let max_conns = max_conns.max(1);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) && !srv_bg.is_shutdown() {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stream.set_nonblocking(false).is_err() {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            continue;
+                        }
+                        let cred = hypercage_container::unix_get_peercred(stream.as_raw_fd());
+                        if hypercage_container::verify_peer_uid(host_euid, cred).is_err() {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            continue;
+                        }
+                        let Some(slot_guard) = ConnSlotGuard::try_acquire(&count_bg, max_conns)
+                        else {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            drop(stream);
+                            continue;
+                        };
+                        if stream.set_read_timeout(Some(io_timeout)).is_err()
+                            || stream.set_write_timeout(Some(io_timeout)).is_err()
+                        {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            drop(slot_guard);
+                            continue;
+                        }
+                        let conn = Arc::new(HostUnixAncillaryTransport::new(stream));
+                        {
+                            let mut list = conns_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            list.retain(|w| w.strong_count() > 0);
+                            list.push(Arc::downgrade(&conn));
+                        }
+                        let srv_conn = Arc::clone(&srv_bg);
+                        let spawn_res = thread::Builder::new()
+                            .name("hc-fuse-conn".to_string())
+                            .spawn(move || {
+                                let _guard = slot_guard;
+                                srv_conn.serve_connection(conn);
+                            });
+                        if spawn_res.is_err() {
+                            // `slot_guard` was moved into the closure and dropped on spawn error.
+                            continue;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            // Wake any remaining remote clients immediately on server exit.
+            let mut list = conns_bg.lock().unwrap_or_else(|e| e.into_inner());
+            for weak in list.drain(..) {
+                if let Some(c) = weak.upgrade() {
+                    c.shutdown();
+                }
+            }
+        });
+
+        Ok(Self {
+            socket_path,
+            server,
+            stop,
+            active_conn_count,
+            active_conns,
+            accept_thread: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn active_connection_count(&self) -> usize {
+        self.active_conn_count.load(Ordering::Acquire)
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn server(&self) -> &Arc<RemoteFuseServer> {
+        &self.server
+    }
+
+    /// Stop accepting new clients, shut down active client connections immediately
+    /// (causing remote clients to receive `-ENOTCONN`), and remove the socket file.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.server.shutdown();
+        {
+            let mut list = self.active_conns.lock().unwrap_or_else(|e| e.into_inner());
+            for weak in list.drain(..) {
+                if let Some(c) = weak.upgrade() {
+                    c.shutdown();
+                }
+            }
+        }
+        if let Some(handle) = self
+            .accept_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for FuseDaemonSocketListener {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Connect to a remote per-mount FUSE daemon `AF_UNIX` socket (verifying peer UID)
+/// and attach it to `broker` as a decentralized `DaemonSocket` mount.
+pub fn attach_remote_fuse_mount(
+    broker: &FuseBroker,
+    mountpoint: &str,
+    socket_path: PathBuf,
+    flags: u32,
+) -> FuseResult<Arc<FuseVfs>> {
+    let connector = HostUnixAncillaryConnector::new_current_user();
+    let client = Arc::new(RemoteFuseClient::connect(socket_path.clone(), &connector)?);
+    broker.mount_daemon_socket(
+        mountpoint,
+        socket_path,
+        flags,
+        client,
+        FuseVfsConfig::default(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn fuse_daemon_socket_listener_caps_connections_and_times_out_slowloris() {
+        let sock_dir = create_private_fuse_socket_dir().expect("private socket dir");
+        let transport = Arc::new(FuseTransport::new());
+        let passthrough = Arc::new(PassthroughTable::new(2));
+        let vfs = FuseVfs::new(
+            Arc::clone(&transport),
+            Arc::clone(&passthrough),
+            FuseVfsConfig::default(),
+        );
+
+        let listener = FuseDaemonSocketListener::bind_with_limits(
+            &sock_dir,
+            "/mnt/p2_1_test",
+            Arc::clone(&transport),
+            Arc::clone(&passthrough),
+            &vfs,
+            2,
+            Duration::from_millis(200),
+        )
+        .expect("bind listener with limits");
+
+        // Open 2 stalled half-header Slowloris clients (filling max_conns = 2).
+        let mut slow1 = UnixStream::connect(listener.socket_path()).unwrap();
+        let mut slow2 = UnixStream::connect(listener.socket_path()).unwrap();
+        slow1.write_all(&[0x04, 0x00]).unwrap();
+        slow2.write_all(&[0x04, 0x00]).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while listener.active_connection_count() < 2 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(listener.active_connection_count(), 2);
+
+        // 3rd excess connection must be closed immediately by the listener without exceeding cap.
+        let mut excess = UnixStream::connect(listener.socket_path()).unwrap();
+        excess
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut probe = [0u8; 1];
+        let n = excess.read(&mut probe).unwrap_or(0);
+        assert_eq!(n, 0, "excess connection above cap must be closed immediately");
+        assert!(listener.active_connection_count() <= 2);
+
+        // Wait for the 200ms per-client read timeout to evict both Slowloris threads cleanly.
+        let evict_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while listener.active_connection_count() > 0 && std::time::Instant::now() < evict_deadline
+        {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            listener.active_connection_count(),
+            0,
+            "stalled half-header clients must time out and release connection slots"
+        );
+
+        drop(slow1);
+        drop(slow2);
+        listener.stop();
+        transport.abort();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
 }

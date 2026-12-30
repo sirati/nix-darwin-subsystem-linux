@@ -30,6 +30,11 @@ int main(void) {
     int fd=mkstemp(path);assert(fd>=0);assert(!unlink(path));assert(!ftruncate(fd,16384));
     mapping=mmap(NULL,16384,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);assert(mapping!=MAP_FAILED);
     char in[64]="metadata",out[64];
+    /* Zero-length succeeds; NULL and pointer-wrap lengths fail cleanly. */
+    assert(!hl_wc_copy(NULL,NULL,0));
+    assert(hl_wc_copy(NULL,in,sizeof(in))==-1);
+    assert(hl_wc_copy(out,NULL,sizeof(in))==-1);
+    assert(hl_wc_copy(out,in,UINTPTR_MAX)==-1);
     void *second=mmap(NULL,16384,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);assert(second!=MAP_FAILED);
     assert(!hl_wc_copy(mapping,in,sizeof(in)));assert(!hl_wc_copy(out,mapping,sizeof(out)));
     char disk[64];assert(pread(fd,disk,sizeof(disk),0)==sizeof(disk));

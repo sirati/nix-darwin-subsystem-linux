@@ -17,6 +17,8 @@ use hypercage_abi::errno::{EBADF, EINVAL, EIO, EMSGSIZE, EPERM};
 
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 pub const MAX_FDS_PER_MSG: usize = 64;
+const MAX_MANAGER_REPLY_FDS: usize = 16;
+pub const MAX_LIST_BINDS: usize = 4096;
 
 // Exact opcodes matching `crates/wc-hl-container/src/protocol.rs`.
 pub const OP_REGISTER: u16 = 1;
@@ -317,20 +319,33 @@ pub fn send_frame(sock: i32, payload: &[u8], fds: &[i32]) -> io::Result<()> {
 }
 
 /// Receive one length-prefixed `wc-hl-manager` frame and any `SCM_RIGHTS` FDs
-/// attached to its 4-byte header.
-pub fn recv_frame(sock: i32) -> io::Result<(Vec<u8>, Vec<File>)> {
+/// attached to its 4-byte header, enforcing a strict `max_fds` cap, rejecting
+/// `MSG_CTRUNC` immediately, and forbidding `SCM_RIGHTS` FDs on payload
+/// continuation chunks.
+pub fn recv_frame_with_max_fds(sock: i32, max_fds: usize) -> io::Result<(Vec<u8>, Vec<File>)> {
     if sock < 0 {
         return Err(io::Error::from_raw_os_error(EBADF));
     }
+    let fd_cap = max_fds.min(MAX_FDS_PER_MSG);
     let mut hdr = [0u8; 4];
     let mut fds = Vec::new();
     let mut off = 0usize;
     while off < hdr.len() {
-        let (n, _trunc, rx_fds, _cred) =
+        let (n, trunc, rx_fds, _cred) =
             hypercage_sys::unix_recvmsg_ancillary(sock, &mut hdr[off..], 0)
                 .map_err(io::Error::from_raw_os_error)?;
+        if trunc {
+            drop(rx_fds);
+            drop(fds);
+            return Err(io::Error::from_raw_os_error(EMSGSIZE));
+        }
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if fds.len().saturating_add(rx_fds.len()) > fd_cap {
+            drop(rx_fds);
+            drop(fds);
+            return Err(io::Error::from_raw_os_error(EINVAL));
         }
         fds.extend(rx_fds);
         off += n;
@@ -339,22 +354,41 @@ pub fn recv_frame(sock: i32) -> io::Result<(Vec<u8>, Vec<File>)> {
     if len > MAX_FRAME_LEN {
         return Err(io::Error::from_raw_os_error(EMSGSIZE));
     }
-    let mut payload = vec![0u8; len];
-    let mut pos = 0usize;
-    while pos < len {
-        let (n, _trunc, rx_fds, _cred) =
-            hypercage_sys::unix_recvmsg_ancillary(sock, &mut payload[pos..], 0)
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut payload = Vec::with_capacity(len.min(CHUNK_BYTES));
+    let mut chunk = [0u8; CHUNK_BYTES];
+    let mut remaining = len;
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        let (n, trunc, rx_fds, _cred) =
+            hypercage_sys::unix_recvmsg_ancillary(sock, &mut chunk[..to_read], 0)
                 .map_err(io::Error::from_raw_os_error)?;
+        if trunc {
+            drop(rx_fds);
+            drop(fds);
+            return Err(io::Error::from_raw_os_error(EMSGSIZE));
+        }
+        if !rx_fds.is_empty() {
+            drop(rx_fds);
+            drop(fds);
+            return Err(io::Error::from_raw_os_error(EINVAL));
+        }
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated frame",
             ));
         }
-        fds.extend(rx_fds);
-        pos += n;
+        payload.extend_from_slice(&chunk[..n]);
+        remaining -= n;
     }
     Ok((payload, fds))
+}
+
+/// Receive one length-prefixed `wc-hl-manager` frame and any `SCM_RIGHTS` FDs
+/// attached to its 4-byte header.
+pub fn recv_frame(sock: i32) -> io::Result<(Vec<u8>, Vec<File>)> {
+    recv_frame_with_max_fds(sock, MAX_FDS_PER_MSG)
 }
 
 /// Direct pure-safe RPC client for `wc-hl-manager` (`HL_CONTAINER_SOCKET`).
@@ -362,18 +396,21 @@ pub struct ManagerClient {
     stream: UnixStream,
 }
 
+/// Verify that `SO_PEERCRED` succeeded and matches `expected_uid` (fail closed).
+pub fn verify_peer_uid(expected_uid: u32, peercred: Option<(i32, u32, u32)>) -> io::Result<()> {
+    match peercred {
+        Some((_pid, peer_uid, _gid)) if peer_uid == expected_uid => Ok(()),
+        _ => Err(io::Error::from_raw_os_error(EPERM)),
+    }
+}
+
 impl ManagerClient {
-    /// Connect to a `wc-hl-manager` Unix socket and optionally verify `peer_uid == expected_uid`.
+    /// Connect to a `wc-hl-manager` Unix socket and optionally verify `peer_uid == expected_uid`
+    /// (failing closed with `EPERM` when `SO_PEERCRED` is unavailable or mismatched).
     pub fn connect(socket_path: &Path, expected_uid: Option<u32>) -> io::Result<Self> {
         let stream = UnixStream::connect(socket_path)?;
         if let Some(uid) = expected_uid {
-            if let Some((_pid, peer_uid, _gid)) =
-                hypercage_sys::unix_get_peercred(stream.as_raw_fd())
-            {
-                if peer_uid != uid {
-                    return Err(io::Error::from_raw_os_error(EPERM));
-                }
-            }
+            verify_peer_uid(uid, hypercage_sys::unix_get_peercred(stream.as_raw_fd()))?;
         }
         Ok(Self { stream })
     }
@@ -403,8 +440,8 @@ impl ManagerClient {
         let sock = self.stream.as_raw_fd();
         send_frame(sock, &enc.finish(), send_fds)
             .map_err(|e| -e.raw_os_error().unwrap_or(EIO))?;
-        let (raw, fds) =
-            recv_frame(sock).map_err(|e| -e.raw_os_error().unwrap_or(EIO))?;
+        let (raw, fds) = recv_frame_with_max_fds(sock, MAX_MANAGER_REPLY_FDS)
+            .map_err(|e| -e.raw_os_error().unwrap_or(EIO))?;
         let mut dec = Decoder::new(&raw);
         let status = dec.i32()?;
         let body = dec.bytes()?.to_vec();
@@ -519,7 +556,7 @@ impl ManagerClient {
         let (body, _) = self.call(OP_LIST_BINDS, |e| e.i32(vpid))?;
         let mut dec = Decoder::new(&body);
         let n = dec.u32()? as usize;
-        if n > 1024 {
+        if n > MAX_LIST_BINDS {
             return Err(-EINVAL);
         }
         let mut out = Vec::with_capacity(n);
@@ -642,5 +679,85 @@ mod tests {
         let watch_fd = client.cgroup_watch("/system.slice/cgroup.events").unwrap();
         assert!(watch_fd.as_raw_fd() >= 0);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn manager_client_peercred_fails_closed_on_missing_or_mismatched_uid() {
+        let uid = hypercage_sys::host_euid_egid().0;
+        assert!(verify_peer_uid(uid, Some((123, uid, 0))).is_ok());
+
+        let missing = verify_peer_uid(uid, None).unwrap_err();
+        assert_eq!(missing.raw_os_error(), Some(EPERM));
+
+        let wrong_uid = uid.wrapping_add(1);
+        let mismatch = verify_peer_uid(uid, Some((123, wrong_uid, 0))).unwrap_err();
+        assert_eq!(mismatch.raw_os_error(), Some(EPERM));
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "hc_mgr_peercred_{}_{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind test sock");
+        let accept_t = thread::spawn(move || {
+            let _c1 = listener.accept();
+            let _c2 = listener.accept();
+        });
+
+        let ok_client = ManagerClient::connect(&sock_path, Some(uid));
+        assert!(ok_client.is_ok(), "matching UID should connect");
+
+        let err = ManagerClient::connect(&sock_path, Some(wrong_uid))
+            .err()
+            .expect("mismatched UID must fail closed");
+        assert_eq!(err.raw_os_error(), Some(EPERM));
+
+        let _ = accept_t.join();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn recv_frame_forbids_continuation_chunk_fds_and_enforces_max_fds() {
+        // 1. Continuation-chunk SCM_RIGHTS FD injection must be rejected immediately mid-stream.
+        let (tx, rx) = UnixStream::pair().expect("unix pair");
+        let (dummy_a, _dummy_b) = UnixStream::pair().expect("dummy pair");
+        let sender = thread::spawn(move || {
+            let hdr = (8u32).to_le_bytes();
+            hypercage_sys::unix_sendmsg_fds(tx.as_raw_fd(), &hdr, &[], 0).unwrap();
+            let _ = hypercage_sys::unix_sendmsg_fds(
+                tx.as_raw_fd(),
+                b"12345678",
+                &[dummy_a.as_raw_fd()],
+                0,
+            );
+        });
+        let err = recv_frame_with_max_fds(rx.as_raw_fd(), 4).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(EINVAL));
+        sender.join().unwrap();
+
+        // 2. Exceeding caller's `max_fds` cap on header must be rejected immediately.
+        let (tx2, rx2) = UnixStream::pair().expect("unix pair 2");
+        let (f1, f2) = UnixStream::pair().expect("dummy pair 2");
+        let sender2 = thread::spawn(move || {
+            send_frame(tx2.as_raw_fd(), b"hi", &[f1.as_raw_fd(), f2.as_raw_fd()]).unwrap();
+        });
+        let err2 = recv_frame_with_max_fds(rx2.as_raw_fd(), 1).unwrap_err();
+        assert_eq!(err2.raw_os_error(), Some(EINVAL));
+        sender2.join().unwrap();
+
+        // 3. Valid single-FD frame within `max_fds = 1` succeeds cleanly.
+        let (tx3, rx3) = UnixStream::pair().expect("unix pair 3");
+        let (f3, _f4) = UnixStream::pair().expect("dummy pair 3");
+        let sender3 = thread::spawn(move || {
+            send_frame(tx3.as_raw_fd(), b"ok-payload", &[f3.as_raw_fd()]).unwrap();
+        });
+        let (payload, fds) = recv_frame_with_max_fds(rx3.as_raw_fd(), 1).unwrap();
+        assert_eq!(payload, b"ok-payload");
+        assert_eq!(fds.len(), 1);
+        sender3.join().unwrap();
     }
 }

@@ -224,6 +224,7 @@ impl FutexWaiter {
 pub struct FutexTable {
     queues: Mutex<BTreeMap<u64, Vec<Arc<FutexWaiter>>>>,
     process_exiting: AtomicBool,
+    kicker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for FutexTable {
@@ -237,6 +238,20 @@ impl FutexTable {
         Self {
             queues: Mutex::new(BTreeMap::new()),
             process_exiting: AtomicBool::new(false),
+            kicker: Mutex::new(None),
+        }
+    }
+
+    /// Install an optional backend kicker invoked whenever signals arrive or the
+    /// process exits, waking threads parked inside host-shared `SYS_FUTEX`.
+    pub fn set_kicker(&self, kicker: Arc<dyn Fn() + Send + Sync>) {
+        *self.kicker.lock().unwrap() = Some(kicker);
+    }
+
+    fn invoke_kicker(&self) {
+        let cb = self.kicker.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
         }
     }
 
@@ -262,24 +277,30 @@ impl FutexTable {
     /// Wake all blocked futex waiters so they re-check pending signals (`SIGALRM`, etc.)
     /// without marking them as futex-woken.
     pub fn notify_signals(&self) {
-        let qs = self.queues.lock().unwrap();
-        for list in qs.values() {
-            for w in list {
-                w.notify_signal();
+        {
+            let qs = self.queues.lock().unwrap();
+            for list in qs.values() {
+                for w in list {
+                    w.notify_signal();
+                }
             }
         }
+        self.invoke_kicker();
     }
 
     /// Mark the process as exiting (`exit_group`) and wake all blocked futex waiters.
     pub fn wake_all_for_exit(&self) {
         self.process_exiting.store(true, Ordering::Release);
-        let mut qs = self.queues.lock().unwrap();
-        for list in qs.values_mut() {
-            for w in list.drain(..) {
-                w.wake();
+        {
+            let mut qs = self.queues.lock().unwrap();
+            for list in qs.values_mut() {
+                for w in list.drain(..) {
+                    w.wake();
+                }
             }
+            qs.clear();
         }
-        qs.clear();
+        self.invoke_kicker();
     }
 
     /// `FUTEX_WAIT` / `FUTEX_WAIT_BITSET` with atomic check-and-enqueue under the
@@ -2071,12 +2092,18 @@ impl SignalState {
     }
 }
 
+pub type CpuClockReader = Arc<dyn Fn() -> Option<u128> + Send + Sync>;
+
 struct ArmedPosixTimer {
     deadline: Instant,
     interval: Duration,
     signum: u32,
     sigev_value: u64,
     overrun: Arc<AtomicI32>,
+    /// Optional real CPU-time deadline `(target_cpu_ns, reader)` for
+    /// `CLOCK_PROCESS_CPUTIME_ID` / `CLOCK_THREAD_CPUTIME_ID` POSIX timers so they
+    /// never fire before the target CPU clock actually reaches the armed expiry.
+    cpu_clock: Option<(u128, CpuClockReader)>,
 }
 
 struct AlarmState {
@@ -2275,6 +2302,20 @@ impl AlarmTimer {
                         let mut expired_posix: Vec<i32> = Vec::new();
                         for (&tid, pt) in st.posix_timers.iter_mut() {
                             if now >= pt.deadline {
+                                if let Some((ref mut target_cpu_ns, ref read_cpu)) = pt.cpu_clock {
+                                    if let Some(cur_cpu_ns) = read_cpu() {
+                                        if cur_cpu_ns < *target_cpu_ns {
+                                            let deficit = (*target_cpu_ns - cur_cpu_ns)
+                                                .clamp(200_000, 5_000_000) as u64;
+                                            pt.deadline = now + Duration::from_nanos(deficit);
+                                            continue;
+                                        }
+                                        if !pt.interval.is_zero() {
+                                            *target_cpu_ns = cur_cpu_ns
+                                                .saturating_add(pt.interval.as_nanos());
+                                        }
+                                    }
+                                }
                                 to_send.push(PendingSignal {
                                     signum: pt.signum,
                                     si_code: SI_TIMER,
@@ -2288,7 +2329,7 @@ impl AlarmTimer {
                                     let interval_ns = pt.interval.as_nanos().max(1);
                                     let extra = (late.as_nanos() / interval_ns)
                                         .min(i32::MAX as u128) as i32;
-                                    if extra > 0 {
+                                    if extra > 0 && pt.cpu_clock.is_none() {
                                         let cur = pt.overrun.load(Ordering::Acquire);
                                         pt.overrun.store(cur.saturating_add(extra), Ordering::Release);
                                     }
@@ -2301,6 +2342,9 @@ impl AlarmTimer {
                         }
                         for tid in expired_posix {
                             st.posix_timers.remove(&tid);
+                        }
+                        if to_send.is_empty() {
+                            continue;
                         }
                         drop(st);
                         for sig in to_send {
@@ -2418,6 +2462,7 @@ impl AlarmTimer {
     }
 
     /// Arm or cancel a POSIX interval timer (`timer_settime`) for signal delivery.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_posix_timer(
         &self,
         timer_id: i32,
@@ -2426,6 +2471,7 @@ impl AlarmTimer {
         signum: u32,
         sigev_value: u64,
         overrun: Arc<AtomicI32>,
+        cpu_clock: Option<(u128, CpuClockReader)>,
     ) {
         {
             let (lock, cvar) = &*self.inner;
@@ -2439,6 +2485,7 @@ impl AlarmTimer {
                         signum,
                         sigev_value,
                         overrun,
+                        cpu_clock,
                     },
                 );
             } else {

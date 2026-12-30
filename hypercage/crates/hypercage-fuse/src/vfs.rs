@@ -12,6 +12,8 @@
 //!    with transparent fallback to classic `/dev/fuse`.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -33,8 +35,8 @@ use crate::abi::{
     FUSE_WRITEBACK_CACHE, FUSE_WRITE_CACHE,
 };
 use crate::cache::{DentryLookup, FuseCache};
-use crate::passthrough::{BackingFile, PassthroughTable};
-use crate::transport::{FuseTransport, RoundTripSnapshot};
+use crate::passthrough::{BackingFile, PassthroughTable, StdBackingFile};
+use crate::transport::{FuseTransport, RemoteFuseClient, ReplyData, RoundTripSnapshot};
 use crate::{errno, FuseError, FuseResult};
 
 /// Linux `O_CREAT` flag (used for `open_atomic` fallback when daemon < 7.48 or returns `ENOSYS`).
@@ -156,6 +158,11 @@ pub struct OpenFileHandle {
     pub flags: u32,
     pub open_flags: u32,
     pub synthetic_no_open: bool,
+    /// Set when `FOPEN_PASSTHROUGH` was handed off ephemerally directly to the client
+    /// (zero backing FDs retained in [`FuseVfs`] or [`PassthroughTable`]).
+    pub client_passthrough_only: bool,
+    client_backing_id: Option<i32>,
+    passthrough_in_table: bool,
     passthrough: Option<(i32, Arc<dyn BackingFile>)>,
 }
 
@@ -167,6 +174,7 @@ impl std::fmt::Debug for OpenFileHandle {
             .field("flags", &self.flags)
             .field("open_flags", &self.open_flags)
             .field("synthetic_no_open", &self.synthetic_no_open)
+            .field("client_passthrough_only", &self.client_passthrough_only)
             .field("passthrough_backing_id", &self.backing_id())
             .finish()
     }
@@ -174,14 +182,23 @@ impl std::fmt::Debug for OpenFileHandle {
 
 impl OpenFileHandle {
     pub fn is_passthrough(&self) -> bool {
+        self.passthrough.is_some() || self.client_passthrough_only
+    }
+
+    /// Returns `true` when this handle holds an in-process [`BackingFile`] directly
+    /// (as opposed to `client_passthrough_only`, where only the client holds the host FD).
+    pub fn has_local_backing(&self) -> bool {
         self.passthrough.is_some()
     }
 
     pub fn backing_id(&self) -> Option<i32> {
-        self.passthrough.as_ref().map(|(id, _)| *id)
+        self.passthrough
+            .as_ref()
+            .map(|(id, _)| *id)
+            .or(self.client_backing_id)
     }
 
-    /// Clone the underlying host `std::fs::File` for a passthrough handle.
+    /// Clone the underlying host `std::fs::File` for an in-process passthrough handle.
     pub fn dup_backing_file(&self) -> Option<std::fs::File> {
         self.passthrough
             .as_ref()
@@ -220,10 +237,12 @@ pub struct DirEntry {
 /// High-level VFS-side FUSE mount session.
 pub struct FuseVfs {
     transport: Arc<FuseTransport>,
+    remote_client: Option<Arc<RemoteFuseClient>>,
     passthrough: Arc<PassthroughTable>,
     cache: Arc<FuseCache>,
     config: FuseVfsConfig,
     session: RwLock<Option<NegotiatedSession>>,
+    raw_init_reply: RwLock<Option<Vec<u8>>>,
     open_atomic_disabled: AtomicBool,
     init_done: Mutex<bool>,
     init_cv: Condvar,
@@ -233,7 +252,8 @@ impl std::fmt::Debug for FuseVfs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FuseVfs")
             .field("session", &*self.session.read().unwrap())
-            .field("aborted", &self.transport.is_aborted())
+            .field("remote", &self.remote_client.is_some())
+            .field("aborted", &self.is_aborted())
             .field("uring_queues", &self.transport.uring_queue_count())
             .finish()
     }
@@ -248,10 +268,35 @@ impl FuseVfs {
     ) -> Self {
         Self {
             transport,
+            remote_client: None,
             passthrough,
             cache: Arc::new(FuseCache::new()),
             config,
             session: RwLock::new(None),
+            raw_init_reply: RwLock::new(None),
+            open_atomic_disabled: AtomicBool::new(false),
+            init_done: Mutex::new(false),
+            init_cv: Condvar::new(),
+        }
+    }
+
+    /// Create a `FuseVfs` targeting a remote per-mount daemon `AF_UNIX` socket via
+    /// [`RemoteFuseClient`]. Holds zero central-broker backing FDs; `FOPEN_PASSTHROUGH`
+    /// replies deliver direct `SCM_RIGHTS` backing files into each client [`OpenFileHandle`].
+    pub fn from_remote_client(client: Arc<RemoteFuseClient>, config: FuseVfsConfig) -> Self {
+        let transport = Arc::new(FuseTransport::new());
+        let passthrough = Arc::new(PassthroughTable::with_max_backing_ids(
+            config.max_stack_depth,
+            0,
+        ));
+        Self {
+            transport,
+            remote_client: Some(client),
+            passthrough,
+            cache: Arc::new(FuseCache::new()),
+            config,
+            session: RwLock::new(None),
+            raw_init_reply: RwLock::new(None),
             open_atomic_disabled: AtomicBool::new(false),
             init_done: Mutex::new(false),
             init_cv: Condvar::new(),
@@ -269,6 +314,22 @@ impl FuseVfs {
         &self.transport
     }
 
+    /// Returns `true` when this `FuseVfs` routes requests over a cross-process
+    /// [`RemoteFuseClient`] (`DaemonSocket`) rather than an in-process [`FuseTransport`].
+    pub fn is_remote(&self) -> bool {
+        self.remote_client.is_some()
+    }
+
+    /// Access the underlying [`RemoteFuseClient`], if this is a `DaemonSocket` session.
+    pub fn remote_client(&self) -> Option<&Arc<RemoteFuseClient>> {
+        self.remote_client.as_ref()
+    }
+
+    /// Raw `FuseInitOut` reply bytes recorded during [`Self::init`], if completed.
+    pub fn raw_init_reply(&self) -> Option<Vec<u8>> {
+        self.raw_init_reply.read().unwrap().clone()
+    }
+
     pub fn passthrough(&self) -> &Arc<PassthroughTable> {
         &self.passthrough
     }
@@ -278,7 +339,15 @@ impl FuseVfs {
     }
 
     pub fn metrics_snapshot(&self) -> RoundTripSnapshot {
-        self.transport.metrics_snapshot()
+        let mut snap = self.transport.metrics_snapshot();
+        if let Some(ref remote) = self.remote_client {
+            let r = remote.metrics_snapshot();
+            snap.total_daemon_requests = snap
+                .total_daemon_requests
+                .saturating_add(r.total_daemon_requests);
+            snap.classic_requests = snap.classic_requests.saturating_add(r.classic_requests);
+        }
+        snap
     }
 
     pub fn negotiated_session(&self) -> Option<NegotiatedSession> {
@@ -290,31 +359,54 @@ impl FuseVfs {
         self.open_atomic_disabled.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when the underlying FUSE transport or remote daemon client has aborted.
+    pub fn is_aborted(&self) -> bool {
+        self.transport.is_aborted()
+            || self
+                .remote_client
+                .as_ref()
+                .is_some_and(|r| r.is_aborted())
+    }
+
     /// Block until `FUSE_INIT` completes, the transport aborts, or `timeout` elapses.
     pub fn wait_for_session(&self, timeout: Duration) -> FuseResult<NegotiatedSession> {
+        if self.is_aborted() {
+            return Err(FuseError::Aborted);
+        }
         if let Some(s) = *self.session.read().unwrap() {
             return Ok(s);
         }
-        let deadline = Instant::now() + timeout;
+        if self.remote_client.is_some() {
+            return self.init();
+        }
+        let deadline = Instant::now().checked_add(timeout);
         let mut guard = self.init_done.lock().unwrap();
         loop {
+            if self.is_aborted() {
+                return Err(FuseError::Aborted);
+            }
             if let Some(s) = *self.session.read().unwrap() {
                 return Ok(s);
             }
-            if self.transport.is_aborted() {
-                return Err(FuseError::Aborted);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(FuseError::TimedOut);
-            }
-            let wait_dur = (deadline - now).min(Duration::from_millis(10));
+            let wait_dur = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(FuseError::TimedOut);
+                    }
+                    (dl - now).min(Duration::from_millis(10))
+                }
+                None => Duration::from_millis(10),
+            };
             let (g, _) = self.init_cv.wait_timeout(guard, wait_dur).unwrap();
             guard = g;
         }
     }
 
     fn require_session(&self) -> FuseResult<NegotiatedSession> {
+        if self.is_aborted() {
+            return Err(FuseError::Aborted);
+        }
         self.session
             .read()
             .unwrap()
@@ -322,7 +414,43 @@ impl FuseVfs {
     }
 
     fn submit_raw(&self, opcode: FuseOpcode, nodeid: u64, payload: Vec<u8>) -> FuseResult<Vec<u8>> {
+        if let Some(ref remote) = self.remote_client {
+            return remote.submit(
+                opcode,
+                nodeid,
+                self.config.default_uid,
+                self.config.default_gid,
+                self.config.default_pid,
+                payload,
+            );
+        }
         self.transport.submit(
+            opcode,
+            nodeid,
+            self.config.default_uid,
+            self.config.default_gid,
+            self.config.default_pid,
+            payload,
+        )
+    }
+
+    fn submit_raw_with_backing(
+        &self,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        payload: Vec<u8>,
+    ) -> FuseResult<ReplyData> {
+        if let Some(ref remote) = self.remote_client {
+            return remote.submit_with_backing(
+                opcode,
+                nodeid,
+                self.config.default_uid,
+                self.config.default_gid,
+                self.config.default_pid,
+                payload,
+            );
+        }
+        self.transport.submit_with_backing(
             opcode,
             nodeid,
             self.config.default_uid,
@@ -428,6 +556,7 @@ impl FuseVfs {
         }
 
         self.open_atomic_disabled.store(false, Ordering::Release);
+        *self.raw_init_reply.write().unwrap() = Some(reply_bytes);
         *self.session.write().unwrap() = Some(session);
         *self.init_done.lock().unwrap() = true;
         self.init_cv.notify_all();
@@ -685,13 +814,14 @@ impl FuseVfs {
     // File Open / Create / 7.48 OpenAtomic
     // -----------------------------------------------------------------------
 
-    fn build_open_handle(
+    fn build_open_handle_with_backing(
         &self,
         session: &NegotiatedSession,
         ino: u64,
         flags: u32,
         open_out: FuseOpenOut,
-    ) -> FuseResult<OpenFileHandle> {
+        backing_file: Option<File>,
+    ) -> FuseResult<(OpenFileHandle, Option<File>)> {
         // Per Linux FUSE semantics, opening an inode without `FOPEN_KEEP_CACHE` invalidates
         // previously cached read pages for that inode.
         if (open_out.open_flags & (FOPEN_KEEP_CACHE | FOPEN_DIRECT_IO)) == 0
@@ -699,24 +829,83 @@ impl FuseVfs {
         {
             self.cache.invalidate_read_cache(ino);
         }
-        let passthrough = if (open_out.open_flags & FOPEN_PASSTHROUGH) != 0
+
+        if (open_out.open_flags & FOPEN_PASSTHROUGH) != 0
             && open_out.backing_id > 0
             && (session.passthrough || session.passthrough_v2)
         {
+            if let Some(file) = backing_file {
+                if self.remote_client.is_some() {
+                    // Direct daemon-to-client `SCM_RIGHTS` passthrough handoff: bind the
+                    // received host `File` directly to this client's `OpenFileHandle` with
+                    // ZERO FDs stored in any central broker or `PassthroughTable`.
+                    let backing: Arc<dyn BackingFile> = Arc::new(StdBackingFile::new(file));
+                    return Ok((
+                        OpenFileHandle {
+                            fh: open_out.fh,
+                            ino,
+                            flags,
+                            open_flags: open_out.open_flags,
+                            synthetic_no_open: false,
+                            client_passthrough_only: false,
+                            client_backing_id: Some(open_out.backing_id),
+                            passthrough_in_table: false,
+                            passthrough: Some((open_out.backing_id, backing)),
+                        },
+                        None,
+                    ));
+                }
+                if !self.passthrough.is_registered(open_out.backing_id) {
+                    drop(file);
+                    return Err(FuseError::Errno(errno::ENOENT));
+                }
+                return Ok((
+                    OpenFileHandle {
+                        fh: open_out.fh,
+                        ino,
+                        flags,
+                        open_flags: open_out.open_flags,
+                        synthetic_no_open: false,
+                        client_passthrough_only: true,
+                        client_backing_id: Some(open_out.backing_id),
+                        passthrough_in_table: false,
+                        passthrough: None,
+                    },
+                    Some(file),
+                ));
+            }
             let file = self.passthrough.attach_open_file(open_out.backing_id)?;
-            Some((open_out.backing_id, file))
-        } else {
-            None
-        };
+            return Ok((
+                OpenFileHandle {
+                    fh: open_out.fh,
+                    ino,
+                    flags,
+                    open_flags: open_out.open_flags,
+                    synthetic_no_open: false,
+                    client_passthrough_only: false,
+                    client_backing_id: None,
+                    passthrough_in_table: true,
+                    passthrough: Some((open_out.backing_id, file)),
+                },
+                None,
+            ));
+        }
 
-        Ok(OpenFileHandle {
-            fh: open_out.fh,
-            ino,
-            flags,
-            open_flags: open_out.open_flags,
-            synthetic_no_open: false,
-            passthrough,
-        })
+        drop(backing_file);
+        Ok((
+            OpenFileHandle {
+                fh: open_out.fh,
+                ino,
+                flags,
+                open_flags: open_out.open_flags,
+                synthetic_no_open: false,
+                client_passthrough_only: false,
+                client_backing_id: None,
+                passthrough_in_table: false,
+                passthrough: None,
+            },
+            None,
+        ))
     }
 
     /// Open an existing inode.
@@ -724,6 +913,16 @@ impl FuseVfs {
     /// Executes with **0 round-trips** when `FUSE_NO_OPEN_SUPPORT` is active or when
     /// 7.48 `FUSE_PER_INODE_NO_OPEN` is negotiated and the inode advertises `FUSE_ATTR_NO_OPEN`.
     pub fn open(&self, ino: u64, flags: u32) -> FuseResult<OpenFileHandle> {
+        self.open_with_backing_fd(ino, flags).map(|(h, _)| h)
+    }
+
+    /// Open an existing inode, returning any ephemeral host passthrough backing [`File`]
+    /// attached by the FUSE daemon without storing it in [`FuseVfs`] or [`PassthroughTable`].
+    pub fn open_with_backing_fd(
+        &self,
+        ino: u64,
+        flags: u32,
+    ) -> FuseResult<(OpenFileHandle, Option<File>)> {
         let session = self.require_session()?;
 
         if session.no_open_support
@@ -741,24 +940,36 @@ impl FuseVfs {
             } else {
                 FOPEN_KEEP_CACHE
             };
-            return Ok(OpenFileHandle {
-                fh: 0,
-                ino,
-                flags,
-                open_flags: synthetic_open_flags,
-                synthetic_no_open: true,
-                passthrough: None,
-            });
+            return Ok((
+                OpenFileHandle {
+                    fh: 0,
+                    ino,
+                    flags,
+                    open_flags: synthetic_open_flags,
+                    synthetic_no_open: true,
+                    client_passthrough_only: false,
+                    client_backing_id: None,
+                    passthrough_in_table: false,
+                    passthrough: None,
+                },
+                None,
+            ));
         }
 
         let req = FuseOpenIn {
             flags,
             open_flags: 0,
         };
-        match self.submit_raw(FuseOpcode::Open, ino, req.to_bytes()) {
+        match self.submit_raw_with_backing(FuseOpcode::Open, ino, req.to_bytes()) {
             Ok(reply) => {
-                let open_out = FuseOpenOut::decode(&reply)?;
-                self.build_open_handle(&session, ino, flags, open_out)
+                let open_out = FuseOpenOut::decode(&reply.bytes)?;
+                self.build_open_handle_with_backing(
+                    &session,
+                    ino,
+                    flags,
+                    open_out,
+                    reply.backing_file,
+                )
             }
             Err(FuseError::Errno(errno::ENOSYS))
                 if self
@@ -778,14 +989,20 @@ impl FuseVfs {
                 } else {
                     FOPEN_KEEP_CACHE
                 };
-                Ok(OpenFileHandle {
-                    fh: 0,
-                    ino,
-                    flags,
-                    open_flags: synthetic_open_flags,
-                    synthetic_no_open: true,
-                    passthrough: None,
-                })
+                Ok((
+                    OpenFileHandle {
+                        fh: 0,
+                        ino,
+                        flags,
+                        open_flags: synthetic_open_flags,
+                        synthetic_no_open: true,
+                        client_passthrough_only: false,
+                        client_backing_id: None,
+                        passthrough_in_table: false,
+                        passthrough: None,
+                    },
+                    None,
+                ))
             }
             Err(e) => Err(e),
         }
@@ -800,6 +1017,20 @@ impl FuseVfs {
         mode: u32,
         umask: u32,
     ) -> FuseResult<(FuseEntryOut, OpenFileHandle)> {
+        self.create_with_backing_fd(parent, name, flags, mode, umask)
+            .map(|(e, h, _)| (e, h))
+    }
+
+    /// Create and open a file atomically via `FUSE_CREATE`, returning any ephemeral host
+    /// passthrough backing [`File`] without storing it in [`FuseVfs`] or [`PassthroughTable`].
+    pub fn create_with_backing_fd(
+        &self,
+        parent: u64,
+        name: &str,
+        flags: u32,
+        mode: u32,
+        umask: u32,
+    ) -> FuseResult<(FuseEntryOut, OpenFileHandle, Option<File>)> {
         let session = self.require_session()?;
         let req = FuseCreateIn {
             flags,
@@ -812,45 +1043,52 @@ impl FuseVfs {
         payload.extend_from_slice(name.as_bytes());
         payload.push(0);
 
-        let reply = self.submit_raw(FuseOpcode::Create, parent, payload)?;
-        if reply.len() < FuseEntryOut::SIZE + FuseOpenOut::SIZE {
+        let reply = self.submit_raw_with_backing(FuseOpcode::Create, parent, payload)?;
+        if reply.bytes.len() < FuseEntryOut::SIZE + FuseOpenOut::SIZE {
             return Err(FuseError::InvalidWire("truncated FUSE_CREATE reply"));
         }
-        let entry = FuseEntryOut::decode(&reply[..FuseEntryOut::SIZE])?;
-        let open_out =
-            FuseOpenOut::decode(&reply[FuseEntryOut::SIZE..FuseEntryOut::SIZE + FuseOpenOut::SIZE])?;
+        let entry = FuseEntryOut::decode(&reply.bytes[..FuseEntryOut::SIZE])?;
+        let open_out = FuseOpenOut::decode(
+            &reply.bytes[FuseEntryOut::SIZE..FuseEntryOut::SIZE + FuseOpenOut::SIZE],
+        )?;
 
         self.cache.insert_entry(parent, name, &entry);
-        let handle = self.build_open_handle(&session, entry.nodeid, flags, open_out)?;
-        Ok((entry, handle))
+        let (handle, backing) = self.build_open_handle_with_backing(
+            &session,
+            entry.nodeid,
+            flags,
+            open_out,
+            reply.backing_file,
+        )?;
+        Ok((entry, handle, backing))
     }
 
-    fn open_atomic_fallback(
+    fn open_atomic_fallback_with_backing(
         &self,
         parent: u64,
         name: &str,
         flags: u32,
         mode: u32,
         umask: u32,
-    ) -> FuseResult<(FuseEntryOut, OpenFileHandle)> {
+    ) -> FuseResult<(FuseEntryOut, OpenFileHandle, Option<File>)> {
         if (flags & O_CREAT) != 0 {
             match self.lookup(parent, name) {
                 Ok(existing) => {
                     if (flags & O_EXCL) != 0 {
                         return Err(FuseError::Errno(errno::EEXIST));
                     }
-                    let handle = self.open(existing.nodeid, flags)?;
-                    return Ok((existing, handle));
+                    let (handle, backing) = self.open_with_backing_fd(existing.nodeid, flags)?;
+                    return Ok((existing, handle, backing));
                 }
                 Err(FuseError::Errno(errno::ENOENT)) => {
-                    return self.create(parent, name, flags, mode, umask);
+                    return self.create_with_backing_fd(parent, name, flags, mode, umask);
                 }
                 Err(e) => return Err(e),
             }
         }
         let entry = self.lookup(parent, name)?;
-        let handle = self.open(entry.nodeid, flags)?;
-        Ok((entry, handle))
+        let (handle, backing) = self.open_with_backing_fd(entry.nodeid, flags)?;
+        Ok((entry, handle, backing))
     }
 
     /// 7.48 `FUSE_OPEN_ATOMIC`: perform lookup + open (or create) in **1 single round-trip**.
@@ -866,9 +1104,23 @@ impl FuseVfs {
         mode: u32,
         umask: u32,
     ) -> FuseResult<(FuseEntryOut, OpenFileHandle)> {
+        self.open_atomic_with_backing_fd(parent, name, flags, mode, umask)
+            .map(|(e, h, _)| (e, h))
+    }
+
+    /// 7.48 `FUSE_OPEN_ATOMIC`, returning any ephemeral host passthrough backing [`File`]
+    /// without storing it in [`FuseVfs`] or [`PassthroughTable`].
+    pub fn open_atomic_with_backing_fd(
+        &self,
+        parent: u64,
+        name: &str,
+        flags: u32,
+        mode: u32,
+        umask: u32,
+    ) -> FuseResult<(FuseEntryOut, OpenFileHandle, Option<File>)> {
         let session = self.require_session()?;
         if !session.open_atomic || self.open_atomic_disabled.load(Ordering::Acquire) {
-            return self.open_atomic_fallback(parent, name, flags, mode, umask);
+            return self.open_atomic_fallback_with_backing(parent, name, flags, mode, umask);
         }
 
         let req = FuseOpenAtomicIn {
@@ -888,19 +1140,25 @@ impl FuseVfs {
             .metrics()
             .open_atomic_calls
             .fetch_add(1, Ordering::Relaxed);
-        match self.submit_raw(FuseOpcode::OpenAtomic, parent, payload) {
+        match self.submit_raw_with_backing(FuseOpcode::OpenAtomic, parent, payload) {
             Ok(reply) => {
-                let out = FuseOpenAtomicOut::decode(&reply)?;
+                let out = FuseOpenAtomicOut::decode(&reply.bytes)?;
                 self.cache.insert_entry(parent, name, &out.entry);
-                let handle = self.build_open_handle(&session, out.entry.nodeid, flags, out.open)?;
-                Ok((out.entry, handle))
+                let (handle, backing) = self.build_open_handle_with_backing(
+                    &session,
+                    out.entry.nodeid,
+                    flags,
+                    out.open,
+                    reply.backing_file,
+                )?;
+                Ok((out.entry, handle, backing))
             }
             Err(FuseError::Errno(errno::ENOSYS)) => {
                 self.open_atomic_disabled.store(true, Ordering::Release);
                 if let Some(ref mut s) = *self.session.write().unwrap() {
                     s.open_atomic = false;
                 }
-                self.open_atomic_fallback(parent, name, flags, mode, umask)
+                self.open_atomic_fallback_with_backing(parent, name, flags, mode, umask)
             }
             Err(e) => Err(e),
         }
@@ -996,7 +1254,7 @@ impl FuseVfs {
 
         // Fast path 2: FUSE_WRITEBACK_CACHE coalescing (0 immediate round-trips).
         if session.writeback_cache && !handle.is_direct_io() {
-            self.cache.writeback_write(handle.ino, offset, data);
+            self.cache.try_writeback_write(handle.ino, offset, data)?;
             self.transport
                 .metrics()
                 .writeback_buffered_writes
@@ -1139,12 +1397,27 @@ impl FuseVfs {
     /// Close an open file handle: flushes dirty writeback data, detaches passthrough
     /// reference count, and sends `FUSE_RELEASE` (unless synthetic no-open).
     pub fn release(&self, handle: OpenFileHandle) -> FuseResult<()> {
-        let session = self.require_session()?;
+        let passthrough_detach = handle
+            .passthrough
+            .as_ref()
+            .filter(|_| handle.passthrough_in_table)
+            .map(|(id, _)| *id);
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(backing_id) = passthrough_detach {
+                    self.passthrough.detach_open_file(backing_id);
+                }
+                return Err(e);
+            }
+        };
         if self.cache.has_dirty_data(handle.ino) {
             self.flush_writeback_for_inode(handle.ino, handle.fh, session.max_write)?;
         }
         if let Some((backing_id, _)) = handle.passthrough {
-            self.passthrough.detach_open_file(backing_id);
+            if handle.passthrough_in_table {
+                self.passthrough.detach_open_file(backing_id);
+            }
         }
         if handle.synthetic_no_open {
             return Ok(());
@@ -1523,6 +1796,16 @@ impl FuseVfs {
     /// Send fire-and-forget `FUSE_FORGET` for `ino`.
     pub fn forget(&self, ino: u64, nlookup: u64) -> FuseResult<()> {
         let req = FuseForgetIn { nlookup };
+        if let Some(ref remote) = self.remote_client {
+            return remote.submit_noreply(
+                FuseOpcode::Forget,
+                ino,
+                self.config.default_uid,
+                self.config.default_gid,
+                self.config.default_pid,
+                req.to_bytes(),
+            );
+        }
         self.transport.submit_noreply(
             FuseOpcode::Forget,
             ino,
@@ -1535,6 +1818,15 @@ impl FuseVfs {
 
     /// Cleanly unmount by sending `FUSE_DESTROY` and aborting the transport.
     pub fn destroy(&self) -> FuseResult<()> {
+        if let Some(ref remote) = self.remote_client {
+            let res = self.submit_raw(FuseOpcode::Destroy, 0, Vec::new());
+            remote.abort();
+            self.transport.abort();
+            return match res {
+                Ok(_) | Err(FuseError::Aborted) => Ok(()),
+                Err(e) => Err(e),
+            };
+        }
         let res = self.submit_raw(FuseOpcode::Destroy, 0, Vec::new());
         self.transport.abort();
         match res {
@@ -1555,8 +1847,12 @@ fn normalize_mount_path(path: &str) -> String {
     }
     let mut parts = Vec::new();
     for seg in trimmed.split('/') {
-        if !seg.is_empty() && seg != "." {
-            parts.push(seg);
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(seg),
         }
     }
     if parts.is_empty() {
@@ -1566,9 +1862,72 @@ fn normalize_mount_path(path: &str) -> String {
     }
 }
 
+/// Serializable metadata describing a decentralized per-daemon FUSE `AF_UNIX` socket mount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuseDaemonMountMeta {
+    pub mountpoint: String,
+    pub socket_path: PathBuf,
+    pub flags: u32,
+}
+
+/// Endpoint backing an entry in [`FuseMountTable`].
+#[derive(Clone)]
+pub enum FuseMountEndpoint {
+    /// Local in-process [`FuseVfs`] session.
+    InProcess(Arc<FuseVfs>),
+    /// Cross-process decentralized daemon `AF_UNIX` endpoint (`RemoteFuseClient` + `SCM_RIGHTS`).
+    DaemonSocket {
+        socket_path: PathBuf,
+        flags: u32,
+        client: Arc<RemoteFuseClient>,
+        vfs: Arc<FuseVfs>,
+    },
+}
+
+impl std::fmt::Debug for FuseMountEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InProcess(vfs) => f.debug_tuple("InProcess").field(vfs).finish(),
+            Self::DaemonSocket {
+                socket_path,
+                flags,
+                client,
+                ..
+            } => f
+                .debug_struct("DaemonSocket")
+                .field("socket_path", socket_path)
+                .field("flags", flags)
+                .field("aborted", &client.is_aborted())
+                .finish(),
+        }
+    }
+}
+
+impl FuseMountEndpoint {
+    /// Access the [`FuseVfs`] facade for this endpoint (transparently works for both
+    /// `InProcess` and `DaemonSocket` mounts).
+    pub fn vfs(&self) -> &Arc<FuseVfs> {
+        match self {
+            Self::InProcess(vfs) => vfs,
+            Self::DaemonSocket { vfs, .. } => vfs,
+        }
+    }
+
+    /// Abort this endpoint immediately (waking in-flight callers with `ENOTCONN`).
+    pub fn abort(&self) {
+        match self {
+            Self::InProcess(vfs) => vfs.transport().abort(),
+            Self::DaemonSocket { client, vfs, .. } => {
+                client.abort();
+                vfs.transport().abort();
+            }
+        }
+    }
+}
+
 /// Thread-safe FUSE mount table keyed by canonical mountpoint path.
 pub struct FuseMountTable {
-    mounts: RwLock<HashMap<String, Arc<FuseVfs>>>,
+    mounts: RwLock<HashMap<String, FuseMountEndpoint>>,
 }
 
 impl Default for FuseMountTable {
@@ -1584,32 +1943,69 @@ impl FuseMountTable {
         }
     }
 
-    /// Register a mounted [`FuseVfs`] at `mountpoint`.
+    /// Register a mounted [`FuseVfs`] at `mountpoint` (`InProcess` endpoint).
     pub fn mount(&self, mountpoint: &str, vfs: Arc<FuseVfs>) -> FuseResult<()> {
+        self.mount_endpoint(mountpoint, FuseMountEndpoint::InProcess(vfs))
+    }
+
+    /// Register a general [`FuseMountEndpoint`] (`InProcess` or `DaemonSocket`) at `mountpoint`.
+    pub fn mount_endpoint(&self, mountpoint: &str, endpoint: FuseMountEndpoint) -> FuseResult<()> {
         let key = normalize_mount_path(mountpoint);
         let mut mounts = self.mounts.write().unwrap();
         if mounts.contains_key(&key) {
             return Err(FuseError::Errno(errno::EBUSY));
         }
-        mounts.insert(key, vfs);
+        mounts.insert(key, endpoint);
         Ok(())
+    }
+
+    /// Register a decentralized cross-process `DaemonSocket` mount backed by `client`.
+    pub fn mount_daemon_socket(
+        &self,
+        mountpoint: &str,
+        socket_path: PathBuf,
+        flags: u32,
+        client: Arc<RemoteFuseClient>,
+        config: FuseVfsConfig,
+    ) -> FuseResult<Arc<FuseVfs>> {
+        let vfs = Arc::new(FuseVfs::from_remote_client(Arc::clone(&client), config));
+        self.mount_endpoint(
+            mountpoint,
+            FuseMountEndpoint::DaemonSocket {
+                socket_path,
+                flags,
+                client,
+                vfs: Arc::clone(&vfs),
+            },
+        )?;
+        Ok(vfs)
     }
 
     /// Unmount `mountpoint`, aborting its transport so any waiters wake immediately.
     pub fn unmount(&self, mountpoint: &str) -> FuseResult<Arc<FuseVfs>> {
         let key = normalize_mount_path(mountpoint);
-        let vfs = self
+        let ep = self
             .mounts
             .write()
             .unwrap()
             .remove(&key)
             .ok_or(FuseError::Errno(errno::ENOENT))?;
-        vfs.transport().abort();
-        Ok(vfs)
+        ep.abort();
+        Ok(Arc::clone(ep.vfs()))
     }
 
-    /// Retrieve the mount directly by canonical mountpoint.
+    /// Retrieve the mount [`FuseVfs`] directly by canonical mountpoint.
     pub fn get(&self, mountpoint: &str) -> Option<Arc<FuseVfs>> {
+        let key = normalize_mount_path(mountpoint);
+        self.mounts
+            .read()
+            .unwrap()
+            .get(&key)
+            .map(|ep| Arc::clone(ep.vfs()))
+    }
+
+    /// Retrieve the full [`FuseMountEndpoint`] by canonical mountpoint.
+    pub fn get_endpoint(&self, mountpoint: &str) -> Option<FuseMountEndpoint> {
         let key = normalize_mount_path(mountpoint);
         self.mounts.read().unwrap().get(&key).cloned()
     }
@@ -1621,6 +2017,26 @@ impl FuseMountTable {
         keys
     }
 
+    /// Return metadata for all mounted `DaemonSocket` endpoints.
+    pub fn daemon_socket_mounts(&self) -> Vec<FuseDaemonMountMeta> {
+        let mounts = self.mounts.read().unwrap();
+        let mut out = Vec::new();
+        for (mp, ep) in mounts.iter() {
+            if let FuseMountEndpoint::DaemonSocket {
+                socket_path, flags, ..
+            } = ep
+            {
+                out.push(FuseDaemonMountMeta {
+                    mountpoint: mp.clone(),
+                    socket_path: socket_path.clone(),
+                    flags: *flags,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
+        out
+    }
+
     /// Resolve a full guest path (e.g. `"/mnt/app/dir/file.txt"`) to the longest-prefix
     /// matching `(Arc<FuseVfs>, relative_path)` pair.
     pub fn resolve(&self, full_path: &str) -> Option<(Arc<FuseVfs>, String)> {
@@ -1628,7 +2044,7 @@ impl FuseMountTable {
         let mounts = self.mounts.read().unwrap();
         let mut best: Option<(&str, &Arc<FuseVfs>, String)> = None;
 
-        for (mp, vfs) in mounts.iter() {
+        for (mp, ep) in mounts.iter() {
             let rel_opt = if mp == "/" {
                 Some(norm.clone())
             } else if norm == *mp {
@@ -1649,7 +2065,7 @@ impl FuseMountTable {
                     Some((best_mp, _, _)) => mp.len() > best_mp.len(),
                 };
                 if is_better {
-                    best = Some((mp.as_str(), vfs, rel));
+                    best = Some((mp.as_str(), ep.vfs(), rel));
                 }
             }
         }
@@ -1661,8 +2077,8 @@ impl FuseMountTable {
     /// immediately with [`FuseError::Aborted`] (`ENOTCONN`), with zero deadlock.
     pub fn abort_mount(&self, mountpoint: &str) -> bool {
         let key = normalize_mount_path(mountpoint);
-        if let Some(vfs) = self.mounts.read().unwrap().get(&key) {
-            vfs.transport().abort();
+        if let Some(ep) = self.mounts.read().unwrap().get(&key) {
+            ep.abort();
             true
         } else {
             false
@@ -1672,8 +2088,8 @@ impl FuseMountTable {
     /// Abort every active mount cleanly (e.g., container shutdown).
     pub fn abort_all(&self) {
         let mounts = self.mounts.read().unwrap();
-        for vfs in mounts.values() {
-            vfs.transport().abort();
+        for ep in mounts.values() {
+            ep.abort();
         }
     }
 }
@@ -1682,6 +2098,8 @@ impl FuseMountTable {
 /// to share mounted FUSE daemons cleanly through a unified [`FuseMountTable`].
 pub struct FuseBroker {
     table: FuseMountTable,
+    daemon_socket_dir: RwLock<Option<PathBuf>>,
+    exported_daemon_mounts: RwLock<HashMap<String, FuseDaemonMountMeta>>,
 }
 
 impl Default for FuseBroker {
@@ -1694,6 +2112,8 @@ impl FuseBroker {
     pub fn new() -> Self {
         Self {
             table: FuseMountTable::new(),
+            daemon_socket_dir: RwLock::new(None),
+            exported_daemon_mounts: RwLock::new(HashMap::new()),
         }
     }
 
@@ -1701,12 +2121,75 @@ impl FuseBroker {
         &self.table
     }
 
+    /// Configure the UID-verified `0o700` host runtime directory used by this VMM to bind
+    /// per-mount decentralized `DaemonSocket` endpoints.
+    pub fn set_daemon_socket_dir(&self, dir: PathBuf) {
+        *self.daemon_socket_dir.write().unwrap() = Some(dir);
+    }
+
+    pub fn daemon_socket_dir(&self) -> Option<PathBuf> {
+        self.daemon_socket_dir.read().unwrap().clone()
+    }
+
     pub fn mount(&self, mountpoint: &str, vfs: Arc<FuseVfs>) -> FuseResult<()> {
         self.table.mount(mountpoint, vfs)
     }
 
+    pub fn mount_endpoint(&self, mountpoint: &str, endpoint: FuseMountEndpoint) -> FuseResult<()> {
+        self.table.mount_endpoint(mountpoint, endpoint)
+    }
+
+    pub fn mount_daemon_socket(
+        &self,
+        mountpoint: &str,
+        socket_path: PathBuf,
+        flags: u32,
+        client: Arc<RemoteFuseClient>,
+        config: FuseVfsConfig,
+    ) -> FuseResult<Arc<FuseVfs>> {
+        self.table
+            .mount_daemon_socket(mountpoint, socket_path, flags, client, config)
+    }
+
+    /// Record a locally hosted FUSE mount that is exported on `socket_path` for cross-process
+    /// attachment (e.g. forked / sibling `hl-rust` VMMs).
+    pub fn register_daemon_socket_export(&self, mountpoint: &str, socket_path: PathBuf, flags: u32) {
+        let key = normalize_mount_path(mountpoint);
+        self.exported_daemon_mounts.write().unwrap().insert(
+            key.clone(),
+            FuseDaemonMountMeta {
+                mountpoint: key,
+                socket_path,
+                flags,
+            },
+        );
+    }
+
+    /// Remove a previously exported local daemon socket record.
+    pub fn unregister_daemon_socket_export(&self, mountpoint: &str) -> Option<FuseDaemonMountMeta> {
+        let key = normalize_mount_path(mountpoint);
+        self.exported_daemon_mounts.write().unwrap().remove(&key)
+    }
+
+    /// Return all decentralized `DaemonSocket` mount descriptors known to this broker
+    /// (both locally exported daemon sockets and attached remote `DaemonSocket` mounts).
+    pub fn daemon_socket_mounts(&self) -> Vec<FuseDaemonMountMeta> {
+        let mut by_mp: HashMap<String, FuseDaemonMountMeta> = HashMap::new();
+        for meta in self.table.daemon_socket_mounts() {
+            by_mp.insert(meta.mountpoint.clone(), meta);
+        }
+        for (mp, meta) in self.exported_daemon_mounts.read().unwrap().iter() {
+            by_mp.insert(mp.clone(), meta.clone());
+        }
+        let mut out: Vec<FuseDaemonMountMeta> = by_mp.into_values().collect();
+        out.sort_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
+        out
+    }
+
     pub fn unmount(&self, mountpoint: &str) -> FuseResult<Arc<FuseVfs>> {
-        self.table.unmount(mountpoint)
+        let key = normalize_mount_path(mountpoint);
+        self.exported_daemon_mounts.write().unwrap().remove(&key);
+        self.table.unmount(&key)
     }
 
     /// Resolve a full guest path (e.g. `"/mnt/fuse/dir/file"`) to the longest-prefix
@@ -2245,5 +2728,234 @@ mod tests {
         vend_vfs.destroy().unwrap();
         sys_h.join().unwrap();
         vend_h.join().unwrap();
+    }
+
+    #[test]
+    fn normalize_mount_path_resolves_dotdot_and_blocks_shadow_mounts() {
+        assert_eq!(normalize_mount_path("/mnt/app/../../etc/passwd"), "/etc/passwd");
+        assert_eq!(normalize_mount_path("/mnt/app/../app"), "/mnt/app");
+        assert_eq!(normalize_mount_path("/../../../etc/passwd"), "/etc/passwd");
+        assert_eq!(normalize_mount_path("/mnt/app/.."), "/mnt");
+        assert_eq!(normalize_mount_path("/mnt/app/../.."), "/");
+        assert_eq!(normalize_mount_path("/mnt/./app/../app/./sub/.."), "/mnt/app");
+
+        let mut app_nodes = BTreeMap::new();
+        app_nodes.insert(
+            FUSE_ROOT_ID,
+            MockNode::Dir {
+                attr: dir_attr(FUSE_ROOT_ID),
+                children: BTreeMap::from([("hello".into(), 2)]),
+            },
+        );
+        app_nodes.insert(
+            2,
+            MockNode::File {
+                attr: file_attr(2, 5),
+                xattrs: BTreeMap::new(),
+            },
+        );
+
+        let mut root_nodes = BTreeMap::new();
+        root_nodes.insert(
+            FUSE_ROOT_ID,
+            MockNode::Dir {
+                attr: dir_attr(FUSE_ROOT_ID),
+                children: BTreeMap::from([("etc".into(), 10)]),
+            },
+        );
+        root_nodes.insert(
+            10,
+            MockNode::Dir {
+                attr: dir_attr(10),
+                children: BTreeMap::from([("passwd".into(), 11)]),
+            },
+        );
+        root_nodes.insert(
+            11,
+            MockNode::File {
+                attr: file_attr(11, 42),
+                xattrs: BTreeMap::new(),
+            },
+        );
+
+        let (app_vfs, app_h) = spawn_mock_vfs(app_nodes);
+        let (shadow_vfs, shadow_h) = spawn_mock_vfs(BTreeMap::from([(
+            FUSE_ROOT_ID,
+            MockNode::Dir {
+                attr: dir_attr(FUSE_ROOT_ID),
+                children: BTreeMap::new(),
+            },
+        )]));
+        let (root_vfs, root_h) = spawn_mock_vfs(root_nodes);
+
+        let table = FuseMountTable::new();
+        table.mount("/mnt/app", Arc::clone(&app_vfs)).unwrap();
+
+        // /mnt/app/../../etc/passwd must resolve to /etc/passwd and NOT match /mnt/app.
+        assert!(table.resolve("/mnt/app/../../etc/passwd").is_none());
+
+        // /mnt/app/../app normalizes to /mnt/app and must fail with EBUSY (no duplicate shadow mount).
+        assert_eq!(
+            table.mount("/mnt/app/../app", Arc::clone(&shadow_vfs)).unwrap_err(),
+            FuseError::Errno(errno::EBUSY)
+        );
+        assert_eq!(table.mountpoints(), vec!["/mnt/app".to_owned()]);
+
+        // With / mounted, /mnt/app/../../etc/passwd routes to / with relative path /etc/passwd.
+        table.mount("/", Arc::clone(&root_vfs)).unwrap();
+        let (matched_vfs, rel) = table.resolve("/mnt/app/../../etc/passwd").unwrap();
+        assert!(Arc::ptr_eq(&matched_vfs, &root_vfs));
+        assert_eq!(rel, "/etc/passwd");
+
+        // /mnt/app/../app/hello still routes to /mnt/app with /hello.
+        let (matched_app, rel_app) = table.resolve("/mnt/app/../app/hello").unwrap();
+        assert!(Arc::ptr_eq(&matched_app, &app_vfs));
+        assert_eq!(rel_app, "/hello");
+
+        // Unmounting via non-canonical path removes /mnt/app cleanly.
+        let unmounted = table.unmount("/mnt/app/../app").unwrap();
+        assert!(Arc::ptr_eq(&unmounted, &app_vfs));
+        assert_eq!(table.mountpoints(), vec!["/".to_owned()]);
+
+        app_vfs.destroy().unwrap();
+        shadow_vfs.destroy().unwrap();
+        root_vfs.destroy().unwrap();
+        app_h.join().unwrap();
+        shadow_h.join().unwrap();
+        root_h.join().unwrap();
+    }
+
+    #[test]
+    fn aborted_remote_and_local_vfs_never_serve_cached_dentries_or_attrs() {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            FUSE_ROOT_ID,
+            MockNode::Dir {
+                attr: dir_attr(FUSE_ROOT_ID),
+                children: BTreeMap::from([("cached.txt".into(), 2)]),
+            },
+        );
+        nodes.insert(
+            2,
+            MockNode::File {
+                attr: file_attr(2, 12),
+                xattrs: BTreeMap::new(),
+            },
+        );
+
+        let (local_vfs, h) = spawn_mock_vfs(nodes);
+
+        // Populate positive dentry, negative dentry, and attr caches.
+        let entry = local_vfs.lookup(FUSE_ROOT_ID, "cached.txt").unwrap();
+        assert_eq!(entry.nodeid, 2);
+        assert_eq!(
+            local_vfs.lookup(FUSE_ROOT_ID, "no_such_file").unwrap_err(),
+            FuseError::Errno(errno::ENOENT)
+        );
+        let attr = local_vfs.getattr(2, None).unwrap();
+        assert_eq!(attr.size, 12);
+
+        // Sanity: cache hit works before abort.
+        assert_eq!(local_vfs.lookup(FUSE_ROOT_ID, "cached.txt").unwrap().nodeid, 2);
+
+        // After abort, lookup (positive & negative) and getattr MUST fail immediately with Aborted.
+        local_vfs.transport().abort();
+        assert!(local_vfs.is_aborted());
+        assert_eq!(
+            local_vfs.lookup(FUSE_ROOT_ID, "cached.txt").unwrap_err(),
+            FuseError::Aborted
+        );
+        assert_eq!(
+            local_vfs.lookup(FUSE_ROOT_ID, "no_such_file").unwrap_err(),
+            FuseError::Aborted
+        );
+        assert_eq!(
+            local_vfs.getattr(2, None).unwrap_err(),
+            FuseError::Aborted
+        );
+        assert_eq!(
+            local_vfs.lookup(FUSE_ROOT_ID, "cached.txt").unwrap_err().to_wire_error(),
+            -errno::ENOTCONN
+        );
+        h.join().unwrap();
+
+        // Now verify RemoteFuseClient abort also immediately invalidates cached dentries/attrs.
+        use crate::UnixAncillaryTransport;
+
+        struct NoopTransport;
+        impl UnixAncillaryTransport for NoopTransport {
+            fn send_frame(&self, _payload: &[u8], _file: Option<&File>) -> FuseResult<()> {
+                Err(FuseError::Aborted)
+            }
+            fn recv_frame(&self) -> FuseResult<(Vec<u8>, Option<File>)> {
+                Err(FuseError::Aborted)
+            }
+            fn shutdown(&self) {}
+        }
+
+        let remote_client = Arc::new(RemoteFuseClient::new(Arc::new(NoopTransport)));
+        let remote_vfs = FuseVfs::from_remote_client(
+            Arc::clone(&remote_client),
+            FuseVfsConfig::default(),
+        );
+        // Seed a session and cache entries directly to simulate an active remote mount.
+        *remote_vfs.session.write().unwrap() = Some(NegotiatedSession {
+            major: FUSE_KERNEL_VERSION,
+            minor: 48,
+            capabilities: FuseCapabilities::from_wire(0, 0),
+            max_readahead: 128 * 1024,
+            max_write: 128 * 1024,
+            max_pages: 32,
+            time_gran: 1,
+            max_stack_depth: 2,
+            request_timeout: 0,
+            no_open_support: false,
+            no_opendir_support: false,
+            writeback_cache: false,
+            cache_symlinks: true,
+            do_readdirplus: false,
+            readdirplus_auto: false,
+            passthrough: false,
+            passthrough_v2: false,
+            over_io_uring: false,
+            uring_bufpool: false,
+            uring_zero_copy: false,
+            has_syncfs: false,
+            per_inode_no_open: false,
+            open_atomic: false,
+        });
+        remote_vfs.cache().insert_entry(
+            FUSE_ROOT_ID,
+            "remote_cached.txt",
+            &FuseEntryOut {
+                nodeid: 99,
+                generation: 1,
+                entry_valid: 60,
+                attr_valid: 60,
+                entry_valid_nsec: 0,
+                attr_valid_nsec: 0,
+                attr: file_attr(99, 77),
+            },
+        );
+        assert_eq!(
+            remote_vfs
+                .lookup(FUSE_ROOT_ID, "remote_cached.txt")
+                .unwrap()
+                .nodeid,
+            99
+        );
+
+        remote_client.abort();
+        assert!(remote_vfs.is_aborted());
+        assert_eq!(
+            remote_vfs
+                .lookup(FUSE_ROOT_ID, "remote_cached.txt")
+                .unwrap_err(),
+            FuseError::Aborted
+        );
+        assert_eq!(
+            remote_vfs.getattr(99, None).unwrap_err(),
+            FuseError::Aborted
+        );
     }
 }

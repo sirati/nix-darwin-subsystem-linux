@@ -25,6 +25,22 @@ pub const IORING_SETUP_CQE32: u32 = 1 << 11;
 pub const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 pub const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 
+/// Bitmask of all recognized `io_uring_setup` flags.
+pub const IORING_SETUP_KNOWN_FLAGS: u32 = IORING_SETUP_IOPOLL
+    | IORING_SETUP_SQPOLL
+    | IORING_SETUP_SQ_AFF
+    | IORING_SETUP_CQSIZE
+    | IORING_SETUP_CLAMP
+    | IORING_SETUP_ATTACH_WQ
+    | IORING_SETUP_R_DISABLED
+    | IORING_SETUP_SUBMIT_ALL
+    | IORING_SETUP_COOP_TASKRUN
+    | IORING_SETUP_TASKRUN_FLAG
+    | IORING_SETUP_SQE128
+    | IORING_SETUP_CQE32
+    | IORING_SETUP_SINGLE_ISSUER
+    | IORING_SETUP_DEFER_TASKRUN;
+
 // ---------------------------------------------------------------------------
 // `io_uring_params.features` flags
 // ---------------------------------------------------------------------------
@@ -78,6 +94,13 @@ pub const IORING_ENTER_SQ_WAIT: u32 = 1 << 2;
 pub const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
 pub const IORING_ENTER_REGISTERED_RING: u32 = 1 << 4;
 
+/// Bitmask of all recognized `io_uring_enter` flags.
+pub const IORING_ENTER_KNOWN_FLAGS: u32 = IORING_ENTER_GETEVENTS
+    | IORING_ENTER_SQ_WAKEUP
+    | IORING_ENTER_SQ_WAIT
+    | IORING_ENTER_EXT_ARG
+    | IORING_ENTER_REGISTERED_RING;
+
 // ---------------------------------------------------------------------------
 // SQE flags (`sqe.flags`)
 // ---------------------------------------------------------------------------
@@ -100,6 +123,7 @@ pub const IORING_REGISTER_EVENTFD: u32 = 4;
 pub const IORING_UNREGISTER_EVENTFD: u32 = 5;
 pub const IORING_REGISTER_FILES_UPDATE: u32 = 6;
 pub const IORING_REGISTER_PROBE: u32 = 8;
+pub const IORING_REGISTER_RESTRICTIONS: u32 = 11;
 pub const IORING_REGISTER_RING_FDS: u32 = 20;
 pub const IORING_UNREGISTER_RING_FDS: u32 = 21;
 
@@ -116,6 +140,7 @@ pub const IORING_OP_READ_FIXED: u8 = 4;
 pub const IORING_OP_WRITE_FIXED: u8 = 5;
 pub const IORING_OP_POLL_ADD: u8 = 6;
 pub const IORING_OP_POLL_REMOVE: u8 = 7;
+pub const IORING_OP_SENDMSG: u8 = 9;
 pub const IORING_OP_TIMEOUT: u8 = 11;
 pub const IORING_OP_TIMEOUT_REMOVE: u8 = 12;
 pub const IORING_OP_ACCEPT: u8 = 13;
@@ -144,6 +169,7 @@ pub const SUPPORTED_OPCODES: &[u8] = &[
     IORING_OP_WRITE_FIXED,
     IORING_OP_POLL_ADD,
     IORING_OP_POLL_REMOVE,
+    IORING_OP_SENDMSG,
     IORING_OP_TIMEOUT,
     IORING_OP_TIMEOUT_REMOVE,
     IORING_OP_ACCEPT,
@@ -222,8 +248,19 @@ pub const CQ_RING_OVERFLOW_OFF: u32 = 16;
 pub const CQ_RING_FLAGS_OFF: u32 = 24;
 pub const CQ_RING_CQES_OFF: u32 = 64;
 
-pub const MAX_SQ_ENTRIES: u32 = 4096;
-pub const MAX_CQ_ENTRIES: u32 = 8192;
+pub const MAX_SQ_ENTRIES: u32 = 32_768;
+pub const MAX_CQ_ENTRIES: u32 = 65_536;
+pub const MAX_SQ_IDLE_MS: u32 = 10_000;
+pub const MAX_LINK_CHAIN_DEPTH: usize = 256;
+pub const MAX_CQ_OVERFLOW: usize = 16_384;
+pub const MAX_REGISTERED_FILES: usize = 16_384;
+pub const MAX_REGISTERED_BUFFERS: usize = 16_384;
+pub const MAX_REGISTERED_BUFFER_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_REGISTERED_RINGS: usize = 256;
+pub const MAX_RESTRICTIONS: usize = 256;
+pub const MAX_PENDING_POLLS: usize = 4096;
+pub const MAX_PENDING_TIMEOUTS: usize = 4096;
+pub const MAX_WORKER_QUEUE_JOBS: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Wire structs (`io_sqring_offsets`, `io_cqring_offsets`, `io_uring_params`,

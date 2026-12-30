@@ -3,8 +3,8 @@
 # stubs; Darwin mode only builds the real-kqueue contract for the native lease.
 # Usage: MODE=portable|darwin CC=... PYTHON=... bash SCRIPT PATCHED_SOURCE OUT
 set -euo pipefail
-src=$(realpath "$1")
-out=$(realpath -m "$2")
+src=$(realpath "${1:?usage: special-fd-lifecycle-check.sh PATCHED_SOURCE OUT}")
+out=$(realpath -m "${2:?usage: special-fd-lifecycle-check.sh PATCHED_SOURCE OUT}")
 here=$(cd "$(dirname "$0")" && pwd)
 "${PYTHON:-python3}" "$here/special-fd-lifecycle-check.py" "$src" "$out"
 case "${MODE:-portable}" in

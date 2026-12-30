@@ -99,6 +99,8 @@ typedef struct {
 
 /* Phase 2/3 virtual KMS Rust FFI extensions (all errors are negative host errno). */
 int32_t wc_hl_drm_open_primary(uint32_t uid, uint32_t pid, wc_hl_drm **out);
+int32_t wc_hl_drm_attach_fd(uint64_t fh, int32_t transfer_fd, wc_hl_drm **out_handle,
+    int32_t *out_is_primary, int32_t *out_wake_fd, int32_t *out_transfer_fd);
 int32_t wc_hl_drm_attach(uint64_t fh, wc_hl_drm **out_handle,
     int32_t *out_is_primary, int32_t *out_wake_fd, int32_t *out_transfer_fd);
 int32_t wc_hl_drm_export_wake_fd(wc_hl_drm *handle);

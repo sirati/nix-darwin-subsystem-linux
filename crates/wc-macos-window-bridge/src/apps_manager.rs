@@ -1457,8 +1457,8 @@ impl AppsManagerUi {
     }
 
     pub fn set_size(&mut self, width: i32, height: i32) {
-        let w = width.max(460);
-        let h = height.max(320);
+        let w = width.clamp(460, 8192);
+        let h = height.clamp(320, 8192);
         if self.width != w || self.height != h {
             self.width = w;
             self.height = h;
@@ -3841,14 +3841,21 @@ fn default_icon_search_dirs() -> Vec<PathBuf> {
 }
 
 fn load_synced_png_icon(dirs: &[PathBuf], bundle_id: &str) -> Option<Vec<u32>> {
-    if bundle_id.trim().is_empty() {
+    let trimmed = bundle_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+    {
         return None;
     }
-    let lower = bundle_id.trim().to_ascii_lowercase();
+    let sanitized = crate::geometry::sanitize_bundle_id(trimmed);
+    let lower = sanitized.to_ascii_lowercase();
     let candidates = [
-        format!("{bundle_id}.png"),
+        format!("{sanitized}.png"),
         format!("{lower}.png"),
-        format!("macos-{bundle_id}.png"),
+        format!("macos-{sanitized}.png"),
         format!("macos-{lower}.png"),
     ];
     for dir in dirs {
@@ -3914,7 +3921,7 @@ pub fn decode_png_to_argb_tile(path: &Path, target_sz: usize) -> Option<Vec<u32>
 
 pub fn decode_png_bytes_to_argb_tile(data: &[u8], target_sz: usize) -> Option<Vec<u32>> {
     const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    if data.len() < 33 || &data[..8] != SIG {
+    if target_sz == 0 || target_sz > 4096 || data.len() < 33 || &data[..8] != SIG {
         return None;
     }
     let mut pos = 8usize;
@@ -3932,7 +3939,8 @@ pub fn decode_png_bytes_to_argb_tile(data: &[u8], target_sz: usize) -> Option<Ve
         let kind = &data[pos + 4..pos + 8];
         let body_start = pos + 8;
         let body_end = body_start.checked_add(len)?;
-        if body_end + 4 > data.len() {
+        let next_pos = body_end.checked_add(4)?;
+        if next_pos > data.len() {
             return None;
         }
         let body = &data[body_start..body_end];
@@ -3958,7 +3966,7 @@ pub fn decode_png_bytes_to_argb_tile(data: &[u8], target_sz: usize) -> Option<Ve
             b"IEND" => break,
             _ => {}
         }
-        pos = body_end + 4;
+        pos = next_pos;
     }
 
     if width == 0
@@ -4127,8 +4135,8 @@ impl<'a> BitReader<'a> {
 
     fn read_u16_le(&mut self) -> Option<u16> {
         let lo = *self.data.get(self.byte_pos)?;
-        let hi = *self.data.get(self.byte_pos + 1)?;
-        self.byte_pos += 2;
+        let hi = *self.data.get(self.byte_pos.checked_add(1)?)?;
+        self.byte_pos = self.byte_pos.checked_add(2)?;
         Some(u16::from_le_bytes([lo, hi]))
     }
 }
@@ -4146,7 +4154,15 @@ impl HuffTable {
                 return None;
             }
             if len > 0 {
-                counts[len as usize] += 1;
+                counts[len as usize] = counts[len as usize].checked_add(1)?;
+            }
+        }
+        // Reject over-subscribed Huffman trees (RFC 1951 Kraft inequality).
+        let mut left: i32 = 1;
+        for bits in 1..16 {
+            left = left.checked_shl(1)?.checked_sub(i32::from(counts[bits]))?;
+            if left < 0 {
+                return None;
             }
         }
         let mut offsets = [0usize; 16];
@@ -4177,11 +4193,12 @@ impl HuffTable {
             code |= br.read_bits(1)? as i32;
             let count = i32::from(self.counts[len]);
             if code - count < first {
-                return self.symbols.get(index + (code - first) as usize).copied();
+                let rel = usize::try_from(code.checked_sub(first)?).ok()?;
+                return self.symbols.get(index.checked_add(rel)?).copied();
             }
-            index += count as usize;
-            first = (first + count) << 1;
-            code <<= 1;
+            index = index.checked_add(count as usize)?;
+            first = first.checked_add(count)?.checked_shl(1)?;
+            code = code.checked_shl(1)?;
         }
         None
     }
@@ -4369,8 +4386,8 @@ fn darken_argb(c: u32) -> u32 {
 fn fill_rect(px: &mut [u32], w: usize, h: usize, x: i32, y: i32, rw: i32, rh: i32, color: u32) {
     let x0 = x.max(0);
     let y0 = y.max(0);
-    let x1 = (x + rw).min(w as i32);
-    let y1 = (y + rh).min(h as i32);
+    let x1 = x.saturating_add(rw).min(w as i32);
+    let y1 = y.saturating_add(rh).min(h as i32);
     for yy in y0..y1 {
         let row = (yy as usize) * w;
         for xx in x0..x1 {
@@ -4414,9 +4431,9 @@ fn fill_rounded_rect_clipped(
     let r = radius.min(rw / 2).min(rh / 2).max(0);
     let r2 = r * r;
     let x0 = x.max(0);
-    let x1 = (x + rw).min(w as i32);
+    let x1 = x.saturating_add(rw).min(w as i32);
     let y0 = y.max(clip_top).max(0);
-    let y1 = (y + rh).min(clip_bottom).min(h as i32);
+    let y1 = y.saturating_add(rh).min(clip_bottom).min(h as i32);
     for yy in y0..y1 {
         let ly = yy - y;
         for xx in x0..x1 {
@@ -5654,5 +5671,32 @@ mod tests {
         assert!(!ui.is_restart_confirm_open());
 
         let _ = std::fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn png_decoder_rejects_oversubscribed_huffman_zero_target_and_icon_traversal() {
+        // Over-subscribed Huffman tree (3 symbols of length 1) must be rejected.
+        assert!(HuffTable::from_lengths(&[1, 1, 1]).is_none());
+        // Valid 2-symbol length-1 Huffman tree succeeds.
+        assert!(HuffTable::from_lengths(&[1, 1]).is_some());
+
+        // Zero or huge target tile size returns None instead of panicking/OOMing.
+        assert!(decode_png_bytes_to_argb_tile(b"\x89PNG\r\n\x1a\n", 0).is_none());
+        assert!(decode_png_bytes_to_argb_tile(b"\x89PNG\r\n\x1a\n", 100_000).is_none());
+
+        // Path traversal bundle IDs must never escape icon search directories.
+        let dir = std::env::temp_dir().join(format!("wc-icon-trav-{}", std::process::id()));
+        let sub = dir.join("icons");
+        let _ = std::fs::create_dir_all(&sub);
+        let outside = dir.join("secret.png");
+        let _ = std::fs::write(&outside, b"not-a-png");
+        assert!(load_synced_png_icon(&[sub.clone()], "../secret").is_none());
+        assert!(load_synced_png_icon(&[sub], "/etc/passwd").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Extreme compositor dimensions are safely clamped.
+        let mut ui = AppsManagerUi::new();
+        ui.set_size(i32::MAX, i32::MAX);
+        assert!(ui.width() <= 8192 && ui.height() <= 8192);
     }
 }

@@ -956,14 +956,18 @@ let
     uid=$(id -u)
     for ctrl in "''${WC_CONTROL_SOCKET:-}" "/run/waycompose-host/wayland-0.control" "$HOME/Library/Caches/waycompose/session-$uid/wayland-0.control"; do
       if [[ -n "$ctrl" && -S "$ctrl" ]]; then
-        printf 'set-sole-wm %s\n' "$mode" | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$ctrl"
+        ctrl_esc="''${ctrl//\\/\\\\}"
+        ctrl_esc="''${ctrl_esc//,/\\,}"
+        printf 'set-sole-wm %s\n' "$mode" | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$ctrl_esc"
         exit 0
       fi
     done
     for holes in "''${WC_HOLES_SOCKET:-}" "/run/waycompose-host/wayland-0.holes" "$HOME/Library/Caches/waycompose/session-$uid/wayland-0.holes"; do
       if [[ -n "$holes" && -S "$holes" ]]; then
+        holes_esc="''${holes//\\/\\\\}"
+        holes_esc="''${holes_esc//,/\\,}"
         printf '{"cmd":"set_sole_wm","target":"auto","mode":"%s"}\n' "$mode" \
-          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$holes"
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$holes_esc"
         exit 0
       fi
     done
@@ -988,8 +992,10 @@ let
       "''${XDG_RUNTIME_DIR:-/run/user/$uid}/kwin-window-bridge.sock" \
       "$HOME/Library/Caches/waycompose/session-$uid/kde/runtime/kwin-window-bridge.sock"; do
       if [[ -n "$sock" && -S "$sock" ]]; then
+        sock_esc="''${sock//\\/\\\\}"
+        sock_esc="''${sock_esc//,/\\,}"
         printf '{"cmd":"set_macos_decorations","mode":"%s"}\n' "$mode" \
-          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$sock"
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$sock_esc"
         exit 0
       fi
     done
@@ -1019,7 +1025,6 @@ let
     cat > "$out/usr/bin/wc-pw-audio-meta-sync" <<'EOF'
     #!${guestApps.python3}/bin/python3
     import json
-    import os
     import signal
     import subprocess
     import sys
@@ -1030,13 +1035,25 @@ let
     PW_METADATA = "${guestApps.pipewire}/bin/pw-metadata"
 
     stop_requested = False
+    current_proc = None
 
     def _on_term(_sig, _frame):
         global stop_requested
         stop_requested = True
+        p = current_proc
+        if p is not None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
 
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
+
+    def sanitize_meta_str(val):
+        if not isinstance(val, str):
+            return ""
+        return val.replace("\x00", "").replace("\r", " ").replace("\n", " ").strip()
 
     def run_cmd(args, timeout=5):
         try:
@@ -1048,10 +1065,12 @@ let
         return ""
 
     def infer_meta(kind, props, fallback_desc):
-        icon = (props.get("device.icon_name") or props.get("device.icon-name") or "").strip()
-        ff = (props.get("device.form_factor") or props.get("device.form-factor") or "").strip()
-        desc = (props.get("device.description") or fallback_desc or "").strip()
-        bus = (props.get("device.bus") or "").strip()
+        if not isinstance(props, dict):
+            props = {}
+        icon = sanitize_meta_str(props.get("device.icon_name") or props.get("device.icon-name") or "")
+        ff = sanitize_meta_str(props.get("device.form_factor") or props.get("device.form-factor") or "")
+        desc = sanitize_meta_str(props.get("device.description") or fallback_desc or "")
+        bus = sanitize_meta_str(props.get("device.bus") or "")
         low = desc.lower()
         if not ff:
             if kind == "source":
@@ -1091,8 +1110,9 @@ let
         if info_txt:
             try:
                 info = json.loads(info_txt)
-                def_sink = info.get("default_sink_name") or ""
-                def_source = info.get("default_source_name") or ""
+                if isinstance(info, dict):
+                    def_sink = info.get("default_sink_name") or ""
+                    def_source = info.get("default_source_name") or ""
             except Exception:
                 pass
         if not def_sink and not def_source:
@@ -1113,13 +1133,16 @@ let
                 items = json.loads(raw)
             except Exception:
                 continue
+            if not isinstance(items, list):
+                continue
+            dict_items = [it for it in items if isinstance(it, dict)]
             chosen = None
-            for it in items:
+            for it in dict_items:
                 if it.get("name") == default_name:
                     chosen = it
                     break
-            if chosen is None and items:
-                chosen = items[0]
+            if chosen is None and dict_items:
+                chosen = dict_items[0]
             if chosen is not None:
                 result[node_name] = infer_meta(kind, chosen.get("properties") or {}, chosen.get("description") or "")
         return result
@@ -1132,14 +1155,20 @@ let
             objs = json.loads(raw)
         except Exception:
             return {}
+        if not isinstance(objs, list):
+            return {}
         ids = {}
         for obj in objs:
-            if obj.get("type") != "PipeWire:Interface:Node":
+            if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Node":
                 continue
-            props = (obj.get("info") or {}).get("props") or {}
+            info = obj.get("info")
+            props = info.get("props") if isinstance(info, dict) else None
+            if not isinstance(props, dict):
+                continue
             name = props.get("node.name")
-            if name in ("macos-coreaudio-sink", "macos-coreaudio-source"):
-                ids[name] = obj.get("id")
+            nid = obj.get("id")
+            if name in ("macos-coreaudio-sink", "macos-coreaudio-source") and isinstance(nid, int) and not isinstance(nid, bool) and nid >= 0:
+                ids[name] = nid
         return ids
 
     last_applied = {}
@@ -1157,10 +1186,11 @@ let
             if last_applied.get(node_name) == sig:
                 continue
             for k, v in meta.items():
-                run_cmd([PW_METADATA, "-n", "default", str(nid), k, v])
+                run_cmd([PW_METADATA, "-n", "default", "--", str(nid), k, v])
             last_applied[node_name] = sig
 
     def main():
+        global current_proc
         # Wait briefly for PipeWire and PulseAudio sockets on initial session start.
         for _ in range(40):
             if stop_requested:
@@ -1181,14 +1211,16 @@ let
             except Exception:
                 time.sleep(2.0)
                 continue
+            current_proc = proc
             try:
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    if stop_requested:
-                        break
-                    if any(tok in line for tok in ("on server", "on sink", "on source")):
-                        sync_once()
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        if stop_requested:
+                            break
+                        if any(tok in line for tok in ("on server", "on sink", "on source")):
+                            sync_once()
             finally:
+                current_proc = None
                 try:
                     proc.terminate()
                     proc.wait(timeout=1)
@@ -1219,7 +1251,7 @@ let
       local title="Logout cancelled — unsaved changes"
       local body="Save or close unsaved macOS applications before logging out: $apps"
       if command -v notify-send >/dev/null 2>&1; then
-        notify-send -u critical -i dialog-warning "$title" "$body" >/dev/null 2>&1 || true
+        notify-send -u critical -i dialog-warning -- "$title" "$body" >/dev/null 2>&1 || true
       else
         ${guestApps.dbus}/bin/dbus-send --session --type=method_call \
           --dest=org.freedesktop.Notifications \
@@ -1232,12 +1264,14 @@ let
     }
 
     if [[ -S "$bridge_sock" ]]; then
-      if [[ -n "''${WC_SESSION_ID:-}" ]]; then
+      if [[ "''${WC_SESSION_ID:-}" =~ ^[A-Za-z0-9._-]+$ ]]; then
         payload=$(printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID")
       else
         payload='{"cmd":"session_logout"}'
       fi
-      reply="$(printf '%s\n' "$payload" | ${guestApps.socat}/bin/socat -T 5 -t 5 - "UNIX-CONNECT:$bridge_sock" 2>/dev/null || true)"
+      bridge_esc="''${bridge_sock//\\/\\\\}"
+      bridge_esc="''${bridge_esc//,/\\,}"
+      reply="$(printf '%s\n' "$payload" | ${guestApps.socat}/bin/socat -T 5 -t 5 - "UNIX-CONNECT:$bridge_esc" 2>/dev/null || true)"
       if [[ -n "$reply" ]]; then
         blocked_apps="$(${guestApps.python3}/bin/python3 -c '
     import json, sys
@@ -1249,7 +1283,7 @@ let
         data = json.loads(line)
     except Exception:
         sys.exit(0)
-    if data.get("blocked") is True:
+    if isinstance(data, dict) and data.get("blocked") is True:
         apps = []
         for item in data.get("blocking_apps") or []:
             if isinstance(item, dict):
@@ -1508,7 +1542,7 @@ let
     # Zero-window click-to-launch latency probe + AT-SPI2 automated UI test suite.
     cat > "$out/usr/bin/waycompose-launch-probe" <<'EOF'
     #!${guestApps.python3}/bin/python3 -S
-    import json, os, sys, time
+    import json, os, sys, tempfile, time
     out = os.environ.get("WC_LAUNCH_PROBE_OUT") or "/tmp/wc-launch-probe.json"
     payload = {
         "clock_monotonic_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC),
@@ -1516,10 +1550,20 @@ let
         "pid": os.getpid(),
         "argv": sys.argv,
     }
-    tmp = out + ".tmp." + str(os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f)
-    os.replace(tmp, out)
+    out_dir = os.path.dirname(os.path.abspath(out))
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out_dir, prefix=".wc-launch-probe.", delete=False) as f:
+            tmp = f.name
+            json.dump(payload, f)
+        os.replace(tmp, out)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     EOF
     chmod +x "$out/usr/bin/waycompose-launch-probe"
     cat > "$out/usr/share/applications/waycompose-launch-probe.desktop" <<'EOF'
@@ -1638,7 +1682,11 @@ let
     import GLibUnix from 'gi://GLibUnix';
 
     const [uidStr, outPath] = ARGV;
-    const uid = Number.parseInt(uidStr, 10);
+    const uid = Number.parseInt(uidStr || "", 10);
+    if (!/^[0-9]+$/.test(uidStr || "") || !Number.isInteger(uid) || uid < 0 || uid > 0xffffffff || !outPath) {
+      printerr("wc-logind-session: usage: wc-logind-session.mjs <uid> <out-path>");
+      imports.system.exit(2);
+    }
     const bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, null);
     const params = new GLib.Variant('(uusssssussbssa(sv))', [
       uid, 0, "waycompose", "wayland", "user", "KDE", "seat0",
@@ -1758,12 +1806,21 @@ let
       </interface>
     </node>`;
 
+    const MAX_UNIT_NAME_LEN = 256;
+    const MAX_UNITS = 1024;
+    const utf8Enc = new TextEncoder();
+
+    function isValidUnitName(name) {
+      return typeof name === "string" && name.length > 0 && name.length <= MAX_UNIT_NAME_LEN && !name.includes("\0");
+    }
+
     function unitPathFromName(name) {
       let out = "/org/freedesktop/systemd1/unit/";
-      for (let i = 0; i < name.length; i++) {
-        const c = name.charCodeAt(i);
+      const bytes = utf8Enc.encode(name);
+      for (let i = 0; i < bytes.length; i++) {
+        const c = bytes[i];
         const isAlnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
-        if (isAlnum) out += name[i];
+        if (isAlnum) out += String.fromCharCode(c);
         else out += "_" + c.toString(16).padStart(2, "0");
       }
       return out;
@@ -1771,7 +1828,28 @@ let
 
     const bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, null);
     let nextJobId = 1;
+    function allocJobId() {
+      const id = nextJobId;
+      nextJobId = nextJobId >= 0xffffffff ? 1 : nextJobId + 1;
+      return id;
+    }
     const units = new Map();
+    const STATIC_UNITS = new Set([
+      "poweroff.target",
+      "reboot.target",
+      "halt.target",
+      "kexec.target",
+      "soft-reboot.target",
+      "suspend.target",
+      "hibernate.target",
+      "hybrid-sleep.target",
+      "suspend-then-hibernate.target",
+      "sleep.target",
+      "shutdown.target",
+      "exit.target",
+      "graphical.target",
+      "multi-user.target",
+    ]);
     let mgrExported = null;
 
     const HOST_POWER_DISABLED_MSG =
@@ -1802,11 +1880,32 @@ let
       return parseEnvBool(GLib.getenv("WC_MAC_SOLE_WM")) === true;
     }
 
+    function removeUnit(name) {
+      if (STATIC_UNITS.has(name)) return;
+      const u = units.get(name);
+      if (!u) return;
+      units.delete(name);
+      for (const exp of u.exports) {
+        try { exp.unexport(); } catch (_e) {}
+      }
+      u.exports.length = 0;
+    }
+
     function ensureUnit(name, active) {
+      if (!isValidUnitName(name)) return null;
       let u = units.get(name);
       if (u) {
         u.active = active;
         return u;
+      }
+      if (units.size >= MAX_UNITS) {
+        for (const [k, v] of Array.from(units.entries())) {
+          if (!v.active && !STATIC_UNITS.has(k)) {
+            removeUnit(k);
+            if (units.size < MAX_UNITS) break;
+          }
+        }
+        if (units.size >= MAX_UNITS) return null;
       }
       const path = unitPathFromName(name);
       u = { name, path, active, exports: [] };
@@ -1832,16 +1931,18 @@ let
 
     function emitJobDone(jobId, jobPath, unitName, removedPath) {
       GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-        mgrExported.emit_signal(
-          "JobRemoved",
-          new GLib.Variant("(uoss)", [jobId, jobPath, unitName, "done"]),
-        );
-        if (removedPath) {
+        try {
           mgrExported.emit_signal(
-            "UnitRemoved",
-            new GLib.Variant("(so)", [unitName, removedPath]),
+            "JobRemoved",
+            new GLib.Variant("(uoss)", [jobId, jobPath, unitName, "done"]),
           );
-        }
+          if (removedPath) {
+            mgrExported.emit_signal(
+              "UnitRemoved",
+              new GLib.Variant("(so)", [unitName, removedPath]),
+            );
+          }
+        } catch (_e) {}
         return GLib.SOURCE_REMOVE;
       });
     }
@@ -1857,6 +1958,10 @@ let
       ResetFailed() {},
       ResetFailedUnit(_name) {},
       StartUnitAsync([name, _mode], invocation) {
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
         if (POWER_TARGETS.has(name)) {
           bus.call(
             "org.waycompose.Hardware",
@@ -1872,7 +1977,7 @@ let
               try {
                 conn.call_finish(res);
                 ensureUnit(name, true);
-                const jobId = nextJobId++;
+                const jobId = allocJobId();
                 const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
                 invocation.return_value(new GLib.Variant("(o)", [jobPath]));
                 emitJobDone(jobId, jobPath, name, null);
@@ -1899,27 +2004,52 @@ let
           );
           return;
         }
-        ensureUnit(name, true);
-        const jobId = nextJobId++;
+        const u = ensureUnit(name, true);
+        if (!u) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.Failed", "Unit table limit reached.");
+          return;
+        }
+        const jobId = allocJobId();
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
         invocation.return_value(new GLib.Variant("(o)", [jobPath]));
         emitJobDone(jobId, jobPath, name, null);
       },
       StartTransientUnitAsync([name, _mode, _props, _aux], invocation) {
-        ensureUnit(name, true);
-        const jobId = nextJobId++;
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
+        const u = ensureUnit(name, true);
+        if (!u) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.Failed", "Unit table limit reached.");
+          return;
+        }
+        const jobId = allocJobId();
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
         invocation.return_value(new GLib.Variant("(o)", [jobPath]));
         emitJobDone(jobId, jobPath, name, null);
       },
       StopUnitAsync([name, _mode], invocation) {
-        const u = ensureUnit(name, false);
-        const jobId = nextJobId++;
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
+        const u = units.get(name);
+        const removedPath = u ? u.path : unitPathFromName(name);
+        if (u) {
+          u.active = false;
+          removeUnit(name);
+        }
+        const jobId = allocJobId();
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
         invocation.return_value(new GLib.Variant("(o)", [jobPath]));
-        emitJobDone(jobId, jobPath, name, u.path);
+        emitJobDone(jobId, jobPath, name, removedPath);
       },
       GetUnitAsync([name], invocation) {
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
         const u = units.get(name);
         if (!u || !u.active) {
           invocation.return_dbus_error(
@@ -1931,8 +2061,16 @@ let
         invocation.return_value(new GLib.Variant("(o)", [u.path]));
       },
       LoadUnitAsync([name], invocation) {
+        if (!isValidUnitName(name)) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.InvalidName", "Invalid unit name.");
+          return;
+        }
         const u = units.get(name);
         const ensured = ensureUnit(name, u ? u.active : false);
+        if (!ensured) {
+          invocation.return_dbus_error("org.freedesktop.systemd1.Failed", "Unit table limit reached.");
+          return;
+        }
         invocation.return_value(new GLib.Variant("(o)", [ensured.path]));
       },
       ListUnitsAsync(_params, invocation) {
@@ -1985,6 +2123,10 @@ let
       }
       if (sessionUidStr && sessionOutPath) {
         const uid = Number.parseInt(sessionUidStr, 10);
+        if (!/^[0-9]+$/.test(sessionUidStr) || !Number.isInteger(uid) || uid < 0 || uid > 0xffffffff) {
+          printerr("wc-systemd1-shim: invalid session uid: " + sessionUidStr);
+          return;
+        }
         const params = new GLib.Variant("(uusssssussbssa(sv))", [
           uid, 0, "waycompose", "wayland", "user", sessionDesktop, "seat0",
           0, "", "", false, "", "", [],
@@ -2270,8 +2412,9 @@ let
   hostResolvConfHelper = ''
     write_host_resolv_conf() {
       local dest="$1"
-      local tmp="$dest.$$"
-      : > "$tmp"
+      local dest_dir tmp
+      dest_dir=$(dirname -- "$dest")
+      tmp=$(mktemp "$dest_dir/.resolv.XXXXXX") || return 1
       local src=""
       if [[ -r /private/var/run/resolv.conf ]]; then
         src=/private/var/run/resolv.conf
@@ -2287,10 +2430,10 @@ let
         fi
       fi
       if ! grep -qE '^[[:space:]]*nameserver[[:space:]]+' "$tmp" 2>/dev/null; then
-        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$tmp"
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$tmp" || { rm -f -- "$tmp"; return 1; }
       fi
       chmod 644 "$tmp" 2>/dev/null || true
-      mv -f "$tmp" "$dest"
+      mv -f -- "$tmp" "$dest" || { rm -f -- "$tmp"; return 1; }
     }
   '';
 
@@ -2370,8 +2513,9 @@ let
 
       local eth_dir="$data_root/misc/apexdata/com.android.tethering/misc/ethernet"
       local ipcfg="$eth_dir/ipconfig.txt"
-      local tmp="$ipcfg.$$"
       mkdir -p "$eth_dir"
+      local tmp
+      tmp=$(mktemp "$eth_dir/.ipconfig.XXXXXX") || return 1
       chmod 755 "$data_root/misc" "$data_root/misc/apexdata" \
         "$data_root/misc/apexdata/com.android.tethering" \
         "$data_root/misc/apexdata/com.android.tethering/misc" "$eth_dir" 2>/dev/null || true
@@ -2383,7 +2527,7 @@ let
       #   (writeUTF("dns"), writeUTF(dns))*,
       #   writeUTF("proxySettings"), writeUTF("NONE"),
       #   writeUTF("id"), writeUTF("eth0"), writeUTF("eos").
-      "$perl_bin" -e '
+      if ! "$perl_bin" -e '
         use strict;
         use warnings;
         my ($out_path, $ip, $prefix, $gw, @dns) = @ARGV;
@@ -2402,9 +2546,12 @@ let
         $wutf->("id");            $wutf->("eth0");
         $wutf->("eos");
         close $fh or die "close $out_path: $!";
-      ' "$tmp" "$ip_addr" "$prefix" "$def_gw" "''${dns_list[@]}"
+      ' "$tmp" "$ip_addr" "$prefix" "$def_gw" "''${dns_list[@]}"; then
+        rm -f -- "$tmp"
+        return 1
+      fi
       chmod 644 "$tmp" 2>/dev/null || true
-      mv -f "$tmp" "$ipcfg"
+      mv -f -- "$tmp" "$ipcfg" || { rm -f -- "$tmp"; return 1; }
     }
   '';
 
@@ -2447,11 +2594,17 @@ let
     wc_check_live_idle_cpu() {
       local label="''${1:?idle-cpu label}"
       if [[ -n "''${WC_IDLE_CPU_REQUEST_FILE:-}" && -n "''${WC_IDLE_CPU_RESULT_FILE:-}" ]]; then
-        local req_tmp="''${WC_IDLE_CPU_REQUEST_FILE}.tmp.$$"
-        rm -f "$WC_IDLE_CPU_RESULT_FILE" "$req_tmp"
-        printf '%s\n' "$label" > "$req_tmp"
-        mv -f "$req_tmp" "$WC_IDLE_CPU_REQUEST_FILE"
+        local req_dir req_tmp
+        req_dir=$(dirname -- "$WC_IDLE_CPU_REQUEST_FILE")
+        rm -f -- "$WC_IDLE_CPU_RESULT_FILE"
+        req_tmp=$(mktemp "$req_dir/.idle-cpu-req.XXXXXX")
+        printf '%s\n' "$label" > "$req_tmp" || { rm -f -- "$req_tmp"; return 1; }
+        mv -f -- "$req_tmp" "$WC_IDLE_CPU_REQUEST_FILE"
         local wait_secs="''${WC_IDLE_CPU_WAIT_SECS:-60}"
+        if [[ ! "$wait_secs" =~ ^[0-9]+$ ]]; then
+          echo "[live-idle-cpu] ERROR: invalid WC_IDLE_CPU_WAIT_SECS='$wait_secs'" >&2
+          return 1
+        fi
         local deadline=$((SECONDS + wait_secs))
         while [[ ! -f "$WC_IDLE_CPU_RESULT_FILE" ]]; do
           if (( SECONDS >= deadline )); then
@@ -2533,14 +2686,16 @@ let
       chmod 700 "$T/run"
       mgr= srv=
       cleanup() {
-        status=$?
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
         for p in "$srv" "$mgr"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
         for p in "$srv" "$mgr"; do [[ -n "$p" ]] && wait "$p" 2>/dev/null || true; done
         if [[ $status -ne 0 ]]; then
-          [[ -f "$T/srv.log" ]] && { echo "--- srv.log ---"; cat "$T/srv.log"; }
+          [[ -f "$T/srv.log" ]] && { echo "--- srv.log ---"; cat "$T/srv.log" || true; }
         fi
-        rm -rf -- "$T"
-        exit $status
+        rm -rf -- "$T" || true
+        exit "$status"
       }
       trap cleanup EXIT
       ${hlContainerTools}/bin/wc-hl-manager --socket "$T/mgr.sock" --name xipc-test >"$T/mgr.log" 2>&1 & mgr=$!
@@ -2572,14 +2727,16 @@ let
       chmod 700 "$T/run"
       mgr= srv=
       cleanup() {
-        status=$?
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
         for p in "$srv" "$mgr"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
         for p in "$srv" "$mgr"; do [[ -n "$p" ]] && wait "$p" 2>/dev/null || true; done
         if [[ $status -ne 0 ]]; then
-          [[ -f "$T/srv.log" ]] && { echo "--- srv.log ---"; cat "$T/srv.log"; }
+          [[ -f "$T/srv.log" ]] && { echo "--- srv.log ---"; cat "$T/srv.log" || true; }
         fi
-        rm -rf -- "$T"
-        exit $status
+        rm -rf -- "$T" || true
+        exit "$status"
       }
       trap cleanup EXIT
       ${hlContainerTools}/bin/wc-hl-manager --socket "$T/mgr.sock" --name lepton-arm64 >"$T/mgr.log" 2>&1 & mgr=$!
@@ -2611,14 +2768,16 @@ let
       uid=$(id -u)
       mgr= dbus=
       cleanup() {
-        status=$?
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
         for p in "$dbus" "$mgr"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
         for p in "$dbus" "$mgr"; do [[ -n "$p" ]] && wait "$p" 2>/dev/null || true; done
         if [[ $status -ne 0 ]]; then
-          [[ -f "$T/dbus.log" ]] && { echo "--- dbus.log ---"; cat "$T/dbus.log"; }
+          [[ -f "$T/dbus.log" ]] && { echo "--- dbus.log ---"; cat "$T/dbus.log" || true; }
         fi
-        rm -rf -- "$T"
-        exit $status
+        rm -rf -- "$T" || true
+        exit "$status"
       }
       trap cleanup EXIT
       ${hlContainerTools}/bin/wc-hl-manager --socket "$T/mgr.sock" --name dbus-test >"$T/mgr.log" 2>&1 & mgr=$!
@@ -2653,15 +2812,17 @@ let
       chmod 700 "$T/run"
       mgr= pw=
       cleanup() {
-        status=$?
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
         for p in "$pw" "$mgr"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
         for p in "$pw" "$mgr"; do [[ -n "$p" ]] && wait "$p" 2>/dev/null || true; done
         if [[ $status -ne 0 ]]; then
-          [[ -f "$T/pw.log" ]] && { echo "--- pw.log ---"; tail -n 60 "$T/pw.log"; }
-          [[ -f "$T/pwdump.log" ]] && { echo "--- pwdump.log ---"; tail -n 60 "$T/pwdump.log"; }
+          [[ -f "$T/pw.log" ]] && { echo "--- pw.log ---"; tail -n 60 "$T/pw.log" || true; }
+          [[ -f "$T/pwdump.log" ]] && { echo "--- pwdump.log ---"; tail -n 60 "$T/pwdump.log" || true; }
         fi
-        rm -rf -- "$T"
-        exit $status
+        rm -rf -- "$T" || true
+        exit "$status"
       }
       trap cleanup EXIT
       ${hlContainerTools}/bin/wc-hl-manager --socket "$T/mgr.sock" --name pw-test >"$T/mgr.log" 2>&1 & mgr=$!
@@ -2702,16 +2863,18 @@ let
       uid=$(id -u)
       mgr= dbus= sd=
       cleanup() {
-        status=$?
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
         for p in "$sd" "$dbus" "$mgr"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
         for p in "$sd" "$dbus" "$mgr"; do [[ -n "$p" ]] && wait "$p" 2>/dev/null || true; done
         if [[ $status -ne 0 ]]; then
-          [[ -f "$T/sd.log" ]] && { echo "--- sd.log ---"; cat "$T/sd.log"; }
-          [[ -f "$T/dbus.log" ]] && { echo "--- dbus.log ---"; cat "$T/dbus.log"; }
+          [[ -f "$T/sd.log" ]] && { echo "--- sd.log ---"; cat "$T/sd.log" || true; }
+          [[ -f "$T/dbus.log" ]] && { echo "--- dbus.log ---"; cat "$T/dbus.log" || true; }
         fi
         chmod -R u+rwx "$T" 2>/dev/null || true
-        rm -rf -- "$T"
-        exit $status
+        rm -rf -- "$T" || true
+        exit "$status"
       }
       trap cleanup EXIT
       ${hlContainerTools}/bin/wc-hl-manager --socket "$T/mgr.sock" --name systemd-test >"$T/mgr.log" 2>&1 & mgr=$!
@@ -2772,16 +2935,18 @@ let
       uid=$(id -u)
       broker= comp= mgr= xws=
       cleanup() {
-        status=$?
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
         for p in "$xws" "$comp" "$broker" "$mgr"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
         for p in "$xws" "$comp" "$broker" "$mgr"; do [[ -n "$p" ]] && wait "$p" 2>/dev/null || true; done
         if [[ $status -ne 0 ]]; then
           for f in broker comp xws; do
-            [[ -f "$T/$f.log" ]] && { echo "--- $f.log ---"; tail -n 60 "$T/$f.log"; }
+            [[ -f "$T/$f.log" ]] && { echo "--- $f.log ---"; tail -n 60 "$T/$f.log" || true; }
           done
         fi
-        rm -rf -- "$T"
-        exit $status
+        rm -rf -- "$T" || true
+        exit "$status"
       }
       trap cleanup EXIT
       mkdir -p "$T/run/kde/tmp/.X11-unix"
@@ -2845,7 +3010,9 @@ let
       uid=$(id -u)
       broker= comp= face= mgr= dbus= pw= kwin= nested=
       cleanup() {
-        status=$?
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
         for p in "$nested" "$kwin" "$pw" "$dbus" "$face" "$comp" "$broker" "$mgr"; do
           [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
         done
@@ -2854,11 +3021,11 @@ let
         done
         if [[ $status -ne 0 ]]; then
           for f in comp face nested kwin; do
-            [[ -f "$T/$f.log" ]] && { echo "--- $f.log ---"; tail -n 60 "$T/$f.log"; }
+            [[ -f "$T/$f.log" ]] && { echo "--- $f.log ---"; tail -n 60 "$T/$f.log" || true; }
           done
         fi
-        rm -rf -- "$T"
-        exit $status
+        rm -rf -- "$T" || true
+        exit "$status"
       }
       trap cleanup EXIT
       export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_DATA_HOME="$T/data" XDG_STATE_HOME="$T/state"
@@ -2967,6 +3134,22 @@ let
       perl_bin=/usr/bin/perl
       [[ -x "$perl_bin" ]] || perl_bin=$(command -v perl 2>/dev/null || true)
 
+      ere_escape() {
+        printf '%s' "$1" | sed 's/[][\.^$*+?{}|()\\]/\\&/g'
+      }
+
+      atomic_write_line() {
+        local dest="$1" val="$2" dir tmp
+        dir=$(dirname -- "$dest")
+        tmp=$(mktemp "$dir/.wc-tmp.XXXXXX") || return 1
+        if printf '%s\n' "$val" > "$tmp"; then
+          mv -f -- "$tmp" "$dest"
+        else
+          rm -f -- "$tmp"
+          return 1
+        fi
+      }
+
       probe_unix_sockets() {
         [[ -n "$perl_bin" ]] || return 1
         "$perl_bin" -MIO::Socket::UNIX -e '
@@ -3022,12 +3205,19 @@ let
       esac
       export WC_KWIN_BACKEND="$kwin_backend"
       kde_res="''${HL_KDE_RES:-1280x800}"
+      if [[ ! "$kde_res" =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]]; then
+        echo "darwin-subsystem-linux-desktop: invalid HL_KDE_RES='$kde_res' (expected WxH)" >&2
+        exit 2
+      fi
       kde_root="$session/kde"
       kde_runtime="$kde_root/runtime"
       mgr_sock="$kde_runtime/wc-hl-desktop.mgr.sock"
       bridge_sock="$kde_runtime/kwin-window-bridge.sock"
       wc_session_id="waycompose-kde-$$"
       export WC_SESSION_ID="$wc_session_id"
+      kde_root_re="$(ere_escape "$kde_root")"
+      mgr_sock_re="$(ere_escape "$mgr_sock")"
+      bridge_sock_re="$(ere_escape "$bridge_sock")"
       # Tear down any stale KDE-scoped processes left by an interrupted prior run
       # before starting a fresh session (strictly scoped to $kde_root).
       if [[ -d "$kde_root" && ( -s "$kde_root/wc-hl-desktop.mgr.pid" || -S "$mgr_sock" || -S "$bridge_sock" || -S "$kde_root/run/dbus/system_bus_socket" ) ]]; then
@@ -3035,28 +3225,28 @@ let
         stale_pids=()
         if [[ -s "$kde_root/wc-hl-desktop.mgr.pid" ]]; then
           old_mgr="$(tr -d '\r\n' < "$kde_root/wc-hl-desktop.mgr.pid" 2>/dev/null || true)"
-          [[ "$old_mgr" =~ ^[0-9]+$ ]] && kill -0 "$old_mgr" 2>/dev/null && stale_pids+=("$old_mgr")
+          [[ "$old_mgr" =~ ^[1-9][0-9]*$ && "$old_mgr" != "1" && "$old_mgr" != "$$" ]] && kill -0 -- "$old_mgr" 2>/dev/null && stale_pids+=("$old_mgr")
         fi
-        stale_pat="^/[^ ]*/bin/hl(-c|-rust)? .*$kde_root/|wc-hl-manager.*$mgr_sock|wc-macos-window-bridge.*$bridge_sock|wc-macos-hw-dbus.*$kde_root/run/dbus/system_bus_socket|wc-macos-hw-helper.*$kde_root/run/hw-sidecar.sock"
+        stale_pat="^/[^ ]*/bin/hl(-c|-rust)? .*''${kde_root_re}/|wc-hl-manager.*''${mgr_sock_re}|wc-macos-window-bridge.*''${bridge_sock_re}|wc-macos-hw-dbus.*''${kde_root_re}/run/dbus/system_bus_socket|wc-macos-hw-helper.*''${kde_root_re}/run/hw-sidecar\\.sock"
         while IFS= read -r spid; do
-          [[ -n "$spid" && "$spid" != "$$" ]] && stale_pids+=("$spid")
+          [[ "$spid" =~ ^[1-9][0-9]*$ && "$spid" != "1" && "$spid" != "$$" ]] && stale_pids+=("$spid")
         done < <(
           {
-            pgrep -f "$stale_pat" 2>/dev/null || true
+            pgrep -u "$uid" -f "$stale_pat" 2>/dev/null || true
             find_container_env_pids "$mgr_sock"
           } | sort -u
         )
         if (( ''${#stale_pids[@]} )); then
-          kill -TERM "''${stale_pids[@]}" 2>/dev/null || true
+          kill -TERM -- "''${stale_pids[@]}" 2>/dev/null || true
           for _ in $(seq 1 15); do
             still=0
             for spid in "''${stale_pids[@]}"; do
-              kill -0 "$spid" 2>/dev/null && { still=1; break; }
+              kill -0 -- "$spid" 2>/dev/null && { still=1; break; }
             done
             [[ "$still" == "0" ]] && break
             sleep 0.05
           done
-          kill -KILL "''${stale_pids[@]}" 2>/dev/null || true
+          kill -KILL -- "''${stale_pids[@]}" 2>/dev/null || true
         fi
       fi
       mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME/.config"
@@ -3099,9 +3289,13 @@ let
       elif grep -qx 'waycompose-window-bridgeEnabled=true' "$HOME/.config/kwinrc" 2>/dev/null; then
         :
       elif grep -q '^waycompose-window-bridgeEnabled=' "$HOME/.config/kwinrc" 2>/dev/null; then
-        kwinrc_tmp="$HOME/.config/.kwinrc.$$"
-        sed 's/^waycompose-window-bridgeEnabled=.*/waycompose-window-bridgeEnabled=true/' \
-          "$HOME/.config/kwinrc" > "$kwinrc_tmp" && mv -f "$kwinrc_tmp" "$HOME/.config/kwinrc"
+        kwinrc_tmp=$(mktemp "$HOME/.config/.kwinrc.XXXXXX")
+        if sed 's/^waycompose-window-bridgeEnabled=.*/waycompose-window-bridgeEnabled=true/' \
+          "$HOME/.config/kwinrc" > "$kwinrc_tmp"; then
+          mv -f -- "$kwinrc_tmp" "$HOME/.config/kwinrc"
+        else
+          rm -f -- "$kwinrc_tmp"
+        fi
       else
         printf '\n[Plugins]\nwaycompose-window-bridgeEnabled=true\n' >> "$HOME/.config/kwinrc"
       fi
@@ -3168,9 +3362,12 @@ let
         unset HL_CONTAINER_SOCKET
         # Notify wc-macos-window-bridge of session logout so session-launched
         # macOS apps tagged with WC_SESSION_ID are cleaned up before teardown.
-        if [[ -S "$bridge_sock" ]]; then
-          /usr/bin/perl -MIO::Socket::UNIX -e '
+        if [[ -S "$bridge_sock" && -n "$perl_bin" ]]; then
+          "$perl_bin" -MIO::Socket::UNIX -e '
             my ($sock, $sid) = @ARGV;
+            $sid =~ s/[\r\n]//g;
+            $sid =~ s/\\/\\\\/g;
+            $sid =~ s/"/\\"/g;
             alarm 2;
             my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $sock, Timeout => 2) or exit 0;
             print $s qq({"cmd":"session_logout","session_id":"$sid"}\n);
@@ -3218,41 +3415,43 @@ let
         local -a leftovers=()
         local pat lpid
         while IFS= read -r lpid; do
-          [[ -n "$lpid" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
+          [[ "$lpid" =~ ^[1-9][0-9]*$ && "$lpid" != "1" && "$lpid" != "$$" ]] && leftovers+=("$lpid")
         done < <(
           {
             for pat in \
-              "^/[^ ]*/bin/hl(-c|-rust)? .*$kde_root/" \
-              "wc-hl-manager.*$mgr_sock" \
-              "wc-macos-window-bridge.*$bridge_sock" \
-              "wc-macos-hw-dbus.*$kde_root/run/dbus/system_bus_socket"; do
-              pgrep -f "$pat" 2>/dev/null || true
+              "^/[^ ]*/bin/hl(-c|-rust)? .*''${kde_root_re}/" \
+              "wc-hl-manager.*''${mgr_sock_re}" \
+              "wc-macos-window-bridge.*''${bridge_sock_re}" \
+              "wc-macos-hw-dbus.*''${kde_root_re}/run/dbus/system_bus_socket"; do
+              pgrep -u "$uid" -f -- "$pat" 2>/dev/null || true
             done
             find_container_env_pids "$mgr_sock"
           } | sort -u
         )
         if (( ''${#leftovers[@]} )); then
-          kill -TERM "''${leftovers[@]}" 2>/dev/null || true
+          kill -TERM -- "''${leftovers[@]}" 2>/dev/null || true
           sleep 0.2
-          kill -KILL "''${leftovers[@]}" 2>/dev/null || true
+          kill -KILL -- "''${leftovers[@]}" 2>/dev/null || true
         fi
         if [[ "$(uname -s)" == "Darwin" ]]; then
           for _ in $(seq 1 20); do
-            pgrep -f "wc-macos-hw-helper.*$kde_root/run/hw-sidecar.sock" >/dev/null 2>&1 || break
+            pgrep -u "$uid" -f -- "wc-macos-hw-helper.*''${kde_root_re}/run/hw-sidecar\\.sock" >/dev/null 2>&1 || break
             sleep 0.05
           done
-          if pgrep -f "wc-macos-hw-helper.*$kde_root/run/hw-sidecar.sock" >/dev/null 2>&1; then
-            pkill -TERM -f "wc-macos-hw-helper.*$kde_root/run/hw-sidecar.sock" 2>/dev/null || true
+          if pgrep -u "$uid" -f -- "wc-macos-hw-helper.*''${kde_root_re}/run/hw-sidecar\\.sock" >/dev/null 2>&1; then
+            pkill -u "$uid" -TERM -f -- "wc-macos-hw-helper.*''${kde_root_re}/run/hw-sidecar\\.sock" 2>/dev/null || true
             sleep 0.2
-            pkill -KILL -f "wc-macos-hw-helper.*$kde_root/run/hw-sidecar.sock" 2>/dev/null || true
+            pkill -u "$uid" -KILL -f -- "wc-macos-hw-helper.*''${kde_root_re}/run/hw-sidecar\\.sock" 2>/dev/null || true
           fi
         fi
         # Clean ONLY KDE's isolated container subdir, leaving host $session and $session/gnome intact.
-        chmod -R u+rwx -- "$kde_root" 2>/dev/null || true
-        rm -rf -- "$kde_root/run" "$kde_root/tmp" "$kde_root/shm" "$kde_root/runtime" "$kde_root/binfmt"
-        rm -f "$kde_root/wc-hl-desktop.mgr.pid" "$mgr_sock" "$mgr_sock.fuse" "$bridge_sock"
-        if [[ "$status" == "0" ]]; then
-          rm -rf -- "$kde_root"
+        if [[ -d "$kde_root" && ! -L "$kde_root" ]]; then
+          chmod -R u+rwx -- "$kde_root" 2>/dev/null || true
+          rm -rf -- "$kde_root/run" "$kde_root/tmp" "$kde_root/shm" "$kde_root/runtime" "$kde_root/binfmt"
+          rm -f -- "$kde_root/wc-hl-desktop.mgr.pid" "$mgr_sock" "$mgr_sock.fuse" "$bridge_sock"
+          if [[ "$status" == "0" ]]; then
+            rm -rf -- "$kde_root"
+          fi
         fi
         exit "$status"
       }
@@ -3348,6 +3547,7 @@ let
           mkdir -p "$hw_helper_dir"
           if [[ ! -s "$hw_helper_pem" ]]; then
             hw_helper_tmp_dir=$(mktemp -d "$hw_helper_dir/.signing.XXXXXX")
+            trap 'if [[ -n "''${hw_helper_tmp_dir:-}" ]]; then rm -rf -- "$hw_helper_tmp_dir" || true; fi' EXIT
             chmod 700 "$hw_helper_tmp_dir"
             cat > "$hw_helper_tmp_dir/openssl.cnf" <<'OPENSSL_EOF'
       [req]
@@ -3375,7 +3575,9 @@ let
             else
               echo "darwin-subsystem-linux-desktop: warning: failed to generate persistent signing certificate at $hw_helper_pem" >&2
             fi
-            rm -rf "$hw_helper_tmp_dir"
+            rm -rf -- "$hw_helper_tmp_dir"
+            hw_helper_tmp_dir=""
+            trap - EXIT
           fi
           hw_helper_needs_install=0
           if [[ ! -x "$hw_helper_bin" ]]; then
@@ -3393,14 +3595,14 @@ let
                 if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
                   hw_helper_needs_install=1
                 else
-                  printf '%s\n' "$hw_helper_stamp" > "$hw_helper_verified_file"
+                  atomic_write_line "$hw_helper_verified_file" "$hw_helper_stamp"
                 fi
               fi
             fi
           fi
           if [[ "$hw_helper_needs_install" == "1" ]]; then
             if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
-              chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+              [[ ! -L "$hw_helper_app" ]] && chmod -R u+w -- "$hw_helper_app" 2>/dev/null || true
               find "$hw_helper_app" -depth -delete
             fi
             cp -R "$hw_helper_src" "$hw_helper_app"
@@ -3411,12 +3613,12 @@ let
               if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
                 echo "darwin-subsystem-linux-desktop: warning: unexpected designated requirement on $hw_helper_app: $hw_helper_dr" >&2
               else
-                printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+                atomic_write_line "$hw_helper_rev_file" "$hw_helper_rev"
                 hw_helper_mtime="$(stat -f '%m:%z' "$hw_helper_bin" "$hw_helper_plist" 2>/dev/null | tr '\n' ':' || echo 0)"
-                printf '%s\n' "''${hw_helper_rev}:''${hw_helper_mtime}" > "$hw_helper_verified_file"
+                atomic_write_line "$hw_helper_verified_file" "''${hw_helper_rev}:''${hw_helper_mtime}"
               fi
             else
-              printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+              atomic_write_line "$hw_helper_rev_file" "$hw_helper_rev"
             fi
           fi
           hw_dbus_env+=(
@@ -3686,14 +3888,16 @@ let
       chmod 700 "$T/run"
       mgr=
       cleanup() {
-        status=$?
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
         [[ -n "$mgr" ]] && { kill "$mgr" 2>/dev/null || true; wait "$mgr" 2>/dev/null || true; }
         if [[ $status -ne 0 ]]; then
-          [[ -f "$T/mgr.log" ]] && { echo "--- mgr.log ---"; cat "$T/mgr.log"; }
+          [[ -f "$T/mgr.log" ]] && { echo "--- mgr.log ---"; cat "$T/mgr.log" || true; }
           [[ -d "$T/macapps" ]] && { echo "--- macapps ---"; find "$T/macapps" -maxdepth 4 -ls 2>/dev/null || true; }
         fi
-        rm -rf -- "$T"
-        exit $status
+        rm -rf -- "$T" || true
+        exit "$status"
       }
       trap cleanup EXIT
       ${hlContainerTools}/bin/wc-hl-manager --socket "$T/mgr.sock" --name macapps-test \
@@ -3748,7 +3952,9 @@ let
       uid=$(id -u)
       broker= comp= mgr= dbus= kwin= bridge=
       cleanup() {
-        status=$?
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
         for p in "$bridge" "$kwin" "$dbus" "$comp" "$broker" "$mgr"; do
           [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
         done
@@ -3757,11 +3963,11 @@ let
         done
         if [[ $status -ne 0 ]]; then
           for f in comp kwin bridge; do
-            [[ -f "$T/$f.log" ]] && { echo "--- $f.log ---"; tail -n 60 "$T/$f.log"; }
+            [[ -f "$T/$f.log" ]] && { echo "--- $f.log ---"; tail -n 60 "$T/$f.log" || true; }
           done
         fi
-        rm -rf -- "$T"
-        exit $status
+        rm -rf -- "$T" || true
+        exit "$status"
       }
       trap cleanup EXIT
       export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_DATA_HOME="$T/data" XDG_STATE_HOME="$T/state"
@@ -3908,14 +4114,16 @@ PY
       mkdir -p "$T"/{desktops,icons,macapps}
       mgr=
       cleanup() {
-        status=$?
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
         [[ -n "$mgr" ]] && { kill "$mgr" 2>/dev/null || true; wait "$mgr" 2>/dev/null || true; }
         if [[ $status -ne 0 ]]; then
-          [[ -f "$T/mgr.log" ]] && { echo "--- mgr.log ---"; cat "$T/mgr.log"; }
+          [[ -f "$T/mgr.log" ]] && { echo "--- mgr.log ---"; cat "$T/mgr.log" || true; }
           [[ -d "$T/macapps" ]] && { echo "--- macapps ---"; find "$T/macapps" -maxdepth 4 -ls 2>/dev/null || true; }
         fi
-        rm -rf -- "$T"
-        exit $status
+        rm -rf -- "$T" || true
+        exit "$status"
       }
       trap cleanup EXIT
       cat > "$T/desktops/firefox.desktop" <<'EOF'
@@ -4075,10 +4283,13 @@ EOF
         # Forked hl processes use guest argv and can lose the work path.
         # Signal init's private group as well as work-scoped hl helpers.
         local -a guests=()
+        local uid_now work_re
+        uid_now=$(id -u)
+        work_re=$(printf '%s' "$work" | sed 's/[][\.^$*+?{}|()\\]/\\&/g')
         if [[ -n "$init_pid" ]]; then guests+=("-$init_pid" "$init_pid"); fi
         while read -r pid; do
-          guests+=("$pid")
-        done < <(pgrep -f "^/[^ ]*/bin/hl .*''${work}/" 2>/dev/null)
+          [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != "1" && "$pid" != "$$" ]] && guests+=("$pid")
+        done < <(pgrep -u "$uid_now" -f -- "^/[^ ]*/bin/hl(-c|-rust)? .*''${work_re}/" 2>/dev/null || true)
         if (( ''${#guests[@]} )); then
           stop_stage "''${guests[@]}" || { (( status )) || status=1; }
         fi
@@ -4091,7 +4302,9 @@ EOF
             [[ -f "$f" ]] && { echo "--- $f ---"; tail -n 80 "$f"; }
           done
         fi
-        rm -rf -- "$T"
+        if [[ -n "$T" && "$T" == /tmp/hl-lepton-apps.* && ! -L "$T" ]]; then
+          rm -rf -- "$T"
+        fi
         exit $status
       }
       trap cleanup EXIT
@@ -4156,6 +4369,7 @@ EOF
           setprop net.dns2 $ANDROID_DNS2
       EOF
 
+      HL_ROOTFS="$rootfs" HL_WORK_DIR="$work" \
       ${hlContainerTools}/bin/wc-hl-manager \
         --socket "$mgr_sock" \
         --name "lepton-test-$$" \
@@ -4606,6 +4820,7 @@ EOF
       send_waydroid_transform() {
         local deg="$1" holes="$session/wayland-0.holes" perl_bin
         [[ -S "$holes" ]] || return 0
+        [[ "$deg" =~ ^[0-9]+$ ]] || return 0
         perl_bin="$(find_perl)"
         [[ -n "$perl_bin" ]] || return 0
         "$perl_bin" -MIO::Socket::UNIX -e '
@@ -4624,6 +4839,7 @@ EOF
         [[ -n "$perl_bin" ]] || return 0
         "$perl_bin" -MIO::Socket::UNIX -e '
           my ($sock_path, $app, $x, $y, $w, $h) = @ARGV;
+          $app =~ s/[\x00-\x1f\x7f]//g;
           $app =~ s/\\/\\\\/g;
           $app =~ s/"/\\"/g;
           my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $sock_path, Timeout => 2) or exit 0;
@@ -4643,6 +4859,7 @@ EOF
           my ($sock_path, $wid, $app, $mw, $mh) = @ARGV;
           $wid = $app if !defined($wid) || $wid eq "";
           for ($wid, $app) {
+            s/[\x00-\x1f\x7f]//g;
             s/\\/\\\\/g;
             s/"/\\"/g;
           }
@@ -5295,6 +5512,10 @@ EOF
           exit 2
         fi
         target="$1"
+        if [[ ! "$target" =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.$-]+)?$ ]]; then
+          echo "darwin-subsystem-linux-lepton launch: invalid target '$target'" >&2
+          exit 2
+        fi
         host_path="$PATH"
         prepare_running_container_env
         launch_rc=0
@@ -5479,9 +5700,13 @@ EOF
         ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
       fi
 
+      if [[ -z "$work" || "$work" == "/" || -L "$work" ]]; then
+        echo "darwin-subsystem-linux-lepton: refusing unsafe HL_ANDROID_WORK='$work'" >&2
+        exit 2
+      fi
       mkdir -p "$data_dir/misc/keystore" "$work"/{dev/socket,dev/__properties__,mnt,cache,acct,apex,linkerconfig,storage,metadata,tmp,run,sock,cg}
       chmod 700 "$data_dir/misc/keystore"
-      rm -rf "$work"/apex/* "$work"/linkerconfig/* "$work"/dev/socket/* "$work"/dev/__properties__/* "$work"/dev/input "$work"/sock/*
+      rm -rf -- "$work"/apex/* "$work"/linkerconfig/* "$work"/dev/socket/* "$work"/dev/__properties__/* "$work"/dev/input "$work"/sock/*
 
       write_host_resolv_conf "$work/resolv.conf"
       ANDROID_DNS1=1.1.1.1
@@ -5500,6 +5725,7 @@ EOF
         blacklist_prop=""
       fi
 
+      lepton_rc_tmp=$(mktemp "$work/.waycompose-lepton.rc.XXXXXX")
       {
         cat <<EOF
       on early-init
@@ -5617,8 +5843,11 @@ EOF
         cat <<EOF
           exec_background - root root -- /system/bin/sh -c "$boot_settings_cmd"
       EOF
-      } > "$work/waycompose-lepton.rc"
+      } > "$lepton_rc_tmp"
+      chmod 644 "$lepton_rc_tmp"
+      mv -f -- "$lepton_rc_tmp" "$work/waycompose-lepton.rc"
 
+      HL_ROOTFS="$rootfs" HL_WORK_DIR="$work" \
       ${hlContainerTools}/bin/wc-hl-manager \
         --socket "$mgr_sock" \
         --name lepton-arm64 \
@@ -5632,7 +5861,13 @@ EOF
 
       stop_pids() {
         local sig attempt pid
-        local -a remaining
+        local -a targets=() remaining
+        for pid in "$@"; do
+          local probe="''${pid#-}"
+          [[ "$probe" =~ ^[1-9][0-9]*$ && "$probe" != "1" && "$probe" != "$$" ]] && targets+=("$pid")
+        done
+        (( ''${#targets[@]} )) || return 0
+        set -- "''${targets[@]}"
         for sig in TERM KILL; do
           kill -"$sig" -- "$@" 2>/dev/null || true
           for ((attempt=0; attempt<20; attempt++)); do
@@ -5676,13 +5911,15 @@ EOF
           stop_pids "$mgr_pid"
         fi
         local -a leftovers=()
-        local pid
+        local pid work_re mgr_re
+        work_re=$(printf '%s' "$work" | sed 's/[][\.^$*+?{}|()\\]/\\&/g')
+        mgr_re=$(printf '%s' "$mgr_sock" | sed 's/[][\.^$*+?{}|()\\]/\\&/g')
         while IFS= read -r pid; do
-          [[ -n "$pid" && "$pid" != "$$" ]] && leftovers+=("$pid")
-        done < <(pgrep -f "^/[^ ]*/bin/hl .*''${work}/" 2>/dev/null || true)
+          [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != "1" && "$pid" != "$$" ]] && leftovers+=("$pid")
+        done < <(pgrep -u "$uid" -f -- "^/[^ ]*/bin/hl(-c|-rust)? .*''${work_re}/" 2>/dev/null || true)
         while IFS= read -r pid; do
-          [[ -n "$pid" && "$pid" != "$$" ]] && leftovers+=("$pid")
-        done < <(pgrep -f "wc-hl-manager.*''${mgr_sock}" 2>/dev/null || true)
+          [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != "1" && "$pid" != "$$" ]] && leftovers+=("$pid")
+        done < <(pgrep -u "$uid" -f -- "wc-hl-manager.*''${mgr_re}" 2>/dev/null || true)
         if (( ''${#leftovers[@]} )); then
           stop_pids "''${leftovers[@]}"
         fi
@@ -5779,7 +6016,7 @@ EOF
         if [[ -n "$mw_perl" ]]; then
           set -m
           (
-            trap 'kill 0 2>/dev/null || true; exit 0' TERM INT EXIT
+            trap 'trap - TERM INT EXIT; exec 2>/dev/null; kill -TERM 0 2>/dev/null || true; exit 0' TERM INT EXIT
             "$mw_perl" -MIO::Socket::UNIX -MIO::Select -MTime::HiRes=time -MErrno -e '
               use strict;
               use warnings;
@@ -5868,6 +6105,10 @@ EOF
                     }
                     last if $n == 0;
                     $buf .= $chunk;
+                    if (length($buf) > 1048576) {
+                      log_msg("window-events buffer exceeded 1 MiB; reconnecting");
+                      last;
+                    }
                     while ($buf =~ s/\A([^\n]*)\n//) {
                       my $line = $1;
                       $line =~ s/\r\z//;
@@ -5902,6 +6143,10 @@ EOF
                           next;
                         }
                         if (!$min_size_sent{$app}) {
+                          if (scalar(keys %min_size_sent) >= 512) {
+                            %min_size_sent = ();
+                            %last_sent = ();
+                          }
                           $min_size_sent{$app} = 1;
                           my $wid = extract_str($line, "id");
                           if (!defined($wid)) {
@@ -5949,8 +6194,9 @@ EOF
                     ;;
                 esac
               done
-          ) &
+          ) 2>/dev/null &
           mw_watch_pid=$!
+          disown "$mw_watch_pid" 2>/dev/null || true
           set +m
         fi
       fi
@@ -5968,7 +6214,7 @@ EOF
         touch "$work/android.log"
         set -m
         (
-          trap 'kill 0 2>/dev/null || true; exit 0' TERM INT EXIT
+          trap 'trap - TERM INT EXIT; exec 2>/dev/null; kill -TERM 0 2>/dev/null || true; exit 0' TERM INT EXIT
           last_deg="$init_deg"
           tail -n 0 -f "$work/android.log" 2>/dev/null \
             | grep --line-buffered -E 'Setting rotation to [0-3]|DisplayRotation.*(mCurrentRotation=ROTATION_|mRotation=[0-3]|setRotation)' 2>/dev/null \
@@ -5991,8 +6237,9 @@ EOF
               fi
             fi
           done
-        ) &
+        ) 2>/dev/null &
         rot_watch_pid=$!
+        disown "$rot_watch_pid" 2>/dev/null || true
         set +m
       fi
       rc=0

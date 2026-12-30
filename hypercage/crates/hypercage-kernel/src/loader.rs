@@ -16,6 +16,7 @@ use hypercage_abi::vdso::{aarch64_vdso_image_4k, vdso_image};
 
 const PAGE_SIZE: u64 = 4096;
 const DEFAULT_PIE_BASE: u64 = 0x0040_0000;
+const USER_MIN_ADDR: u64 = 0x0010_0000;
 const STACK_GUARD_SIZE: u64 = PAGE_SIZE;
 
 #[derive(Debug)]
@@ -93,6 +94,111 @@ fn page_up(x: u64) -> u64 {
     (x + (PAGE_SIZE - 1)) & !(PAGE_SIZE - 1)
 }
 
+/// Compute the minimum low identity-mapped guest RAM window required to load
+/// `image` (its `PT_LOAD` virtual span + interpreter + stack + headroom), rounded
+/// up to 16 MiB. Returns `None` if `image` is not a valid ELF64 binary.
+pub fn min_low_ram_for_elf(image: &[u8]) -> Option<u64> {
+    let elf = ParsedElf::parse_any(image).ok()?;
+    let load_bias = if elf.is_pie() { DEFAULT_PIE_BASE } else { 0 };
+    let mut highest_end = load_bias;
+    for seg in elf.load_segments() {
+        let end = seg.p_vaddr.checked_add(load_bias)?.checked_add(seg.p_memsz)?;
+        highest_end = highest_end.max(page_up(end));
+    }
+    let gnu_stack = elf
+        .program_headers
+        .iter()
+        .find(|ph| ph.p_type == PT_GNU_STACK && ph.p_memsz > 0)
+        .map(|ph| page_up(ph.p_memsz))
+        .unwrap_or(0);
+    // Reserve at least 64 MiB above highest PT_LOAD end for ld.so, initial stack,
+    // vvar/vdso, and dynamic library mmaps.
+    let headroom = (64 * 1024 * 1024u64).max(gnu_stack.saturating_add(16 * 1024 * 1024));
+    let needed = highest_end.checked_add(headroom)?;
+    let align = 16 * 1024 * 1024u64;
+    Some((needed.saturating_add(align - 1)) & !(align - 1))
+}
+
+/// Pre-validate all `PT_LOAD` segment bounds of `elf` (and optional `interp`)
+/// against `ram_size` and `va_base` BEFORE tearing down the caller's address space
+/// in `execve(2)`, so malformed or oversized ELF images return `-ENOMEM`/`-ENOEXEC`
+/// cleanly instead of killing the VMM after `vm.reset()`.
+pub fn validate_elf_layout_for_ram(
+    elf: &ParsedElf,
+    interp: Option<&ParsedElf>,
+    ram_size: u64,
+    va_base: u64,
+) -> Result<(), i32> {
+    let ram_top = va_base
+        .checked_add(ram_size)
+        .ok_or(hypercage_abi::errno::ENOMEM)?;
+    let stack_top = ram_top
+        .checked_sub(4 * PAGE_SIZE)
+        .ok_or(hypercage_abi::errno::ENOMEM)?;
+    let base_stack_size: u64 = if ram_size >= 64 * 1024 * 1024 {
+        8 * 1024 * 1024
+    } else {
+        128 * 1024
+    };
+    let gnu_stack_size = elf
+        .program_headers
+        .iter()
+        .find(|ph| ph.p_type == PT_GNU_STACK && ph.p_memsz > 0)
+        .and_then(|ph| ph.p_memsz.checked_add(PAGE_SIZE - 1).map(|x| x & !(PAGE_SIZE - 1)))
+        .unwrap_or(0);
+    let max_stack = ram_size / 2;
+    let stack_size = base_stack_size.max(gnu_stack_size).min(max_stack);
+    let stack_bottom = stack_top
+        .checked_sub(stack_size)
+        .ok_or(hypercage_abi::errno::ENOMEM)?;
+    let max_addr = stack_bottom
+        .checked_sub(STACK_GUARD_SIZE)
+        .ok_or(hypercage_abi::errno::ENOMEM)?;
+    let load_bias = if elf.is_pie() {
+        va_base
+            .checked_add(DEFAULT_PIE_BASE)
+            .ok_or(hypercage_abi::errno::ENOMEM)?
+    } else {
+        0
+    };
+    let min_va = va_base.max(USER_MIN_ADDR);
+    for seg in elf.load_segments() {
+        if (seg.p_flags & PF_W) != 0 && (seg.p_flags & PF_X) != 0 {
+            return Err(hypercage_abi::errno::ENOEXEC);
+        }
+        let vaddr = seg
+            .p_vaddr
+            .checked_add(load_bias)
+            .ok_or(hypercage_abi::errno::ENOMEM)?;
+        let vend = vaddr
+            .checked_add(seg.p_memsz)
+            .ok_or(hypercage_abi::errno::ENOMEM)?;
+        let map_start = page_down(vaddr);
+        let map_end = vend
+            .checked_add(PAGE_SIZE - 1)
+            .map(|x| x & !(PAGE_SIZE - 1))
+            .ok_or(hypercage_abi::errno::ENOMEM)?;
+        if map_start < min_va || map_end > max_addr {
+            return Err(hypercage_abi::errno::ENOMEM);
+        }
+    }
+    if let Some(ip) = interp {
+        for seg in ip.load_segments() {
+            if (seg.p_flags & PF_W) != 0 && (seg.p_flags & PF_X) != 0 {
+                return Err(hypercage_abi::errno::ENOEXEC);
+            }
+            let vend = seg
+                .p_vaddr
+                .checked_add(seg.p_memsz)
+                .ok_or(hypercage_abi::errno::ENOMEM)?;
+            if vend > max_addr {
+                return Err(hypercage_abi::errno::ENOMEM);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn map_elf_segments<M: GuestMemory>(
     mem: &mut M,
     image: &[u8],
@@ -131,8 +237,13 @@ fn map_elf_segments<M: GuestMemory>(
             .checked_add(seg.p_memsz)
             .ok_or(LoadError::AddressOverflow)?;
         let map_start = page_down(vaddr);
-        let map_end = page_up(vend);
-        if map_end > max_addr {
+        let Some(map_end) = vend
+            .checked_add(PAGE_SIZE - 1)
+            .map(|x| x & !(PAGE_SIZE - 1))
+        else {
+            return Err(LoadError::AddressOverflow);
+        };
+        if map_start < USER_MIN_ADDR || map_end > max_addr {
             return Err(LoadError::StackCollision);
         }
 
@@ -720,5 +831,42 @@ mod tests {
         let mut word = [0u8; 4];
         mem.read_bytes(0x001f_f000, &mut word).unwrap();
         assert_eq!(u32::from_le_bytes(word), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn min_low_ram_for_large_pie_elf_prevents_stack_collision() {
+        // Synthesize a minimal AArch64 PIE ELF64 whose PT_LOAD spans ~360 MiB
+        // (matching Chromium 155's large executable layout).
+        const PT_LOAD: u32 = 1;
+        let mut elf = vec![0u8; 0x2000];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN (PIE)
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+
+        let p = 64;
+        elf[p..p + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        elf[p + 4..p + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+        elf[p + 8..p + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[p + 16..p + 24].copy_from_slice(&0u64.to_le_bytes());
+        elf[p + 24..p + 32].copy_from_slice(&0u64.to_le_bytes());
+        elf[p + 32..p + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[p + 40..p + 48].copy_from_slice(&(360 * 1024 * 1024u64).to_le_bytes());
+        elf[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        let min_low = min_low_ram_for_elf(&elf).expect("valid ELF64");
+        assert!(
+            min_low >= 420 * 1024 * 1024,
+            "expected >= 420 MiB low RAM for 360 MiB PIE binary, got {min_low}"
+        );
+        assert_eq!(min_low & ((16 * 1024 * 1024) - 1), 0);
     }
 }

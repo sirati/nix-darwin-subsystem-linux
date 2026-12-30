@@ -84,10 +84,12 @@ impl Backing {
         // SAFETY: fstat succeeded.
         let st = unsafe { st.assume_init() };
         // Mapping devices requires a different, audited import contract.
-        // As on Linux, a view may extend past EOF: the partial last page
-        // reads zeros and wholly past-EOF pages fault like a truncated file.
+        // Reject 0-byte files or views whose starting offset is already at/past
+        // EOF so mapping never creates a view that deterministically SIGBUSes on
+        // the first byte, while still allowing a partial final page to extend to
+        // page granularity like Linux.
         let _ = end;
-        if !is_mappable_file_stat(&st) || st.st_size < 0 {
+        if !is_mappable_file_stat(&st) || st.st_size <= 0 || offset >= st.st_size as u64 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         let prot = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
@@ -387,6 +389,7 @@ pub unsafe extern "C" fn wc_hl_host_exec_sbpl(
     out_len: *mut usize,
 ) -> i32 {
     match panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        container::validate_c_string_out_args(buf, cap, out_len)?;
         // SAFETY: caller guarantees `spec` and referenced pointers are readable for the call.
         let req = unsafe { spec_to_request(spec) }?;
         match evaluate_host_exec(&req)? {
@@ -483,6 +486,32 @@ mod tests {
         };
         assert_eq!(&bytes[..8], b"8 bytes!");
         assert!(bytes[8..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn backing_map_rejects_zero_byte_and_past_eof_offset() {
+        let path = std::env::temp_dir().join(format!("wc-hl-zero-{}", std::process::id()));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            Backing::map(file.as_fd(), 0, 4096, true)
+                .err()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::EINVAL)
+        );
+        file.set_len(4096).unwrap();
+        assert_eq!(
+            Backing::map(file.as_fd(), 4096, 4096, true)
+                .err()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::EINVAL)
+        );
     }
 
     #[test]

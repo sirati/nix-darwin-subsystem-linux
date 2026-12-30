@@ -18,6 +18,8 @@
 #include <ksysguard/systemstats/SensorProperty.h>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace
 {
@@ -25,6 +27,13 @@ namespace
 constexpr unsigned int VENDOR_AMD = 0x1002;
 constexpr unsigned int VENDOR_INTEL = 0x8086;
 constexpr unsigned int VENDOR_NVIDIA = 0x10de;
+constexpr qint64 MAX_SYSFS_READ_BYTES = 65536;
+
+qulonglong saturatingAddU64(qulonglong a, qulonglong b)
+{
+    const qulonglong maxVal = std::numeric_limits<qulonglong>::max();
+    return (b > maxVal - a) ? maxVal : (a + b);
+}
 
 QString readTrimmedFile(const QString &path)
 {
@@ -32,7 +41,7 @@ QString readTrimmedFile(const QString &path)
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         return {};
     }
-    return QString::fromUtf8(file.readAll()).trimmed();
+    return QString::fromUtf8(file.read(MAX_SYSFS_READ_BYTES)).trimmed();
 }
 
 bool readU64File(const QString &path, qulonglong &out)
@@ -58,7 +67,7 @@ bool readDoubleFile(const QString &path, double &out)
     }
     bool ok = false;
     const double val = text.toDouble(&ok);
-    if (!ok) {
+    if (!ok || !std::isfinite(val)) {
         return false;
     }
     out = val;
@@ -133,9 +142,9 @@ public:
             return;
         }
 
-        bool anySubscribed = m_allUsage && (m_allUsage->isSubscribed()
-                                            || m_allUsedVram->isSubscribed()
-                                            || m_allTotalVram->isSubscribed());
+        bool anySubscribed = (m_allUsage && m_allUsage->isSubscribed())
+                             || (m_allUsedVram && m_allUsedVram->isSubscribed())
+                             || (m_allTotalVram && m_allTotalVram->isSubscribed());
         if (!anySubscribed) {
             for (const DrmCardEntry &card : m_cards) {
                 if (card.object && card.object->isSubscribed()) {
@@ -151,7 +160,9 @@ public:
         double totalUsage = 0.0;
         int usageCount = 0;
         qulonglong sumUsedVram = 0;
+        int usedCount = 0;
         qulonglong sumTotalVram = 0;
+        int totalCount = 0;
 
         for (const DrmCardEntry &card : m_cards) {
             double busy = 0.0;
@@ -165,23 +176,25 @@ public:
             qulonglong usedVram = 0;
             if (readU64File(card.deviceDir + QStringLiteral("/mem_info_vram_used"), usedVram)) {
                 card.usedVramProp->setValue(usedVram);
-                sumUsedVram += usedVram;
+                sumUsedVram = saturatingAddU64(sumUsedVram, usedVram);
+                ++usedCount;
             }
 
             qulonglong totalVram = 0;
             if (readU64File(card.deviceDir + QStringLiteral("/mem_info_vram_total"), totalVram)) {
                 card.totalVramProp->setValue(totalVram);
-                sumTotalVram += totalVram;
+                sumTotalVram = saturatingAddU64(sumTotalVram, totalVram);
+                ++totalCount;
             }
         }
 
         if (m_allUsage && usageCount > 0) {
             m_allUsage->setValue(totalUsage / static_cast<double>(usageCount));
         }
-        if (m_allUsedVram) {
+        if (m_allUsedVram && usedCount > 0) {
             m_allUsedVram->setValue(sumUsedVram);
         }
-        if (m_allTotalVram) {
+        if (m_allTotalVram && totalCount > 0) {
             m_allTotalVram->setValue(sumTotalVram);
         }
     }
@@ -198,7 +211,7 @@ private:
         QStringList entries = drmDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
 
         struct Candidate {
-            int index;
+            qulonglong index;
             QString deviceDir;
         };
         QList<Candidate> candidates;
@@ -206,6 +219,11 @@ private:
         for (const QString &entry : entries) {
             const QRegularExpressionMatch match = cardRe.match(entry);
             if (!match.hasMatch()) {
+                continue;
+            }
+            bool indexOk = false;
+            const qulonglong cardIndex = match.captured(1).toULongLong(&indexOk);
+            if (!indexOk) {
                 continue;
             }
 
@@ -228,7 +246,7 @@ private:
                 continue;
             }
 
-            candidates.push_back(Candidate{match.captured(1).toInt(), deviceDir});
+            candidates.push_back(Candidate{cardIndex, deviceDir});
         }
 
         if (candidates.isEmpty()) {
@@ -285,7 +303,7 @@ private:
             card.totalVramProp->setShortName(QStringLiteral("Total Memory"));
             card.totalVramProp->setUnit(KSysGuard::UnitByte);
             card.totalVramProp->setVariantType(QVariant::ULongLong);
-            initialTotalVram += cardTotalVram;
+            initialTotalVram = saturatingAddU64(initialTotalVram, cardTotalVram);
 
             qulonglong cardUsedVram = 0;
             readU64File(cand.deviceDir + QStringLiteral("/mem_info_vram_used"), cardUsedVram);
@@ -295,7 +313,7 @@ private:
             card.usedVramProp->setVariantType(QVariant::ULongLong);
             card.usedVramProp->setMin(0);
             card.usedVramProp->setMax(card.totalVramProp);
-            initialUsedVram += cardUsedVram;
+            initialUsedVram = saturatingAddU64(initialUsedVram, cardUsedVram);
 
             double cardBusy = 0.0;
             if (readDoubleFile(cand.deviceDir + QStringLiteral("/gpu_busy_percent"), cardBusy)) {

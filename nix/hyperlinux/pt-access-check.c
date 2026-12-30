@@ -66,5 +66,13 @@ int main(void) {
     /* A TTBR1 leaf's kbuf GPA is retained inside the primary buffer. */
     avail = 4096;
     assert(!hl_pt_backing_offset(0xb00123, 0, 0x1000000, &off, &avail) && off == 0xb00123);
+    /* Audit #7: reject non-canonical VA bits 55:48 and NULL output/fetch args. */
+    assert(translate(UINT64_C(0x0001000000401000), 0, 0, &ipa, &avail) < 0);
+    assert(translate(UINT64_C(0x00fe000000401000), 0, 0, &ipa, &avail) < 0);
+    assert(hl_pt_access_translate(NULL, NULL, 0x1000, 0x401000, 0, 0, &ipa, &avail) < 0);
+    assert(hl_pt_access_translate(NULL, fetch, 0x1000, 0x401000, 0, 0, NULL, &avail) < 0);
+    assert(hl_pt_access_translate(NULL, fetch, 0x1000, 0x401000, 0, 0, &ipa, NULL) < 0);
+    assert(hl_pt_backing_offset(0x1000, 0, 0x2000, NULL, &avail) < 0);
+    assert(hl_pt_backing_offset(0x1000, 0, 0x2000, &off, NULL) < 0);
     puts("pt-access-check: leaf/table permissions, invalid/AF denial, page bounds, aliases and TTBR1 passed");
 }

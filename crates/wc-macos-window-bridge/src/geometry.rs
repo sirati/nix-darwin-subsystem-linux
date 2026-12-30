@@ -32,10 +32,13 @@ impl Rect {
     }
 
     pub fn approx_eq(&self, other: &Self, epsilon: i32) -> bool {
-        (self.x - other.x).abs() <= epsilon
-            && (self.y - other.y).abs() <= epsilon
-            && (self.width - other.width).abs() <= epsilon
-            && (self.height - other.height).abs() <= epsilon
+        let Ok(eps) = u32::try_from(epsilon) else {
+            return false;
+        };
+        self.x.abs_diff(other.x) <= eps
+            && self.y.abs_diff(other.y) <= eps
+            && self.width.abs_diff(other.width) <= eps
+            && self.height.abs_diff(other.height) <= eps
     }
 }
 
@@ -102,6 +105,8 @@ impl DisplayGeometry {
         scale: f64,
         primary_screen_height: f64,
     ) -> Self {
+        let safe_origin_x = if kwin_origin_x.is_finite() { kwin_origin_x } else { 0.0 };
+        let safe_origin_y = if kwin_origin_y.is_finite() { kwin_origin_y } else { 0.0 };
         let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let safe_height = if primary_screen_height.is_finite() && primary_screen_height > 0.0 {
             primary_screen_height
@@ -109,8 +114,8 @@ impl DisplayGeometry {
             900.0
         };
         Self {
-            kwin_origin_x,
-            kwin_origin_y,
+            kwin_origin_x: safe_origin_x,
+            kwin_origin_y: safe_origin_y,
             scale: safe_scale,
             primary_screen_height: safe_height,
         }
@@ -530,7 +535,7 @@ impl TrackedMacWindow {
         let content_rect = if inset_top > 0 && self.client_rect.height > inset_top {
             Rect::new(
                 self.client_rect.x,
-                self.client_rect.y + inset_top,
+                self.client_rect.y.saturating_add(inset_top),
                 self.client_rect.width,
                 (self.client_rect.height - inset_top).max(1),
             )
@@ -824,5 +829,20 @@ mod tests {
         let d1 = DisplayGeometry::new(50.0, 30.0, 1.0, 900.0);
         let q1 = d1.kwin_to_quartz(Rect::new(500, 320, 640, 480));
         assert_eq!(q1, MacRect::new(550.0, 350.0, 640.0, 480.0));
+    }
+
+    #[test]
+    fn rect_approx_eq_and_display_geometry_handle_extremes_without_overflow() {
+        let min_rect = Rect::new(i32::MIN, i32::MIN, 100, 100);
+        let max_rect = Rect::new(i32::MAX, i32::MAX, 100, 100);
+        assert!(!min_rect.approx_eq(&max_rect, 2));
+        assert!(!Rect::new(-1, 0, 10, 10).approx_eq(&Rect::new(i32::MAX, 0, 10, 10), 2));
+        assert!(!Rect::new(0, 0, 10, 10).approx_eq(&Rect::new(0, 0, 10, 10), -1));
+
+        let safe = DisplayGeometry::new(f64::NAN, f64::INFINITY, -2.0, f64::NEG_INFINITY);
+        assert_eq!(safe.kwin_origin_x, 0.0);
+        assert_eq!(safe.kwin_origin_y, 0.0);
+        assert_eq!(safe.scale, 1.0);
+        assert_eq!(safe.primary_screen_height, 900.0);
     }
 }

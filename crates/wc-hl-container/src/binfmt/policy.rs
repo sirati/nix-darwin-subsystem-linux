@@ -43,6 +43,8 @@ pub(crate) fn slot_id(salt: [u8; 16], guest: &str) -> String {
     format!("d_{:016x}{:08x}", hash(0), hash(1) as u32)
 }
 
+pub const MAX_BINFMT_SLOTS: usize = 128;
+
 #[derive(Clone, Debug)]
 pub struct Slot {
     pub guest: String,
@@ -94,6 +96,9 @@ impl Registry {
             return Err(io::ErrorKind::NotADirectory.into());
         }
         let id = slot_id(self.salt, guest);
+        if !self.slots.contains_key(&id) && self.slots.len() >= MAX_BINFMT_SLOTS {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         self.slots.insert(
             id.clone(),
             Slot {
@@ -182,4 +187,25 @@ impl Registry {
 }
 pub fn classify_executable(path: &Path) -> io::Result<EntryKind> {
     Registry::new([0; 16], None, None).entry(path).map(|e| e.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_caps_slots_at_max_binfmt_slots() {
+        let dir = std::env::temp_dir().join(format!("wc-binfmt-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut reg = Registry::new([7; 16], None, None);
+        for i in 0..MAX_BINFMT_SLOTS {
+            reg.register(&format!("/slot/{i}"), &dir).unwrap();
+        }
+        let err = reg.register("/slot/overflow", &dir).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        // Updating an existing guest path stays allowed.
+        reg.register("/slot/0", &dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

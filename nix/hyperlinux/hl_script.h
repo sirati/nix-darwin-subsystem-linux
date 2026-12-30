@@ -5,14 +5,30 @@
  * Interpreters resolve through guest VFS authority, never host path fallback. */
 static int hl_initial_script(const char **load_path, int *argc,
                              const char ***argv) {
+    if (!load_path || !*load_path || !argc || !argv || !*argv || *argc < 0) {
+        errno = EINVAL;
+        return -1;
+    }
     for (int depth = 0; ; depth++) {
         char line[257];
         int fd = open(*load_path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) return -1;
-        ssize_t n = read(fd, line, 256);
-        int saved = errno;
+        size_t got = 0;
+        int read_err = 0;
+        while (got < 256) {
+            ssize_t r = read(fd, line + got, 256 - got);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                read_err = errno;
+                break;
+            }
+            if (r == 0) break;
+            got += (size_t)r;
+            if (memchr(line, '\n', got)) break;
+        }
         close(fd);
-        if (n < 0) { errno = saved; return -1; }
+        if (read_err) { errno = read_err; return -1; }
+        ssize_t n = (ssize_t)got;
         if (n < 2 || line[0] != '#' || line[1] != '!') return 0;
         if (depth == 4) { errno = ELOOP; return -1; }
         char *end = memchr(line, '\n', (size_t)n);
@@ -39,12 +55,26 @@ static int hl_initial_script(const char **load_path, int *argc,
         char resolved[LINUX_PATH_MAX];
         if (hl_vfs_mode() == HL_FS_ROOTED) {
             hl_vfs_resolve_t r;
-            if (hl_vfs_resolve_at(LINUX_AT_FDCWD, interp, 1, 0, &r) < 0)
+            int vrc = hl_vfs_resolve_at(LINUX_AT_FDCWD, interp, 1, 0, &r);
+            if (vrc < 0) {
+                errno = (vrc == -LINUX_ELOOP) ? ELOOP :
+                        (vrc == -LINUX_ENAMETOOLONG) ? ENAMETOOLONG :
+                        (vrc == -LINUX_ENOTDIR) ? ENOTDIR :
+                        (vrc == -LINUX_EACCES) ? EACCES : ENOENT;
                 return -1;
+            }
             if (r.is_virtual) { errno = ENOENT; return -1; }
-            snprintf(resolved, sizeof(resolved), "%s", r.host_path);
+            int rn = snprintf(resolved, sizeof(resolved), "%s", r.host_path);
+            if (rn < 0 || (size_t)rn >= sizeof(resolved)) {
+                errno = ENAMETOOLONG;
+                return -1;
+            }
         } else {
-            snprintf(resolved, sizeof(resolved), "%s", interp);
+            int rn = snprintf(resolved, sizeof(resolved), "%s", interp);
+            if (rn < 0 || (size_t)rn >= sizeof(resolved)) {
+                errno = ENAMETOOLONG;
+                return -1;
+            }
         }
         char *path = strdup(resolved), *name = strdup(interp);
         char *option = *arg ? strdup(arg) : NULL;

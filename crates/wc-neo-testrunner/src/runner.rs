@@ -1,17 +1,108 @@
 //! Orchestrates user approval, live UI progress/pause control, bounded
 //! process-group test execution, and crash-safe immediate result logging.
 
+use std::collections::VecDeque;
+use std::ffi::{CStr, OsStr, c_char};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::idle_cpu::{IdleCpuConfig, IdleCpuReport, IdleCpuTestSummary, measure_idle_cpu};
 use crate::manifest::TestCase;
-use crate::synclog::{SyncLog, TestOutcome, inspect_recovery, now_millis};
+use crate::synclog::{SyncLog, TestOutcome, inspect_recovery};
+
+/// Maximum bytes kept from each child stdout/stderr stream.
+const MAX_OUTPUT_TAIL_BYTES: usize = 4096;
+
+/// Create a private mode-0700 directory atomically via `mkdtemp(3)` under
+/// `std::env::temp_dir()`, eliminating predictable `/tmp` races and symlink attacks.
+fn mkdtemp_private(prefix: &str) -> io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let base_bytes = base.as_os_str().as_bytes();
+    if base_bytes.is_empty() || base_bytes.contains(&0) || prefix.as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid temp directory or prefix",
+        ));
+    }
+    let mut template = Vec::with_capacity(base_bytes.len() + prefix.len() + 10);
+    template.extend_from_slice(base_bytes);
+    if !base_bytes.ends_with(b"/") {
+        template.push(b'/');
+    }
+    template.extend_from_slice(prefix.as_bytes());
+    template.extend_from_slice(b"-XXXXXX\0");
+    let p = unsafe { libc::mkdtemp(template.as_mut_ptr().cast::<c_char>()) };
+    if p.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let bytes = unsafe { CStr::from_ptr(p) }.to_bytes();
+    Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> io::Result<Self> {
+        Ok(Self {
+            path: Some(mkdtemp_private(prefix)?),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("temp dir guard active")
+    }
+
+    fn into_path(mut self) -> PathBuf {
+        self.path.take().expect("temp dir guard active")
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.path.take() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Drain `reader` completely to EOF (so the child process never blocks on a
+/// full pipe) while retaining at most the last `max_bytes` bytes in memory.
+fn read_tail_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut ring: VecDeque<u8> = VecDeque::with_capacity(max_bytes);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if max_bytes == 0 {
+                    continue;
+                }
+                if n >= max_bytes {
+                    ring.clear();
+                    ring.extend(&chunk[n - max_bytes..n]);
+                } else {
+                    let overflow = (ring.len() + n).saturating_sub(max_bytes);
+                    for _ in 0..overflow {
+                        ring.pop_front();
+                    }
+                    ring.extend(&chunk[..n]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    ring.into_iter().collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlCmd {
@@ -43,8 +134,12 @@ impl ControlBus {
         })
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, ControlState> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn apply(&self, cmd: ControlCmd) {
-        let mut st = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.lock_state();
         match cmd {
             ControlCmd::Start => st.approved = Some(true),
             ControlCmd::Cancel => {
@@ -59,7 +154,7 @@ impl ControlBus {
     }
 
     fn mark_closed(&self) {
-        let mut st = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.lock_state();
         st.ui_closed = true;
         if st.approved.is_none() {
             st.approved = Some(false);
@@ -68,24 +163,24 @@ impl ControlBus {
     }
 
     fn wait_approval(&self) -> bool {
-        let mut st = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.lock_state();
         while st.approved.is_none() && !st.ui_closed {
-            st = self.cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         st.approved.unwrap_or(false)
     }
 
     fn is_pause_or_stop(&self) -> (bool, bool) {
-        let st = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = self.lock_state();
         (st.pause_requested, st.stop_requested)
     }
 
     /// Blocks while paused until the user clicks Resume or Stop (or closes UI).
     /// Returns `true` to continue, `false` to stop.
     fn wait_while_paused(&self) -> bool {
-        let mut st = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.lock_state();
         while st.pause_requested && !st.stop_requested && !st.ui_closed {
-            st = self.cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         !st.stop_requested
     }
@@ -113,7 +208,7 @@ impl UiWriter {
 
 struct UiBridge {
     child: Option<Child>,
-    writer: UiWriter,
+    writer: Option<UiWriter>,
     bus: Arc<ControlBus>,
     cleanup_dir: Option<PathBuf>,
 }
@@ -158,20 +253,19 @@ impl UiBridge {
 
         Ok(Self {
             child: Some(child),
-            writer: UiWriter::Child(stdin),
+            writer: Some(UiWriter::Child(stdin)),
             bus,
             cleanup_dir: None,
         })
     }
 
     /// Launch a macOS `.app` bundle via `/usr/bin/open` into the user's Aqua
-    /// GUI session, communicating over two private `0600` FIFOs.
+    /// GUI session, communicating over two private `0600` FIFOs inside a
+    /// private `0700` temp directory.
     fn spawn_macos_app(app_bundle: &PathBuf) -> io::Result<Self> {
-        let nanos = crate::synclog::now_millis();
-        let dir = std::env::temp_dir().join(format!("wc-neo-ui-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let in_fifo = dir.join("to_ui.fifo");
-        let out_fifo = dir.join("from_ui.fifo");
+        let dir_guard = TempDirGuard::new("wc-neo-ui")?;
+        let in_fifo = dir_guard.path().join("to_ui.fifo");
+        let out_fifo = dir_guard.path().join("from_ui.fifo");
         mkfifo_0600(&in_fifo)?;
         mkfifo_0600(&out_fifo)?;
 
@@ -186,7 +280,6 @@ impl UiBridge {
             .arg(&out_fifo)
             .status()?;
         if !status.success() {
-            let _ = std::fs::remove_dir_all(&dir);
             return Err(io::Error::other(format!("open -a failed with {status}")));
         }
 
@@ -199,19 +292,29 @@ impl UiBridge {
 
         Ok(Self {
             child: None,
-            writer: UiWriter::File(to_ui),
+            writer: Some(UiWriter::File(to_ui)),
             bus,
-            cleanup_dir: Some(dir),
+            cleanup_dir: Some(dir_guard.into_path()),
         })
     }
 
     fn send(&mut self, line: &str) {
-        self.writer.write_line(line);
+        if let Some(ref mut w) = self.writer {
+            w.write_line(line);
+        }
     }
 
-    fn finish(mut self) {
-        self.send("DONE");
-        drop(self.writer);
+    fn finish(self) {
+        drop(self);
+    }
+}
+
+impl Drop for UiBridge {
+    fn drop(&mut self) {
+        if let Some(mut w) = self.writer.take() {
+            w.write_line("DONE");
+            drop(w);
+        }
         if let Some(mut c) = self.child.take() {
             let _ = c.wait();
         }
@@ -314,9 +417,27 @@ fn parse_live_idle_request(text: &str, default_label: &str) -> (String, Vec<i32>
 
 fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
     let tmp = path.with_extension("res.tmp");
-    std::fs::write(&tmp, content)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(content.as_bytes())?;
+    f.flush()?;
+    drop(f);
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn kill_process_group(child: &Child) {
+    if let Ok(pid) = i32::try_from(child.id())
+        && pid > 0
+    {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
 }
 
 fn run_single_test(
@@ -327,17 +448,20 @@ fn run_single_test(
     log: &mut SyncLog,
 ) -> (String, i32, u128, String, Vec<IdleCpuReport>) {
     let start = Instant::now();
-    let stamp = now_millis();
-    let req_file = std::env::temp_dir().join(format!(
-        "wc-neo-idle-{}-{idx}-{stamp}.req",
-        std::process::id()
-    ));
-    let res_file = std::env::temp_dir().join(format!(
-        "wc-neo-idle-{}-{idx}-{stamp}.res",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&req_file);
-    let _ = std::fs::remove_file(&res_file);
+    let _ipc_dir = match TempDirGuard::new(&format!("wc-neo-idle-{idx}")) {
+        Ok(d) => d,
+        Err(e) => {
+            return (
+                "fail".to_string(),
+                -1,
+                start.elapsed().as_millis(),
+                format!("temp dir failed: {e}"),
+                Vec::new(),
+            );
+        }
+    };
+    let req_file = _ipc_dir.path().join("idle.req");
+    let res_file = _ipc_dir.path().join("idle.res");
 
     let mut cmd = Command::new(shell);
     cmd.arg("-c")
@@ -353,7 +477,9 @@ fn run_single_test(
     // Put test in its own process group so timeout cleanup kills all descendants.
     unsafe {
         cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
             Ok(())
         });
     }
@@ -371,30 +497,32 @@ fn run_single_test(
         }
     };
 
-    let pid = child.id() as i32;
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
     let out_reader = thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut p) = out_pipe {
-            let _ = p.read_to_string(&mut s);
-        }
-        s
+        out_pipe
+            .map(|p| read_tail_bounded(p, MAX_OUTPUT_TAIL_BYTES))
+            .unwrap_or_default()
     });
     let err_reader = thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut p) = err_pipe {
-            let _ = p.read_to_string(&mut s);
-        }
-        s
+        err_pipe
+            .map(|p| read_tail_bounded(p, MAX_OUTPUT_TAIL_BYTES))
+            .unwrap_or_default()
     });
 
     let mut deadline = Duration::from_secs(tc.timeout_secs.max(1));
     let mut timed_out = false;
     let mut live_reports = Vec::new();
     let exit_code = loop {
-        if req_file.exists() {
-            let req_text = std::fs::read_to_string(&req_file).unwrap_or_default();
+        if let Ok(mut req_text) = std::fs::read_to_string(&req_file) {
+            // Shell redirects (`printf ... > $WC_IDLE_CPU_REQUEST_FILE`) create the
+            // file before writing its payload; retry once if observed empty.
+            if req_text.is_empty() {
+                thread::sleep(Duration::from_millis(10));
+                if let Ok(retry) = std::fs::read_to_string(&req_file) {
+                    req_text = retry;
+                }
+            }
             let _ = std::fs::remove_file(&req_file);
             let _ = std::fs::remove_file(&res_file);
 
@@ -434,30 +562,22 @@ fn run_single_test(
             Ok(None) => {
                 if start.elapsed() >= deadline {
                     timed_out = true;
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
+                    kill_process_group(&child);
                     let _ = child.wait();
                     break 124;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
+                kill_process_group(&child);
                 let _ = child.wait();
                 break -1;
             }
         }
     };
 
-    let _ = std::fs::remove_file(&req_file);
-    let _ = std::fs::remove_file(&res_file);
-    let _ = std::fs::remove_file(res_file.with_extension("res.tmp"));
-
-    let stdout_s = out_reader.join().unwrap_or_default();
-    let stderr_s = err_reader.join().unwrap_or_default();
+    let stdout_s = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned();
+    let stderr_s = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
     let combined = if stderr_s.is_empty() {
         stdout_s
     } else if stdout_s.is_empty() {
@@ -465,8 +585,8 @@ fn run_single_test(
     } else {
         format!("{stdout_s}\n--- stderr ---\n{stderr_s}")
     };
-    let tail: String = if combined.len() > 4096 {
-        let mut idx = combined.len() - 4096;
+    let tail: String = if combined.len() > MAX_OUTPUT_TAIL_BYTES {
+        let mut idx = combined.len() - MAX_OUTPUT_TAIL_BYTES;
         while idx < combined.len() && !combined.is_char_boundary(idx) {
             idx += 1;
         }
@@ -866,5 +986,47 @@ mod tests {
         assert!(log_text.contains("\"event\":\"idle_cpu\",\"test\":\"idle-spinner\",\"phase\":\"live\""));
         assert!(log_text.contains("\"name\":\"idle-spinner\",\"status\":\"idle_cpu_fail\""));
         assert!(log_text.contains("--- idle-cpu gate FAILED ---"));
+    }
+
+    #[test]
+    fn read_tail_bounded_caps_memory_and_survives_non_utf8() {
+        let mut data = vec![0xFFu8; 20_000];
+        data.extend_from_slice(b"TAIL_MARKER");
+        let tail = read_tail_bounded(std::io::Cursor::new(data), 32);
+        assert_eq!(tail.len(), 32);
+        assert!(tail.ends_with(b"TAIL_MARKER"));
+        assert_eq!(tail[0], 0xFF);
+        // Lossy conversion preserves the marker without failing on leading 0xFF bytes.
+        let s = String::from_utf8_lossy(&tail);
+        assert!(s.ends_with("TAIL_MARKER"));
+    }
+
+    #[test]
+    fn ui_bridge_drop_cleans_up_temp_dir_automatically() {
+        let guard = TempDirGuard::new("wc-neo-drop-test").unwrap();
+        let dir = guard.into_path();
+        assert!(dir.is_dir());
+        {
+            let _bridge = UiBridge {
+                child: None,
+                writer: None,
+                bus: ControlBus::new(),
+                cleanup_dir: Some(dir.clone()),
+            };
+        }
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn control_bus_recovers_from_mutex_poison() {
+        let bus = ControlBus::new();
+        let bus_clone = Arc::clone(&bus);
+        let _ = std::thread::spawn(move || {
+            let _guard = bus_clone.lock.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        bus.apply(ControlCmd::Start);
+        assert!(bus.wait_approval());
     }
 }

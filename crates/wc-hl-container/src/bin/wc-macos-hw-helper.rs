@@ -22,12 +22,12 @@ use wc_hl_container::hw_camera as cam;
 use wc_hl_container::hw_camera::{CameraDevice, CameraSessionInfo, CameraStartError};
 use wc_hl_container::hw_location::{self as loc, LocationBackend, LocationEvent, LocationFix};
 #[cfg(target_os = "macos")]
-use wc_hl_container::hw_sidecar::AxStreamEvent;
+use wc_hl_container::hw_sidecar::{AxStreamEvent, VirtualDisplayInputKind};
 use wc_hl_container::hw_sidecar::{
     self, AxStatusInfo, AxWindowInfo, CaptureSessionInfo, CaptureShmRing, CaptureStartError,
     CaptureStreamEvent, FrontmostAppInfo, GlassBackdropUpdate, HW_HELPER_SOCKET_ENV, MenuNode,
     RunningAppInfo, SidecarProvider, TccPermissionState, TccPermissionsStatus,
-    VirtualDisplayConfig, VirtualDisplayInfo, VirtualDisplayInputKind, VirtualDisplayInputRequest,
+    VirtualDisplayConfig, VirtualDisplayInfo, VirtualDisplayInputRequest,
     VirtualDisplayScreenshotResult, is_valid_tcc_permission,
 };
 use wc_hl_container::hw_wifi as nm;

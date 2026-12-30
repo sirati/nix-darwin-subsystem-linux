@@ -182,12 +182,15 @@ uint32_t hl_seccomp_evaluate(const hl_seccomp_data *d) {
     struct hl_seccomp_filter *head =
         t ? __atomic_load_n(&t->seccomp_filter, __ATOMIC_ACQUIRE) : NULL;
     for (struct hl_seccomp_filter *p = head; p; p = p->prev) {
-        uint32_t v = hl_bpf_run(p->insns, p->len, d);
+        /* Normalize each filter result before priority comparison so an
+         * unrecognized action always fails closed to KILL_PROCESS and cannot
+         * be shadowed by a later LOG/TRACE/ERRNO filter in the stack. */
+        uint32_t v = normalized(hl_bpf_run(p->insns, p->len, d));
         /* Signed action ordering puts KILL_PROCESS first. Newest equal action
          * retains its data, as in seccomp_run_filters in Linux. */
         if ((int32_t)(v & ACTION) < (int32_t)(ret & ACTION)) ret = v;
     }
-    return normalized(ret);
+    return ret;
 }
 static int transfer(int fd, void *buf, size_t n, int sending) {
     char *p=buf;

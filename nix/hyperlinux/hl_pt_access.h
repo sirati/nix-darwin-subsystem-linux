@@ -10,6 +10,9 @@ typedef const uint64_t *(*hl_pt_fetch_fn)(const void *, uint64_t);
 static inline int hl_pt_access_translate(const void *context, hl_pt_fetch_fn fetch,
     uint64_t root, uint64_t va, int write, int trusted_private,
     uint64_t *ipa, uint64_t *available) {
+    if (!fetch || !ipa || !available) return -1;
+    uint64_t top = (va >> 48) & 0xffU;
+    if (top != 0 && top != 0xffU) return -1;
     uint64_t table = root & HL_PT_ADDRESS;
     for (unsigned level = 0; level < 4; level++) {
         const uint64_t *entries = fetch(context, table);
@@ -46,6 +49,7 @@ static inline int hl_pt_access_translate(const void *context, hl_pt_fetch_fn fet
  * primary mapping's start is ipa_base; overflow starts are hv_vm_map IPAs. */
 static inline int hl_pt_backing_offset(uint64_t ipa, uint64_t start, uint64_t size,
                                        uint64_t *offset, uint64_t *available) {
+    if (!offset || !available) return -1;
     if (ipa < start || ipa - start >= size) return -1;
     *offset = ipa - start;
     if (*available > size - *offset) *available = size - *offset;

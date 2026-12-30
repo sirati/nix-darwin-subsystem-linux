@@ -88,6 +88,10 @@ pub fn bind_unix_socket_0600(path: &Path) -> io::Result<UnixListener> {
     let socket = unsafe { OwnedFd::from_raw_fd(raw) };
     #[cfg(target_os = "macos")]
     crate::poll::set_cloexec(raw)?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: on Linux, fchmod before bind sets the socket inode's initial
+    // permissions atomically so even a permissive umask never exposes it.
+    crate::retry(|| unsafe { libc::fchmod(socket.as_raw_fd(), 0o600) })?;
     // SAFETY: addr is initialized with a terminated path and the correct size.
     crate::retry(|| unsafe {
         libc::bind(
@@ -96,12 +100,25 @@ pub fn bind_unix_socket_0600(path: &Path) -> io::Result<UnixListener> {
             size_of_val(&addr) as _,
         )
     })?;
-    let result = fs::set_permissions(path, fs::Permissions::from_mode(0o600)).and_then(|_| {
+    let is_socket = || {
+        use std::os::unix::fs::FileTypeExt;
+        fs::symlink_metadata(path).map(|m| m.file_type().is_socket())
+    };
+    let result = is_socket().and_then(|ok| {
+        if !ok {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bound socket path was replaced",
+            ));
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         // SAFETY: the live descriptor is a bound stream socket.
         crate::retry(|| unsafe { libc::listen(raw, libc::SOMAXCONN) })
     });
     if let Err(e) = result {
-        let _ = fs::remove_file(path);
+        if is_socket().unwrap_or(false) {
+            let _ = fs::remove_file(path);
+        }
         return Err(e);
     }
     Ok(socket.into())

@@ -16,6 +16,7 @@ import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.UnderlineSpan;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -25,6 +26,8 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+
+import java.nio.charset.StandardCharsets;
 
 /**
  * Standard Android InputMethodService that bridges text input to the host
@@ -37,6 +40,7 @@ import android.widget.TextView;
  * preedit text (or when {@code mShowBar} is explicitly enabled).
  */
 public final class WaycomposeImeService extends InputMethodService implements BridgeClient.Listener {
+    private static final String TAG = "WaycomposeIME";
     private static final int BAR_HEIGHT_DP = 40;
 
     private BridgeClient mBridge;
@@ -80,10 +84,14 @@ public final class WaycomposeImeService extends InputMethodService implements Br
 
     @Override
     public void onDestroy() {
+        deactivateInput();
         if (mBridge != null) {
             mBridge.stop();
             mBridge = null;
         }
+        mBarContainer = null;
+        mBadgeView = null;
+        mPreeditView = null;
         super.onDestroy();
     }
 
@@ -215,14 +223,18 @@ public final class WaycomposeImeService extends InputMethodService implements Br
         float markerX = info.getInsertionMarkerHorizontal();
         float markerTop = info.getInsertionMarkerTop();
         float markerBottom = info.getInsertionMarkerBottom();
-        if (!Float.isNaN(markerX) && !Float.isNaN(markerTop) && !Float.isNaN(markerBottom)) {
+        if (Float.isFinite(markerX) && Float.isFinite(markerTop) && Float.isFinite(markerBottom)) {
             localLeft = markerX;
             localTop = Math.min(markerTop, markerBottom);
             localRight = markerX + 1f;
             localBottom = Math.max(markerTop, markerBottom);
         } else {
             RectF charBounds = info.getCharacterBounds(0);
-            if (charBounds == null || charBounds.isEmpty()) {
+            if (charBounds == null || charBounds.isEmpty()
+                    || !Float.isFinite(charBounds.left)
+                    || !Float.isFinite(charBounds.top)
+                    || !Float.isFinite(charBounds.right)
+                    || !Float.isFinite(charBounds.bottom)) {
                 return;
             }
             localLeft = charBounds.left;
@@ -235,6 +247,12 @@ public final class WaycomposeImeService extends InputMethodService implements Br
         Matrix matrix = info.getMatrix();
         if (matrix != null) {
             matrix.mapRect(screenRect);
+        }
+        if (!Float.isFinite(screenRect.left)
+                || !Float.isFinite(screenRect.top)
+                || !Float.isFinite(screenRect.right)
+                || !Float.isFinite(screenRect.bottom)) {
+            return;
         }
 
         int x = Math.round(screenRect.left);
@@ -285,8 +303,8 @@ public final class WaycomposeImeService extends InputMethodService implements Br
 
     @Override
     public void onDeleteSurrounding(int beforeBytes, int afterBytes) {
-        mPendingDeleteBefore = Math.max(0, beforeBytes);
-        mPendingDeleteAfter = Math.max(0, afterBytes);
+        mPendingDeleteBefore = JsonUtil.clamp(beforeBytes, 0, JsonUtil.MAX_DELETE_SURROUNDING_BYTES);
+        mPendingDeleteAfter = JsonUtil.clamp(afterBytes, 0, JsonUtil.MAX_DELETE_SURROUNDING_BYTES);
     }
 
     @Override
@@ -311,26 +329,23 @@ public final class WaycomposeImeService extends InputMethodService implements Br
         final int cursorEnd = mPendingCursorEnd;
         final boolean hasCommit = mHasPendingCommit;
         final String commit = mPendingCommit;
-        final int deleteBefore = mPendingDeleteBefore;
-        final int deleteAfter = mPendingDeleteAfter;
+        final int deleteBefore = JsonUtil.clamp(
+                mPendingDeleteBefore, 0, JsonUtil.MAX_DELETE_SURROUNDING_BYTES);
+        final int deleteAfter = JsonUtil.clamp(
+                mPendingDeleteAfter, 0, JsonUtil.MAX_DELETE_SURROUNDING_BYTES);
         resetPendingEvents();
 
-        if (ic == null) {
-            if (hasPreedit && !preedit.isEmpty()) {
-                mActivePreedit = preedit;
-                mActiveCursorBegin = cursorBegin;
-                mActiveCursorEnd = cursorEnd;
-            } else {
-                mActivePreedit = "";
-                mActiveCursorBegin = 0;
-                mActiveCursorEnd = 0;
-            }
+        if (!mInputActive || ic == null) {
+            mActivePreedit = "";
+            mActiveCursorBegin = 0;
+            mActiveCursorEnd = 0;
             syncInputViewVisibility();
             return;
         }
 
-        ic.beginBatchEdit();
+        boolean batchStarted = false;
         try {
+            batchStarted = ic.beginBatchEdit();
             // Follow zwp_text_input_v3.done evaluation order:
             // 1. Clear active preedit before deleting surrounding text.
             boolean hadPreedit = !mActivePreedit.isEmpty();
@@ -379,8 +394,18 @@ public final class WaycomposeImeService extends InputMethodService implements Br
                 mActiveCursorBegin = 0;
                 mActiveCursorEnd = 0;
             }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "InputConnection failed during onDone: " + e.getMessage());
+            mActivePreedit = "";
+            mActiveCursorBegin = 0;
+            mActiveCursorEnd = 0;
         } finally {
-            ic.endBatchEdit();
+            if (batchStarted) {
+                try {
+                    ic.endBatchEdit();
+                } catch (RuntimeException ignored) {
+                }
+            }
         }
 
         syncInputViewVisibility();
@@ -520,7 +545,11 @@ public final class WaycomposeImeService extends InputMethodService implements Br
             Class<?> sp = Class.forName("android.os.SystemProperties");
             String val = (String) sp.getMethod("get", String.class, String.class)
                     .invoke(null, "waycompose.ime.socket", "");
-            if (val != null && !val.isEmpty()) {
+            if (val != null
+                    && val.startsWith("/")
+                    && val.indexOf('\0') < 0
+                    && !val.contains("..")
+                    && val.getBytes(StandardCharsets.UTF_8).length < 108) {
                 return val;
             }
         } catch (Throwable ignored) {

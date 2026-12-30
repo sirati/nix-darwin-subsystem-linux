@@ -16,10 +16,10 @@ use std::path::{Path, PathBuf};
 pub use engine::{
     BackingFile, DirEntry, FuseAttr, FuseBroker, FuseBufPool, FuseCapabilities, FuseEntryOut,
     FuseError, FuseMountTable, FuseNotification, FuseOpcode, FuseResult, FuseTransport,
-    FuseUringCqe, FuseUringQueue, FuseVfs, FuseVfsConfig, LookupOutcome, MAXSYMLINKS,
-    MemoryBackingFile, NegotiatedSession, OpenDirHandle, OpenFileHandle, PassthroughTable,
-    RoundTripMetrics, RoundTripSnapshot, StdBackingFile, abi, cache, compose_symlink_path, errno,
-    passthrough, transport, vfs,
+    FuseUringCqe, FuseUringQueue, FuseVfs, FuseVfsConfig, LookupOutcome, MAX_BACKING_IDS,
+    MAX_META_BACKING_IDS, MAXSYMLINKS, MemoryBackingFile, NegotiatedSession, OpenDirHandle,
+    OpenFileHandle, PassthroughTable, ReplyData, RoundTripMetrics, RoundTripSnapshot,
+    StdBackingFile, abi, cache, compose_symlink_path, errno, passthrough, transport, vfs,
 };
 
 // ---------------------------------------------------------------------------
@@ -57,6 +57,7 @@ pub const FUSE_RPC_BACKING_CREATE: u16 = 12;
 pub const FUSE_RPC_URING_CMD: u16 = 13;
 pub const FUSE_RPC_URING_COMMIT_ONLY: u16 = 14;
 pub const FUSE_RPC_METRICS: u16 = 15;
+pub const FUSE_RPC_SESSION_ALLOW_PID: u16 = 16;
 
 // Multi-process VFS client operations
 pub const FUSE_RPC_VFS_RESOLVE: u16 = 20;

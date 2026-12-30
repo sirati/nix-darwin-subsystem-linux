@@ -75,7 +75,7 @@ diff -ruN a/linux-user/ioctls.h b/linux-user/ioctls.h
 diff -ruN a/linux-user/syscall.c b/linux-user/syscall.c
 --- a/linux-user/syscall.c	2026-12-16 16:58:06.360446994 +0100
 +++ b/linux-user/syscall.c	2026-12-16 17:00:02.160220515 +0100
-@@ -5682,6 +5682,818 @@
+@@ -5682,6 +5682,867 @@
      return get_errno(safe_ioctl(fd, ie->host_cmd, filter));
  }
  
@@ -272,7 +272,12 @@ diff -ruN a/linux-user/syscall.c b/linux-user/syscall.c
 +        return len == 0;
 +    }
 +#if TARGET_ABI_BITS == 32
-+    if (gptr > UINT32_MAX || len > UINT32_MAX) {
++    if (gptr > UINT32_MAX || len > UINT32_MAX ||
++        (len > 0 && gptr > UINT32_MAX - (len - 1))) {
++        return false;
++    }
++#else
++    if (len > 0 && gptr > UINT64_MAX - (len - 1)) {
 +        return false;
 +    }
 +#endif
@@ -397,6 +402,11 @@ diff -ruN a/linux-user/syscall.c b/linux-user/syscall.c
 +    void *host_data = NULL;
 +    void *host_offs = NULL;
 +
++    if (td->data_size > QEMU_BINDER_MAX_BUF ||
++        td->offsets_size > QEMU_BINDER_MAX_BUF) {
++        return -TARGET_EINVAL;
++    }
++
 +    if (td->data_size > 0) {
 +        if (!binder_g2h_range(td->data_ptr, td->data_size, &host_data)) {
 +            return -TARGET_EFAULT;
@@ -413,67 +423,85 @@ diff -ruN a/linux-user/syscall.c b/linux-user/syscall.c
 +        td->offsets_ptr = 0;
 +    }
 +
++    if (td->offsets_size > 0) {
++        uint8_t *shadow_offs = g_try_malloc((size_t)td->offsets_size);
++        if (!shadow_offs) {
++            return -TARGET_ENOMEM;
++        }
++        memcpy(shadow_offs, host_offs, (size_t)td->offsets_size);
++        if (!*temp_bufs) {
++            *temp_bufs = g_ptr_array_new_with_free_func(g_free);
++        }
++        g_ptr_array_add(*temp_bufs, shadow_offs);
++        host_offs = shadow_offs;
++    }
++
 +    if (td->data_size > 0 && td->offsets_size >= 8 &&
 +        (td->offsets_size % 8) == 0) {
 +        size_t noff = (size_t)(td->offsets_size / 8);
-+        bool has_ptr_obj = false;
++        uint8_t *shadow_pl = g_try_malloc((size_t)td->data_size);
++        uint64_t *seen_ptrs = NULL;
++        size_t nseen = 0;
++
++        if (!shadow_pl) {
++            return -TARGET_ENOMEM;
++        }
++        memcpy(shadow_pl, host_data, (size_t)td->data_size);
++        if (!*temp_bufs) {
++            *temp_bufs = g_ptr_array_new_with_free_func(g_free);
++        }
++        g_ptr_array_add(*temp_bufs, shadow_pl);
 +
 +        for (size_t i = 0; i < noff; i++) {
 +            uint64_t off;
 +            memcpy(&off, (const uint8_t *)host_offs + i * 8, 8);
 +            off = tswap64(off);
-+            if (off <= td->data_size && td->data_size - off >= 4) {
++            if (off <= td->data_size && td->data_size - off >= 40) {
 +                uint32_t obj_type;
-+                memcpy(&obj_type, (const uint8_t *)host_data + off, 4);
++                memcpy(&obj_type, shadow_pl + off, 4);
 +                if (tswap32(obj_type) == QEMU_BINDER_TYPE_PTR) {
-+                    has_ptr_obj = true;
-+                    break;
-+                }
-+            }
-+        }
++                    uint64_t buf_gptr, buf_len;
++                    void *host_sg = NULL;
 +
-+        if (has_ptr_obj) {
-+            uint8_t *shadow_pl;
-+
-+            if (td->data_size > QEMU_BINDER_MAX_BUF) {
-+                return -TARGET_EINVAL;
-+            }
-+            shadow_pl = g_malloc((size_t)td->data_size);
-+            memcpy(shadow_pl, host_data, (size_t)td->data_size);
-+            if (!*temp_bufs) {
-+                *temp_bufs = g_ptr_array_new_with_free_func(g_free);
-+            }
-+            g_ptr_array_add(*temp_bufs, shadow_pl);
-+
-+            for (size_t i = 0; i < noff; i++) {
-+                uint64_t off;
-+                memcpy(&off, (const uint8_t *)host_offs + i * 8, 8);
-+                off = tswap64(off);
-+                if (off <= td->data_size && td->data_size - off >= 40) {
-+                    uint32_t obj_type;
-+                    memcpy(&obj_type, shadow_pl + off, 4);
-+                    if (tswap32(obj_type) == QEMU_BINDER_TYPE_PTR) {
-+                        uint64_t buf_gptr, buf_len;
-+                        void *host_sg = NULL;
-+
-+                        memcpy(&buf_gptr, shadow_pl + off + 8, 8);
-+                        memcpy(&buf_len, shadow_pl + off + 16, 8);
-+                        buf_gptr = tswap64(buf_gptr);
-+                        buf_len = tswap64(buf_len);
-+                        if (buf_len > 0 || buf_gptr != 0) {
-+                            uint64_t hval;
-+                            if (!binder_g2h_range(buf_gptr, buf_len,
-+                                                  &host_sg)) {
-+                                return -TARGET_EFAULT;
-+                            }
-+                            hval = (uint64_t)(uintptr_t)host_sg;
-+                            memcpy(shadow_pl + off + 8, &hval, 8);
++                    if ((off & 3U) != 0) {
++                        g_free(seen_ptrs);
++                        return -TARGET_EINVAL;
++                    }
++                    /* Reject duplicate or overlapping BINDER_TYPE_PTR entries
++                     * so an already-translated host pointer is never re-translated. */
++                    for (size_t j = 0; j < nseen; j++) {
++                        if (off < seen_ptrs[j] + 40 && seen_ptrs[j] < off + 40) {
++                            g_free(seen_ptrs);
++                            return -TARGET_EINVAL;
 +                        }
++                    }
++                    if (!seen_ptrs) {
++                        seen_ptrs = g_try_malloc_n(noff, sizeof(uint64_t));
++                        if (!seen_ptrs) {
++                            return -TARGET_ENOMEM;
++                        }
++                    }
++                    seen_ptrs[nseen++] = off;
++
++                    memcpy(&buf_gptr, shadow_pl + off + 8, 8);
++                    memcpy(&buf_len, shadow_pl + off + 16, 8);
++                    buf_gptr = tswap64(buf_gptr);
++                    buf_len = tswap64(buf_len);
++                    if (buf_len > 0 || buf_gptr != 0) {
++                        uint64_t hval;
++                        if (!binder_g2h_range(buf_gptr, buf_len,
++                                              &host_sg)) {
++                            g_free(seen_ptrs);
++                            return -TARGET_EFAULT;
++                        }
++                        hval = (uint64_t)(uintptr_t)host_sg;
++                        memcpy(shadow_pl + off + 8, &hval, 8);
 +                    }
 +                }
 +            }
-+            host_data = shadow_pl;
 +        }
++        g_free(seen_ptrs);
++        host_data = shadow_pl;
 +    }
 +
 +    if (td->data_size > 0) {
@@ -533,12 +561,19 @@ diff -ruN a/linux-user/syscall.c b/linux-user/syscall.c
 +            return -TARGET_EINVAL;
 +        }
 +#if TARGET_ABI_BITS == 32
-+        if (waddr64 > UINT32_MAX) {
++        if (waddr64 > UINT32_MAX || wlen64 - 1 > UINT32_MAX - waddr64) {
++            return -TARGET_EFAULT;
++        }
++#else
++        if (wlen64 - 1 > UINT64_MAX - waddr64) {
 +            return -TARGET_EFAULT;
 +        }
 +#endif
 +        wlen = (size_t)wlen64;
-+        shadow_wbuf = (wlen <= sizeof(wbuf_stack)) ? wbuf_stack : g_malloc(wlen);
++        shadow_wbuf = (wlen <= sizeof(wbuf_stack)) ? wbuf_stack : g_try_malloc(wlen);
++        if (!shadow_wbuf) {
++            return -TARGET_ENOMEM;
++        }
 +        target_wbuf = lock_user(VERIFY_READ, (abi_ulong)waddr64, wlen, 1);
 +        if (!target_wbuf) {
 +            ret = -TARGET_EFAULT;
@@ -629,7 +664,12 @@ diff -ruN a/linux-user/syscall.c b/linux-user/syscall.c
 +            goto out;
 +        }
 +#if TARGET_ABI_BITS == 32
-+        if (raddr64 > UINT32_MAX) {
++        if (raddr64 > UINT32_MAX || rlen64 - 1 > UINT32_MAX - raddr64) {
++            ret = -TARGET_EFAULT;
++            goto out;
++        }
++#else
++        if (rlen64 - 1 > UINT64_MAX - raddr64) {
 +            ret = -TARGET_EFAULT;
 +            goto out;
 +        }
@@ -640,7 +680,11 @@ diff -ruN a/linux-user/syscall.c b/linux-user/syscall.c
 +            ret = -TARGET_EFAULT;
 +            goto out;
 +        }
-+        shadow_rbuf = (rlen <= sizeof(rbuf_stack)) ? rbuf_stack : g_malloc(rlen);
++        shadow_rbuf = (rlen <= sizeof(rbuf_stack)) ? rbuf_stack : g_try_malloc(rlen);
++        if (!shadow_rbuf) {
++            ret = -TARGET_ENOMEM;
++            goto out;
++        }
 +        host_bwr.read_size = rlen;
 +        host_bwr.read_consumed = 0;
 +        host_bwr.read_buffer = (uint64_t)(uintptr_t)shadow_rbuf;
@@ -648,7 +692,12 @@ diff -ruN a/linux-user/syscall.c b/linux-user/syscall.c
 +
 +    ret = get_errno(safe_ioctl(fd, host_cmd, &host_bwr));
 +    if (is_error(ret)) {
-+        goto out;
++        bool partial_progress =
++            (ret == -TARGET_EINTR || ret == -TARGET_EAGAIN) &&
++            (host_bwr.write_consumed > 0 || host_bwr.read_consumed > 0);
++        if (!partial_progress) {
++            goto out;
++        }
 +    }
 +
 +    if (host_bwr.write_consumed > wlen || host_bwr.read_consumed > rlen) {

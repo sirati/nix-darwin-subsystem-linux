@@ -277,6 +277,7 @@ let
     cleanup() {
       local status=$?
       set +e
+      trap - EXIT INT TERM
       if [[ -n "$daemon_pid" ]]; then
         kill -TERM "$daemon_pid" 2>/dev/null || true
         for _ in $(seq 1 30); do
@@ -293,6 +294,8 @@ let
       exit "$status"
     }
     trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     nix-daemon >"$daemon_log" 2>&1 &
     daemon_pid=$!
@@ -511,9 +514,14 @@ let
       set -euo pipefail
       session=''${1:?native session directory}
       shift
-      [[ -d "$session" && -O "$session" ]]
+      [[ -d "$session" && ! -L "$session" && -O "$session" ]]
+      [[ ! -L "$session/tmp" && ! -L "$session/run" && ! -L "$session/shm" ]]
       host_home="''${HOME:-$session/home}"
       storage_dir="''${HL_PODMAN_STORAGE:-$session/var/lib/containers}"
+      if [[ "$session" == *:* || "$host_home" == *:* || "$storage_dir" == *:* ]]; then
+        echo "wc-hl-podman-runner: paths containing ':' are unsupported in bind specs" >&2
+        exit 2
+      fi
       mkdir -p "$host_home" "$session/tmp" "$session/var/tmp" "$session/shm" \
         "$session/var/cache" "$session/var/lib/cni" \
         "$session/root/.config" "$session/root/.local/share" "$session/root/.cache" \
@@ -523,8 +531,9 @@ let
 
       write_host_resolv_conf() {
         local dest="$1"
-        local tmp="$dest.$$"
-        : > "$tmp"
+        local dest_dir tmp
+        dest_dir=$(dirname -- "$dest")
+        tmp=$(mktemp "$dest_dir/.resolv.XXXXXX") || return 1
         local src=""
         if [[ -r /private/var/run/resolv.conf ]]; then
           src=/private/var/run/resolv.conf
@@ -546,10 +555,10 @@ let
           fi
         fi
         if ! grep -qE '^[[:space:]]*nameserver[[:space:]]+' "$tmp" 2>/dev/null; then
-          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$tmp"
+          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$tmp" || { rm -f -- "$tmp"; return 1; }
         fi
         chmod 644 "$tmp" 2>/dev/null || true
-        mv -f "$tmp" "$dest"
+        mv -f -- "$tmp" "$dest" || { rm -f -- "$tmp"; return 1; }
       }
       write_host_resolv_conf "$session/resolv.conf"
 
@@ -589,10 +598,12 @@ let
         network_env=(CONTAINERS_CONF_OVERRIDE=${networkConf})
         mkdir -p "$storage_dir/networks"
         for config in "$storage_dir/networks/"*.json; do
-          [[ -f "$config" ]] || continue
-          bridge=$(${native.jq}/bin/jq -er 'if .driver == "bridge" then .network_interface else "-" end' "$config")
+          [[ -f "$config" && ! -L "$config" ]] || continue
+          bridge=$(${native.jq}/bin/jq -er 'if .driver == "bridge" then (.network_interface // "-") else "-" end' "$config" 2>/dev/null) || continue
           [[ "$bridge" != - ]] || continue
-          internal=$(${native.jq}/bin/jq -r '.internal // false' "$config")
+          [[ "$bridge" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]] || continue
+          internal=$(${native.jq}/bin/jq -r 'if (.internal | type) == "boolean" then .internal else false end' "$config" 2>/dev/null) || continue
+          [[ "$internal" == "true" || "$internal" == "false" ]] || continue
           ${hlContainerTools}/bin/wc-net-broker --bridge-policy "$bridge" "$internal"
         done
       fi
@@ -678,7 +689,12 @@ let
       session="''${HL_PODMAN_SESSION:-$HOME/Library/Caches/waycompose/podman-$uid}"
       storage_dir="''${HL_PODMAN_STORAGE:-$HOME/.local/share/hyperlinux-podman/containers}"
       mkdir -p "$session" "$storage_dir/storage"
+      [[ -d "$session" && ! -L "$session" && -O "$session" ]] || {
+        echo "darwin-subsystem-linux-podman: unsafe session directory '$session'" >&2
+        exit 1
+      }
       chmod 700 "$session" 2>/dev/null || true
+      export HL_PODMAN_STORAGE="$storage_dir"
 
       if [[ "''${HL_SYSTEM_VIEW:-}" == 1 ]]; then
         export HL_VIRTUAL_ROOT=0
@@ -699,7 +715,8 @@ let
         need_mgr=1
         if [[ -f "$mgr_pid_file" ]]; then
           old_pid=$(cat "$mgr_pid_file" 2>/dev/null || true)
-          if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null && \
+          if [[ "$old_pid" =~ ^[1-9][0-9]*$ && "$old_pid" != "1" && "$old_pid" != "$$" ]] && \
+             kill -0 -- "$old_pid" 2>/dev/null && \
              [[ -S "$mgr_sock" && -S "$WC_NET_BROKER_SOCK" ]]; then
             need_mgr=0
           fi
@@ -709,27 +726,29 @@ let
           ${hlContainerTools}/bin/wc-hl-manager --socket "$mgr_sock" --name podman \
             </dev/null >"$session/hl-podman-manager.log" 2>&1 &
           mgr_pid=$!
-          printf '%s\n' "$mgr_pid" > "$mgr_pid_file"
+          pid_tmp=$(mktemp "$session/.mgr-pid.XXXXXX")
+          printf '%s\n' "$mgr_pid" > "$pid_tmp" && mv -f -- "$pid_tmp" "$mgr_pid_file" || rm -f -- "$pid_tmp"
           for _ in $(seq 1 50); do
             [[ -S "$mgr_sock" && -S "$WC_NET_BROKER_SOCK" ]] && break
             kill -0 "$mgr_pid" 2>/dev/null || break
             sleep 0.05
           done
-          [[ -S "$mgr_sock" ]] || {
+          if [[ ! -S "$mgr_sock" ]]; then
+            kill "$mgr_pid" 2>/dev/null || true
             echo "darwin-subsystem-linux-podman: wc-hl-manager failed to open $mgr_sock" >&2
             cat "$session/hl-podman-manager.log" >&2 || true
             exit 1
-          }
-          [[ -S "$WC_NET_BROKER_SOCK" ]] || {
+          fi
+          if [[ ! -S "$WC_NET_BROKER_SOCK" ]]; then
+            kill "$mgr_pid" 2>/dev/null || true
             echo "darwin-subsystem-linux-podman: wc-net-broker failed to open $WC_NET_BROKER_SOCK" >&2
             cat "$session/hl-podman-manager.log" >&2 || true
             exit 1
-          }
+          fi
         fi
         export HL_CONTAINER_SOCKET="$mgr_sock"
       fi
 
-      export HL_PODMAN_STORAGE="$storage_dir"
       rc=0
       ${podmanRunner}/bin/wc-hl-podman-runner "$session" \
         ${program} "$@" || rc=$?
@@ -764,18 +783,40 @@ let
       chmod 700 "$T/session"
 
       mgr_pid=""
+      step_pid=""
+      kill_tree() {
+        local sig="$1"
+        local root="$2"
+        [[ -n "$root" ]] || return 0
+        local kids
+        kids=$(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$root" '$2 == p { print $1 }') || true
+        for k in $kids; do
+          kill_tree "$sig" "$k"
+        done
+        kill -"$sig" "$root" 2>/dev/null || true
+      }
+      terminate_tree() {
+        local root="$1"
+        [[ -n "$root" ]] || return 0
+        kill_tree TERM "$root"
+        for _ in $(seq 1 15); do
+          kill -0 "$root" 2>/dev/null || break
+          sleep 0.1
+        done
+        kill_tree KILL "$root"
+        wait "$root" 2>/dev/null || true
+      }
       cleanup() {
         local status=$?
         set +e
-        trap - EXIT INT TERM
+        trap - EXIT INT TERM HUP
+        if [[ -n "$step_pid" ]]; then
+          terminate_tree "$step_pid"
+          step_pid=""
+        fi
         if [[ -n "$mgr_pid" ]]; then
-          kill -TERM "$mgr_pid" 2>/dev/null || true
-          for _ in $(seq 1 15); do
-            kill -0 "$mgr_pid" 2>/dev/null || break
-            sleep 0.1
-          done
-          kill -KILL "$mgr_pid" 2>/dev/null || true
-          wait "$mgr_pid" 2>/dev/null || true
+          terminate_tree "$mgr_pid"
+          mgr_pid=""
         fi
         if [[ "$status" -ne 0 ]]; then
           for f in mgr load verify; do
@@ -785,16 +826,33 @@ let
             fi
           done
         fi
-        rm -rf -- "$T"
+        if [[ -n "$T" && "$T" == /tmp/hl-podman-test.* && ! -L "$T" ]]; then
+          rm -rf -- "$T"
+        fi
         exit "$status"
       }
       trap cleanup EXIT
+      trap 'exit 129' HUP
       trap 'exit 130' INT
       trap 'exit 143' TERM
 
+      run_step() {
+        local log_file="$1"
+        shift
+        "$@" </dev/null >"$log_file" 2>&1 &
+        step_pid=$!
+        local rc=0
+        wait "$step_pid" || rc=$?
+        step_pid=""
+        cat "$log_file" || true
+        return "$rc"
+      }
+
+      export HOME="$T/home"
+      export HL_PODMAN_STORAGE="$T/storage"
       export WC_NET_BROKER_SOCK="$T/mgr.sock.net"
       ${hlContainerTools}/bin/wc-hl-manager --socket "$T/mgr.sock" --name podman-test \
-        >"$T/mgr.log" 2>&1 &
+        </dev/null >"$T/mgr.log" 2>&1 &
       mgr_pid=$!
       for _ in $(seq 1 50); do
         [[ -S "$T/mgr.sock" && -S "$WC_NET_BROKER_SOCK" ]] && break
@@ -806,26 +864,26 @@ let
         exit 1
       }
 
-      export HOME="$T/home"
       export HL_CONTAINER_SOCKET="$T/mgr.sock"
       export HL_VIRTUAL_ROOT=1
-      export HL_PODMAN_STORAGE="$T/storage"
       export HL_TIMEOUT="''${HL_TIMEOUT:-120}"
 
       echo "Loading hermetic ARM64 NixOS multi-user OCI image (${nixosMultiUserImage})..."
-      ${podmanRunner}/bin/wc-hl-podman-runner "$T/session" \
-        ${guestApps.podman}/bin/podman \
-          --root /var/lib/containers/storage \
-          --runroot /run/containers/storage \
-          load -i "${nixosMultiUserImage}" 2>&1 | tee "$T/load.log"
+      run_step "$T/load.log" \
+        ${podmanRunner}/bin/wc-hl-podman-runner "$T/session" \
+          ${guestApps.podman}/bin/podman \
+            --root /var/lib/containers/storage \
+            --runroot /run/containers/storage \
+            load -i "${nixosMultiUserImage}"
 
       echo "Running nixos-multiuser:test /bin/verify-nix-daemon.sh via podman + crun..."
-      ${podmanRunner}/bin/wc-hl-podman-runner "$T/session" \
-        ${guestApps.podman}/bin/podman \
-          --root /var/lib/containers/storage \
-          --runroot /run/containers/storage \
-          run --rm --security-opt seccomp=unconfined \
-          nixos-multiuser:test /bin/verify-nix-daemon.sh 2>&1 | tee "$T/verify.log"
+      run_step "$T/verify.log" \
+        ${podmanRunner}/bin/wc-hl-podman-runner "$T/session" \
+          ${guestApps.podman}/bin/podman \
+            --root /var/lib/containers/storage \
+            --runroot /run/containers/storage \
+            run --rm --security-opt seccomp=unconfined \
+            nixos-multiuser:test /bin/verify-nix-daemon.sh
 
       grep -q 'HYPERLINUX_PODMAN_NIX_DAEMON_PASS' "$T/verify.log"
     '';

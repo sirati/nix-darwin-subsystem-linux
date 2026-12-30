@@ -6,6 +6,7 @@
 #include <sys/uio.h>
 #include "guest.h"
 #include "fd_object.h"
+#include "vfs.h"
 
 void hl_container_init(const char *elf_path);
 void hl_container_init_child(void);
@@ -13,6 +14,15 @@ void hl_container_post_fork(void);
 void hl_container_update_exec(const char *guest_path, const char *const *argv, int argc);
 void hl_container_sync_binds(void);
 int32_t hl_container_pre_register_child(pid_t child_host_pid, uint64_t clone_flags);
+/* Synchronize process-wide namespace unshare/setns transitions with wc-hl-manager.
+ * Returns 0 on success (or when manager is inactive), or negative Linux errno. */
+int64_t hl_container_unshare(uint64_t flags);
+#define HL_IDMAP_UID       0
+#define HL_IDMAP_GID       1
+#define HL_IDMAP_SETGROUPS 2
+/* Best-effort sync of /proc/<pid|self>/{uid_map,gid_map,setgroups} writes to wc-hl-manager. */
+void hl_container_sync_proc_idmap(int32_t target_pid, int which,
+                                  const uint8_t *data, size_t len);
 void hl_container_exit(int wait_status);
 void hl_container_devices_register(void);
 int hl_container_active(void);
@@ -20,6 +30,8 @@ int32_t hl_container_vpid(void);
 int32_t hl_container_vtid(void);
 /* Resolve a container virtual PID to its native host PID (>0), or negative Linux errno. */
 int32_t hl_container_resolve_pid(int32_t vpid);
+/* Non-disclosing PID-namespace liveness check (1 if visible & alive, 0 otherwise). */
+int hl_container_pid_exists(int32_t vpid);
 /* Query live parent PID / process group ID from wc-hl-manager (>0), or -1 if unavailable. */
 int32_t hl_container_get_ppid(void);
 int32_t hl_container_get_pgid(int32_t target_vpid);
@@ -38,6 +50,9 @@ int64_t hl_container_setreuid(uint32_t ruid, uint32_t euid);
 int64_t hl_container_setregid(uint32_t rgid, uint32_t egid);
 int64_t hl_container_setresuid(uint32_t ruid, uint32_t euid, uint32_t suid);
 int64_t hl_container_setresgid(uint32_t rgid, uint32_t egid, uint32_t sgid);
+int64_t hl_container_setgroups(guest_t *g, int size, uint64_t list_gva);
+int64_t hl_container_getgroups(guest_t *g, int size, uint64_t list_gva);
+int hl_container_in_group(uint32_t gid);
 int hl_container_get_peer_cred(int32_t host_pid, int32_t *out_pid,
                                uint32_t *out_uid, uint32_t *out_gid);
 char **hl_container_fork_envp(char *const *base_env);
@@ -47,12 +62,28 @@ void hl_container_fork_envp_free(char **envp);
 int hl_container_prctl(guest_t *g, int option, uint64_t a2, int64_t *result);
 
 /* ARM64 mount / umount2 handlers. */
+#define HL_OVERLAY_MAX_MOUNTS 32
+
+typedef struct {
+    int32_t  active;
+    int32_t  ro;
+    uint32_t owner_mnt_id;
+    uint32_t _pad;
+    char     dst_key[HL_VFS_PATH_MAX];
+    char     merged_dir[HL_VFS_PATH_MAX];
+    char     upper_host[HL_VFS_PATH_MAX];
+} hl_overlay_record_t;
+
 int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
                            uint64_t fstype_gva, uint64_t flags, uint64_t data_gva);
 int64_t hl_container_umount2(guest_t *g, uint64_t dst_gva, int flags);
 int hl_container_overlay_has_active(void);
+int hl_container_overlay_export(hl_overlay_record_t *out, int max_count);
+void hl_container_overlay_import(const hl_overlay_record_t *in, int count, int replace);
 void hl_container_overlay_on_mutate_host(const char *host_path);
 void hl_container_overlay_on_mutate_fd(int host_fd);
+void hl_container_overlay_on_guest_fd_retire(int gfd);
+void hl_container_overlay_flush_open_fds(void);
 void hl_container_overlay_on_unlink_host(const char *host_path);
 void hl_container_overlay_on_rename_host(const char *old_host, const char *new_host);
 void hl_container_register_fuse_mount(const char *src, const char *dst,
@@ -100,12 +131,20 @@ int hl_container_host_exec_prepare(const char *host_path, char *sbpl_out, size_t
 /* cgroup.events inotify watch hook: returns 1 and sets *pipe_fd_out on hit, 0 otherwise, <0 on error. */
 int hl_container_inotify_watch(const char *path, int *pipe_fd_out);
 
-/* Cross-box eventfd (for PipeWire, D-Bus, systemd) with transparent SCM_RIGHTS transfer. */
+/* Cross-box local peer-to-peer eventfd (3-FD [backing, read, write] transfer)
+ * cleanly separated from 1-FD pidfd SCM_RIGHTS / Binder transfer. */
 int64_t hl_container_eventfd2(unsigned int initval, int flags);
-/* Returns duplicated backing fd (>= 0) if `of` is a cross-box eventfd, -2 if not an eventfd, -1 on error. */
-int hl_container_eventfd_send_fd(hl_open_file_t *of);
-/* Returns guest fd (>= 0) if `host_fd` is a received cross-box eventfd, -2 if not, -1 on error. */
-int hl_container_eventfd_adopt_fd(int host_fd, int cloexec, hl_descriptor_t **identity);
+/* Exports 3 CLOEXEC fds [backing, read, write] into out_fds: returns 1 if eventfd, 0 if not, -1 on error. */
+int hl_container_eventfd_export_fds(hl_open_file_t *of, int out_fds[3]);
+/* Returns 1 if host_fd is a CrossEventFd backing page (EVENTFD_MAGIC + non-zero id), 0 otherwise. */
+int hl_container_eventfd_is_backing_fd(int host_fd);
+/* Adopts 3 peer-to-peer eventfd descriptors into 1 guest fd (>= 0, closing all 3 on success),
+ * returns -2 if not an eventfd, or -1 on error (caller closes all 3). */
+int hl_container_eventfd_adopt_fds(int backing_fd, int read_fd, int write_fd,
+                                   int cloexec, hl_descriptor_t **identity);
+/* 1-FD pidfd SCM_RIGHTS / Binder transfer helpers (returns -2 if not a pidfd). */
+int hl_container_pidfd_send_fd(hl_open_file_t *of);
+int hl_container_pidfd_adopt_fd(int host_fd, int cloexec, hl_descriptor_t **identity);
 
 /* Cross-box virtual evdev (/dev/input/event0..1) SCM_RIGHTS transfer helpers (returns -2 if not evdev). */
 int hl_container_evdev_send_fd(hl_open_file_t *of);
@@ -136,6 +175,22 @@ int hl_container_netlink_recv_meta(hl_open_file_t *of, int *protocol_out,
 int64_t hl_container_netlink_sendto(int fd, uint64_t len);
 int64_t hl_container_netlink_sendto_buf(guest_t *g, int fd, uint64_t buf_gva, uint64_t len);
 int64_t hl_container_netlink_send_iov(int fd, const struct iovec *iov, int iovcnt);
+
+/* Virtual network-broker socket hooks (bridge gateway DNS + container peer TCP/UDP).
+ * Return guest result/errno, or INT64_MIN if fd is not a virtual broker socket. */
+int64_t hl_container_net_listen(int fd, int backlog);
+int64_t hl_container_net_accept(guest_t *g, int fd, uint64_t addr_gva,
+                                uint64_t addrlen_gva, int nonblock, int cloexec);
+int64_t hl_container_net_getpeername(guest_t *g, int fd, uint64_t addr_gva,
+                                     uint64_t addrlen_gva);
+int64_t hl_container_net_sendto(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
+                                int flags, uint64_t dest_gva, uint32_t addrlen);
+int64_t hl_container_net_recvfrom(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
+                                  int flags, uint64_t src_gva, uint64_t addrlen_gva);
+int64_t hl_container_net_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int flags);
+int64_t hl_container_net_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags);
+int64_t hl_container_net_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t len);
+int64_t hl_container_net_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t len);
 
 /* Network interface ioctl handler (SIOCGIF* / SIOCSIF*) for lo and eth0.
  * Returns 0 on success, -LINUX_ENODEV for unknown interfaces, or -LINUX_ENOTTY

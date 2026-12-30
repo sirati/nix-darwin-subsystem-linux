@@ -12,9 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hypercage_abi::hypervisor::{Arch, HypervisorBackend, HypervisorExit, HypervisorVcpu};
 use hypercage_abi::memory::GuestMemory;
-use hypercage_abi::ratchet::{
-    FsPathRule, NoopPrivilegeRatchet, OuterSeccompTightening, PrivilegeRatchet,
-};
+use hypercage_abi::ratchet::{FsPathRule, OuterSeccompTightening, PrivilegeRatchet};
 use hypercage_abi::syscall::{
     LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_WRITE_FILE,
 };
@@ -25,7 +23,8 @@ use hypercage_hvf::{
     InMemoryVcpu, InMemoryVm,
 };
 use hypercage_kernel::{
-    load_elf64_for_arch_with_interp, GuestKernel, LoadError, SignalDelivery, SyscallOutcome,
+    load_elf64_for_arch_with_interp, min_low_ram_for_elf, GuestKernel, LoadError, SignalDelivery,
+    SyscallOutcome,
 };
 use hypercage_kvm::{KvmConfig, KvmVcpu, KvmVm};
 use hypercage_safety::{
@@ -365,6 +364,29 @@ where
                     vcpu.enter_user_with_regs(&hypercage_abi::hypervisor::VcpuRegs::Aarch64(regs))
                         .map_err(SandboxError::Backend)?;
                 }
+                SyscallOutcome::PidFdOpen(req) => {
+                    let ret = match kernel
+                        .known_children
+                        .lock()
+                        .unwrap()
+                        .get(&req.pid)
+                        .cloned()
+                    {
+                        Some(flag) => match kernel.fs.pidfd_open(req.pid, req.flags, flag) {
+                            Ok(fd) => i64::from(fd),
+                            Err(e) => hypercage_abi::errno::neg(e),
+                        },
+                        None if req.pid == kernel.config.pid as i32 => {
+                            let flag = Arc::new(AtomicBool::new(false));
+                            match kernel.fs.pidfd_open(req.pid, req.flags, flag) {
+                                Ok(fd) => i64::from(fd),
+                                Err(e) => hypercage_abi::errno::neg(e),
+                            }
+                        }
+                        None => hypercage_abi::errno::neg(hypercage_abi::errno::ESRCH),
+                    };
+                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
+                }
                 SyscallOutcome::CreateFifo(req) => {
                     let ret = match hypercage_sys::create_fifo(&req.host_path, req.mode) {
                         Ok(()) => 0,
@@ -595,7 +617,10 @@ where
     }
     let mut manager_ipc: Option<(hypercage_container::ManagerClient, i32)> = None;
     if let Some(ref sock_path) = config.container_socket {
-        if let Ok(mut client) = hypercage_container::ManagerClient::connect(sock_path, None) {
+        let host_euid = hypercage_sys::host_euid_egid().0;
+        if let Ok(mut client) =
+            hypercage_container::ManagerClient::connect(sock_path, Some(host_euid))
+        {
             let comm = Path::new(&kcfg.exe_path)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -636,22 +661,7 @@ where
             mono_anchor,
         );
     }
-    if config.drop_caps {
-        kernel
-            .apply_initial_cap_drop()
-            .map_err(SandboxError::HostSecurity)?;
-    }
-    if config.apply_initial_host_landlock {
-        kernel
-            .apply_initial_host_jail()
-            .map_err(SandboxError::HostSecurity)?;
-    }
-    if config.no_net && config.seccomp_vmm {
-        kernel
-            .ratchet
-            .tighten_seccomp(OuterSeccompTightening::DenyNetwork)
-            .map_err(SandboxError::HostSecurity)?;
-    }
+    apply_staged_initial_confinement(&mut kernel, config)?;
     vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
         .map_err(SandboxError::Backend)?;
     let setup_duration = t_setup.elapsed();
@@ -717,6 +727,10 @@ pub(crate) fn run_hvf_aarch64_loop_internal<R: PrivilegeRatchet + Send + 'static
                 p_fwd.send_inotify(vp, mask, cookie);
             }));
     }
+    {
+        let k = runtime.kicker.clone();
+        kernel.alarm.set_kicker(Arc::new(move || k.kick()));
+    }
     children.attach_runtime(Arc::clone(&runtime), parent_ctrl.clone());
     kernel.process_hooks = Some(Arc::new(HvfProcessHooks {
         self_pid: kernel.config.pid as i32,
@@ -739,12 +753,14 @@ pub(crate) fn run_hvf_aarch64_loop_internal<R: PrivilegeRatchet + Send + 'static
         false,
         None,
     );
-    // Signal peer threads to stop and join them cleanly before VM drops.
+    // Signal peer threads to stop, kick any sibling vCPUs parked inside `hv_vcpu_run()`,
+    // and join them cleanly before VM drops so `exit_group` can never deadlock.
     let exit_code = match &res {
         Ok(c) => *c,
         Err(_) => 1,
     };
     kernel.signal_process_exit(exit_code);
+    vcpu.kick_all_vcpus();
     let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *worker_handles.lock().unwrap());
     for h in handles {
         let _ = h.join();
@@ -774,16 +790,25 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
             }
         }
         if kernel.is_timed_out() {
+            let _ = children.kill_all(9, kernel.config.pid as i32);
+            if !is_waitable_child {
+                kernel.signal_process_exit(124);
+                vcpu.kick_all_vcpus();
+            }
             kernel.handle_thread_exit(vcpu);
             return Ok(124);
         }
-        if !is_main_thread && !is_waitable_child && kernel.futex.is_exiting() {
+        if !is_waitable_child && kernel.futex.is_exiting() {
             kernel.handle_thread_exit(vcpu);
-            return Ok(0);
+            return Ok(kernel.exit_group_code.load(Ordering::Acquire).max(0));
         }
         match vcpu.run_until_exit().map_err(SandboxError::Backend)? {
             HypervisorExit::Syscall(vregs) => match kernel.handle_vcpu_syscall(vcpu, &vregs) {
                 SyscallOutcome::Continue(ret) => {
+                    if !is_waitable_child && kernel.futex.is_exiting() {
+                        kernel.handle_thread_exit(vcpu);
+                        return Ok(kernel.exit_group_code.load(Ordering::Acquire).max(0));
+                    }
                     if let hypercage_abi::hypervisor::VcpuRegs::Aarch64(ref aregs) = vregs {
                         match kernel.try_deliver_pending_signal_aarch64(vcpu, aregs, ret) {
                             Ok(Some(SignalDelivery::InvokeAarch64Handler {
@@ -865,6 +890,7 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 SyscallOutcome::Exit(code) => {
                     if !is_waitable_child {
                         kernel.signal_process_exit(code);
+                        vcpu.kick_all_vcpus();
                     }
                     kernel.handle_thread_exit(vcpu);
                     return Ok(code);
@@ -939,13 +965,14 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                             req.clone_fs,
                             req.clone_files,
                             req.clone_sighand,
-                            NoopPrivilegeRatchet::default(),
+                            req.clone_newnet,
+                            kernel.ratchet.clone_for_thread(),
                         )
                     } else {
                         kernel.clone_for_thread(
                             req.child_tid,
                             clear_ctid,
-                            NoopPrivilegeRatchet::default(),
+                            kernel.ratchet.clone_for_thread(),
                         )
                     };
                     let vm_handle = vcpu.clone_vm_handle();
@@ -1180,6 +1207,29 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                     }
                     vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
                 }
+                SyscallOutcome::PidFdOpen(req) => {
+                    let ret = match kernel
+                        .known_children
+                        .lock()
+                        .unwrap()
+                        .get(&req.pid)
+                        .cloned()
+                    {
+                        Some(flag) => match kernel.fs.pidfd_open(req.pid, req.flags, flag) {
+                            Ok(fd) => i64::from(fd),
+                            Err(e) => hypercage_abi::errno::neg(e),
+                        },
+                        None if req.pid == kernel.config.pid as i32 => {
+                            let flag = Arc::new(AtomicBool::new(false));
+                            match kernel.fs.pidfd_open(req.pid, req.flags, flag) {
+                                Ok(fd) => i64::from(fd),
+                                Err(e) => hypercage_abi::errno::neg(e),
+                            }
+                        }
+                        None => hypercage_abi::errno::neg(hypercage_abi::errno::ESRCH),
+                    };
+                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
+                }
                 SyscallOutcome::CreateFifo(req) => {
                     let ret = match hypercage_sys::create_fifo(&req.host_path, req.mode) {
                         Ok(()) => 0,
@@ -1407,6 +1457,10 @@ fn run_hvf_aarch64_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                 )));
             }
             HypervisorExit::Interrupted(vregs) => {
+                if !is_waitable_child && kernel.futex.is_exiting() {
+                    kernel.handle_thread_exit(vcpu);
+                    return Ok(kernel.exit_group_code.load(Ordering::Acquire).max(0));
+                }
                 if let hypercage_abi::hypervisor::VcpuRegs::Aarch64(ref aregs) = vregs {
                     match kernel.try_deliver_pending_signal_aarch64(
                         vcpu,
@@ -1781,13 +1835,14 @@ fn run_darwin_x86_vcpu_thread<R: PrivilegeRatchet + Send + 'static>(
                             req.clone_fs,
                             req.clone_files,
                             req.clone_sighand,
-                            NoopPrivilegeRatchet::default(),
+                            req.clone_newnet,
+                            kernel.ratchet.clone_for_thread(),
                         )
                     } else {
                         kernel.clone_for_thread(
                             req.child_tid,
                             clear_ctid,
-                            NoopPrivilegeRatchet::default(),
+                            kernel.ratchet.clone_for_thread(),
                         )
                     };
                     let Ok(vm_handle) = vcpu.clone_vm_handle() else {
@@ -2521,17 +2576,36 @@ pub fn run_guest_hvf<R: PrivilegeRatchet + Send + 'static>(
         Ok("in-memory-aarch64") => VmBackendKind::InMemory(Arch::Aarch64),
         _ => VmBackendKind::host_default(),
     };
-    let backend = VmBackend::new(backend_kind, config.ram_size, None)?;
+    let (resolved_bytes, resolved_argv, resolved_exe) =
+        resolve_initial_shebang(elf_bytes, argv, config)?;
+    let actual_elf = resolved_bytes.as_deref().unwrap_or(elf_bytes);
+    // Auto-size guest RAM upward when a large PIE ELF (e.g. Chromium 155 ~350-500 MiB)
+    // exceeds the default low identity-mapped window (`ram_size / 2` on HVF AArch64).
+    // Guest RAM remains lazily demand-paged (`VmLck == 0 kB`, swappable).
+    let effective_ram_size = {
+        let mut sz = config.ram_size;
+        if let Some(min_low) = min_low_ram_for_elf(actual_elf) {
+            let needed_total = match backend_kind {
+                VmBackendKind::HvfAarch64 => min_low.saturating_mul(2),
+                _ => min_low,
+            };
+            const MAX_AUTO_RAM: u64 = 4 * 1024 * 1024 * 1024;
+            let capped = needed_total.min(MAX_AUTO_RAM);
+            if capped > sz {
+                sz = capped;
+            }
+        }
+        sz
+    };
+    let backend = VmBackend::new(backend_kind, effective_ram_size, None)?;
     let arch = backend.arch();
     let mut vcpu = backend.create_vcpu()?;
     match &mut vcpu {
         BackendVcpu::HvfAarch64(v) => {
             let t_setup = Instant::now();
-            validate_guest_ram_stage2_admission(config.ram_size)?;
-            let (resolved_bytes, resolved_argv, resolved_exe) =
-                resolve_initial_shebang(elf_bytes, argv, config)?;
-            let actual_elf = resolved_bytes.as_deref().unwrap_or(elf_bytes);
+            validate_guest_ram_stage2_admission(effective_ram_size)?;
             let mut kcfg = build_kernel_config(config, &resolved_argv);
+            kcfg.ram_size = effective_ram_size;
             kcfg.guest_arch = Arch::Aarch64;
             if let Some(exe) = resolved_exe {
                 kcfg.exe_path = exe;
@@ -2539,7 +2613,9 @@ pub fn run_guest_hvf<R: PrivilegeRatchet + Send + 'static>(
             // Optional live `wc-hl-manager` IPC registration (`HL_CONTAINER_SOCKET` / `--container-socket`).
             let mut manager_ipc: Option<(hypercage_container::ManagerClient, i32)> = None;
             if let Some(ref sock_path) = config.container_socket {
-                if let Ok(mut client) = hypercage_container::ManagerClient::connect(sock_path, None)
+                let host_euid = hypercage_sys::host_euid_egid().0;
+                if let Ok(mut client) =
+                    hypercage_container::ManagerClient::connect(sock_path, Some(host_euid))
                 {
                     let comm = Path::new(&kcfg.exe_path)
                         .file_name()
@@ -2594,22 +2670,7 @@ pub fn run_guest_hvf<R: PrivilegeRatchet + Send + 'static>(
                     mono_anchor,
                 );
             }
-            if config.drop_caps {
-                kernel
-                    .apply_initial_cap_drop()
-                    .map_err(SandboxError::HostSecurity)?;
-            }
-            if config.apply_initial_host_landlock {
-                kernel
-                    .apply_initial_host_jail()
-                    .map_err(SandboxError::HostSecurity)?;
-            }
-            if config.no_net && config.seccomp_vmm {
-                kernel
-                    .ratchet
-                    .tighten_seccomp(OuterSeccompTightening::DenyNetwork)
-                    .map_err(SandboxError::HostSecurity)?;
-            }
+            apply_staged_initial_confinement(&mut kernel, config)?;
             v.enter_user(loaded.entry_rip, loaded.initial_rsp)
                 .map_err(SandboxError::Backend)?;
             let setup_duration = t_setup.elapsed();
@@ -2656,7 +2717,9 @@ pub fn run_guest_hvf<R: PrivilegeRatchet + Send + 'static>(
             }
             let mut manager_ipc: Option<(hypercage_container::ManagerClient, i32)> = None;
             if let Some(ref sock_path) = config.container_socket {
-                if let Ok(mut client) = hypercage_container::ManagerClient::connect(sock_path, None)
+                let host_euid = hypercage_sys::host_euid_egid().0;
+                if let Ok(mut client) =
+                    hypercage_container::ManagerClient::connect(sock_path, Some(host_euid))
                 {
                     let comm = Path::new(&kcfg.exe_path)
                         .file_name()
@@ -2711,6 +2774,7 @@ pub fn run_guest_hvf<R: PrivilegeRatchet + Send + 'static>(
                     mono_anchor,
                 );
             }
+            apply_staged_initial_confinement(&mut kernel, config)?;
             v.enter_user(loaded.entry_rip, loaded.initial_rsp)
                 .map_err(SandboxError::Backend)?;
             let setup_duration = t_setup.elapsed();
@@ -2751,6 +2815,115 @@ pub fn run_guest_hvf<R: PrivilegeRatchet + Send + 'static>(
     }
 }
 
+/// Collect canonicalized path variants for macOS Seatbelt matching (e.g. `/tmp`
+/// and `/private/tmp`) even when the socket leaf does not yet exist on disk.
+fn push_canonical_path_variants(out: &mut Vec<PathBuf>, path: &Path) {
+    let raw = path.to_path_buf();
+    if !out.contains(&raw) {
+        out.push(raw);
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    } else if let (Some(parent), Some(fname)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let joined = canon_parent.join(fname);
+            if !out.contains(&joined) {
+                out.push(joined);
+            }
+        }
+    }
+}
+
+/// Shared single-commit initial confinement helper used by ALL backend startup
+/// paths (`HvfAarch64`, `DarwinUserX86`, and `run_elf_on_vcpu` / `HvfX86Vmx` / `InMemory`).
+///
+/// Stages cap drop, host filesystem jail, path-scoped Unix sockets, VMM baseline
+/// hardening, and `DenyNetwork` into one combined policy before calling
+/// `commit_initial_policy()` once right before guest entry.
+pub(crate) fn apply_staged_initial_confinement<R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    config: &SandboxConfig,
+) -> Result<(), SandboxError> {
+    kernel.ratchet.begin_initial_policy_staging();
+
+    let mut connect_paths = Vec::new();
+    let mut bind_dirs = Vec::new();
+    if let Some(ref sock_path) = config.container_socket {
+        push_canonical_path_variants(&mut connect_paths, sock_path);
+    }
+    for proxy in &config.tcp_unix_proxies {
+        push_canonical_path_variants(&mut connect_paths, &proxy.host_unix_path);
+    }
+    for portal_path in kernel.fs.capability_policy().granted_host_portal_paths() {
+        if portal_path.is_dir() {
+            push_canonical_path_variants(&mut bind_dirs, &portal_path);
+        } else {
+            push_canonical_path_variants(&mut connect_paths, &portal_path);
+        }
+    }
+    if let Some(net) = kernel.fs.virt_net() {
+        if let Some(dir) = net.fork_bridge_dir_path() {
+            push_canonical_path_variants(&mut bind_dirs, &dir);
+        }
+    }
+    let mut has_fuse_daemon_sockets = false;
+    if let Some(broker) = kernel.fs.fuse_broker() {
+        if let Some(dir) = broker.daemon_socket_dir() {
+            push_canonical_path_variants(&mut bind_dirs, &dir);
+            has_fuse_daemon_sockets = true;
+        }
+        for dm in broker.daemon_socket_mounts() {
+            push_canonical_path_variants(&mut connect_paths, &dm.socket_path);
+            has_fuse_daemon_sockets = true;
+        }
+    }
+    if !connect_paths.is_empty() {
+        kernel.ratchet.add_unix_socket_connect_paths(&connect_paths);
+    }
+    if !bind_dirs.is_empty() {
+        kernel.ratchet.add_unix_socket_bind_dirs(&bind_dirs);
+    }
+
+    if config.drop_caps {
+        kernel
+            .apply_initial_cap_drop()
+            .map_err(SandboxError::HostSecurity)?;
+    }
+    if config.apply_initial_host_landlock {
+        kernel
+            .apply_initial_host_jail()
+            .map_err(SandboxError::HostSecurity)?;
+    }
+    if config.seccomp_vmm {
+        let broad_portals = config.allow_vulkan_unsafe
+            || config.allow_audio
+            || config.allow_wayland
+            || config.allow_dbus;
+        let allow_unix_portals = broad_portals
+            || !config.tcp_unix_proxies.is_empty()
+            || config.container_socket.is_some()
+            || has_fuse_daemon_sockets;
+        kernel
+            .ratchet
+            .harden_vmm_baseline_with_portals(allow_unix_portals)
+            .map_err(SandboxError::HostSecurity)?;
+        if config.no_net && !allow_unix_portals && connect_paths.is_empty() && bind_dirs.is_empty()
+        {
+            kernel
+                .ratchet
+                .tighten_seccomp(OuterSeccompTightening::DenyNetwork)
+                .map_err(SandboxError::HostSecurity)?;
+        }
+    }
+    kernel
+        .ratchet
+        .commit_initial_policy()
+        .map_err(SandboxError::HostSecurity)?;
+    Ok(())
+}
+
 /// Build a monotonic macOS Seatbelt SBPL v1 policy mirroring the container's
 /// dropped permissions, allowed rootfs/bind paths, and portal settings for
 /// safe host Mach-O binary execution.
@@ -2758,15 +2931,40 @@ pub fn build_seatbelt_policy_for_sandbox(
     config: &SandboxConfig,
     target_macho: &Path,
 ) -> Result<(SeatbeltPolicy, SeatbeltProfile), i32> {
-    let allow_unix_portals = config.allow_vulkan_unsafe
+    let broad_portals = config.allow_vulkan_unsafe
         || config.allow_audio
         || config.allow_wayland
-        || config.allow_dbus
-        || !config.tcp_unix_proxies.is_empty();
-    let mut pol = SeatbeltPolicy::vmm_baseline(allow_unix_portals);
+        || config.allow_dbus;
+    let mut pol = SeatbeltPolicy::vmm_baseline(broad_portals);
     // Mach-O passthrough needs to exec the target host binary itself.
     pol.allow_exec = true;
-    if config.no_net && !allow_unix_portals {
+    let mut scoped_connects = Vec::new();
+    for proxy in &config.tcp_unix_proxies {
+        push_canonical_path_variants(&mut scoped_connects, &proxy.host_unix_path);
+    }
+    if let Some(ref sock_path) = config.container_socket {
+        push_canonical_path_variants(&mut scoped_connects, sock_path);
+    }
+    if let Some(ref broker) = config.fuse_broker {
+        if let Some(dir) = broker.daemon_socket_dir() {
+            let mut scoped_binds = Vec::new();
+            push_canonical_path_variants(&mut scoped_binds, &dir);
+            for d in scoped_binds {
+                pol.allow_unix_socket_bind_dir(d);
+            }
+        }
+        for dm in broker.daemon_socket_mounts() {
+            push_canonical_path_variants(&mut scoped_connects, &dm.socket_path);
+        }
+    }
+    for p in scoped_connects {
+        pol.allow_unix_socket_connect_path(p);
+    }
+    if config.no_net
+        && !broad_portals
+        && pol.unix_socket_connect_paths.is_empty()
+        && pol.unix_socket_bind_dirs.is_empty()
+    {
         pol.tighten(OuterSeccompTightening::DenyNetwork);
     }
     if !config.root_writable {
@@ -2824,8 +3022,10 @@ pub fn build_seatbelt_policy_for_sandbox(
     Ok((pol, profile))
 }
 
-/// Execute a host Mach-O binary on macOS wrapped inside its generated Seatbelt
-/// SBPL profile (`sandbox-exec -p <sbpl>`) when `sandboxed == true`.
+/// Execute a host Mach-O binary on macOS confined directly via Tier-1
+/// `fork` + `sandbox_init_with_parameters` + `execve` (`spawn_macho_sandboxed`)
+/// when `sandboxed == true` (never invoking deprecated `/usr/bin/sandbox-exec`
+/// and never exposing SBPL policies in `argv`).
 ///
 /// On non-macOS hosts (such as Linux), validates the Seatbelt profile and returns
 /// `-ENOEXEC` cleanly since Linux cannot execute Mach-O binaries.
@@ -2838,15 +3038,14 @@ pub fn run_macho_host_passthrough(
     host_cwd: Option<&Path>,
 ) -> Result<i32, i32> {
     let (_pol, profile) = build_seatbelt_policy_for_sandbox(config, host_path)?;
+    if sandboxed {
+        return hypercage_host_security::seatbelt::spawn_macho_sandboxed(
+            &profile, host_path, argv, envp, host_cwd,
+        );
+    }
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = if sandboxed {
-            let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(profile.as_sbpl()).arg(host_path);
-            c
-        } else {
-            Command::new(host_path)
-        };
+        let mut cmd = Command::new(host_path);
         if let Some(cwd) = host_cwd {
             cmd.current_dir(cwd);
         }
@@ -2866,7 +3065,7 @@ pub fn run_macho_host_passthrough(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (profile, argv, envp, sandboxed, host_cwd);
+        let _ = (profile, argv, envp, host_cwd);
         Err(hypercage_abi::errno::ENOEXEC)
     }
 }

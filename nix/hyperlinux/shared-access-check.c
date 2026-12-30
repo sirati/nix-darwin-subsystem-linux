@@ -660,7 +660,11 @@ static void test_pty_libvte_and_kpty_flows(void) {
     puts("shared-access-check: libvte (TIOCPKT/TIOCGPTPEER/pre-slave poll) and KPty (TIOCGPTN/DEVPTS/epoll/FIONREAD) PTY flows passed");
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int run_pty = 1;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--no-pty") == 0) run_pty = 0;
+    }
     add_view(1,LINUX_PROT_READ|LINUX_PROT_WRITE,0x1000);
     assert(hl_wc_fault_matches(0x1000,0x201000));
     assert(hl_wc_fault_matches(0x1fff,0x201fff));
@@ -697,8 +701,20 @@ int main(void) {
     assert(hl_wc_resolve(0x5000,&avail,1,&found) && found);
     assert(!hl_wc_unmap(&guest,0x5000,4096));assert(released==2);
     hl_wc_access_end(&scope);assert(released==3 && !retained);
-    puts("shared-access-check: concurrent unmap/pinned completion and read-only/PROT_NONE denial passed");
+
+    /* Audit #6: NULL found pointer, wrapping IPA/protect/unmap ranges. */
+    add_view(1,LINUX_PROT_READ|LINUX_PROT_WRITE,0x7000);
+    hl_wc_access_begin(&scope);
+    assert(hl_wc_resolve(0x7000,&avail,0,NULL) != NULL);
+    assert(hl_wc_ipa_busy(0x207000, UINT64_MAX) == 1);
+    assert(hl_wc_protect(&guest, UINT64_MAX - 0xfffULL, 0x2000ULL, LINUX_PROT_READ) == -EINVAL);
+    assert(hl_wc_protect(&guest, UINT64_MAX - 0x100ULL, 0x100ULL, LINUX_PROT_READ) == -EINVAL);
+    assert(hl_wc_unmap(&guest, UINT64_MAX - 0xfffULL, 0x2000ULL) == -EINVAL);
+    hl_wc_access_end(&scope);
+    assert(!hl_wc_unmap(&guest,0x7000,4096));assert(released==4 && !retained);
+    puts("shared-access-check: concurrent unmap/pinned completion, overflow guards and read-only/PROT_NONE denial passed");
     test_ro_cache();
     test_ro_cache_probe_and_pruning();
-    test_pty_libvte_and_kpty_flows();
+    if (run_pty) test_pty_libvte_and_kpty_flows();
+    return 0;
 }

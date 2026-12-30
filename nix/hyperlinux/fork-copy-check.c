@@ -29,11 +29,32 @@ int main(void) {
     assert(!madvise(src + size/2, page, MADV_DONTNEED));
     src[size-page] = 0xab;
     assert(!hl_fork_copy_range(dst, src, source, 0, size, size));
+    /* Check target sparseness BEFORE memcmp() read-faults every hole page of
+     * dst: on Linux tmpfs/shmem, MAP_SHARED read faults allocate zero pages
+     * and charge st_blocks for the full 512 MiB mapping. Probe 128 MiB into
+     * the hole (size/4) so adjacent 64 KiB fault-around / 2 MiB THP folios
+     * around the written page at offset `page` do not overlap the probe. */
+    {
+        unsigned char vec[16];
+        assert(!mincore(dst + size / 4, sizeof(vec) * page, (void *)vec));
+        for (size_t i = 0; i < sizeof(vec); i++) assert((vec[i] & 1) == 0);
+        struct stat st;
+        assert(!fstat(target, &st));
+        /* Verify st_blocks sparseness whenever the sandbox filesystem supports
+         * sparse holes (tmpfs, ext4, btrfs, xfs, zfs, apfs); skip only if a
+         * clean probe file with a single distant write already allocates >=1/8. */
+        int probe = file(size);
+        uint8_t one = 1;
+        assert(pwrite(probe, &one, 1, (off_t)(size - page)) == 1);
+        struct stat pst;
+        assert(!fstat(probe, &pst));
+        close(probe);
+        if ((uint64_t)pst.st_blocks * 512 < size / 8)
+            assert((uint64_t)st.st_blocks * 512 < size / 8);
+    }
     assert(!memcmp(src, dst, size));
     src[page] = 0x93; assert(dst[page] == 0x31);
     dst[size-page] = 0xcd; assert(src[size-page] == 0xab);
-    struct stat st; assert(!fstat(target, &st));
-    assert((uint64_t)st.st_blocks * 512 < size/8);
     /* A nonresident anonymous page cannot be discarded based on mincore. */
     uint8_t *anon = mmap(NULL, 8*page, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
     uint8_t *out = calloc(8, page); assert(anon != MAP_FAILED && out);
@@ -48,6 +69,23 @@ int main(void) {
     assert(hl_fork_copy_range(out, anon, -1, UINT64_MAX, 2, 8*page) < 0 && errno == EINVAL);
     assert(hl_fork_copy_range(out, anon, -1, 8*page, 1, 8*page) < 0);
     assert(!hl_fork_copy_range(out, anon, -1, 8*page, 0, 8*page));
+    /* Audit #6: NULL pointers with nonzero size rejected; unaligned src file
+     * copy falls back cleanly when mincore() returns EINVAL. */
+    assert(hl_fork_copy_range(NULL, anon, -1, 0, page, 8*page) < 0 && errno == EINVAL);
+    assert(hl_fork_copy_range(out, NULL, -1, 0, page, 8*page) < 0 && errno == EINVAL);
+    assert(!hl_fork_copy_range(NULL, NULL, -1, 0, 0, 0));
+    {
+        int uf = file(4 * page);
+        uint8_t *ubuf = malloc(4 * page + 16);
+        uint8_t *udst = calloc(1, 4 * page + 16);
+        assert(ubuf && udst);
+        memset(ubuf, 0, 4 * page + 16);
+        ubuf[1 + page + 7] = 0x5a;
+        assert(pwrite(uf, ubuf + 1 + page, page, (off_t)page) == (ssize_t)page);
+        assert(!hl_fork_copy_range(udst + 1, ubuf + 1, uf, 0, 4 * page, 4 * page));
+        assert(udst[1 + page + 7] == 0x5a);
+        free(ubuf); free(udst); close(uf);
+    }
     close(pipefd[0]); close(pipefd[1]); free(disk); free(out);
     munmap(anon, 8*page); munmap(src, size); munmap(dst, size); close(source); close(target);
     uint64_t old[256], wire[4096], expanded[4096];
@@ -66,6 +104,18 @@ int main(void) {
     old[1]=old[0]; assert(hl_fork_free_list_copy(wire,4096,old,256,2,0x100000,0x1100000)<0);
     old[0]=0x100001; assert(hl_fork_free_list_copy(wire,4096,old,256,1,0x100000,0x1100000)<0);
     old[0]=0x1100000; assert(hl_fork_free_list_copy(wire,4096,old,256,1,0x100000,0x1100000)<0);
+    /* Audit #6: NULL pointers, multiplication overflow, and overlapping memmove. */
+    assert(hl_fork_free_list_copy(NULL,4096,wire,4096,1,0x100000,0x1100000)<0);
+    assert(hl_fork_free_list_copy(wire,4096,NULL,4096,1,0x100000,0x1100000)<0);
+    assert(!hl_fork_free_list_copy(NULL,0,NULL,0,0,0x100000,0x1100000));
+    assert(hl_fork_free_list_copy(wire,SIZE_MAX,wire,SIZE_MAX,(SIZE_MAX/sizeof(uint64_t))+1,0x100000,0x1100000)<0);
+    assert(!hl_fork_free_list_copy(wire+1,4095,wire,4096,8,0x100000,0x1100000));
+    assert(wire[1]==0x100000 && wire[8]==0x100000+7*4096);
+    errno = 0;
+    assert(hl_fork_private_fd(-1) == -1);
+    int bad_fd = dup(0); assert(bad_fd >= 3); close(bad_fd);
+    errno = 0;
+    assert(hl_fork_private_fd(bad_fd) == -1 && errno == EBADF);
     int saved_stdin=fcntl(0,F_DUPFD_CLOEXEC,3);
     close(0);
     char private_path[]="fork-private-fd-XXXXXX";

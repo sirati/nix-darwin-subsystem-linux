@@ -10,7 +10,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -122,7 +125,7 @@ impl IpcPerm {
         want_bits: u16,
         cap_ipc_owner: bool,
     ) -> bool {
-        if uid == 0 || cap_ipc_owner || (uid == self.cuid && self.mode == 0) {
+        if uid == 0 || cap_ipc_owner {
             return true;
         }
         let eff = if uid == self.uid || uid == self.cuid {
@@ -182,6 +185,7 @@ struct SemSet {
     pids: Vec<i32>,
     ncnt: Vec<u32>,
     zcnt: Vec<u32>,
+    undos: BTreeMap<i32, Vec<i32>>,
     otime: i64,
     ctime: i64,
     removed: bool,
@@ -214,6 +218,9 @@ pub struct ShmSegment {
     pub nattch: u64,
     pub locked: bool,
     pub marked_rmid: bool,
+    /// Shared live atomic flag flipped to `true` by `shmctl(IPC_RMID)` so
+    /// concurrent `remap_file_pages(2)` (`shmctl05`) immediately observes `-EIDRM`.
+    pub marked_rmid_flag: Arc<AtomicBool>,
     pub backing: Option<Arc<File>>,
     pub backing_path: std::path::PathBuf,
 }
@@ -244,6 +251,9 @@ impl ShmSegment {
 #[derive(Debug, Default)]
 struct SysvInner {
     next_id: i32,
+    msg_next_id: i32,
+    shm_next_id: i32,
+    shmmax: usize,
     msg_queues: BTreeMap<i32, MsgQueue>,
     sem_sets: BTreeMap<i32, SemSet>,
     shm_segs: BTreeMap<i32, ShmSegment>,
@@ -251,10 +261,33 @@ struct SysvInner {
     shm_attachments: BTreeMap<u64, (i32, u64)>,
 }
 
+/// Multiplexed frame tag for SysV IPC RPC over the per-fork child->parent UnixStream.
+pub const IPC_FRAME_TAG_SYSVIPC: u8 = 2;
+
+const RPC_OP_MSGGET: u8 = 1;
+const RPC_OP_TRY_MSGSND: u8 = 2;
+const RPC_OP_TRY_MSGRCV: u8 = 3;
+const RPC_OP_MSGCTL: u8 = 4;
+const RPC_OP_SEMGET: u8 = 5;
+const RPC_OP_TRY_SEMOP: u8 = 6;
+const RPC_OP_SEM_WAIT_DELTA: u8 = 7;
+const RPC_OP_SEMCTL_NUM_SEMS: u8 = 8;
+const RPC_OP_SEMCTL: u8 = 9;
+const RPC_OP_PROC_MSG: u8 = 10;
+const RPC_OP_PROC_SEM: u8 = 11;
+const RPC_OP_PROC_SHM: u8 = 12;
+const RPC_OP_GET_NEXT_ID: u8 = 13;
+const RPC_OP_SET_NEXT_ID: u8 = 14;
+const RPC_OP_SEM_UNDO_EXIT: u8 = 15;
+
 /// Thread-safe SysV IPC subsystem (`msg*`, `sem*`, `shm*`).
 pub struct SysvIpcState {
     inner: Mutex<SysvInner>,
     cvar: Condvar,
+    /// Optional parent-brokered RPC stream installed on forked children sharing the
+    /// parent's IPC namespace (`!CLONE_NEWIPC`) so `msg*` and `sem*` state is live
+    /// across forked KVM processes without host kernel SysV IPC.
+    remote: Mutex<Option<Arc<Mutex<UnixStream>>>>,
 }
 
 impl Default for SysvIpcState {
@@ -268,16 +301,495 @@ impl SysvIpcState {
         Self {
             inner: Mutex::new(SysvInner {
                 next_id: 1,
+                msg_next_id: -1,
+                shm_next_id: -1,
+                shmmax: SHMMAX,
                 ..Default::default()
             }),
             cvar: Condvar::new(),
+            remote: Mutex::new(None),
         }
     }
 
+    pub fn get_msg_next_id(&self) -> i32 {
+        if let Some(Ok(bytes)) = self.rpc_call(RPC_OP_GET_NEXT_ID, &[0u8]) {
+            if bytes.len() >= 4 {
+                return i32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            }
+        }
+        self.inner.lock().unwrap().msg_next_id
+    }
+
+    pub fn set_msg_next_id(&self, id: i32) {
+        let mut req = [0u8; 5];
+        req[0] = 0;
+        req[1..5].copy_from_slice(&id.to_le_bytes());
+        if self.rpc_call(RPC_OP_SET_NEXT_ID, &req).is_some() {
+            return;
+        }
+        self.inner.lock().unwrap().msg_next_id = id;
+    }
+
+    pub fn get_shm_next_id(&self) -> i32 {
+        self.inner.lock().unwrap().shm_next_id
+    }
+
+    pub fn set_shm_next_id(&self, id: i32) {
+        self.inner.lock().unwrap().shm_next_id = id;
+    }
+
+    pub fn get_shmmax(&self) -> usize {
+        self.inner.lock().unwrap().shmmax
+    }
+
+    pub fn set_shmmax(&self, val: usize) {
+        self.inner.lock().unwrap().shmmax = val;
+    }
+
+    pub fn set_remote_ipc_stream(&self, stream: Arc<Mutex<UnixStream>>) {
+        *self.remote.lock().unwrap() = Some(stream);
+    }
+
+    pub fn clear_remote_ipc_stream(&self) {
+        *self.remote.lock().unwrap() = None;
+    }
+
+    /// Quiesce all internal SysV IPC mutexes (including any remote RPC stream lock)
+    /// across `fork()` so forked children never inherit a permanently locked mutex.
+    pub fn with_fork_quiesce<R>(&self, f: impl FnOnce() -> R) -> R {
+        let remote_guard = self.remote.lock().unwrap();
+        let stream_guard = remote_guard.as_ref().map(|s| s.lock().unwrap());
+        let _inner_guard = self.inner.lock().unwrap();
+        let res = f();
+        drop(_inner_guard);
+        drop(stream_guard);
+        drop(remote_guard);
+        res
+    }
+
+    fn remote_stream(&self) -> Option<Arc<Mutex<UnixStream>>> {
+        self.remote.lock().unwrap().clone()
+    }
+
+    fn rpc_call(&self, op: u8, payload: &[u8]) -> Option<Result<Vec<u8>, i32>> {
+        let stream = self.remote_stream()?;
+        let mut s = stream.lock().unwrap();
+        let total_len = (1usize + payload.len()) as u32;
+        let mut hdr = [0u8; 6];
+        hdr[0] = IPC_FRAME_TAG_SYSVIPC;
+        hdr[1..5].copy_from_slice(&total_len.to_le_bytes());
+        hdr[5] = op;
+        if s.write_all(&hdr).is_err() || (!payload.is_empty() && s.write_all(payload).is_err()) {
+            return Some(Err(EIDRM));
+        }
+        let mut rhdr = [0u8; 8];
+        if s.read_exact(&mut rhdr).is_err() {
+            return Some(Err(EIDRM));
+        }
+        let err = i32::from_le_bytes(rhdr[0..4].try_into().unwrap());
+        let rlen = u32::from_le_bytes(rhdr[4..8].try_into().unwrap()) as usize;
+        if rlen > 16 * 1024 * 1024 {
+            return Some(Err(EINVAL));
+        }
+        let mut rbuf = vec![0u8; rlen];
+        if rlen > 0 && s.read_exact(&mut rbuf).is_err() {
+            return Some(Err(EIDRM));
+        }
+        if err == 0 {
+            Some(Ok(rbuf))
+        } else {
+            Some(Err(err))
+        }
+    }
+
+    /// Adjust `ncnt`/`zcnt` waiting-process counters for `semid` (`delta` is `+1` or `-1`).
+    pub fn sem_adjust_waiters(&self, semid: i32, delta: i32, ops: &[(u16, i16, i16)]) {
+        if let Some(stream) = self.remote_stream() {
+            let mut req = Vec::with_capacity(12 + ops.len() * 6);
+            req.extend_from_slice(&semid.to_le_bytes());
+            req.extend_from_slice(&delta.to_le_bytes());
+            req.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+            for &(num, op, flg) in ops {
+                req.extend_from_slice(&num.to_le_bytes());
+                req.extend_from_slice(&op.to_le_bytes());
+                req.extend_from_slice(&flg.to_le_bytes());
+            }
+            drop(stream);
+            let _ = self.rpc_call(RPC_OP_SEM_WAIT_DELTA, &req);
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if let Some(s) = g.sem_sets.get_mut(&semid) {
+            Self::apply_sem_waiter_delta(s, delta, ops);
+        }
+    }
+
+    fn apply_sem_waiter_delta(s: &mut SemSet, delta: i32, ops: &[(u16, i16, i16)]) {
+        for &(num, op, _) in ops {
+            let idx = usize::from(num);
+            if idx >= s.vals.len() {
+                continue;
+            }
+            if op < 0 {
+                if delta > 0 {
+                    s.ncnt[idx] = s.ncnt[idx].saturating_add(delta as u32);
+                } else {
+                    s.ncnt[idx] = s.ncnt[idx].saturating_sub((-delta) as u32);
+                }
+            } else if op == 0 {
+                if delta > 0 {
+                    s.zcnt[idx] = s.zcnt[idx].saturating_add(delta as u32);
+                } else {
+                    s.zcnt[idx] = s.zcnt[idx].saturating_sub((-delta) as u32);
+                }
+            }
+        }
+    }
+
+    /// Execute one non-blocking RPC request frame received from a forked child,
+    /// returning the encoded `[err: i32, len: u32, body...]` reply plus an optional
+    /// `(semid, delta, ops)` record when `RPC_OP_SEM_WAIT_DELTA` was processed so
+    /// the parent can clean up leaked waiter counts if the child is killed by `SIGKILL`.
+    pub fn handle_rpc_frame(
+        &self,
+        frame: &[u8],
+    ) -> (Vec<u8>, Option<(i32, i32, Vec<(u16, i16, i16)>)>) {
+        fn encode_reply(res: Result<Vec<u8>, i32>) -> Vec<u8> {
+            match res {
+                Ok(body) => {
+                    let mut out = Vec::with_capacity(8 + body.len());
+                    out.extend_from_slice(&0i32.to_le_bytes());
+                    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&body);
+                    out
+                }
+                Err(e) => {
+                    let mut out = Vec::with_capacity(8);
+                    out.extend_from_slice(&e.to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out
+                }
+            }
+        }
+        if frame.is_empty() {
+            return (encode_reply(Err(EINVAL)), None);
+        }
+        let op = frame[0];
+        let body = &frame[1..];
+        let mut wait_track: Option<(i32, i32, Vec<(u16, i16, i16)>)> = None;
+        let res: Result<Vec<u8>, i32> = match op {
+            RPC_OP_MSGGET => {
+                if body.len() < 25 {
+                    Err(EINVAL)
+                } else {
+                    let key = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                    let msgflg = i32::from_le_bytes(body[4..8].try_into().unwrap());
+                    let uid = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                    let gid = u32::from_le_bytes(body[12..16].try_into().unwrap());
+                    let limit = u64::from_le_bytes(body[16..24].try_into().unwrap()) as usize;
+                    let cap = body[24] != 0;
+                    self.msgget_with_limit(key, msgflg, uid, gid, limit, cap)
+                        .map(|id| id.to_le_bytes().to_vec())
+                }
+            }
+            RPC_OP_TRY_MSGSND => {
+                if body.len() < 32 {
+                    Err(EINVAL)
+                } else {
+                    let msqid = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                    let mtype = i64::from_le_bytes(body[4..12].try_into().unwrap());
+                    let msgflg = i32::from_le_bytes(body[12..16].try_into().unwrap());
+                    let pid = i32::from_le_bytes(body[16..20].try_into().unwrap());
+                    let uid = u32::from_le_bytes(body[20..24].try_into().unwrap());
+                    let gid = u32::from_le_bytes(body[24..28].try_into().unwrap());
+                    let dlen = u32::from_le_bytes(body[28..32].try_into().unwrap()) as usize;
+                    if body.len() < 32 + dlen {
+                        Err(EINVAL)
+                    } else {
+                        let data = body[32..32 + dlen].to_vec();
+                        self.try_msgsnd_nonblocking(msqid, mtype, data, msgflg, pid, uid, gid)
+                            .map(|()| Vec::new())
+                    }
+                }
+            }
+            RPC_OP_TRY_MSGRCV => {
+                if body.len() < 36 {
+                    Err(EINVAL)
+                } else {
+                    let msqid = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                    let msgsz = u64::from_le_bytes(body[4..12].try_into().unwrap()) as usize;
+                    let msgtyp = i64::from_le_bytes(body[12..20].try_into().unwrap());
+                    let msgflg = i32::from_le_bytes(body[20..24].try_into().unwrap());
+                    let pid = i32::from_le_bytes(body[24..28].try_into().unwrap());
+                    let uid = u32::from_le_bytes(body[28..32].try_into().unwrap());
+                    let gid = u32::from_le_bytes(body[32..36].try_into().unwrap());
+                    self.try_msgrcv_nonblocking(msqid, msgsz, msgtyp, msgflg, pid, uid, gid)
+                        .map(|(mtype, data)| {
+                            let mut out = Vec::with_capacity(8 + data.len());
+                            out.extend_from_slice(&mtype.to_le_bytes());
+                            out.extend_from_slice(&data);
+                            out
+                        })
+                }
+            }
+            RPC_OP_MSGCTL => {
+                if body.len() < 20 {
+                    Err(EINVAL)
+                } else {
+                    let msqid = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                    let cmd = i32::from_le_bytes(body[4..8].try_into().unwrap());
+                    let uid = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                    let gid = u32::from_le_bytes(body[12..16].try_into().unwrap());
+                    let dlen = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
+                    if body.len() < 20 + dlen {
+                        Err(EINVAL)
+                    } else {
+                        let set_ds = if dlen > 0 {
+                            Some(&body[20..20 + dlen])
+                        } else {
+                            None
+                        };
+                        self.msgctl(msqid, cmd, uid, gid, set_ds)
+                            .map(|(ret, maybe_out)| {
+                                let mut out =
+                                    Vec::with_capacity(8 + maybe_out.as_ref().map_or(0, Vec::len));
+                                out.extend_from_slice(&ret.to_le_bytes());
+                                if let Some(b) = maybe_out {
+                                    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                                    out.extend_from_slice(&b);
+                                } else {
+                                    out.extend_from_slice(&0u32.to_le_bytes());
+                                }
+                                out
+                            })
+                    }
+                }
+            }
+            RPC_OP_SEMGET => {
+                if body.len() < 20 {
+                    Err(EINVAL)
+                } else {
+                    let key = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                    let nsems = i32::from_le_bytes(body[4..8].try_into().unwrap());
+                    let semflg = i32::from_le_bytes(body[8..12].try_into().unwrap());
+                    let uid = u32::from_le_bytes(body[12..16].try_into().unwrap());
+                    let gid = u32::from_le_bytes(body[16..20].try_into().unwrap());
+                    self.semget(key, nsems, semflg, uid, gid)
+                        .map(|id| id.to_le_bytes().to_vec())
+                }
+            }
+            RPC_OP_TRY_SEMOP => {
+                if body.len() < 20 {
+                    Err(EINVAL)
+                } else {
+                    let semid = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                    let pid = i32::from_le_bytes(body[4..8].try_into().unwrap());
+                    let uid = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                    let gid = u32::from_le_bytes(body[12..16].try_into().unwrap());
+                    let nops = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
+                    if body.len() < 20 + nops * 6 {
+                        Err(EINVAL)
+                    } else {
+                        let mut ops = Vec::with_capacity(nops);
+                        for ch in body[20..20 + nops * 6].chunks_exact(6) {
+                            ops.push((
+                                u16::from_le_bytes([ch[0], ch[1]]),
+                                i16::from_le_bytes([ch[2], ch[3]]),
+                                i16::from_le_bytes([ch[4], ch[5]]),
+                            ));
+                        }
+                        self.try_semop_nonblocking(semid, &ops, pid, uid, gid)
+                            .map(|()| Vec::new())
+                    }
+                }
+            }
+            RPC_OP_SEM_WAIT_DELTA => {
+                if body.len() < 12 {
+                    Err(EINVAL)
+                } else {
+                    let semid = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                    let delta = i32::from_le_bytes(body[4..8].try_into().unwrap());
+                    let nops = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+                    if body.len() < 12 + nops * 6 {
+                        Err(EINVAL)
+                    } else {
+                        let mut ops = Vec::with_capacity(nops);
+                        for ch in body[12..12 + nops * 6].chunks_exact(6) {
+                            ops.push((
+                                u16::from_le_bytes([ch[0], ch[1]]),
+                                i16::from_le_bytes([ch[2], ch[3]]),
+                                i16::from_le_bytes([ch[4], ch[5]]),
+                            ));
+                        }
+                        self.sem_adjust_waiters(semid, delta, &ops);
+                        wait_track = Some((semid, delta, ops));
+                        Ok(Vec::new())
+                    }
+                }
+            }
+            RPC_OP_SEMCTL_NUM_SEMS => {
+                if body.len() < 4 {
+                    Err(EINVAL)
+                } else {
+                    let semid = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                    self.semctl_num_sems(semid)
+                        .map(|n| (n as u32).to_le_bytes().to_vec())
+                }
+            }
+            RPC_OP_SEMCTL => {
+                if body.len() < 36 {
+                    Err(EINVAL)
+                } else {
+                    let semid = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                    let semnum = i32::from_le_bytes(body[4..8].try_into().unwrap());
+                    let cmd = i32::from_le_bytes(body[8..12].try_into().unwrap());
+                    let val_arg = i32::from_le_bytes(body[12..16].try_into().unwrap());
+                    let pid = i32::from_le_bytes(body[16..20].try_into().unwrap());
+                    let uid = u32::from_le_bytes(body[20..24].try_into().unwrap());
+                    let gid = u32::from_le_bytes(body[24..28].try_into().unwrap());
+                    let arr_cnt = u32::from_le_bytes(body[28..32].try_into().unwrap()) as usize;
+                    let ds_len = u32::from_le_bytes(body[32..36].try_into().unwrap()) as usize;
+                    let arr_bytes = arr_cnt * 2;
+                    if body.len() < 36 + arr_bytes + ds_len {
+                        Err(EINVAL)
+                    } else {
+                        let arr_vec: Option<Vec<u16>> = if arr_cnt > 0 {
+                            Some(
+                                body[36..36 + arr_bytes]
+                                    .chunks_exact(2)
+                                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
+                        let set_ds = if ds_len > 0 {
+                            Some(&body[36 + arr_bytes..36 + arr_bytes + ds_len])
+                        } else {
+                            None
+                        };
+                        self.semctl(
+                            semid,
+                            semnum,
+                            cmd,
+                            val_arg,
+                            arr_vec.as_deref(),
+                            set_ds,
+                            pid,
+                            uid,
+                            gid,
+                        )
+                        .map(|(ret, maybe_ds, maybe_arr)| {
+                            let ds_n = maybe_ds.as_ref().map_or(0, Vec::len);
+                            let arr_n = maybe_arr.as_ref().map_or(0, Vec::len);
+                            let mut out = Vec::with_capacity(12 + ds_n + arr_n * 2);
+                            out.extend_from_slice(&ret.to_le_bytes());
+                            out.extend_from_slice(&(ds_n as u32).to_le_bytes());
+                            out.extend_from_slice(&(arr_n as u32).to_le_bytes());
+                            if let Some(d) = maybe_ds {
+                                out.extend_from_slice(&d);
+                            }
+                            if let Some(a) = maybe_arr {
+                                for v in a {
+                                    out.extend_from_slice(&v.to_le_bytes());
+                                }
+                            }
+                            out
+                        })
+                    }
+                }
+            }
+            RPC_OP_PROC_MSG => Ok(self.render_proc_msg()),
+            RPC_OP_PROC_SEM => Ok(self.render_proc_sem()),
+            RPC_OP_PROC_SHM => Ok(self.render_proc_shm()),
+            RPC_OP_GET_NEXT_ID => {
+                let body = &frame[1..];
+                let which = body.first().copied().unwrap_or(0);
+                let val = if which == 0 {
+                    self.get_msg_next_id()
+                } else {
+                    self.get_shm_next_id()
+                };
+                Ok(val.to_le_bytes().to_vec())
+            }
+            RPC_OP_SET_NEXT_ID => {
+                let body = &frame[1..];
+                if body.len() < 5 {
+                    Err(EINVAL)
+                } else {
+                    let which = body[0];
+                    let val = i32::from_le_bytes(body[1..5].try_into().unwrap());
+                    if which == 0 {
+                        self.set_msg_next_id(val);
+                    } else {
+                        self.set_shm_next_id(val);
+                    }
+                    Ok(Vec::new())
+                }
+            }
+            RPC_OP_SEM_UNDO_EXIT => {
+                let body = &frame[1..];
+                if body.len() < 4 {
+                    Err(EINVAL)
+                } else {
+                    let pid = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                    self.undo_sem_for_pid(pid);
+                    Ok(Vec::new())
+                }
+            }
+            _ => Err(EINVAL),
+        };
+        (encode_reply(res), wait_track)
+    }
+
     fn alloc_id(g: &mut SysvInner) -> i32 {
-        let id = g.next_id.max(1);
+        let mut id = g.next_id.max(1);
+        while g.msg_queues.contains_key(&id)
+            || g.sem_sets.contains_key(&id)
+            || g.shm_segs.contains_key(&id)
+        {
+            id = id.wrapping_add(1).max(1);
+        }
         g.next_id = id.wrapping_add(1).max(1);
         id
+    }
+
+    fn alloc_msg_id(g: &mut SysvInner) -> i32 {
+        let desired = g.msg_next_id;
+        g.msg_next_id = -1;
+        if desired >= 0 {
+            let mut id = desired;
+            while g.msg_queues.contains_key(&id) {
+                id = id.wrapping_add(1);
+                if id < 0 {
+                    id = 0;
+                }
+            }
+            if id >= g.next_id {
+                g.next_id = id.wrapping_add(1).max(1);
+            }
+            return id;
+        }
+        Self::alloc_id(g)
+    }
+
+    fn alloc_shm_id(g: &mut SysvInner) -> i32 {
+        let desired = g.shm_next_id;
+        g.shm_next_id = -1;
+        if desired >= 0 {
+            let mut id = desired;
+            while g.shm_segs.contains_key(&id) {
+                id = id.wrapping_add(1);
+                if id < 0 {
+                    id = 0;
+                }
+            }
+            if id >= g.next_id {
+                g.next_id = id.wrapping_add(1).max(1);
+            }
+            return id;
+        }
+        Self::alloc_id(g)
     }
 
     // ==================== Message Queues ====================
@@ -295,6 +807,20 @@ impl SysvIpcState {
         msgmni_limit: usize,
         cap_ipc_owner: bool,
     ) -> Result<i32, i32> {
+        if self.remote_stream().is_some() {
+            let mut req = Vec::with_capacity(25);
+            req.extend_from_slice(&key.to_le_bytes());
+            req.extend_from_slice(&msgflg.to_le_bytes());
+            req.extend_from_slice(&uid.to_le_bytes());
+            req.extend_from_slice(&gid.to_le_bytes());
+            req.extend_from_slice(&(msgmni_limit as u64).to_le_bytes());
+            req.push(u8::from(cap_ipc_owner));
+            let resp = self.rpc_call(RPC_OP_MSGGET, &req).unwrap()?;
+            if resp.len() < 4 {
+                return Err(EINVAL);
+            }
+            return Ok(i32::from_le_bytes(resp[0..4].try_into().unwrap()));
+        }
         let mut g = self.inner.lock().unwrap();
         let mode = (msgflg & 0o777) as u16;
         if key != IPC_PRIVATE {
@@ -323,7 +849,7 @@ impl SysvIpcState {
         if g.msg_queues.len() >= msgmni_limit.max(1) {
             return Err(ENOSPC);
         }
-        let id = Self::alloc_id(&mut g);
+        let id = Self::alloc_msg_id(&mut g);
         let now = unix_now_secs();
         g.msg_queues.insert(
             id,
@@ -353,6 +879,56 @@ impl SysvIpcState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn try_msgsnd_nonblocking(
+        &self,
+        msqid: i32,
+        mtype: i64,
+        data: Vec<u8>,
+        msgflg: i32,
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), i32> {
+        if self.remote_stream().is_some() {
+            let mut req = Vec::with_capacity(32 + data.len());
+            req.extend_from_slice(&msqid.to_le_bytes());
+            req.extend_from_slice(&mtype.to_le_bytes());
+            req.extend_from_slice(&msgflg.to_le_bytes());
+            req.extend_from_slice(&pid.to_le_bytes());
+            req.extend_from_slice(&uid.to_le_bytes());
+            req.extend_from_slice(&gid.to_le_bytes());
+            req.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            req.extend_from_slice(&data);
+            return self.rpc_call(RPC_OP_TRY_MSGSND, &req).unwrap().map(|_| ());
+        }
+        if msqid < 0 || mtype <= 0 || data.len() > MSGMAX {
+            return Err(EINVAL);
+        }
+        let mut g = self.inner.lock().unwrap();
+        let Some(q) = g.msg_queues.get_mut(&msqid) else {
+            return Err(EINVAL);
+        };
+        if q.removed {
+            return Err(EIDRM);
+        }
+        if !q.perm.check_perm(uid, gid, 2) {
+            return Err(EACCES);
+        }
+        let fits = (data.is_empty() && q.messages.len() < q.qbytes.max(1))
+            || (q.cbytes + data.len() <= q.qbytes && q.messages.len() < 1024);
+        if fits {
+            q.cbytes += data.len();
+            q.messages.push_back(MsgEntry { mtype, data });
+            q.stime = unix_now_secs();
+            q.lspid = pid;
+            self.cvar.notify_all();
+            Ok(())
+        } else {
+            Err(EAGAIN)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn msgsnd(
         &self,
         msqid: i32,
@@ -370,6 +946,37 @@ impl SysvIpcState {
             return Err(EINVAL);
         }
         let nowait = (msgflg & IPC_NOWAIT) != 0;
+        if self.remote_stream().is_some() {
+            let mut waited = false;
+            loop {
+                match self.try_msgsnd_nonblocking(
+                    msqid,
+                    mtype,
+                    data.clone(),
+                    msgflg,
+                    pid,
+                    uid,
+                    gid,
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e == EAGAIN => {
+                        if nowait {
+                            return Err(EAGAIN);
+                        }
+                        waited = true;
+                        if signals.has_unblocked_pending(tid, sigmask) {
+                            return Err(EINTR);
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                        if signals.has_unblocked_pending(tid, sigmask) {
+                            return Err(EINTR);
+                        }
+                    }
+                    Err(e) if e == EINVAL && waited => return Err(EIDRM),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let mut g = self.inner.lock().unwrap();
         loop {
             let Some(q) = g.msg_queues.get_mut(&msqid) else {
@@ -412,6 +1019,111 @@ impl SysvIpcState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn try_msgrcv_nonblocking(
+        &self,
+        msqid: i32,
+        msgsz: usize,
+        msgtyp: i64,
+        msgflg: i32,
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(i64, Vec<u8>), i32> {
+        if self.remote_stream().is_some() {
+            let mut req = Vec::with_capacity(36);
+            req.extend_from_slice(&msqid.to_le_bytes());
+            req.extend_from_slice(&(msgsz as u64).to_le_bytes());
+            req.extend_from_slice(&msgtyp.to_le_bytes());
+            req.extend_from_slice(&msgflg.to_le_bytes());
+            req.extend_from_slice(&pid.to_le_bytes());
+            req.extend_from_slice(&uid.to_le_bytes());
+            req.extend_from_slice(&gid.to_le_bytes());
+            let resp = self.rpc_call(RPC_OP_TRY_MSGRCV, &req).unwrap()?;
+            if resp.len() < 8 {
+                return Err(EINVAL);
+            }
+            let mtype = i64::from_le_bytes(resp[0..8].try_into().unwrap());
+            return Ok((mtype, resp[8..].to_vec()));
+        }
+        if msqid < 0 {
+            return Err(EINVAL);
+        }
+        let nowait = (msgflg & IPC_NOWAIT) != 0;
+        let noerror = (msgflg & MSG_NOERROR) != 0;
+        let except = (msgflg & MSG_EXCEPT) != 0;
+        let copy = (msgflg & MSG_COPY) != 0;
+        if copy && (!nowait || except || msgtyp < 0) {
+            return Err(EINVAL);
+        }
+        let mut g = self.inner.lock().unwrap();
+        let Some(q) = g.msg_queues.get_mut(&msqid) else {
+            return Err(EINVAL);
+        };
+        if q.removed {
+            return Err(EIDRM);
+        }
+        if !q.perm.check_perm(uid, gid, 4) {
+            return Err(EACCES);
+        }
+        let found_idx = if copy {
+            let idx = msgtyp as usize;
+            if idx < q.messages.len() {
+                Some(idx)
+            } else {
+                None
+            }
+        } else if msgtyp == 0 {
+            if q.messages.is_empty() {
+                None
+            } else {
+                Some(0)
+            }
+        } else if msgtyp > 0 {
+            q.messages.iter().position(|m| {
+                if except {
+                    m.mtype != msgtyp
+                } else {
+                    m.mtype == msgtyp
+                }
+            })
+        } else {
+            let limit = msgtyp.saturating_neg();
+            let mut best: Option<(usize, i64)> = None;
+            for (i, m) in q.messages.iter().enumerate() {
+                if m.mtype <= limit && best.is_none_or(|(_, bt)| m.mtype < bt) {
+                    best = Some((i, m.mtype));
+                }
+            }
+            best.map(|(i, _)| i)
+        };
+        if let Some(idx) = found_idx {
+            let m = &q.messages[idx];
+            if m.data.len() > msgsz && !noerror {
+                return Err(E2BIG);
+            }
+            let mtype = m.mtype;
+            let mut payload = if copy {
+                m.data.clone()
+            } else {
+                let removed = q.messages.remove(idx).unwrap();
+                q.cbytes = q.cbytes.saturating_sub(removed.data.len());
+                q.rtime = unix_now_secs();
+                q.lrpid = pid;
+                self.cvar.notify_all();
+                removed.data
+            };
+            if payload.len() > msgsz {
+                payload.truncate(msgsz);
+            }
+            Ok((mtype, payload))
+        } else if nowait {
+            Err(ENOMSG)
+        } else {
+            Err(EAGAIN)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn msgrcv(
         &self,
         msqid: i32,
@@ -425,6 +1137,36 @@ impl SysvIpcState {
         tid: u32,
         sigmask: u64,
     ) -> Result<(i64, Vec<u8>), i32> {
+        self.msgrcv_with_sleep_hook(
+            msqid,
+            msgsz,
+            msgtyp,
+            msgflg,
+            pid,
+            uid,
+            gid,
+            signals,
+            tid,
+            sigmask,
+            || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn msgrcv_with_sleep_hook(
+        &self,
+        msqid: i32,
+        msgsz: usize,
+        msgtyp: i64,
+        msgflg: i32,
+        pid: i32,
+        uid: u32,
+        gid: u32,
+        signals: &SignalState,
+        tid: u32,
+        sigmask: u64,
+        mut on_enter_sleep: impl FnMut(),
+    ) -> Result<(i64, Vec<u8>), i32> {
         if msqid < 0 {
             return Err(EINVAL);
         }
@@ -437,10 +1179,34 @@ impl SysvIpcState {
                 return Err(EINVAL);
             }
         }
+        if self.remote_stream().is_some() {
+            let mut waited = false;
+            loop {
+                match self.try_msgrcv_nonblocking(msqid, msgsz, msgtyp, msgflg, pid, uid, gid) {
+                    Ok(v) => return Ok(v),
+                    Err(e) if e == EAGAIN => {
+                        if !waited {
+                            waited = true;
+                            on_enter_sleep();
+                        }
+                        if signals.has_unblocked_pending(tid, sigmask) {
+                            return Err(EINTR);
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                        if signals.has_unblocked_pending(tid, sigmask) {
+                            return Err(EINTR);
+                        }
+                    }
+                    Err(e) if e == EINVAL && waited => return Err(EIDRM),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let mut g = self.inner.lock().unwrap();
+        let mut notified_sleep = false;
         loop {
             let Some(q) = g.msg_queues.get_mut(&msqid) else {
-                return Err(EINVAL);
+                return Err(if notified_sleep { EIDRM } else { EINVAL });
             };
             if q.removed {
                 return Err(EIDRM);
@@ -507,6 +1273,10 @@ impl SysvIpcState {
             if signals.has_unblocked_pending(tid, sigmask) {
                 return Err(EINTR);
             }
+            if !notified_sleep {
+                notified_sleep = true;
+                on_enter_sleep();
+            }
             let (ng, _) = self
                 .cvar
                 .wait_timeout(g, Duration::from_millis(10))
@@ -529,6 +1299,30 @@ impl SysvIpcState {
         gid: u32,
         set_ds: Option<&[u8]>,
     ) -> Result<(i32, Option<Vec<u8>>), i32> {
+        if self.remote_stream().is_some() {
+            let dlen = set_ds.map_or(0, <[u8]>::len);
+            let mut req = Vec::with_capacity(20 + dlen);
+            req.extend_from_slice(&msqid.to_le_bytes());
+            req.extend_from_slice(&cmd.to_le_bytes());
+            req.extend_from_slice(&uid.to_le_bytes());
+            req.extend_from_slice(&gid.to_le_bytes());
+            req.extend_from_slice(&(dlen as u32).to_le_bytes());
+            if let Some(d) = set_ds {
+                req.extend_from_slice(d);
+            }
+            let resp = self.rpc_call(RPC_OP_MSGCTL, &req).unwrap()?;
+            if resp.len() < 8 {
+                return Err(EINVAL);
+            }
+            let ret = i32::from_le_bytes(resp[0..4].try_into().unwrap());
+            let olen = u32::from_le_bytes(resp[4..8].try_into().unwrap()) as usize;
+            let out = if olen > 0 && resp.len() >= 8 + olen {
+                Some(resp[8..8 + olen].to_vec())
+            } else {
+                None
+            };
+            return Ok((ret, out));
+        }
         let cmd_clean = cmd & !0x100; // strip IPC_64
         let mut g = self.inner.lock().unwrap();
         match cmd_clean {
@@ -565,15 +1359,7 @@ impl SysvIpcState {
                 Ok((max_idx, Some(info.to_vec())))
             }
             IPC_STAT | MSG_STAT | MSG_STAT_ANY => {
-                let q = if cmd_clean == IPC_STAT {
-                    g.msg_queues.get(&msqid).ok_or(EINVAL)?
-                } else {
-                    g.msg_queues
-                        .values()
-                        .nth(msqid as usize)
-                        .or_else(|| g.msg_queues.get(&msqid))
-                        .ok_or(EINVAL)?
-                };
+                let q = g.msg_queues.get(&msqid).ok_or(EINVAL)?;
                 if cmd_clean != MSG_STAT_ANY && !q.perm.check_perm(uid, gid, 4) {
                     return Err(EACCES);
                 }
@@ -632,6 +1418,19 @@ impl SysvIpcState {
         if nsems < 0 || nsems as usize > SEMMSL {
             return Err(EINVAL);
         }
+        if self.remote_stream().is_some() {
+            let mut req = Vec::with_capacity(20);
+            req.extend_from_slice(&key.to_le_bytes());
+            req.extend_from_slice(&nsems.to_le_bytes());
+            req.extend_from_slice(&semflg.to_le_bytes());
+            req.extend_from_slice(&uid.to_le_bytes());
+            req.extend_from_slice(&gid.to_le_bytes());
+            let resp = self.rpc_call(RPC_OP_SEMGET, &req).unwrap()?;
+            if resp.len() < 4 {
+                return Err(EINVAL);
+            }
+            return Ok(i32::from_le_bytes(resp[0..4].try_into().unwrap()));
+        }
         let mut g = self.inner.lock().unwrap();
         let mode = (semflg & 0o777) as u16;
         if key != IPC_PRIVATE {
@@ -683,12 +1482,135 @@ impl SysvIpcState {
                 pids: vec![0; n],
                 ncnt: vec![0; n],
                 zcnt: vec![0; n],
+                undos: BTreeMap::new(),
                 otime: 0,
                 ctime: unix_now_secs(),
                 removed: false,
             },
         );
         Ok(id)
+    }
+
+    fn try_semop_nonblocking(
+        &self,
+        semid: i32,
+        ops: &[(u16, i16, i16)],
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), i32> {
+        if self.remote_stream().is_some() {
+            let mut req = Vec::with_capacity(20 + ops.len() * 6);
+            req.extend_from_slice(&semid.to_le_bytes());
+            req.extend_from_slice(&pid.to_le_bytes());
+            req.extend_from_slice(&uid.to_le_bytes());
+            req.extend_from_slice(&gid.to_le_bytes());
+            req.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+            for &(num, op, flg) in ops {
+                req.extend_from_slice(&num.to_le_bytes());
+                req.extend_from_slice(&op.to_le_bytes());
+                req.extend_from_slice(&flg.to_le_bytes());
+            }
+            return self.rpc_call(RPC_OP_TRY_SEMOP, &req).unwrap().map(|_| ());
+        }
+        if semid < 0 || ops.is_empty() {
+            return Err(EINVAL);
+        }
+        if ops.len() > SEMOPM {
+            return Err(E2BIG);
+        }
+        let mut g = self.inner.lock().unwrap();
+        let Some(s) = g.sem_sets.get_mut(&semid) else {
+            return Err(EINVAL);
+        };
+        if s.removed {
+            return Err(EIDRM);
+        }
+        let need_write = ops.iter().any(|&(_, op, _)| op != 0);
+        let need_bits = if need_write { 2 } else { 4 };
+        if !s.perm.check_perm(uid, gid, need_bits) {
+            return Err(EACCES);
+        }
+        for &(num, _, _) in ops {
+            if usize::from(num) >= s.vals.len() {
+                return Err(hypercage_abi::errno::EFBIG);
+            }
+        }
+        let mut trial = s.vals.clone();
+        let has_undo = ops.iter().any(|&(_, op, flg)| op != 0 && (flg & SEM_UNDO) != 0);
+        let mut trial_undo = if has_undo {
+            Some(
+                s.undos
+                    .get(&pid)
+                    .cloned()
+                    .unwrap_or_else(|| vec![0; s.vals.len()]),
+            )
+        } else {
+            None
+        };
+        for &(num, op, flg) in ops {
+            let idx = usize::from(num);
+            let cur = trial[idx];
+            if op > 0 {
+                let next = cur + i32::from(op);
+                if next > SEMVMX {
+                    return Err(ERANGE);
+                }
+                trial[idx] = next;
+            } else if op == 0 {
+                if cur != 0 {
+                    return Err(EAGAIN);
+                }
+            } else {
+                let dec = -i32::from(op);
+                if cur < dec {
+                    return Err(EAGAIN);
+                }
+                trial[idx] = cur - dec;
+            }
+            if op != 0 && (flg & SEM_UNDO) != 0 {
+                if let Some(ref mut u) = trial_undo {
+                    let next_adj = u[idx] - i32::from(op);
+                    if next_adj.abs() > SEMVMX {
+                        return Err(ERANGE);
+                    }
+                    u[idx] = next_adj;
+                }
+            }
+        }
+        s.vals = trial;
+        if let Some(u) = trial_undo {
+            s.undos.insert(pid, u);
+        }
+        for &(num, _, _) in ops {
+            s.pids[usize::from(num)] = pid;
+        }
+        s.otime = unix_now_secs();
+        self.cvar.notify_all();
+        Ok(())
+    }
+
+    /// Apply and remove all `SEM_UNDO` adjustments recorded for `pid` on process exit.
+    pub fn undo_sem_for_pid(&self, pid: i32) {
+        if self.remote_stream().is_some() {
+            let _ = self.rpc_call(RPC_OP_SEM_UNDO_EXIT, &pid.to_le_bytes());
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        let mut changed = false;
+        for s in g.sem_sets.values_mut() {
+            if let Some(adj) = s.undos.remove(&pid) {
+                for (i, &delta) in adj.iter().enumerate() {
+                    if delta != 0 && i < s.vals.len() {
+                        s.vals[i] = (s.vals[i] + delta).clamp(0, SEMVMX);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.cvar.notify_all();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -704,6 +1626,34 @@ impl SysvIpcState {
         tid: u32,
         sigmask: u64,
     ) -> Result<(), i32> {
+        self.semtimedop_with_sleep_hook(
+            semid,
+            ops,
+            timeout,
+            pid,
+            uid,
+            gid,
+            signals,
+            tid,
+            sigmask,
+            || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn semtimedop_with_sleep_hook(
+        &self,
+        semid: i32,
+        ops: &[(u16, i16, i16)],
+        timeout: Option<Duration>,
+        pid: i32,
+        uid: u32,
+        gid: u32,
+        signals: &SignalState,
+        tid: u32,
+        sigmask: u64,
+        mut on_enter_sleep: impl FnMut(),
+    ) -> Result<(), i32> {
         if semid < 0 || ops.is_empty() {
             return Err(EINVAL);
         }
@@ -711,20 +1661,61 @@ impl SysvIpcState {
             return Err(E2BIG);
         }
         let deadline = timeout.map(|d| Instant::now() + d);
+        if self.remote_stream().is_some() {
+            let nowait_all = ops
+                .iter()
+                .any(|&(_, op, flg)| op <= 0 && (flg & (IPC_NOWAIT as i16)) != 0);
+            match self.try_semop_nonblocking(semid, ops, pid, uid, gid) {
+                Ok(()) => return Ok(()),
+                Err(e) if e != EAGAIN => return Err(e),
+                Err(_) if nowait_all => return Err(EAGAIN),
+                Err(_) => {}
+            }
+            self.sem_adjust_waiters(semid, 1, ops);
+            on_enter_sleep();
+            let res = loop {
+                if let Some(dl) = deadline {
+                    if Instant::now() >= dl {
+                        break Err(EAGAIN);
+                    }
+                }
+                if signals.has_unblocked_pending(tid, sigmask) {
+                    break Err(EINTR);
+                }
+                let wait_dur = match deadline {
+                    Some(dl) => dl
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(2)),
+                    None => Duration::from_millis(2),
+                };
+                if !wait_dur.is_zero() {
+                    std::thread::sleep(wait_dur);
+                }
+                if signals.has_unblocked_pending(tid, sigmask) {
+                    break Err(EINTR);
+                }
+                match self.try_semop_nonblocking(semid, ops, pid, uid, gid) {
+                    Ok(()) => break Ok(()),
+                    Err(e) if e == EAGAIN => continue,
+                    Err(e) if e == EINVAL => break Err(EIDRM),
+                    Err(e) => break Err(e),
+                }
+            };
+            self.sem_adjust_waiters(semid, -1, ops);
+            return res;
+        }
         let mut g = self.inner.lock().unwrap();
+        let mut waited = false;
         loop {
             let Some(s) = g.sem_sets.get_mut(&semid) else {
-                return Err(EINVAL);
+                return Err(if waited { EIDRM } else { EINVAL });
             };
             if s.removed {
                 return Err(EIDRM);
             }
             let need_write = ops.iter().any(|&(_, op, _)| op != 0);
             let need_bits = if need_write { 2 } else { 4 };
-            // Allow creator/owner bypass when mode was created as 0 with CAP_IPC_OWNER
-            // (matches Linux `ipcperms()` + `CAP_IPC_OWNER`).
-            let cap_ipc_owner = uid == s.perm.cuid && s.perm.mode == 0;
-            if !s.perm.check_perm_cap(uid, gid, need_bits, cap_ipc_owner) {
+            if !s.perm.check_perm(uid, gid, need_bits) {
                 return Err(EACCES);
             }
             for &(num, _, _) in ops {
@@ -734,6 +1725,17 @@ impl SysvIpcState {
             }
             // Simulate atomically on a snapshot before committing.
             let mut trial = s.vals.clone();
+            let has_undo = ops.iter().any(|&(_, op, flg)| op != 0 && (flg & SEM_UNDO) != 0);
+            let mut trial_undo = if has_undo {
+                Some(
+                    s.undos
+                        .get(&pid)
+                        .cloned()
+                        .unwrap_or_else(|| vec![0; s.vals.len()]),
+                )
+            } else {
+                None
+            };
             let mut would_block = false;
             let mut block_nowait = false;
             for &(num, op, flg) in ops {
@@ -764,9 +1766,21 @@ impl SysvIpcState {
                     }
                     trial[idx] = cur - dec;
                 }
+                if op != 0 && (flg & SEM_UNDO) != 0 {
+                    if let Some(ref mut u) = trial_undo {
+                        let next_adj = u[idx] - i32::from(op);
+                        if next_adj.abs() > SEMVMX {
+                            return Err(ERANGE);
+                        }
+                        u[idx] = next_adj;
+                    }
+                }
             }
             if !would_block {
                 s.vals = trial;
+                if let Some(u) = trial_undo {
+                    s.undos.insert(pid, u);
+                }
                 for &(num, _, _) in ops {
                     s.pids[usize::from(num)] = pid;
                 }
@@ -785,6 +1799,11 @@ impl SysvIpcState {
             if signals.has_unblocked_pending(tid, sigmask) {
                 return Err(EINTR);
             }
+            Self::apply_sem_waiter_delta(s, 1, ops);
+            if !waited {
+                waited = true;
+                on_enter_sleep();
+            }
             let wait_dur = match deadline {
                 Some(dl) => dl
                     .saturating_duration_since(Instant::now())
@@ -793,6 +1812,9 @@ impl SysvIpcState {
             };
             let (ng, _) = self.cvar.wait_timeout(g, wait_dur).unwrap();
             g = ng;
+            if let Some(s_after) = g.sem_sets.get_mut(&semid) {
+                Self::apply_sem_waiter_delta(s_after, -1, ops);
+            }
             if signals.has_unblocked_pending(tid, sigmask) {
                 return Err(EINTR);
             }
@@ -803,6 +1825,15 @@ impl SysvIpcState {
     }
 
     pub fn semctl_num_sems(&self, semid: i32) -> Result<usize, i32> {
+        if self.remote_stream().is_some() {
+            let resp = self
+                .rpc_call(RPC_OP_SEMCTL_NUM_SEMS, &semid.to_le_bytes())
+                .unwrap()?;
+            if resp.len() < 4 {
+                return Err(EINVAL);
+            }
+            return Ok(u32::from_le_bytes(resp[0..4].try_into().unwrap()) as usize);
+        }
         let g = self.inner.lock().unwrap();
         g.sem_sets
             .get(&semid)
@@ -823,6 +1854,54 @@ impl SysvIpcState {
         uid: u32,
         gid: u32,
     ) -> Result<(i32, Option<Vec<u8>>, Option<Vec<u16>>), i32> {
+        if self.remote_stream().is_some() {
+            let arr_cnt = array_in.map_or(0, <[u16]>::len);
+            let ds_len = set_ds.map_or(0, <[u8]>::len);
+            let mut req = Vec::with_capacity(36 + arr_cnt * 2 + ds_len);
+            req.extend_from_slice(&semid.to_le_bytes());
+            req.extend_from_slice(&semnum.to_le_bytes());
+            req.extend_from_slice(&cmd.to_le_bytes());
+            req.extend_from_slice(&val_arg.to_le_bytes());
+            req.extend_from_slice(&pid.to_le_bytes());
+            req.extend_from_slice(&uid.to_le_bytes());
+            req.extend_from_slice(&gid.to_le_bytes());
+            req.extend_from_slice(&(arr_cnt as u32).to_le_bytes());
+            req.extend_from_slice(&(ds_len as u32).to_le_bytes());
+            if let Some(a) = array_in {
+                for &v in a {
+                    req.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            if let Some(d) = set_ds {
+                req.extend_from_slice(d);
+            }
+            let resp = self.rpc_call(RPC_OP_SEMCTL, &req).unwrap()?;
+            if resp.len() < 12 {
+                return Err(EINVAL);
+            }
+            let ret = i32::from_le_bytes(resp[0..4].try_into().unwrap());
+            let out_ds_len = u32::from_le_bytes(resp[4..8].try_into().unwrap()) as usize;
+            let out_arr_cnt = u32::from_le_bytes(resp[8..12].try_into().unwrap()) as usize;
+            if resp.len() < 12 + out_ds_len + out_arr_cnt * 2 {
+                return Err(EINVAL);
+            }
+            let out_ds = if out_ds_len > 0 {
+                Some(resp[12..12 + out_ds_len].to_vec())
+            } else {
+                None
+            };
+            let out_arr = if out_arr_cnt > 0 {
+                Some(
+                    resp[12 + out_ds_len..12 + out_ds_len + out_arr_cnt * 2]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            return Ok((ret, out_ds, out_arr));
+        }
         let cmd_clean = cmd & !0x100;
         let mut g = self.inner.lock().unwrap();
         match cmd_clean {
@@ -837,10 +1916,10 @@ impl SysvIpcState {
                     SEMOPM as i32,
                     SEMMSL as i32,
                     SEMOPM as i32,
+                    SEMOPM as i32,
                     if cmd_clean == SEM_INFO { set_count } else { 100 },
-                    if cmd_clean == SEM_INFO { total_sems } else { 100 },
                     SEMVMX,
-                    SEMVMX,
+                    if cmd_clean == SEM_INFO { total_sems } else { SEMVMX },
                 ];
                 for (i, v) in vals.iter().enumerate() {
                     info[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
@@ -849,15 +1928,7 @@ impl SysvIpcState {
                 Ok((max_idx, Some(info.to_vec()), None))
             }
             IPC_STAT | SEM_STAT | SEM_STAT_ANY => {
-                let s = if cmd_clean == IPC_STAT {
-                    g.sem_sets.get(&semid).ok_or(EINVAL)?
-                } else {
-                    g.sem_sets
-                        .values()
-                        .nth(semid as usize)
-                        .or_else(|| g.sem_sets.get(&semid))
-                        .ok_or(EINVAL)?
-                };
+                let s = g.sem_sets.get(&semid).ok_or(EINVAL)?;
                 if cmd_clean != SEM_STAT_ANY && !s.perm.check_perm(uid, gid, 4) {
                     return Err(EACCES);
                 }
@@ -921,6 +1992,11 @@ impl SysvIpcState {
                 let idx = semnum as usize;
                 s.vals[idx] = val_arg;
                 s.pids[idx] = pid;
+                for u in s.undos.values_mut() {
+                    if idx < u.len() {
+                        u[idx] = 0;
+                    }
+                }
                 s.ctime = unix_now_secs();
                 self.cvar.notify_all();
                 Ok((0, None, None))
@@ -951,6 +2027,7 @@ impl SysvIpcState {
                     s.vals[i] = i32::from(v);
                     s.pids[i] = pid;
                 }
+                s.undos.clear();
                 s.ctime = unix_now_secs();
                 self.cvar.notify_all();
                 Ok((0, None, None))
@@ -1000,13 +2077,19 @@ impl SysvIpcState {
                 return Err(ENOENT);
             }
         }
-        if size < SHMMIN || size > SHMMAX {
+        const SHM_HUGETLB: i32 = 0o4000;
+        if (shmflg & SHM_HUGETLB) != 0 {
+            // HyperCage does not configure hugetlbfs (nr_hugepages = 0): match Linux
+            // `ipc/shm.c` returning EPERM without privilege and ENOMEM with 0 hugepages.
+            return Err(if uid != 0 { EPERM } else { ENOMEM });
+        }
+        if size < SHMMIN || size > g.shmmax {
             return Err(EINVAL);
         }
         if g.shm_segs.len() >= SHMMNI {
             return Err(ENOSPC);
         }
-        let id = Self::alloc_id(&mut g);
+        let id = Self::alloc_shm_id(&mut g);
         let path = std::env::temp_dir().join(format!(
             "hc_sysv_shm_{}_{}.bin",
             std::process::id(),
@@ -1034,6 +2117,7 @@ impl SysvIpcState {
                 nattch: 0,
                 locked: false,
                 marked_rmid: false,
+                marked_rmid_flag: Arc::new(AtomicBool::new(false)),
                 backing: None,
                 backing_path: path,
             },
@@ -1041,23 +2125,35 @@ impl SysvIpcState {
         Ok(id)
     }
 
-    fn ensure_shm_backing(seg: &mut ShmSegment) -> Result<Arc<File>, i32> {
+    fn ensure_shm_backing_with_backend(
+        seg: &mut ShmSegment,
+        backend: Option<&Arc<dyn hypercage_abi::HostFileLockBackend>>,
+    ) -> Result<(Arc<File>, bool), i32> {
         if let Some(ref f) = seg.backing {
-            return Ok(Arc::clone(f));
+            return Ok((Arc::clone(f), false));
         }
         let aligned = (seg.size + 4095) & !4095;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&seg.backing_path)
-            .map_err(|_| ENOMEM)?;
+        let file = if let Some(memfd) = backend.and_then(|bk| bk.create_memfd("hc_sysv_shm")) {
+            memfd
+        } else {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&seg.backing_path)
+                .map_err(|_| ENOMEM)?;
+            let _ = std::fs::remove_file(&seg.backing_path);
+            f
+        };
         file.set_len(aligned as u64).map_err(|_| ENOMEM)?;
-        let _ = std::fs::remove_file(&seg.backing_path);
         let arc = Arc::new(file);
         seg.backing = Some(Arc::clone(&arc));
-        Ok(arc)
+        Ok((arc, true))
+    }
+
+    fn ensure_shm_backing(seg: &mut ShmSegment) -> Result<Arc<File>, i32> {
+        Self::ensure_shm_backing_with_backend(seg, None).map(|(f, _)| f)
     }
 
     pub fn shm_prepare_attach(
@@ -1067,6 +2163,20 @@ impl SysvIpcState {
         uid: u32,
         gid: u32,
     ) -> Result<(Arc<File>, std::path::PathBuf, usize, bool), i32> {
+        let (backing, path, size, rdonly, _, _) =
+            self.shm_prepare_attach_with_backend(shmid, shmflg, uid, gid, None)?;
+        Ok((backing, path, size, rdonly))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn shm_prepare_attach_with_backend(
+        &self,
+        shmid: i32,
+        shmflg: i32,
+        uid: u32,
+        gid: u32,
+        backend: Option<&Arc<dyn hypercage_abi::HostFileLockBackend>>,
+    ) -> Result<(Arc<File>, std::path::PathBuf, usize, bool, Arc<AtomicBool>, bool), i32> {
         let mut g = self.inner.lock().unwrap();
         let seg = g.shm_segs.get_mut(&shmid).ok_or(EINVAL)?;
         let rdonly = (shmflg & SHM_RDONLY) != 0;
@@ -1074,8 +2184,15 @@ impl SysvIpcState {
         if !seg.perm.check_perm(uid, gid, need) {
             return Err(EACCES);
         }
-        let backing = Self::ensure_shm_backing(seg)?;
-        Ok((backing, seg.backing_path.clone(), seg.size, rdonly))
+        let (backing, newly_created) = Self::ensure_shm_backing_with_backend(seg, backend)?;
+        Ok((
+            backing,
+            seg.backing_path.clone(),
+            seg.size,
+            rdonly,
+            Arc::clone(&seg.marked_rmid_flag),
+            newly_created,
+        ))
     }
 
     pub fn shm_record_attach(&self, shmid: i32, addr: u64, aligned_len: u64, pid: i32) {
@@ -1159,7 +2276,7 @@ impl SysvIpcState {
             IPC_INFO => {
                 // struct shminfo: shmmax(u64), shmmin(u64), shmmni(u64), shmseg(u64), shmall(u64), __unused[4](32B)
                 let mut info = [0u8; 48];
-                info[0..8].copy_from_slice(&(SHMMAX as u64).to_le_bytes());
+                info[0..8].copy_from_slice(&(g.shmmax as u64).to_le_bytes());
                 info[8..16].copy_from_slice(&(SHMMIN as u64).to_le_bytes());
                 info[16..24].copy_from_slice(&(SHMMNI as u64).to_le_bytes());
                 info[24..32].copy_from_slice(&(SHMMNI as u64).to_le_bytes());
@@ -1183,15 +2300,7 @@ impl SysvIpcState {
                 Ok((max_idx, Some(info.to_vec())))
             }
             IPC_STAT | SHM_STAT | SHM_STAT_ANY => {
-                let seg = if cmd_clean == IPC_STAT {
-                    g.shm_segs.get(&shmid).ok_or(EINVAL)?
-                } else {
-                    g.shm_segs
-                        .values()
-                        .nth(shmid as usize)
-                        .or_else(|| g.shm_segs.get(&shmid))
-                        .ok_or(EINVAL)?
-                };
+                let seg = g.shm_segs.get(&shmid).ok_or(EINVAL)?;
                 if cmd_clean != SHM_STAT_ANY && !seg.perm.check_perm(uid, gid, 4) {
                     return Err(EACCES);
                 }
@@ -1219,6 +2328,7 @@ impl SysvIpcState {
                     return Err(EPERM);
                 }
                 seg.marked_rmid = true;
+                seg.marked_rmid_flag.store(true, Ordering::Release);
                 seg.perm.key = IPC_PRIVATE;
                 if seg.nattch == 0 {
                     g.shm_segs.remove(&shmid);
@@ -1227,11 +2337,17 @@ impl SysvIpcState {
             }
             SHM_LOCK => {
                 let seg = g.shm_segs.get_mut(&shmid).ok_or(EINVAL)?;
+                if uid != 0 && uid != seg.perm.uid && uid != seg.perm.cuid {
+                    return Err(EPERM);
+                }
                 seg.locked = true;
                 Ok((0, None))
             }
             SHM_UNLOCK => {
                 let seg = g.shm_segs.get_mut(&shmid).ok_or(EINVAL)?;
+                if uid != 0 && uid != seg.perm.uid && uid != seg.perm.cuid {
+                    return Err(EPERM);
+                }
                 seg.locked = false;
                 Ok((0, None))
             }
@@ -1392,6 +2508,7 @@ impl SysvIpcState {
                     pids,
                     ncnt: vec![0; n],
                     zcnt: vec![0; n],
+                    undos: BTreeMap::new(),
                     otime: 0,
                     ctime: unix_now_secs(),
                     removed: false,
@@ -1443,6 +2560,7 @@ impl SysvIpcState {
                     nattch,
                     locked,
                     marked_rmid,
+                    marked_rmid_flag: Arc::new(AtomicBool::new(marked_rmid)),
                     backing,
                     backing_path: path,
                 },
@@ -1510,6 +2628,101 @@ impl SysvIpcState {
     fn rd_i64(cur: &mut &[u8]) -> Option<i64> {
         Self::rd_u64(cur).map(|v| v as i64)
     }
+
+    /// Render Linux `/proc/sysvipc/msg` table reflecting active SysV message queues.
+    pub fn render_proc_msg(&self) -> Vec<u8> {
+        if let Some(Ok(bytes)) = self.rpc_call(RPC_OP_PROC_MSG, &[]) {
+            return bytes;
+        }
+        use std::fmt::Write;
+        let g = self.inner.lock().unwrap();
+        let mut out = String::from(
+            "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n",
+        );
+        for q in g.msg_queues.values() {
+            let _ = writeln!(
+                out,
+                "{:10} {:10}  {:4o}  {:10} {:10} {:5} {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10}",
+                q.perm.key,
+                q.id,
+                q.perm.mode & 0o777,
+                q.cbytes,
+                q.messages.len(),
+                q.lspid,
+                q.lrpid,
+                q.perm.uid,
+                q.perm.gid,
+                q.perm.cuid,
+                q.perm.cgid,
+                q.stime,
+                q.rtime,
+                q.ctime,
+            );
+        }
+        out.into_bytes()
+    }
+
+    /// Render Linux `/proc/sysvipc/sem` table reflecting active SysV semaphore sets.
+    pub fn render_proc_sem(&self) -> Vec<u8> {
+        if let Some(Ok(bytes)) = self.rpc_call(RPC_OP_PROC_SEM, &[]) {
+            return bytes;
+        }
+        use std::fmt::Write;
+        let g = self.inner.lock().unwrap();
+        let mut out = String::from(
+            "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
+        );
+        for s in g.sem_sets.values() {
+            let _ = writeln!(
+                out,
+                "{:10} {:10}  {:4o} {:10} {:5} {:5} {:5} {:5} {:10} {:10}",
+                s.perm.key,
+                s.id,
+                s.perm.mode & 0o777,
+                s.vals.len(),
+                s.perm.uid,
+                s.perm.gid,
+                s.perm.cuid,
+                s.perm.cgid,
+                s.otime,
+                s.ctime,
+            );
+        }
+        out.into_bytes()
+    }
+
+    /// Render Linux `/proc/sysvipc/shm` table reflecting active SysV shared-memory segments.
+    pub fn render_proc_shm(&self) -> Vec<u8> {
+        use std::fmt::Write;
+        let g = self.inner.lock().unwrap();
+        let mut out = String::from(
+            "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
+        );
+        for seg in g.shm_segs.values() {
+            let rss_bytes = ((seg.size + 4095) / 4096) * 4096;
+            let _ = writeln!(
+                out,
+                "{:10} {:10}  {:4o} {:21} {:5} {:5}  {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10} {:21} {:21}",
+                seg.perm.key,
+                seg.id,
+                seg.perm.mode & 0o777,
+                seg.size,
+                seg.cpid,
+                seg.lpid,
+                seg.nattch,
+                seg.perm.uid,
+                seg.perm.gid,
+                seg.perm.cuid,
+                seg.perm.cgid,
+                seg.atime,
+                seg.dtime,
+                seg.ctime,
+                rss_bytes,
+                0usize,
+            );
+        }
+        out.into_bytes()
+    }
 }
 
 // ==================== POSIX Message Queues ====================
@@ -1568,21 +2781,42 @@ pub struct PosixMqQueue {
 struct PosixMqQueueInner {
     maxmsg: usize,
     msgsize: usize,
+    owner_uid: u32,
+    owner_gid: u32,
+    mode: u32,
     messages: Vec<(u32, Vec<u8>)>,
     notify: Option<MqNotifySpec>,
 }
 
 impl PosixMqQueue {
     pub fn new(maxmsg: usize, msgsize: usize) -> Arc<Self> {
+        Self::new_with_owner(maxmsg, msgsize, 0, 0, 0o666)
+    }
+
+    pub fn new_with_owner(
+        maxmsg: usize,
+        msgsize: usize,
+        owner_uid: u32,
+        owner_gid: u32,
+        mode: u32,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(PosixMqQueueInner {
                 maxmsg,
                 msgsize,
+                owner_uid,
+                owner_gid,
+                mode: mode & 0o777,
                 messages: Vec::new(),
                 notify: None,
             }),
             cvar: Condvar::new(),
         })
+    }
+
+    pub fn owner_and_mode(&self) -> (u32, u32, u32) {
+        let g = self.inner.lock().unwrap();
+        (g.owner_uid, g.owner_gid, g.mode)
     }
 
     pub fn curmsgs(&self) -> usize {
@@ -1746,6 +2980,11 @@ impl PosixMqTable {
         Self::default()
     }
 
+    pub fn with_fork_quiesce<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _g = self.queues.lock().unwrap();
+        f()
+    }
+
     fn normalize_name(raw: &str) -> Result<String, i32> {
         let trimmed = raw.strip_prefix('/').unwrap_or(raw);
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
@@ -1763,42 +3002,106 @@ impl PosixMqTable {
         oflag: i32,
         attr: Option<PosixMqAttr>,
     ) -> Result<Arc<PosixMqQueue>, i32> {
-        use hypercage_abi::syscall::{O_CREAT, O_EXCL};
+        self.open_with_creds(name, oflag, 0o666, 0, attr, 0, 0, u64::MAX, &[], 256)
+            .map(|(q, _)| q)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_creds(
+        &self,
+        name: &str,
+        oflag: i32,
+        mode: u32,
+        umask: u32,
+        attr: Option<PosixMqAttr>,
+        fsuid: u32,
+        fsgid: u32,
+        cap_effective: u64,
+        groups: &[u32],
+        queues_max: usize,
+    ) -> Result<(Arc<PosixMqQueue>, bool), i32> {
+        use hypercage_abi::errno::ENOSPC;
+        use hypercage_abi::syscall::{O_ACCMODE, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_WRONLY};
         let key = Self::normalize_name(name)?;
         let mut g = self.queues.lock().unwrap();
         let create = (oflag & O_CREAT) != 0;
         let excl = (oflag & O_EXCL) != 0;
+        let acc = oflag & O_ACCMODE;
         if let Some(existing) = g.get(&key) {
             if create && excl {
                 return Err(EEXIST);
             }
-            return Ok(Arc::clone(existing));
+            let can_bypass = (cap_effective & (1u64 << 1)) != 0;
+            if !can_bypass {
+                let (ouid, ogid, omode) = existing.owner_and_mode();
+                let bits = if fsuid == ouid {
+                    (omode >> 6) & 0o7
+                } else if fsgid == ogid || groups.contains(&ogid) {
+                    (omode >> 3) & 0o7
+                } else {
+                    omode & 0o7
+                };
+                let need_r = acc == O_RDONLY || acc == O_RDWR;
+                let need_w = acc == O_WRONLY || acc == O_RDWR;
+                if (need_r && (bits & 4) == 0) || (need_w && (bits & 2) == 0) {
+                    return Err(EACCES);
+                }
+            }
+            return Ok((Arc::clone(existing), false));
         }
         if !create {
             return Err(ENOENT);
         }
+        let has_sys_resource = (cap_effective & (1u64 << 24)) != 0;
+        if !has_sys_resource && queues_max > 0 && g.len() >= queues_max {
+            return Err(ENOSPC);
+        }
         let (maxmsg, msgsize) = match attr {
             Some(a) => {
-                if a.mq_maxmsg <= 0 || a.mq_msgsize <= 0 || a.mq_maxmsg > 1024 || a.mq_msgsize > 1024 * 1024 {
+                if a.mq_maxmsg <= 0
+                    || a.mq_msgsize <= 0
+                    || a.mq_maxmsg > 1024
+                    || a.mq_msgsize > 1024 * 1024
+                {
+                    return Err(EINVAL);
+                }
+                if !has_sys_resource
+                    && (a.mq_maxmsg > DEFAULT_MQ_MAXMSG || a.mq_msgsize > DEFAULT_MQ_MSGSIZE)
+                {
                     return Err(EINVAL);
                 }
                 (a.mq_maxmsg as usize, a.mq_msgsize as usize)
             }
             None => (DEFAULT_MQ_MAXMSG as usize, DEFAULT_MQ_MSGSIZE as usize),
         };
-        let q = PosixMqQueue::new(maxmsg, msgsize);
+        let eff_mode = (mode & 0o777) & !umask;
+        let q = PosixMqQueue::new_with_owner(maxmsg, msgsize, fsuid, fsgid, eff_mode);
         g.insert(key, Arc::clone(&q));
-        Ok(q)
+        Ok((q, true))
     }
 
     pub fn unlink(&self, name: &str) -> Result<(), i32> {
+        self.unlink_with_creds(name, 0, u64::MAX)
+    }
+
+    pub fn unlink_with_creds(
+        &self,
+        name: &str,
+        fsuid: u32,
+        cap_effective: u64,
+    ) -> Result<(), i32> {
         let key = Self::normalize_name(name)?;
         let mut g = self.queues.lock().unwrap();
-        if g.remove(&key).is_some() {
-            Ok(())
-        } else {
-            Err(ENOENT)
+        let Some(existing) = g.get(&key) else {
+            return Err(ENOENT);
+        };
+        let (ouid, _, _) = existing.owner_and_mode();
+        let can_bypass = (cap_effective & ((1u64 << 1) | (1u64 << 3))) != 0;
+        if !can_bypass && fsuid != ouid {
+            return Err(EACCES);
         }
+        g.remove(&key);
+        Ok(())
     }
 
     pub fn validate_notify_fd(is_mq: bool) -> Result<(), i32> {
@@ -1807,5 +3110,63 @@ impl PosixMqTable {
         } else {
             Err(EBADF)
         }
+    }
+}
+
+#[cfg(test)]
+mod m5w_tests {
+    use super::*;
+    use hypercage_abi::errno::{EACCES, ENOSPC};
+    use hypercage_abi::syscall::{O_CREAT, O_RDWR};
+
+    #[test]
+    fn m5w_sysvipc_proc_tables_and_sem_info_indices() {
+        let ipc = SysvIpcState::new();
+        let msqid = ipc.msgget(0x5701, 0o1000 | 0o600, 0, 0).unwrap();
+        ipc.try_msgsnd_nonblocking(msqid, 1, b"hello".to_vec(), 0, 1000, 0, 0)
+            .unwrap();
+        let proc_msg = String::from_utf8(ipc.render_proc_msg()).unwrap();
+        assert!(proc_msg.contains(&msqid.to_string()));
+        assert!(proc_msg.contains("5"));
+
+        let semid = ipc.semget(0x5702, 3, 0o1000 | 0o600, 0, 0).unwrap();
+        let proc_sem = String::from_utf8(ipc.render_proc_sem()).unwrap();
+        assert!(proc_sem.contains(&semid.to_string()));
+
+        // SEM_INFO (19): [6]=semume (SEMOPM), [7]=semusz (set count), [9]=semaem (total sems)
+        let (_ret, maybe_ds, _) = ipc
+            .semctl(0, 0, 19, 0, None, None, 1000, 0, 0)
+            .unwrap();
+        let ds = maybe_ds.unwrap();
+        let semusz = i32::from_le_bytes(ds[28..32].try_into().unwrap());
+        let semaem = i32::from_le_bytes(ds[36..40].try_into().unwrap());
+        assert_eq!(semusz, 1);
+        assert_eq!(semaem, 3);
+    }
+
+    #[test]
+    fn m5w_posix_mq_dac_and_queues_max() {
+        let mq = PosixMqTable::new();
+        // Root creates 0700 queue
+        let (_q, created) = mq
+            .open_with_creds("/m5w_q1", O_CREAT | O_RDWR, 0o700, 0, None, 0, 0, u64::MAX, &[], 1)
+            .unwrap();
+        assert!(created);
+        // Unprivileged user cannot open 0700 root queue
+        assert_eq!(
+            mq.open_with_creds("/m5w_q1", O_RDWR, 0o600, 0, None, 65534, 65534, 0, &[], 1)
+                .err(),
+            Some(EACCES)
+        );
+        // Unprivileged user hits queues_max=1 -> ENOSPC
+        assert_eq!(
+            mq.open_with_creds("/m5w_q2", O_CREAT | O_RDWR, 0o600, 0, None, 65534, 65534, 0, &[], 1)
+                .err(),
+            Some(ENOSPC)
+        );
+        // Unprivileged user cannot unlink root queue
+        assert_eq!(mq.unlink_with_creds("/m5w_q1", 65534, 0), Err(EACCES));
+        // Root can unlink it
+        assert_eq!(mq.unlink_with_creds("/m5w_q1", 0, u64::MAX), Ok(()));
     }
 }

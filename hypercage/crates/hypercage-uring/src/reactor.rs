@@ -12,9 +12,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::backend::UringBackend;
-use crate::errno::{ECANCELED, ENOENT, ETIME};
+use crate::errno::{ECANCELED, ENOENT, ENOMEM, ETIME};
 use crate::sys::{OsReactor, ReactorEvent};
-use crate::uapi::{IoUringCqe, IORING_CQE_F_MORE, POLLNVAL};
+use crate::uapi::{
+    IoUringCqe, IORING_CQE_F_MORE, MAX_PENDING_POLLS, MAX_PENDING_TIMEOUTS, POLLNVAL,
+};
 
 pub type CqeSink = Arc<dyn Fn(IoUringCqe, bool) + Send + Sync>;
 
@@ -338,11 +340,22 @@ impl UringReactor {
         level_triggered: bool,
         cqe_skip_success: bool,
     ) -> Result<(), i32> {
+        {
+            let st = self.state.lock().unwrap();
+            if st.polls.len() >= MAX_PENDING_POLLS {
+                return Err(ENOMEM);
+            }
+        }
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let edge_triggered = multishot && !level_triggered;
         self.os.register_fd(os_fd, mask, token, edge_triggered)?;
         {
             let mut st = self.state.lock().unwrap();
+            if st.polls.len() >= MAX_PENDING_POLLS {
+                drop(st);
+                let _ = self.os.deregister_fd(os_fd);
+                return Err(ENOMEM);
+            }
             st.polls.insert(
                 token,
                 PendingPoll {
@@ -372,10 +385,13 @@ impl UringReactor {
         multishot: bool,
         level_triggered: bool,
         cqe_skip_success: bool,
-    ) {
+    ) -> Result<(), i32> {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         {
             let mut st = self.state.lock().unwrap();
+            if st.polls.len() >= MAX_PENDING_POLLS {
+                return Err(ENOMEM);
+            }
             st.polls.insert(
                 token,
                 PendingPoll {
@@ -393,6 +409,7 @@ impl UringReactor {
             );
         }
         self.os.wake();
+        Ok(())
     }
 
     /// Register a cancelable one-shot virtual readiness waiter that invokes `on_ready`
@@ -403,10 +420,13 @@ impl UringReactor {
         fd: i32,
         mask: u32,
         on_ready: Box<dyn FnOnce() + Send>,
-    ) {
+    ) -> Result<(), i32> {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         {
             let mut st = self.state.lock().unwrap();
+            if st.polls.len() >= MAX_PENDING_POLLS {
+                return Err(ENOMEM);
+            }
             st.polls.insert(
                 token,
                 PendingPoll {
@@ -424,6 +444,7 @@ impl UringReactor {
             );
         }
         self.os.wake();
+        Ok(())
     }
 
     /// Register a cancelable one-shot OS FD readiness waiter that invokes `on_ready`
@@ -436,10 +457,21 @@ impl UringReactor {
         mask: u32,
         on_ready: Box<dyn FnOnce() + Send>,
     ) -> Result<(), i32> {
+        {
+            let st = self.state.lock().unwrap();
+            if st.polls.len() >= MAX_PENDING_POLLS {
+                return Err(ENOMEM);
+            }
+        }
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         self.os.register_fd(os_fd, mask, token, false)?;
         {
             let mut st = self.state.lock().unwrap();
+            if st.polls.len() >= MAX_PENDING_POLLS {
+                drop(st);
+                let _ = self.os.deregister_fd(os_fd);
+                return Err(ENOMEM);
+            }
             st.polls.insert(
                 token,
                 PendingPoll {
@@ -528,10 +560,13 @@ impl UringReactor {
         multishot: bool,
         etime_success: bool,
         cqe_skip_success: bool,
-    ) {
+    ) -> Result<(), i32> {
         let deadline = Instant::now() + duration;
         {
             let mut st = self.state.lock().unwrap();
+            if st.timeouts.len() >= MAX_PENDING_TIMEOUTS {
+                return Err(ENOMEM);
+            }
             let (target_completed, remaining_shots) = if multishot {
                 let rem = if wait_count > 0 {
                     Some(wait_count)
@@ -556,6 +591,7 @@ impl UringReactor {
             });
         }
         self.os.wake();
+        Ok(())
     }
 
     /// Cancel a pending `IORING_OP_TIMEOUT` matching `target_user_data`.
@@ -691,6 +727,13 @@ impl UringReactor {
         if let Some(h) = self.handle.lock().unwrap().take() {
             let _ = h.join();
         }
+        let mut st = self.state.lock().unwrap();
+        for (_, p) in st.polls.drain() {
+            if let Some(raw) = p.os_fd {
+                let _ = self.os.deregister_fd(raw);
+            }
+        }
+        st.timeouts.clear();
     }
 }
 

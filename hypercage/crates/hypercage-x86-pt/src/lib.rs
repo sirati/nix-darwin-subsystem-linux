@@ -90,9 +90,24 @@ pub const fn encode_leaf_pte(pa: u64, perms: PagePerms) -> u64 {
     (pa & PTE_ADDR_MASK) | flags
 }
 
+/// Returns `true` iff `va` is a canonical 48-bit x86_64 virtual address
+/// (bits 63..48 are sign-extended copies of bit 47).
+#[inline]
+pub const fn is_canonical_va(va: u64) -> bool {
+    let top = (va as i64) >> 47;
+    top == 0 || top == -1
+}
+
+/// Returns `true` iff `va` is a canonical low-half user virtual address
+/// (`[USER_MIN_ADDR .. 0x0000_8000_0000_0000)`).
+#[inline]
+pub const fn is_valid_user_va(va: u64) -> bool {
+    va >= USER_MIN_ADDR && va < 0x0000_8000_0000_0000
+}
+
 /// Bump allocator for 4 KiB page-table frames inside supervisor-only RAM
 /// (with optional supervisor overflow pool at `ext_pool_base` for multi-GiB sparse 48-bit VAs).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PageTableManager {
     pub pml4_gpa: u64,
     next_pt_gpa: u64,
@@ -156,21 +171,31 @@ impl PageTableManager {
         ram: &mut [u8],
         ext: &mut [u8],
     ) -> Result<u64, PageTableError> {
-        if self.next_pt_gpa + PAGE_SIZE <= PT_POOL_END {
-            let gpa = self.next_pt_gpa;
-            self.next_pt_gpa += PAGE_SIZE;
-            zero_page(ram, gpa)?;
-            return Ok(gpa);
-        }
-        if self.ext_pool_base != 0 && self.next_ext_pt_gpa + PAGE_SIZE <= self.ext_pool_end {
-            let gpa = self.next_ext_pt_gpa;
-            self.next_ext_pt_gpa += PAGE_SIZE;
-            let rel = (gpa - self.ext_pool_base) as usize;
-            if rel + PAGE_SIZE as usize > ext.len() {
-                return Err(PageTableError::PageTableExhausted);
+        if let Some(next) = self.next_pt_gpa.checked_add(PAGE_SIZE) {
+            if next <= PT_POOL_END {
+                let gpa = self.next_pt_gpa;
+                zero_page(ram, gpa)?;
+                self.next_pt_gpa = next;
+                return Ok(gpa);
             }
-            ext[rel..rel + PAGE_SIZE as usize].fill(0);
-            return Ok(gpa);
+        }
+        if self.ext_pool_base != 0 {
+            if let Some(next) = self.next_ext_pt_gpa.checked_add(PAGE_SIZE) {
+                if next <= self.ext_pool_end {
+                    let gpa = self.next_ext_pt_gpa;
+                    let rel = usize::try_from(gpa - self.ext_pool_base)
+                        .map_err(|_| PageTableError::PageTableExhausted)?;
+                    let end = rel
+                        .checked_add(PAGE_SIZE as usize)
+                        .ok_or(PageTableError::PageTableExhausted)?;
+                    if end > ext.len() {
+                        return Err(PageTableError::PageTableExhausted);
+                    }
+                    ext[rel..end].fill(0);
+                    self.next_ext_pt_gpa = next;
+                    return Ok(gpa);
+                }
+            }
         }
         Err(PageTableError::PageTableExhausted)
     }
@@ -198,6 +223,12 @@ impl PageTableManager {
         if (va & 0xFFF) != 0 || (pa & 0xFFF) != 0 {
             return Err(PageTableError::Unaligned { addr: va });
         }
+        if !is_canonical_va(va) {
+            return Err(PageTableError::OutOfBounds {
+                addr: va,
+                len: PAGE_SIZE as usize,
+            });
+        }
         if perms.can_write() && perms.can_exec() {
             return Err(PageTableError::WxViolation);
         }
@@ -206,6 +237,18 @@ impl PageTableManager {
         // consume zero page tables until pages are actually committed via `mprotect`).
         if perms.is_none() {
             return self.unmap_page_ext(ram, ext, va);
+        }
+        if perms.is_user() && !is_valid_user_va(va) {
+            return Err(PageTableError::OutOfBounds {
+                addr: va,
+                len: PAGE_SIZE as usize,
+            });
+        }
+        if (pa & !PTE_ADDR_MASK) != 0 {
+            return Err(PageTableError::OutOfBounds {
+                addr: pa,
+                len: PAGE_SIZE as usize,
+            });
         }
 
         let pml4_idx = ((va >> 39) & 0x1FF) as usize;
@@ -260,11 +303,29 @@ impl PageTableManager {
         if (va & 0xFFF) != 0 || (pa & 0xFFF) != 0 {
             return Err(PageTableError::Unaligned { addr: va });
         }
+        if !is_canonical_va(va) {
+            return Err(PageTableError::OutOfBounds {
+                addr: va,
+                len: PAGE_SIZE as usize,
+            });
+        }
         if perms.can_write() && perms.can_exec() {
             return Err(PageTableError::WxViolation);
         }
         if perms.is_none() {
             return self.unmap_page_check_tlb_ext(ram, ext, va);
+        }
+        if perms.is_user() && !is_valid_user_va(va) {
+            return Err(PageTableError::OutOfBounds {
+                addr: va,
+                len: PAGE_SIZE as usize,
+            });
+        }
+        if (pa & !PTE_ADDR_MASK) != 0 {
+            return Err(PageTableError::OutOfBounds {
+                addr: pa,
+                len: PAGE_SIZE as usize,
+            });
         }
 
         let pml4_idx = ((va >> 39) & 0x1FF) as usize;
@@ -315,6 +376,12 @@ impl PageTableManager {
         if (va & 0xFFF) != 0 {
             return Err(PageTableError::Unaligned { addr: va });
         }
+        if !is_canonical_va(va) {
+            return Err(PageTableError::OutOfBounds {
+                addr: va,
+                len: PAGE_SIZE as usize,
+            });
+        }
         let pml4_idx = ((va >> 39) & 0x1FF) as usize;
         let pdpt_idx = ((va >> 30) & 0x1FF) as usize;
         let pd_idx = ((va >> 21) & 0x1FF) as usize;
@@ -352,7 +419,7 @@ impl PageTableManager {
 
     /// Inspect current mapped `(pa, perms)` of a 4 KiB virtual page with overflow PT pool `ext`.
     pub fn lookup_page_pa_ext(&self, ram: &[u8], ext: &[u8], va: u64) -> Option<(u64, PagePerms)> {
-        if (va & 0xFFF) != 0 {
+        if (va & 0xFFF) != 0 || !is_canonical_va(va) {
             return None;
         }
         let pml4_idx = ((va >> 39) & 0x1FF) as usize;
@@ -426,8 +493,16 @@ impl PageTableManager {
 }
 
 fn zero_page(ram: &mut [u8], gpa: u64) -> Result<(), PageTableError> {
-    let start = gpa as usize;
-    let end = start + PAGE_SIZE as usize;
+    let start = usize::try_from(gpa).map_err(|_| PageTableError::OutOfBounds {
+        addr: gpa,
+        len: PAGE_SIZE as usize,
+    })?;
+    let end = start
+        .checked_add(PAGE_SIZE as usize)
+        .ok_or(PageTableError::OutOfBounds {
+            addr: gpa,
+            len: PAGE_SIZE as usize,
+        })?;
     if end > ram.len() {
         return Err(PageTableError::OutOfBounds {
             addr: gpa,
@@ -445,24 +520,53 @@ fn read_entry_ext(
     table_gpa: u64,
     idx: usize,
 ) -> Result<u64, PageTableError> {
+    if idx >= 512 {
+        return Err(PageTableError::OutOfBounds {
+            addr: table_gpa,
+            len: 8,
+        });
+    }
+    let byte_off = idx * 8;
     if ext_base != 0 && table_gpa >= ext_base {
-        let off = (table_gpa - ext_base) as usize + idx * 8;
-        if off + 8 > ext.len() {
+        let rel = usize::try_from(table_gpa - ext_base).map_err(|_| PageTableError::OutOfBounds {
+            addr: table_gpa,
+            len: 8,
+        })?;
+        let off = rel.checked_add(byte_off).ok_or(PageTableError::OutOfBounds {
+            addr: table_gpa,
+            len: 8,
+        })?;
+        let end = off.checked_add(8).ok_or(PageTableError::OutOfBounds {
+            addr: table_gpa,
+            len: 8,
+        })?;
+        if end > ext.len() {
             return Err(PageTableError::OutOfBounds {
-                addr: table_gpa.saturating_add((idx * 8) as u64),
+                addr: table_gpa.saturating_add(byte_off as u64),
                 len: 8,
             });
         }
-        return Ok(u64::from_le_bytes(ext[off..off + 8].try_into().unwrap()));
+        return Ok(u64::from_le_bytes(ext[off..end].try_into().unwrap()));
     }
-    let off = table_gpa as usize + idx * 8;
-    if off + 8 > ram.len() {
+    let base = usize::try_from(table_gpa).map_err(|_| PageTableError::OutOfBounds {
+        addr: table_gpa,
+        len: 8,
+    })?;
+    let off = base.checked_add(byte_off).ok_or(PageTableError::OutOfBounds {
+        addr: table_gpa,
+        len: 8,
+    })?;
+    let end = off.checked_add(8).ok_or(PageTableError::OutOfBounds {
+        addr: table_gpa,
+        len: 8,
+    })?;
+    if end > ram.len() {
         return Err(PageTableError::OutOfBounds {
             addr: off as u64,
             len: 8,
         });
     }
-    Ok(u64::from_le_bytes(ram[off..off + 8].try_into().unwrap()))
+    Ok(u64::from_le_bytes(ram[off..end].try_into().unwrap()))
 }
 
 fn write_entry_ext(
@@ -473,25 +577,54 @@ fn write_entry_ext(
     idx: usize,
     val: u64,
 ) -> Result<(), PageTableError> {
+    if idx >= 512 {
+        return Err(PageTableError::OutOfBounds {
+            addr: table_gpa,
+            len: 8,
+        });
+    }
+    let byte_off = idx * 8;
     if ext_base != 0 && table_gpa >= ext_base {
-        let off = (table_gpa - ext_base) as usize + idx * 8;
-        if off + 8 > ext.len() {
+        let rel = usize::try_from(table_gpa - ext_base).map_err(|_| PageTableError::OutOfBounds {
+            addr: table_gpa,
+            len: 8,
+        })?;
+        let off = rel.checked_add(byte_off).ok_or(PageTableError::OutOfBounds {
+            addr: table_gpa,
+            len: 8,
+        })?;
+        let end = off.checked_add(8).ok_or(PageTableError::OutOfBounds {
+            addr: table_gpa,
+            len: 8,
+        })?;
+        if end > ext.len() {
             return Err(PageTableError::OutOfBounds {
-                addr: table_gpa.saturating_add((idx * 8) as u64),
+                addr: table_gpa.saturating_add(byte_off as u64),
                 len: 8,
             });
         }
-        ext[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        ext[off..end].copy_from_slice(&val.to_le_bytes());
         return Ok(());
     }
-    let off = table_gpa as usize + idx * 8;
-    if off + 8 > ram.len() {
+    let base = usize::try_from(table_gpa).map_err(|_| PageTableError::OutOfBounds {
+        addr: table_gpa,
+        len: 8,
+    })?;
+    let off = base.checked_add(byte_off).ok_or(PageTableError::OutOfBounds {
+        addr: table_gpa,
+        len: 8,
+    })?;
+    let end = off.checked_add(8).ok_or(PageTableError::OutOfBounds {
+        addr: table_gpa,
+        len: 8,
+    })?;
+    if end > ram.len() {
         return Err(PageTableError::OutOfBounds {
             addr: off as u64,
             len: 8,
         });
     }
-    ram[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    ram[off..end].copy_from_slice(&val.to_le_bytes());
     Ok(())
 }
 
@@ -709,5 +842,46 @@ mod tests {
             .unmap_page_check_tlb_ext(&mut ram, &mut ext, 300 * 0x0020_0000)
             .unwrap());
         assert_eq!(mgr.lookup_page_ext(&ram, &ext, 300 * 0x0020_0000), None);
+    }
+
+    #[test]
+    fn rejects_non_canonical_va_below_user_min_and_oob_pa() {
+        let mut ram = vec![0u8; 2 * 1024 * 1024];
+        let mut mgr = PageTableManager::init(&mut ram).unwrap();
+
+        // Non-canonical VA (hole between 0x0000_8000_0000_0000 and 0xFFFF_7FFF_FFFF_FFFF).
+        let non_canon = 0x0000_8000_0000_0000u64;
+        assert!(!is_canonical_va(non_canon));
+        assert!(matches!(
+            mgr.map_page(&mut ram, non_canon, 0x0010_0000, PagePerms::USER_RW),
+            Err(PageTableError::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            mgr.unmap_page(&mut ram, non_canon),
+            Err(PageTableError::OutOfBounds { .. })
+        ));
+        assert_eq!(mgr.lookup_page(&ram, non_canon), None);
+
+        // User mapping below USER_MIN_ADDR (0x100000) or in upper canonical half must be rejected.
+        assert!(matches!(
+            mgr.map_page(&mut ram, 0x000f_f000, 0x0010_0000, PagePerms::USER_RW),
+            Err(PageTableError::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            mgr.map_page(
+                &mut ram,
+                0xFFFF_8000_0010_0000,
+                0x0010_0000,
+                PagePerms::USER_RW
+            ),
+            Err(PageTableError::OutOfBounds { .. })
+        ));
+
+        // Physical address exceeding 52-bit PTE_ADDR_MASK must be rejected.
+        let oob_pa = 1u64 << 52;
+        assert!(matches!(
+            mgr.map_page(&mut ram, 0x0020_0000, oob_pa, PagePerms::USER_RW),
+            Err(PageTableError::OutOfBounds { .. })
+        ));
     }
 }

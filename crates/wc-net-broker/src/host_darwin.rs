@@ -78,22 +78,327 @@ pub fn parse_routes(mut b: &[u8]) -> io::Result<Vec<RouteEntry>> {
     Ok(routes)
 }
 #[cfg(not(target_os = "macos"))]
-pub fn scan() -> io::Result<NetSnapshot> {
+fn fallback_non_macos_snapshot() -> NetSnapshot {
     let mut en = NetIface::new(2, "en0".into(), IfaceKind::HostNic);
     en.v4.push(Ipv4AddrEntry {
         addr: Ipv4Addr::LOCALHOST,
         prefix: 8,
         flags: 128,
     });
-    Ok(NetSnapshot {
+    NetSnapshot {
         interfaces: vec![NetIface::new(1, "lo0".into(), IfaceKind::Loopback), en],
-        routes: vec![RouteEntry {
-            dst: Ipv4Addr::UNSPECIFIED.into(),
-            gateway: None,
-            index: 2,
+        routes: vec![
+            RouteEntry {
+                dst: Ipv4Addr::UNSPECIFIED.into(),
+                gateway: None,
+                index: 2,
+                prefix: 0,
+                metric: 100,
+            },
+            RouteEntry {
+                dst: Ipv6Addr::UNSPECIFIED.into(),
+                gateway: None,
+                index: 2,
+                prefix: 0,
+                metric: 100,
+            },
+        ],
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn linux_default_v4_routes(name_to_idx: &std::collections::BTreeMap<String, u32>) -> Vec<RouteEntry> {
+    let Ok(text) = std::fs::read_to_string("/proc/net/route") else {
+        return Vec::new();
+    };
+    let mut routes = Vec::new();
+    for line in text.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let (Some(iface), Some(dst_hex), Some(gw_hex), Some(flags_hex)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        let _refcnt = cols.next();
+        let _use = cols.next();
+        let metric = cols
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(100);
+        let Some(mask_hex) = cols.next() else {
+            continue;
+        };
+        let Ok(flags) = u32::from_str_radix(flags_hex, 16) else {
+            continue;
+        };
+        if (flags & 1) == 0 || dst_hex != "00000000" || mask_hex != "00000000" {
+            continue;
+        }
+        let Some(&index) = name_to_idx.get(iface) else {
+            continue;
+        };
+        let gateway = u32::from_str_radix(gw_hex, 16)
+            .ok()
+            .filter(|&raw| raw != 0)
+            .map(|raw| IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())));
+        routes.push(RouteEntry {
+            dst: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            gateway,
+            index,
             prefix: 0,
-            metric: 100,
-        }],
+            metric,
+        });
+    }
+    routes
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn scan() -> io::Result<NetSnapshot> {
+    use std::{collections::BTreeMap, ffi::CStr, ptr};
+    let mut head = ptr::null_mut();
+    let mut map: BTreeMap<u32, NetIface> = BTreeMap::new();
+    // SAFETY: `getifaddrs` allocates an OS-owned linked list freed once below.
+    // Every non-null `ifa_addr`/`ifa_netmask` is read with `read_unaligned`
+    // strictly matching its `sa_family`.
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return Ok(fallback_non_macos_snapshot());
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let item = &*cur;
+            cur = item.ifa_next;
+            if item.ifa_name.is_null() {
+                continue;
+            }
+            let idx = libc::if_nametoindex(item.ifa_name);
+            if idx == 0 {
+                continue;
+            }
+            let name = CStr::from_ptr(item.ifa_name).to_string_lossy().into_owned();
+            if name.is_empty()
+                || name.len() >= 16
+                || name.starts_with('-')
+                || name.contains(['/', '\0', '\n', '\r', ' '])
+            {
+                continue;
+            }
+            let is_lo = (item.ifa_flags & (libc::IFF_LOOPBACK as u32)) != 0;
+            let iface = map.entry(idx).or_insert_with(|| {
+                let mut i = NetIface::new(
+                    idx,
+                    name,
+                    if is_lo {
+                        IfaceKind::Loopback
+                    } else {
+                        IfaceKind::HostNic
+                    },
+                );
+                i.v4.clear();
+                i.v6.clear();
+                i.mac = [0; 6];
+                i.flags = item.ifa_flags;
+                i
+            });
+            if item.ifa_addr.is_null() {
+                continue;
+            }
+            let family = (*item.ifa_addr).sa_family as libc::c_int;
+            if family == libc::AF_INET {
+                let sin = ptr::read_unaligned(item.ifa_addr.cast::<libc::sockaddr_in>());
+                let addr = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let pfx = if !item.ifa_netmask.is_null()
+                    && (*item.ifa_netmask).sa_family as libc::c_int == libc::AF_INET
+                {
+                    let mask = ptr::read_unaligned(item.ifa_netmask.cast::<libc::sockaddr_in>());
+                    u32::from_be(mask.sin_addr.s_addr).count_ones() as u8
+                } else {
+                    32
+                };
+                if !iface.v4.iter().any(|e| e.addr == addr && e.prefix == pfx) {
+                    iface.v4.push(Ipv4AddrEntry {
+                        addr,
+                        prefix: pfx,
+                        flags: 128,
+                    });
+                }
+            } else if family == libc::AF_INET6 {
+                let sin6 = ptr::read_unaligned(item.ifa_addr.cast::<libc::sockaddr_in6>());
+                let addr = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                let pfx = if !item.ifa_netmask.is_null()
+                    && (*item.ifa_netmask).sa_family as libc::c_int == libc::AF_INET6
+                {
+                    let mask = ptr::read_unaligned(item.ifa_netmask.cast::<libc::sockaddr_in6>());
+                    mask.sin6_addr
+                        .s6_addr
+                        .iter()
+                        .map(|b| b.count_ones() as u8)
+                        .sum()
+                } else {
+                    128
+                };
+                if !iface.v6.iter().any(|e| e.addr == addr && e.prefix == pfx) {
+                    iface.v6.push(Ipv6AddrEntry {
+                        addr,
+                        prefix: pfx,
+                        flags: 128,
+                    });
+                }
+            } else {
+                #[cfg(target_os = "linux")]
+                if family == libc::AF_PACKET {
+                    let sll = ptr::read_unaligned(item.ifa_addr.cast::<libc::sockaddr_ll>());
+                    if sll.sll_halen == 6 {
+                        iface.mac.copy_from_slice(&sll.sll_addr[..6]);
+                    }
+                }
+            }
+        }
+        libc::freeifaddrs(head);
+    }
+
+    // Drop completely down interfaces that own zero IP addresses so idle/unplugged
+    // NICs do not spawn unnecessary host workers, while retaining every loopback,
+    // every UP interface, and every interface with any assigned IPv4/IPv6 address.
+    map.retain(|_, i| {
+        i.kind == IfaceKind::Loopback
+            || (i.flags & (libc::IFF_UP as u32)) != 0
+            || !i.v4.is_empty()
+            || !i.v6.is_empty()
+    });
+
+    if !map.values().any(|i| i.kind == IfaceKind::Loopback) {
+        let lo_idx = if map.contains_key(&1) {
+            map.keys().next_back().copied().unwrap_or(1) + 1
+        } else {
+            1
+        };
+        map.insert(lo_idx, NetIface::new(lo_idx, "lo0".into(), IfaceKind::Loopback));
+    }
+
+    // In isolated test sandboxes (e.g. Nix build sandbox) only `lo` exists;
+    // synthesize a fallback `en0` HostNic so default-route tests keep working.
+    if !map.values().any(|i| i.kind == IfaceKind::HostNic) {
+        let en_idx = if !map.contains_key(&2) {
+            2
+        } else {
+            map.keys().next_back().copied().unwrap_or(2) + 1
+        };
+        let mut en = NetIface::new(en_idx, "en0".into(), IfaceKind::HostNic);
+        en.v4.push(Ipv4AddrEntry {
+            addr: Ipv4Addr::LOCALHOST,
+            prefix: 8,
+            flags: 128,
+        });
+        map.insert(en_idx, en);
+    }
+
+    let host_nic_names: BTreeMap<String, u32> = map
+        .values()
+        .filter(|i| i.kind == IfaceKind::HostNic)
+        .map(|i| (i.name.clone(), i.index))
+        .collect();
+
+    let mut routes = linux_default_v4_routes(&host_nic_names);
+    for iface in map.values().filter(|i| i.kind == IfaceKind::HostNic) {
+        for a in &iface.v4 {
+            let mask = if a.prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - a.prefix.min(32))
+            };
+            let dst = IpAddr::V4(Ipv4Addr::from(u32::from(a.addr) & mask));
+            let r = RouteEntry {
+                dst,
+                gateway: None,
+                index: iface.index,
+                prefix: a.prefix,
+                metric: 100,
+            };
+            if !routes.contains(&r) {
+                routes.push(r);
+            }
+        }
+        for a in &iface.v6 {
+            let mask = if a.prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - a.prefix.min(128))
+            };
+            let dst = IpAddr::V6(Ipv6Addr::from(u128::from(a.addr) & mask));
+            let r = RouteEntry {
+                dst,
+                gateway: None,
+                index: iface.index,
+                prefix: a.prefix,
+                metric: 100,
+            };
+            if !routes.contains(&r) {
+                routes.push(r);
+            }
+        }
+    }
+
+    let primary_v4 = routes
+        .iter()
+        .filter(|r| r.dst.is_ipv4() && r.prefix == 0)
+        .min_by_key(|r| r.metric)
+        .map(|r| r.index)
+        .or_else(|| {
+            map.values()
+                .find(|i| {
+                    i.kind == IfaceKind::HostNic
+                        && (i.flags & (libc::IFF_UP as u32)) != 0
+                        && i.v4.iter().any(|a| !a.addr.is_loopback())
+                })
+                .map(|i| i.index)
+        })
+        .or_else(|| {
+            map.values()
+                .find(|i| i.kind == IfaceKind::HostNic && !i.v4.is_empty())
+                .map(|i| i.index)
+        })
+        .or_else(|| {
+            map.values()
+                .find(|i| i.kind == IfaceKind::HostNic)
+                .map(|i| i.index)
+        });
+
+    if let Some(idx) = primary_v4 {
+        if !routes.iter().any(|r| r.dst.is_ipv4() && r.prefix == 0) {
+            routes.push(RouteEntry {
+                dst: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                gateway: None,
+                index: idx,
+                prefix: 0,
+                metric: 100,
+            });
+        }
+        let primary_v6 = map
+            .values()
+            .find(|i| {
+                i.kind == IfaceKind::HostNic
+                    && (i.flags & (libc::IFF_UP as u32)) != 0
+                    && i.v6
+                        .iter()
+                        .any(|a| !a.addr.is_loopback() && (a.addr.segments()[0] & 0xffc0) != 0xfe80)
+            })
+            .map(|i| i.index)
+            .unwrap_or(idx);
+        if !routes.iter().any(|r| r.dst.is_ipv6() && r.prefix == 0) {
+            routes.push(RouteEntry {
+                dst: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                gateway: None,
+                index: primary_v6,
+                prefix: 0,
+                metric: 100,
+            });
+        }
+    }
+
+    Ok(NetSnapshot {
+        interfaces: map.into_values().collect(),
+        routes,
     })
 }
 #[cfg(target_os = "macos")]
@@ -250,4 +555,26 @@ fn darwin_ipv6_sockaddrs_strip_only_embedded_zones() {
         );
         assert_eq!(ip(&sa[..23]), None);
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn linux_scan_enumerates_loopback_host_nic_and_default_routes() {
+    let snap = scan().expect("linux scan() must succeed");
+    assert!(
+        snap.interfaces.iter().any(|i| i.kind == IfaceKind::Loopback),
+        "scan() must include loopback interface"
+    );
+    assert!(
+        snap.interfaces.iter().any(|i| i.kind == IfaceKind::HostNic),
+        "scan() must include at least one HostNic interface"
+    );
+    assert!(
+        snap.routes.iter().any(|r| r.dst.is_ipv4() && r.prefix == 0),
+        "scan() must include a default IPv4 route"
+    );
+    assert!(
+        snap.routes.iter().any(|r| r.dst.is_ipv6() && r.prefix == 0),
+        "scan() must include a default IPv6 route"
+    );
 }

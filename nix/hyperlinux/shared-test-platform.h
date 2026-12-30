@@ -34,7 +34,7 @@ static int hv_vm_map(void *b,uint64_t p,uint64_t n,int f) { (void)b;(void)p;(voi
 static void hl_wc_seal_untrack(int fd,uint64_t id) { (void)fd;(void)id; }
 static void wc_hl_prime_release(void *p) { (void)p; }
 static void wc_hl_backing_release(wc_hl_backing *p) { assert(!munmap(p->base,p->len)); free(p);released++; }
-static int hl_shm_ipa_busy(uint64_t p,uint64_t n) { (void)p;(void)n;return 0; }
+static inline int hl_shm_ipa_busy(uint64_t p,uint64_t n) { (void)p;(void)n;return 0; }
 static int guest_map_shared_pages(guest_t *g,uint64_t a,uint64_t n,uint64_t p,int f) { (void)g;(void)a;(void)n;(void)p;(void)f;return 0; }
 static void guest_region_remove(guest_t *g,uint64_t a,uint64_t b) { (void)g;(void)a;(void)b; }
 static void guest_region_set_prot(guest_t *g,uint64_t a,uint64_t b,int p) { (void)g;(void)a;(void)b;(void)p; }

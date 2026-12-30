@@ -88,6 +88,15 @@ int main(void) {
         printf("%s %-28s want=%s got=%s\n", ok ? "PASS" : "FAIL", r->name,
                hl_hvmap_reason(r->want), hl_hvmap_reason(got));
     }
+    /* Audit #6: NULL entry rejected safely instead of dereferencing NULL. */
+    {
+        hl_hvmap_verdict got = hl_hvmap_classify(NULL, R, G);
+        int ok = got == HL_HVMAP_QUERY_FAILED;
+        failed += !ok;
+        n++;
+        printf("%s %-28s want=%s got=%s\n", ok ? "PASS" : "FAIL", "null entry",
+               hl_hvmap_reason(HL_HVMAP_QUERY_FAILED), hl_hvmap_reason(got));
+    }
     printf("HVMAP CLASSIFY %s %d/%d\n", failed ? "FAIL" : "ALL PASS", n - failed, n);
     return failed != 0;
 }

@@ -50,6 +50,7 @@ pub struct HlRunOptions {
     pub audio_backend: Option<String>,
     pub gdb_port: Option<u16>,
     pub gdb_stop_on_entry: bool,
+    pub allow_wayland: bool,
     pub ram_mb: u64,
     pub show_stats: bool,
     pub extra_env: Vec<String>,
@@ -77,7 +78,8 @@ impl Default for HlRunOptions {
             audio_backend: None,
             gdb_port: None,
             gdb_stop_on_entry: false,
-            ram_mb: 512,
+            allow_wayland: false,
+            ram_mb: 2048,
             show_stats: false,
             extra_env: Vec::new(),
             guest_cmd: Vec::new(),
@@ -286,6 +288,7 @@ pub fn parse_hl_args(
             "--app-profile" => opts.app_profile = true,
             "--no-host-exec" => opts.no_host_exec = true,
             "--gdb-stop-on-entry" => opts.gdb_stop_on_entry = true,
+            "--allow-wayland" => opts.allow_wayland = true,
             "--stats" => opts.show_stats = true,
             "--sysroot" => {
                 let v = take_val(&mut i, "--sysroot")?;
@@ -456,6 +459,37 @@ impl HlRunOptions {
             cfg.allow_container_bpf_keyring = true;
             cfg.no_net = false;
             cfg.virt_net = Some(VirtNetContext::default_isolated());
+            cfg.fuse_broker = Some(std::sync::Arc::new(crate::FuseBroker::new()));
+            let has_wayland_env = std::env::var_os("WAYLAND_DISPLAY")
+                .is_some_and(|v| !v.is_empty())
+                || self
+                    .extra_env
+                    .iter()
+                    .any(|e| e.starts_with("WAYLAND_DISPLAY=") && e.len() > "WAYLAND_DISPLAY=".len());
+            let xdg_rt = std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let has_wayland_bind = self.binds.iter().any(|b| {
+                let g = b.guest_path.to_string_lossy();
+                if g == "/run/waycompose-host"
+                    || g.starts_with("/run/waycompose-host/")
+                    || g.starts_with("/run/user/")
+                    || xdg_rt.as_ref().is_some_and(|rt| b.guest_path == *rt)
+                {
+                    return true;
+                }
+                if let Ok(rd) = std::fs::read_dir(&b.host_path) {
+                    for entry in rd.flatten() {
+                        if entry.file_name().to_string_lossy().starts_with("wayland-") {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            if self.allow_wayland || has_wayland_env || has_wayland_bind {
+                cfg.allow_wayland = true;
+            }
             if let Ok(prime_sock) = std::env::var("WC_HL_PRIME") {
                 if !prime_sock.is_empty() {
                     cfg.allow_drm_virtual = true;
@@ -568,7 +602,8 @@ HyperLinux drop-in options:
   --guest-cwd <path>          Initial guest working directory
   -t, --timeout <secs>        Wall-clock timeout in seconds
   --isolated                  Enable strict sandbox + --no-host-exec
-  --ram-mb <N>                Guest RAM size in MiB (default: 512)
+  --allow-wayland             Allow Wayland socket access inside hl mode
+  --ram-mb <N>                Guest RAM size in MiB (default: 2048)
   --stats                     Print telemetry to stderr
   -v, --verbose               Verbose diagnostics
   -V, --version               Print version
@@ -801,5 +836,37 @@ mod tests {
         let iso_cfg = iso_opts.to_sandbox_config();
         assert_eq!(iso_cfg.guest_uid, None);
         assert_eq!(iso_cfg.guest_gid, None);
+        assert!(iso_cfg.fuse_broker.is_none());
+        assert!(!iso_cfg.allow_wayland);
+    }
+
+    #[test]
+    fn hl_milestone5r_default_ram_fuse_broker_and_wayland_bind_policy() {
+        // H2-10: Default hl RAM size is 2048 MiB (1024 MiB low window + 1024 MiB sparse pool)
+        // so large PIE binaries like Chromium 155 load without StackCollision.
+        let args: Vec<String> = [
+            "--sysroot",
+            "/nix/rootfs",
+            "--bind",
+            "/tmp/wl:/run/waycompose-host:rw",
+            "/bin/wayland-info",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let HlInvocation::Run(opts) = parse_hl_args(&args, |_| None).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(opts.ram_mb, 2048);
+        let cfg = opts.to_sandbox_config();
+        assert_eq!(cfg.ram_size, 2048 * 1024 * 1024);
+        // H2-13: Non-isolated hl mode attaches the in-VMM FUSE broker and allows bound Wayland sockets.
+        assert!(cfg.fuse_broker.is_some());
+        assert!(cfg.allow_wayland);
+
+        // Strict `--isolated` and `SandboxConfig::sandbox` keep default-deny untouched.
+        let strict = SandboxConfig::sandbox(PathBuf::from("/nix/rootfs"));
+        assert!(!strict.allow_wayland);
+        assert!(strict.fuse_broker.is_none());
     }
 }

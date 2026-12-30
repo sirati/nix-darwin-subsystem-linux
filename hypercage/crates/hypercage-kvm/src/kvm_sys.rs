@@ -11,6 +11,10 @@ pub const KVM_CHECK_EXTENSION: u64 = 0xAE03;
 pub const KVM_GET_VCPU_MMAP_SIZE: u64 = 0xAE04;
 pub const KVM_GET_SUPPORTED_CPUID: u64 = 0xC008_AE05;
 
+pub const KVM_CAP_MP_STATE: u64 = 14;
+pub const KVM_CAP_VCPU_EVENTS: u64 = 41;
+pub const KVM_CAP_DEBUGREGS: u64 = 50;
+pub const KVM_CAP_XSAVE: u64 = 55;
 pub const KVM_CAP_XCRS: u64 = 56;
 pub const KVM_CAP_SYNC_REGS: u64 = 74;
 pub const KVM_SYNC_X86_REGS: u64 = 1 << 0;
@@ -23,10 +27,16 @@ pub const KVM_GET_SREGS: u64 = 0x8138_AE83;
 pub const KVM_SET_SREGS: u64 = 0x4138_AE84;
 pub const KVM_GET_MSRS: u64 = 0xC008_AE88;
 pub const KVM_SET_MSRS: u64 = 0x4008_AE89;
+pub const KVM_SET_FPU: u64 = 0x41A0_AE8D;
 pub const KVM_SET_CPUID2: u64 = 0x4008_AE90;
+pub const KVM_SET_MP_STATE: u64 = 0x4004_AE99;
+pub const KVM_SET_VCPU_EVENTS: u64 = 0x4040_AEA0;
+pub const KVM_SET_DEBUGREGS: u64 = 0x4080_AEA2;
 pub const KVM_GET_TSC_KHZ: u64 = 0xAEA3;
+pub const KVM_SET_XSAVE: u64 = 0x5000_AEA5;
 pub const KVM_GET_XCRS: u64 = 0x8188_AEA6;
 pub const KVM_SET_XCRS: u64 = 0x4188_AEA7;
+pub const KVM_MP_STATE_RUNNABLE: u32 = 0;
 
 pub const XCR_XFEATURE_ENABLED_MASK: u32 = 0;
 pub const CR4_OSXSAVE: u64 = 1 << 18;
@@ -50,6 +60,10 @@ pub const MSR_STAR: u32 = 0xC000_0081;
 pub const MSR_LSTAR: u32 = 0xC000_0082;
 pub const MSR_CSTAR: u32 = 0xC000_0083;
 pub const MSR_FMASK: u32 = 0xC000_0084;
+pub const MSR_FS_BASE: u32 = 0xC000_0100;
+pub const MSR_GS_BASE: u32 = 0xC000_0101;
+pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+pub const MSR_TSC_AUX: u32 = 0xC000_0103;
 
 // mmap constants.
 pub const PROT_READ: i32 = 1;
@@ -263,11 +277,108 @@ pub struct KvmXcrs {
     pub padding: [u64; 16],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvmFpu {
+    pub fpr: [[u8; 16]; 8],
+    pub fcw: u16,
+    pub fsw: u16,
+    pub ftwx: u8,
+    pub pad1: u8,
+    pub last_opcode: u16,
+    pub last_ip: u64,
+    pub last_dp: u64,
+    pub xmm: [[u8; 16]; 16],
+    pub mxcsr: u32,
+    pub pad2: u32,
+}
+
+impl KvmFpu {
+    /// Clean architectural x86_64 FPU/SSE reset state (`FCW=0x037F`, `MXCSR=0x1F80`,
+    /// all x87/XMM registers zeroed).
+    pub const fn clean_reset() -> Self {
+        Self {
+            fpr: [[0u8; 16]; 8],
+            fcw: 0x037F,
+            fsw: 0,
+            ftwx: 0,
+            pad1: 0,
+            last_opcode: 0,
+            last_ip: 0,
+            last_dp: 0,
+            xmm: [[0u8; 16]; 16],
+            mxcsr: 0x1F80,
+            pad2: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvmXsave {
+    pub region: [u32; 1024],
+}
+
+impl KvmXsave {
+    /// Clean architectural x86_64 XSAVE reset state: legacy FXSAVE header initialized
+    /// (`FCW=0x037F`, `MXCSR=0x1F80`), `XSTATE_BV=0`, and all XMM/YMM/ZMM/x87 state zeroed.
+    pub fn clean_reset() -> Self {
+        let mut x = Self {
+            region: [0u32; 1024],
+        };
+        // Legacy FXSAVE layout: bytes 0..2 = FCW (0x037F), bytes 24..28 = MXCSR (0x1F80).
+        x.region[0] = 0x037F;
+        x.region[6] = 0x1F80;
+        x
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct KvmDebugregs {
+    pub db: [u64; 4],
+    pub dr6: u64,
+    pub dr7: u64,
+    pub flags: u64,
+    pub reserved: [u64; 9],
+}
+
+impl KvmDebugregs {
+    /// Clean architectural x86_64 debug register reset state (`DR0..DR3 = 0`,
+    /// `DR6 = 0xFFFF_0FF0`, `DR7 = 0x0400`).
+    pub const fn clean_reset() -> Self {
+        Self {
+            db: [0; 4],
+            dr6: 0xFFFF_0FF0,
+            dr7: 0x0400,
+            flags: 0,
+            reserved: [0; 9],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KvmVcpuEvents {
+    pub raw: [u64; 8],
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KvmMpState {
+    pub mp_state: u32,
+}
+
 const _: () = {
     assert!(std::mem::size_of::<KvmUserspaceMemoryRegion>() == 32);
     assert!(std::mem::size_of::<KvmRegs>() == 144);
     assert!(std::mem::size_of::<KvmSregs>() == 312);
     assert!(std::mem::size_of::<KvmXcrs>() == 392);
+    assert!(std::mem::size_of::<KvmFpu>() == 416);
+    assert!(std::mem::size_of::<KvmXsave>() == 4096);
+    assert!(std::mem::size_of::<KvmDebugregs>() == 128);
+    assert!(std::mem::size_of::<KvmVcpuEvents>() == 64);
+    assert!(std::mem::size_of::<KvmMpState>() == 4);
     assert!(std::mem::offset_of!(KvmRun, kvm_valid_regs) == 288);
     assert!(std::mem::offset_of!(KvmRun, kvm_dirty_regs) == 296);
     assert!(std::mem::offset_of!(KvmRun, s) == 304);

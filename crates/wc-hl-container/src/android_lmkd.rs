@@ -45,7 +45,8 @@ pub const LMK_STAT_STATECHANGED: i32 = 9;
 const MAX_TARGETS: usize = 6;
 const MAX_PROC_TYPE: i32 = 2; // PROC_TYPE_FIRST=0, PROC_TYPE_APP=1, PROC_TYPE_SERVICE=2
 const MAX_IN_BUF_BYTES: usize = 65536;
-const MAX_CLIENTS: usize = 1024;
+const MAX_OUT_BUF_BYTES: usize = 256 * 1024;
+const MAX_CLIENTS: usize = 256;
 
 #[inline]
 fn read_i32_be(buf: &[u8], word_idx: usize) -> i32 {
@@ -59,67 +60,78 @@ fn push_reply(out: &mut Vec<u8>, cmd: i32, value: i32) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
-/// Check whether `slice` can be completely parsed as one or more known LMKD commands.
-/// Used to disambiguate variable-length `LMK_TARGET` and optional-5th-word `LMK_PROCPRIO`
-/// when multiple commands coalesce inside a `SOCK_STREAM` read.
-fn can_parse_known_stream(slice: &[u8]) -> bool {
-    if slice.is_empty() {
-        return true;
-    }
-    if !slice.len().is_multiple_of(4) {
+#[inline]
+fn procprio_fields_plausible(rem: &[u8], rem_words: usize) -> bool {
+    if rem_words >= 2 && read_i32_be(rem, 1) <= 0 {
         return false;
     }
-    let mut off = 0usize;
-    while off < slice.len() {
-        let rem = &slice[off..];
-        let cmd = read_i32_be(rem, 0);
-        match cmd {
-            LMK_PROCPURGE | LMK_UPDATE_PROPS => off += 4,
-            LMK_PROCREMOVE | LMK_SUBSCRIBE => {
-                if rem.len() < 8 {
-                    return false;
-                }
-                off += 8;
-            }
-            LMK_GETKILLCNT => {
-                if rem.len() < 12 {
-                    return false;
-                }
-                off += 12;
-            }
-            LMK_PROCPRIO => {
-                if rem.len() < 16 {
-                    return false;
-                }
-                if rem.len() >= 20 {
-                    let w4 = read_i32_be(rem, 4);
-                    if rem.len() == 20 && (0..=MAX_PROC_TYPE).contains(&w4) {
-                        off += 20;
-                    } else if can_parse_known_stream(&rem[16..]) {
-                        return true;
-                    } else {
-                        return (0..=MAX_PROC_TYPE).contains(&w4)
-                            && can_parse_known_stream(&rem[20..]);
-                    }
-                } else {
-                    off += 16;
-                }
-            }
-            LMK_TARGET => {
-                let Some(consumed) = parse_target_len(rem) else {
-                    return false;
-                };
-                off += consumed;
-            }
-            _ => return false,
-        }
+    if rem_words >= 3 && read_i32_be(rem, 2) < 0 {
+        return false;
+    }
+    if rem_words >= 4 && !(-1000..=1001).contains(&read_i32_be(rem, 3)) {
+        return false;
     }
     true
 }
 
-/// Determine the byte length of an `LMK_TARGET` packet at the start of `buf`,
-/// returning `None` if fewer than 12 bytes (command + 1 pair) are available.
-fn parse_target_len(buf: &[u8]) -> Option<usize> {
+/// Build an O(N) bottom-up DP table over the 4-byte-aligned prefix of `slice`.
+/// `dp[w]` is true iff `&slice[w * 4..]` parses as zero or more complete known
+/// LMKD commands, optionally followed by a valid incomplete tail command when
+/// `allow_partial_tail` is true (e.g. a 4,096-byte chunk boundary or an active
+/// 5-word `LMK_PROCPRIO` stream).
+fn build_lmkd_dp(slice: &[u8], allow_partial_tail: bool) -> Vec<bool> {
+    let total_words = slice.len() / 4;
+    let mut dp = vec![false; total_words + 1];
+    dp[total_words] = true;
+
+    for w in (0..total_words).rev() {
+        let rem_words = total_words - w;
+        let rem = &slice[w * 4..];
+        let cmd = read_i32_be(rem, 0);
+        dp[w] = match cmd {
+            LMK_PROCPURGE | LMK_UPDATE_PROPS => dp[w + 1],
+            LMK_PROCREMOVE | LMK_SUBSCRIBE => {
+                if rem_words < 2 {
+                    allow_partial_tail
+                } else {
+                    dp[w + 2]
+                }
+            }
+            LMK_GETKILLCNT => {
+                if rem_words < 3 {
+                    allow_partial_tail
+                } else {
+                    dp[w + 3]
+                }
+            }
+            LMK_PROCPRIO => {
+                if !procprio_fields_plausible(rem, rem_words) {
+                    false
+                } else if rem_words < 4 {
+                    allow_partial_tail
+                } else if rem_words == 4 {
+                    true
+                } else {
+                    let w4 = read_i32_be(rem, 4);
+                    ((0..=MAX_PROC_TYPE).contains(&w4) && dp[w + 5]) || dp[w + 4]
+                }
+            }
+            LMK_TARGET => {
+                if rem_words < 3 {
+                    allow_partial_tail
+                } else if let Some(consumed) = parse_target_len_with_dp(rem, &dp[w..]) {
+                    dp[w + consumed / 4]
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+    }
+    dp
+}
+
+fn parse_target_len_with_dp(buf: &[u8], dp_from_here: &[bool]) -> Option<usize> {
     if buf.len() < 12 {
         return None;
     }
@@ -128,21 +140,16 @@ fn parse_target_len(buf: &[u8]) -> Option<usize> {
     let mut prev_minfree = read_i32_be(buf, 1);
 
     while pairs < max_pairs {
-        let next_off = 4 + pairs * 8;
-        let next_minfree = read_i32_be(buf, 1 + pairs * 2);
-        let next_adj = read_i32_be(buf, 2 + pairs * 2);
+        let next_word = 1 + pairs * 2;
+        let next_minfree = read_i32_be(buf, next_word);
+        let next_adj = read_i32_be(buf, next_word + 1);
+        let tail_ok = dp_from_here.get(next_word).copied().unwrap_or(false);
 
-        // If the remaining bytes starting at `next_off` parse cleanly as known
-        // subsequent commands AND the next word doesn't look like a continuing
-        // `(minfree, oom_adj)` pair (e.g. a small command ID < previous minfree,
-        // or out-of-range adj), end `LMK_TARGET` here.
         let looks_like_pair = next_minfree >= prev_minfree && (-1000..=1001).contains(&next_adj);
-        if !looks_like_pair && can_parse_known_stream(&buf[next_off..]) {
+        if !looks_like_pair && tail_ok {
             break;
         }
-        // Also handle trailing single-word commands like `LMK_UPDATE_PROPS` (4 bytes)
-        // or `LMK_GETKILLCNT` (12 bytes) when total length isn't `4 + 8*k`.
-        if !(buf.len() - 4).is_multiple_of(8) && can_parse_known_stream(&buf[next_off..]) {
+        if !(buf.len() - 4).is_multiple_of(8) && tail_ok {
             break;
         }
         prev_minfree = next_minfree;
@@ -154,73 +161,108 @@ fn parse_target_len(buf: &[u8]) -> Option<usize> {
 /// Parse complete big-endian LMKD commands from `in_buf`, draining consumed bytes
 /// and appending any required 8-byte replies to `out_buf`.
 ///
-/// Unknown commands are discarded safely without closing the client connection.
+/// Runs in O(N) time with a single DP pass per call and preserves framing
+/// across arbitrary chunk boundaries (including 5-word `LMK_PROCPRIO` records
+/// split across 4,096-byte reads).
 pub fn process_lmkd_bytes(in_buf: &mut Vec<u8>, out_buf: &mut Vec<u8>) {
-    let mut off = 0usize;
-    while in_buf.len() - off >= 4 {
+    let mut saw_5word = false;
+    process_lmkd_bytes_with_state(in_buf, out_buf, &mut saw_5word, true);
+}
+
+fn process_lmkd_bytes_with_state(
+    in_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    saw_5word_procprio: &mut bool,
+    eof: bool,
+) {
+    let total_words = in_buf.len() / 4;
+    if total_words == 0 {
+        return;
+    }
+    let dp_exact = build_lmkd_dp(in_buf, false);
+    let dp_partial = if eof {
+        None
+    } else {
+        Some(build_lmkd_dp(in_buf, true))
+    };
+    let dp_for_target = dp_partial.as_deref().unwrap_or(&dp_exact);
+    let mut w = 0usize;
+    while w < total_words {
+        let off = w * 4;
         let rem = &in_buf[off..];
         let cmd = read_i32_be(rem, 0);
         match cmd {
             LMK_PROCPURGE => {
-                off += 4;
+                w += 1;
             }
             LMK_UPDATE_PROPS => {
-                off += 4;
+                w += 1;
                 push_reply(out_buf, LMK_UPDATE_PROPS, 0);
             }
             LMK_PROCREMOVE | LMK_SUBSCRIBE => {
                 if rem.len() < 8 {
                     break;
                 }
-                off += 8;
+                w += 2;
             }
             LMK_GETKILLCNT => {
                 if rem.len() < 12 {
                     break;
                 }
-                off += 12;
+                w += 3;
                 push_reply(out_buf, LMK_GETKILLCNT, 0);
             }
             LMK_PROCPRIO => {
                 if rem.len() < 16 {
                     break;
                 }
-                if rem.len() == 16 {
-                    off += 16;
-                } else if rem.len() == 20 {
-                    let w4 = read_i32_be(rem, 4);
-                    if (0..=MAX_PROC_TYPE).contains(&w4) {
-                        off += 20;
-                    } else {
-                        off += 16;
+                if rem.len() < 20 {
+                    // `LMK_PROCPRIO` has no reply. On a live stream (`!eof`),
+                    // hold a trailing 16-byte record until the next word arrives
+                    // so a split 5-word record's `ptype` is never misparsed as a
+                    // new command; a genuine 4-word client's next command (or
+                    // stream EOF) resolves the length unambiguously.
+                    if !eof || rem.len() > 16 {
+                        break;
                     }
+                    w += 4;
                 } else {
                     let w4 = read_i32_be(rem, 4);
-                    if can_parse_known_stream(&rem[16..]) {
-                        off += 16;
-                    } else if (0..=MAX_PROC_TYPE).contains(&w4)
-                        && can_parse_known_stream(&rem[20..])
-                    {
-                        off += 20;
+                    let valid_ptype = (0..=MAX_PROC_TYPE).contains(&w4);
+                    let partial_5 = dp_partial.as_deref().is_some_and(|d| d[w + 5]);
+                    let partial_4 = dp_partial.as_deref().is_some_and(|d| d[w + 4]);
+                    if valid_ptype && dp_exact[w + 5] {
+                        *saw_5word_procprio = true;
+                        w += 5;
+                    } else if dp_exact[w + 4] {
+                        w += 4;
+                    } else if valid_ptype && partial_5 {
+                        *saw_5word_procprio = true;
+                        w += 5;
+                    } else if partial_4 {
+                        w += 4;
+                    } else if valid_ptype && (*saw_5word_procprio || rem.len() == 20) {
+                        *saw_5word_procprio = true;
+                        w += 5;
                     } else {
-                        off += 16;
+                        w += 4;
                     }
                 }
             }
             LMK_TARGET => {
-                let Some(consumed) = parse_target_len(rem) else {
+                let Some(consumed) = parse_target_len_with_dp(rem, &dp_for_target[w..]) else {
                     break;
                 };
-                off += consumed;
+                w += consumed / 4;
             }
             _ => {
-                // Unknown or unsolicited command ID: discard this packet safely
-                // and keep the persistent LmkdConnection open.
-                off = in_buf.len();
-                break;
+                // Unknown or unsolicited command word: advance by one 4-byte word so
+                // valid framed commands coalesced later in the stream are preserved.
+                w += 1;
             }
         }
     }
+    let off = w * 4;
     if off > 0 {
         in_buf.drain(..off);
     }
@@ -233,6 +275,7 @@ struct LmkdClient {
     stream: UnixStream,
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
+    saw_5word_procprio: bool,
 }
 
 impl LmkdClient {
@@ -254,6 +297,7 @@ impl LmkdClient {
             stream,
             in_buf: Vec::with_capacity(128),
             out_buf: Vec::new(),
+            saw_5word_procprio: false,
         })
     }
 
@@ -309,8 +353,9 @@ impl AndroidLmkdListener {
         let _ = std::fs::remove_file(&socket_path);
 
         let listener = UnixListener::bind(&socket_path)?;
-        // Android daemons run under multiple virtual/mapped UIDs; allow connect to lmkd.
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666))?;
+        // Rootless Hyper Linux runs all Android guest processes under the same
+        // host UID; enforce owner-only 0600 permissions + same-UID peer cred.
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
 
         let wake = Arc::new(wc_unix_ipc::WakePipe::new()?);
@@ -371,18 +416,49 @@ impl AndroidLmkdListener {
                             loop {
                                 match client.stream.read(&mut read_tmp) {
                                     Ok(0) => {
+                                        if !client.in_buf.is_empty() {
+                                            process_lmkd_bytes_with_state(
+                                                &mut client.in_buf,
+                                                &mut client.out_buf,
+                                                &mut client.saw_5word_procprio,
+                                                true,
+                                            );
+                                            let _ = client.flush_out();
+                                        }
                                         alive = false;
                                         break;
                                     }
                                     Ok(n) => {
                                         client.in_buf.extend_from_slice(&read_tmp[..n]);
-                                        process_lmkd_bytes(&mut client.in_buf, &mut client.out_buf);
-                                        if !client.flush_out() {
-                                            alive = false;
-                                            break;
+                                        if client.in_buf.len() >= MAX_IN_BUF_BYTES {
+                                            process_lmkd_bytes_with_state(
+                                                &mut client.in_buf,
+                                                &mut client.out_buf,
+                                                &mut client.saw_5word_procprio,
+                                                false,
+                                            );
+                                            if !client.flush_out()
+                                                || client.out_buf.len() > MAX_OUT_BUF_BYTES
+                                            {
+                                                alive = false;
+                                                break;
+                                            }
                                         }
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                        if !client.in_buf.is_empty() {
+                                            process_lmkd_bytes_with_state(
+                                                &mut client.in_buf,
+                                                &mut client.out_buf,
+                                                &mut client.saw_5word_procprio,
+                                                false,
+                                            );
+                                            if !client.flush_out()
+                                                || client.out_buf.len() > MAX_OUT_BUF_BYTES
+                                            {
+                                                alive = false;
+                                            }
+                                        }
                                         if (revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
                                             alive = false;
                                         }
@@ -409,9 +485,13 @@ impl AndroidLmkdListener {
                         loop {
                             match listener.accept() {
                                 Ok((stream, _)) => {
+                                    if wc_unix_ipc::verify_same_uid(stream.as_fd()).is_err() {
+                                        continue;
+                                    }
                                     if clients.len() >= MAX_CLIENTS {
-                                        // Evict oldest client if somehow flooded.
-                                        clients.remove(0);
+                                        // Reject new connections at capacity; never evict an active client.
+                                        drop(stream);
+                                        continue;
                                     }
                                     if let Ok(client) = LmkdClient::new(stream) {
                                         clients.push(client);
@@ -566,7 +646,7 @@ mod tests {
         let listener = AndroidLmkdListener::spawn(sock_path.clone()).unwrap();
 
         let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o666);
+        assert_eq!(mode, 0o600);
 
         let mut client1 = UnixStream::connect(&sock_path).unwrap();
         client1
@@ -616,6 +696,205 @@ mod tests {
         // Stopping while clients are still connected exits promptly and removes the socket.
         listener.stop();
         assert!(!sock_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_procprio_stream_does_not_exponentially_backtrack() {
+        // 256 words of LMK_PROCPRIO (1) terminated by an invalid command (99)
+        // previously triggered O(2^N) recursive backtracking in can_parse_known_stream.
+        let mut words = vec![LMK_PROCPRIO; 256];
+        words.push(99);
+        let mut in_buf = pack_i32s(&words);
+        let mut out_buf = Vec::new();
+        let started = std::time::Instant::now();
+        process_lmkd_bytes(&mut in_buf, &mut out_buf);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "process_lmkd_bytes took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(in_buf.is_empty());
+        assert!(out_buf.is_empty());
+    }
+
+    #[test]
+    fn unknown_command_word_preserves_subsequent_coalesced_commands() {
+        let mut in_buf = pack_i32s(&[99, LMK_UPDATE_PROPS, 123, 456, LMK_GETKILLCNT, 0, 1000]);
+        let mut out_buf = Vec::new();
+        process_lmkd_bytes(&mut in_buf, &mut out_buf);
+        assert!(in_buf.is_empty());
+        assert_eq!(
+            out_buf,
+            pack_i32s(&[LMK_UPDATE_PROPS, 0, LMK_GETKILLCNT, 0])
+        );
+    }
+
+    #[test]
+    fn thousand_five_word_procprio_across_4096_chunks_plus_update_props() {
+        let mut stream_bytes = Vec::with_capacity(1000 * 20 + 4);
+        for i in 0..1000i32 {
+            stream_bytes.extend_from_slice(&pack_i32s(&[
+                LMK_PROCPRIO,
+                1000 + i,
+                10000 + i,
+                (i % 1000) - 500,
+                i % 3, // ptype in 0..=2 (collides with LMK_TARGET/LMK_PROCPRIO/LMK_PROCREMOVE)
+            ]));
+        }
+        stream_bytes.extend_from_slice(&pack_i32s(&[LMK_UPDATE_PROPS]));
+
+        // Feed in 4,096-byte chunks (4096 % 20 == 16) to exercise the exact chunk boundary.
+        let mut in_buf = Vec::new();
+        let mut out_buf = Vec::new();
+        let mut saw_5word = false;
+        let started = std::time::Instant::now();
+        for chunk in stream_bytes.chunks(4096) {
+            in_buf.extend_from_slice(chunk);
+            process_lmkd_bytes_with_state(&mut in_buf, &mut out_buf, &mut saw_5word, false);
+        }
+        let elapsed = started.elapsed();
+        assert!(in_buf.is_empty(), "leftover bytes: {}", in_buf.len());
+        assert_eq!(out_buf, pack_i32s(&[LMK_UPDATE_PROPS, 0]));
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "1000x 5-word LMK_PROCPRIO took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn split_first_five_word_and_four_word_procprio_preserve_framing() {
+        // 1. Fresh connection receives first 16 bytes of a 5-word LMK_PROCPRIO,
+        //    then the 5th word (ptype = 1) + LMK_UPDATE_PROPS in the next read.
+        let mut in_buf = Vec::new();
+        let mut out_buf = Vec::new();
+        let mut saw_5word = false;
+        in_buf.extend_from_slice(&pack_i32s(&[LMK_PROCPRIO, 1234, 10001, 200]));
+        process_lmkd_bytes_with_state(&mut in_buf, &mut out_buf, &mut saw_5word, false);
+        assert_eq!(in_buf.len(), 16);
+        assert!(out_buf.is_empty());
+
+        in_buf.extend_from_slice(&pack_i32s(&[1, LMK_UPDATE_PROPS]));
+        process_lmkd_bytes_with_state(&mut in_buf, &mut out_buf, &mut saw_5word, false);
+        assert!(in_buf.is_empty());
+        assert!(saw_5word);
+        assert_eq!(out_buf, pack_i32s(&[LMK_UPDATE_PROPS, 0]));
+
+        // 2. Fresh connection receives first 16 bytes of a 5-word LMK_PROCPRIO,
+        //    then ONLY word 5 (ptype = 1), then LMK_UPDATE_PROPS separately.
+        out_buf.clear();
+        saw_5word = false;
+        in_buf.extend_from_slice(&pack_i32s(&[LMK_PROCPRIO, 2000, 10002, 100]));
+        process_lmkd_bytes_with_state(&mut in_buf, &mut out_buf, &mut saw_5word, false);
+        assert_eq!(in_buf.len(), 16);
+        in_buf.extend_from_slice(&pack_i32s(&[1]));
+        process_lmkd_bytes_with_state(&mut in_buf, &mut out_buf, &mut saw_5word, false);
+        assert!(in_buf.is_empty());
+        assert!(saw_5word);
+        in_buf.extend_from_slice(&pack_i32s(&[LMK_UPDATE_PROPS]));
+        process_lmkd_bytes_with_state(&mut in_buf, &mut out_buf, &mut saw_5word, false);
+        assert!(in_buf.is_empty());
+        assert_eq!(out_buf, pack_i32s(&[LMK_UPDATE_PROPS, 0]));
+
+        // 3. Genuine 4-word LMK_PROCPRIO followed by LMK_UPDATE_PROPS in a later read.
+        out_buf.clear();
+        saw_5word = false;
+        in_buf.extend_from_slice(&pack_i32s(&[LMK_PROCPRIO, 3000, 1000, -900]));
+        process_lmkd_bytes_with_state(&mut in_buf, &mut out_buf, &mut saw_5word, false);
+        assert_eq!(in_buf.len(), 16);
+        in_buf.extend_from_slice(&pack_i32s(&[LMK_UPDATE_PROPS]));
+        process_lmkd_bytes_with_state(&mut in_buf, &mut out_buf, &mut saw_5word, false);
+        assert!(in_buf.is_empty());
+        assert!(!saw_5word);
+        assert_eq!(out_buf, pack_i32s(&[LMK_UPDATE_PROPS, 0]));
+
+        // 4. Genuine 4-word LMK_PROCPRIO followed by another 4-word LMK_PROCPRIO + LMK_GETKILLCNT.
+        out_buf.clear();
+        saw_5word = false;
+        in_buf.extend_from_slice(&pack_i32s(&[LMK_PROCPRIO, 3001, 1000, -900]));
+        process_lmkd_bytes_with_state(&mut in_buf, &mut out_buf, &mut saw_5word, false);
+        in_buf.extend_from_slice(&pack_i32s(&[LMK_PROCPRIO, 2, 1000, 0]));
+        process_lmkd_bytes_with_state(&mut in_buf, &mut out_buf, &mut saw_5word, false);
+        assert_eq!(in_buf.len(), 16);
+        in_buf.extend_from_slice(&pack_i32s(&[LMK_GETKILLCNT, 0, 1000]));
+        process_lmkd_bytes_with_state(&mut in_buf, &mut out_buf, &mut saw_5word, false);
+        assert!(in_buf.is_empty());
+        assert_eq!(out_buf, pack_i32s(&[LMK_GETKILLCNT, 0]));
+    }
+
+    #[test]
+    fn listener_handles_split_first_five_word_procprio_over_socket() {
+        let dir = std::env::temp_dir().join(format!(
+            "wc-lmkd-split5-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sock_path = dir.join("lmkd");
+        let listener = AndroidLmkdListener::spawn(sock_path.clone()).unwrap();
+
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(&pack_i32s(&[LMK_PROCPRIO, 4242, 10001, 200]))
+            .unwrap();
+        thread::sleep(Duration::from_millis(25));
+        client
+            .write_all(&pack_i32s(&[1, LMK_UPDATE_PROPS]))
+            .unwrap();
+        let mut reply = [0u8; 8];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, pack_i32s(&[LMK_UPDATE_PROPS, 0]).as_slice());
+
+        listener.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listener_rejects_overflow_without_evicting_oldest_active_client() {
+        let dir = std::env::temp_dir().join(format!(
+            "wc-lmkd-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sock_path = dir.join("lmkd");
+        let listener = AndroidLmkdListener::spawn(sock_path.clone()).unwrap();
+
+        let mut oldest = UnixStream::connect(&sock_path).unwrap();
+        oldest.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        oldest.write_all(&pack_i32s(&[LMK_UPDATE_PROPS])).unwrap();
+        let mut reply = [0u8; 8];
+        oldest.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, pack_i32s(&[LMK_UPDATE_PROPS, 0]).as_slice());
+
+        // Fill remaining MAX_CLIENTS - 1 slots plus 16 overflow attempts.
+        let mut held = Vec::with_capacity(MAX_CLIENTS + 16);
+        for _ in 0..(MAX_CLIENTS + 16) {
+            if let Ok(s) = UnixStream::connect(&sock_path) {
+                held.push(s);
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+
+        // Oldest client must STILL be alive and answering requests!
+        oldest
+            .write_all(&pack_i32s(&[LMK_GETKILLCNT, 0, 1000]))
+            .unwrap();
+        oldest.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, pack_i32s(&[LMK_GETKILLCNT, 0]).as_slice());
+
+        drop(held);
+        drop(oldest);
+        listener.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

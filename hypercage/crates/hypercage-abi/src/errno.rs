@@ -42,6 +42,7 @@ pub const ENODATA: i32 = 61;
 pub const ETIME: i32 = 62;
 pub const EPROTO: i32 = 71;
 pub const EOVERFLOW: i32 = 75;
+pub const EBADFD: i32 = 77;
 pub const ENOTSOCK: i32 = 88;
 pub const EDESTADDRREQ: i32 = 89;
 pub const EMSGSIZE: i32 = 90;

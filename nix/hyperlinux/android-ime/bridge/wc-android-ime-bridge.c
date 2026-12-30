@@ -215,6 +215,7 @@ static bool parse_hex4(const char *s, size_t len, size_t *pos, uint32_t *out) {
 }
 
 static bool append_utf8_cp(struct bytebuf *b, uint32_t cp) {
+    if (cp == 0 || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return false;
     char buf[4];
     size_t n = 0;
     if (cp <= 0x7f) {
@@ -229,14 +230,12 @@ static bool append_utf8_cp(struct bytebuf *b, uint32_t cp) {
         buf[1] = (char)(0x80 | ((cp >> 6) & 0x3f));
         buf[2] = (char)(0x80 | (cp & 0x3f));
         n = 3;
-    } else if (cp <= 0x10ffff) {
+    } else {
         buf[0] = (char)(0xf0 | (cp >> 18));
         buf[1] = (char)(0x80 | ((cp >> 12) & 0x3f));
         buf[2] = (char)(0x80 | ((cp >> 6) & 0x3f));
         buf[3] = (char)(0x80 | (cp & 0x3f));
         n = 4;
-    } else {
-        return false;
     }
     return bb_append(b, buf, n);
 }
@@ -249,8 +248,12 @@ static bool json_parse_string(const char *s, size_t len, size_t *pos, struct byt
     (*pos)++;
     while (*pos < len) {
         char c = s[(*pos)++];
+        if (c == '\0') return false;
         if (c == '"') {
-            if (!out->data) bb_reserve(out, 0);
+            if (!out->data) {
+                if (!bb_reserve(out, 0)) return false;
+                out->data[0] = '\0';
+            }
             return true;
         }
         if (c == '\\') {
@@ -268,17 +271,25 @@ static bool json_parse_string(const char *s, size_t len, size_t *pos, struct byt
                 case 'u': {
                     uint32_t u1 = 0;
                     if (!parse_hex4(s, len, pos, &u1)) return false;
+                    if (u1 == 0) return false;
                     if (u1 >= 0xd800 && u1 <= 0xdbff) {
+                        size_t saved_pos = *pos;
                         if (*pos + 2 <= len && s[*pos] == '\\' && s[*pos + 1] == 'u') {
                             *pos += 2;
                             uint32_t u2 = 0;
-                            if (!parse_hex4(s, len, pos, &u2)) return false;
-                            if (u2 >= 0xdc00 && u2 <= 0xdfff) {
+                            if (parse_hex4(s, len, pos, &u2) && u2 >= 0xdc00 && u2 <= 0xdfff) {
                                 uint32_t cp = 0x10000 + (((u1 - 0xd800) << 10) | (u2 - 0xdc00));
                                 if (!append_utf8_cp(out, cp)) return false;
                                 break;
                             }
+                            *pos = saved_pos;
                         }
+                        if (!append_utf8_cp(out, 0xfffd)) return false;
+                        break;
+                    }
+                    if (u1 >= 0xdc00 && u1 <= 0xdfff) {
+                        if (!append_utf8_cp(out, 0xfffd)) return false;
+                        break;
                     }
                     if (!append_utf8_cp(out, u1)) return false;
                     break;
@@ -316,8 +327,14 @@ static bool json_parse_int64(const char *s, size_t len, size_t *pos, int64_t *ou
         tmp[n] = '\0';
         char *endp = NULL;
         double d = strtod(tmp, &endp);
-        if (endp == tmp) return false;
-        *out = (int64_t)llround(d);
+        if (endp != tmp + n || !isfinite(d)) return false;
+        if (d >= (double)INT64_MAX) {
+            *out = INT64_MAX;
+        } else if (d <= (double)INT64_MIN) {
+            *out = INT64_MIN;
+        } else {
+            *out = (int64_t)llround(d);
+        }
         return true;
     }
     char tmp[32];
@@ -326,10 +343,23 @@ static bool json_parse_int64(const char *s, size_t len, size_t *pos, int64_t *ou
     memcpy(tmp, s + start, n);
     tmp[n] = '\0';
     char *endp = NULL;
+    errno = 0;
     long long v = strtoll(tmp, &endp, 10);
-    if (endp == tmp) return false;
+    if (endp != tmp + n) return false;
     *out = (int64_t)v;
     return true;
+}
+
+static int32_t clamp_i32(int64_t v) {
+    if (v > INT32_MAX) return INT32_MAX;
+    if (v < INT32_MIN) return INT32_MIN;
+    return (int32_t)v;
+}
+
+static uint32_t clamp_u32(int64_t v) {
+    if (v <= 0) return 0;
+    if ((uint64_t)v > UINT32_MAX) return UINT32_MAX;
+    return (uint32_t)v;
 }
 
 static bool json_skip_value(const char *s, size_t len, size_t *pos, int depth) {
@@ -409,6 +439,7 @@ struct bridge {
     int client_fd;
     struct bytebuf client_in;
     struct bytebuf client_out;
+    bool client_in_discard;
 
     /* Wayland client */
     struct wl_display *wl_display;
@@ -450,6 +481,7 @@ struct bridge {
     bool holes_unsupported;
     struct bytebuf holes_in;
     struct bytebuf holes_out;
+    bool holes_in_discard;
 };
 
 static bool set_nonblock_cloexec(int fd) {
@@ -462,7 +494,8 @@ static bool set_nonblock_cloexec(int fd) {
 
 static void queue_to_client(struct bridge *b, const char *data, size_t len) {
     if (b->client_fd < 0 || len == 0) return;
-    if (b->client_out.len + len > MAX_OUTBUF_LEN) {
+    if (len > MAX_OUTBUF_LEN || b->client_out.len > MAX_OUTBUF_LEN - len ||
+        !bb_append(&b->client_out, data, len)) {
         if (b->verbose) {
             fprintf(stderr, "wc-android-ime-bridge: client output buffer full, dropping client\n");
         }
@@ -470,9 +503,9 @@ static void queue_to_client(struct bridge *b, const char *data, size_t len) {
         b->client_fd = -1;
         b->client_in.len = 0;
         b->client_out.len = 0;
+        b->client_in_discard = false;
         return;
     }
-    bb_append(&b->client_out, data, len);
 }
 
 static void flush_fd_outbuf(int *fd, struct bytebuf *out, struct bytebuf *in, bool verbose, const char *label) {
@@ -504,7 +537,7 @@ static void send_preedit_to_android(struct bridge *b, const char *text, int32_t 
     char tail[96];
     int n = snprintf(tail, sizeof(tail), ",\"cursor_begin\":%d,\"cursor_end\":%d}\n",
                      (int)cbegin, (int)cend);
-    if (n < 0 || !bb_append(&msg, tail, (size_t)n)) goto fail;
+    if (n < 0 || (size_t)n >= sizeof(tail) || !bb_append(&msg, tail, (size_t)n)) goto fail;
     queue_to_client(b, msg.data, msg.len);
     b->android_has_preedit = (text != NULL && text[0] != '\0');
 fail:
@@ -526,7 +559,7 @@ static void send_delete_to_android(struct bridge *b, uint32_t before, uint32_t a
     int n = snprintf(buf, sizeof(buf),
                      "{\"op\":\"delete_surrounding\",\"before\":%u,\"after\":%u}\n",
                      (unsigned)before, (unsigned)after);
-    if (n > 0) queue_to_client(b, buf, (size_t)n);
+    if (n > 0 && (size_t)n < sizeof(buf)) queue_to_client(b, buf, (size_t)n);
 }
 
 static void send_done_to_android(struct bridge *b) {
@@ -613,8 +646,13 @@ static void map_android_input_type(int32_t input_type, uint32_t *out_hint, uint3
 }
 
 static int32_t scale_coord(struct bridge *b, int32_t v) {
-    if (b->surface_scale <= 0.0 || b->surface_scale == 1.0) return v;
-    return (int32_t)llround((double)v / b->surface_scale);
+    if (!isfinite(b->surface_scale) || b->surface_scale <= 0.0 || b->surface_scale == 1.0)
+        return v;
+    double scaled = (double)v / b->surface_scale;
+    if (!isfinite(scaled)) return (scaled < 0.0) ? INT32_MIN : INT32_MAX;
+    if (scaled >= (double)INT32_MAX) return INT32_MAX;
+    if (scaled <= (double)INT32_MIN) return INT32_MIN;
+    return (int32_t)llround(scaled);
 }
 
 static void reset_pending_wl_events(struct bridge *b) {
@@ -856,19 +894,24 @@ static void discover_holes_socket(struct bridge *b) {
     if (b->holes_socket_path[0] != '\0') return;
     const char *env_holes = getenv("WC_HOLES_SOCKET");
     if (env_holes && env_holes[0] != '\0') {
-        snprintf(b->holes_socket_path, sizeof(b->holes_socket_path), "%s", env_holes);
+        int n = snprintf(b->holes_socket_path, sizeof(b->holes_socket_path), "%s", env_holes);
+        if (n < 0 || (size_t)n >= sizeof(b->holes_socket_path)) {
+            b->holes_socket_path[0] = '\0';
+        }
         return;
     }
     const char *wd = b->wayland_display_arg ? b->wayland_display_arg : getenv("WAYLAND_DISPLAY");
     if (!wd || wd[0] == '\0') return;
     char candidate[PATH_MAX];
+    int n = 0;
     if (wd[0] == '/') {
-        snprintf(candidate, sizeof(candidate), "%s.holes", wd);
+        n = snprintf(candidate, sizeof(candidate), "%s.holes", wd);
     } else {
         const char *xdg = getenv("XDG_RUNTIME_DIR");
         if (!xdg || xdg[0] == '\0') return;
-        snprintf(candidate, sizeof(candidate), "%s/%s.holes", xdg, wd);
+        n = snprintf(candidate, sizeof(candidate), "%s/%s.holes", xdg, wd);
     }
+    if (n < 0 || (size_t)n >= sizeof(candidate)) return;
     struct stat st;
     if (stat(candidate, &st) == 0 && S_ISSOCK(st.st_mode)) {
         snprintf(b->holes_socket_path, sizeof(b->holes_socket_path), "%s", candidate);
@@ -908,8 +951,8 @@ static bool holes_ensure_connected(struct bridge *b) {
 
 static void holes_send_line(struct bridge *b, const char *data, size_t len) {
     if (!holes_ensure_connected(b)) return;
-    if (b->holes_out.len + len > MAX_OUTBUF_LEN) return;
-    bb_append(&b->holes_out, data, len);
+    if (len > MAX_OUTBUF_LEN || b->holes_out.len > MAX_OUTBUF_LEN - len) return;
+    if (!bb_append(&b->holes_out, data, len)) return;
     flush_fd_outbuf(&b->holes_fd, &b->holes_out, &b->holes_in, b->verbose, ".holes");
 }
 
@@ -924,7 +967,7 @@ static void holes_send_enable(struct bridge *b) {
                      (int)scale_coord(b, b->cursor_x), (int)scale_coord(b, b->cursor_y),
                      (int)(scale_coord(b, b->cursor_w) > 0 ? scale_coord(b, b->cursor_w) : 1),
                      (int)(scale_coord(b, b->cursor_h) > 0 ? scale_coord(b, b->cursor_h) : 1));
-    if (n < 0 || !bb_append(&msg, tail, (size_t)n)) goto fail;
+    if (n < 0 || (size_t)n >= sizeof(tail) || !bb_append(&msg, tail, (size_t)n)) goto fail;
     holes_send_line(b, msg.data, msg.len);
 fail:
     bb_free(&msg);
@@ -940,7 +983,7 @@ static void holes_send_cursor(struct bridge *b) {
                      "{\"cmd\":\"ime_cursor\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}\n",
                      (int)scale_coord(b, b->cursor_x), (int)scale_coord(b, b->cursor_y),
                      (int)sw, (int)sh);
-    if (n > 0) holes_send_line(b, buf, (size_t)n);
+    if (n > 0 && (size_t)n < sizeof(buf)) holes_send_line(b, buf, (size_t)n);
 }
 
 static void holes_send_disable(struct bridge *b) {
@@ -1026,11 +1069,11 @@ static void handle_holes_line(struct bridge *b, const char *line, size_t len) {
 
     if (op.len > 0) {
         if (strcmp(op.data, "preedit") == 0) {
-            send_preedit_to_android(b, text.data ? text.data : "", (int32_t)cbegin, (int32_t)cend);
+            send_preedit_to_android(b, text.data ? text.data : "", clamp_i32(cbegin), clamp_i32(cend));
         } else if (strcmp(op.data, "commit") == 0) {
             send_commit_to_android(b, text.data ? text.data : "");
         } else if (strcmp(op.data, "delete_surrounding") == 0) {
-            send_delete_to_android(b, before > 0 ? (uint32_t)before : 0, after > 0 ? (uint32_t)after : 0);
+            send_delete_to_android(b, clamp_u32(before), clamp_u32(after));
         } else if (strcmp(op.data, "done") == 0) {
             send_done_to_android(b);
         }
@@ -1108,13 +1151,15 @@ static void handle_android_line(struct bridge *b, const char *line, size_t len) 
     if (strcmp(op.data, "enable") == 0) {
         b->android_enabled = true;
         snprintf(b->android_package, sizeof(b->android_package), "%s", pkg.data ? pkg.data : "");
-        b->android_input_type = (int32_t)input_type;
-        b->android_ime_options = (int32_t)ime_options;
+        b->android_input_type = clamp_i32(input_type);
+        b->android_ime_options = clamp_i32(ime_options);
         if (has_rect) {
-            b->cursor_x = (int32_t)x;
-            b->cursor_y = (int32_t)y;
-            b->cursor_w = (int32_t)(w > 0 ? w : 1);
-            b->cursor_h = (int32_t)(h > 0 ? h : 1);
+            b->cursor_x = clamp_i32(x);
+            b->cursor_y = clamp_i32(y);
+            int32_t cw = clamp_i32(w);
+            int32_t ch = clamp_i32(h);
+            b->cursor_w = (cw > 0) ? cw : 1;
+            b->cursor_h = (ch > 0) ? ch : 1;
             b->has_cursor = true;
         }
         if (b->verbose) {
@@ -1125,10 +1170,12 @@ static void handle_android_line(struct bridge *b, const char *line, size_t len) 
         wl_apply_enable(b);
         holes_send_enable(b);
     } else if (strcmp(op.data, "cursor") == 0) {
-        b->cursor_x = (int32_t)x;
-        b->cursor_y = (int32_t)y;
-        b->cursor_w = (int32_t)(w > 0 ? w : 1);
-        b->cursor_h = (int32_t)(h > 0 ? h : 1);
+        b->cursor_x = clamp_i32(x);
+        b->cursor_y = clamp_i32(y);
+        int32_t cw = clamp_i32(w);
+        int32_t ch = clamp_i32(h);
+        b->cursor_w = (cw > 0) ? cw : 1;
+        b->cursor_h = (ch > 0) ? ch : 1;
         b->has_cursor = true;
         if (b->verbose) {
             fprintf(stderr, "wc-android-ime-bridge: android cursor rect=(%d,%d,%d,%d)\n",
@@ -1158,33 +1205,73 @@ done:
 }
 
 static void drain_lines(struct bridge *b, int *fd, struct bytebuf *in,
+                        struct bytebuf *out, bool *discard_until_nl,
                         void (*handler)(struct bridge *, const char *, size_t),
                         const char *label) {
     char tmp[4096];
     for (;;) {
         ssize_t n = recv(*fd, tmp, sizeof(tmp), 0);
         if (n > 0) {
-            if (in->len + (size_t)n > MAX_LINE_LEN) {
-                /* Drop oversized malformed line */
-                in->len = 0;
-                continue;
-            }
-            if (!bb_append(in, tmp, (size_t)n)) {
-                in->len = 0;
-                continue;
-            }
-            for (;;) {
-                char *nl = memchr(in->data, '\n', in->len);
-                if (!nl) break;
-                size_t line_len = (size_t)(nl - in->data);
-                char *line_copy = malloc(line_len + 1);
+            const char *cur = tmp;
+            size_t rem = (size_t)n;
+            while (rem > 0) {
+                if (*discard_until_nl) {
+                    const char *nl = memchr(cur, '\n', rem);
+                    if (!nl) {
+                        rem = 0;
+                        break;
+                    }
+                    size_t skip = (size_t)(nl - cur) + 1;
+                    cur += skip;
+                    rem -= skip;
+                    *discard_until_nl = false;
+                    continue;
+                }
+                const char *nl = memchr(cur, '\n', rem);
+                size_t seg = nl ? (size_t)(nl - cur) : rem;
+                if (seg > MAX_LINE_LEN || in->len > MAX_LINE_LEN - seg) {
+                    /* Oversized line: drop accumulated prefix and discard
+                     * remaining bytes through its terminating newline. */
+                    in->len = 0;
+                    if (in->data) in->data[0] = '\0';
+                    if (nl) {
+                        size_t skip = seg + 1;
+                        cur += skip;
+                        rem -= skip;
+                    } else {
+                        *discard_until_nl = true;
+                        rem = 0;
+                    }
+                    continue;
+                }
+                if (seg > 0 && !bb_append(in, cur, seg)) {
+                    in->len = 0;
+                    if (in->data) in->data[0] = '\0';
+                    *discard_until_nl = (nl == NULL);
+                    if (nl) {
+                        cur += seg + 1;
+                        rem -= seg + 1;
+                    } else {
+                        rem = 0;
+                    }
+                    continue;
+                }
+                if (!nl) {
+                    rem = 0;
+                    break;
+                }
+                cur += seg + 1;
+                rem -= seg + 1;
+                size_t line_len = in->len;
+                char *line_copy = line_len > 0 ? malloc(line_len + 1) : NULL;
                 if (line_copy) {
                     memcpy(line_copy, in->data, line_len);
                     line_copy[line_len] = '\0';
                 }
-                bb_consume(in, line_len + 1);
+                in->len = 0;
+                if (in->data) in->data[0] = '\0';
                 if (line_copy) {
-                    if (line_len > 0) handler(b, line_copy, line_len);
+                    handler(b, line_copy, line_len);
                     free(line_copy);
                 }
                 if (*fd < 0) return;
@@ -1196,6 +1283,8 @@ static void drain_lines(struct bridge *b, int *fd, struct bytebuf *in,
             close(*fd);
             *fd = -1;
             in->len = 0;
+            if (out) out->len = 0;
+            *discard_until_nl = false;
             return;
         } else if (errno == EINTR) {
             continue;
@@ -1208,6 +1297,8 @@ static void drain_lines(struct bridge *b, int *fd, struct bytebuf *in,
             close(*fd);
             *fd = -1;
             in->len = 0;
+            if (out) out->len = 0;
+            *discard_until_nl = false;
             return;
         }
     }
@@ -1285,11 +1376,18 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--wayland-display") == 0 && i + 1 < argc) {
             b.wayland_display_arg = argv[++i];
         } else if (strcmp(argv[i], "--holes-socket") == 0 && i + 1 < argc) {
-            snprintf(b.holes_socket_path, sizeof(b.holes_socket_path), "%s", argv[++i]);
+            int hn = snprintf(b.holes_socket_path, sizeof(b.holes_socket_path), "%s", argv[++i]);
+            if (hn < 0 || (size_t)hn >= sizeof(b.holes_socket_path)) {
+                fprintf(stderr, "wc-android-ime-bridge: --holes-socket path too long\n");
+                return 2;
+            }
         } else if ((strcmp(argv[i], "--scale") == 0 || strcmp(argv[i], "--surface-scale") == 0) &&
                    i + 1 < argc) {
-            b.surface_scale = strtod(argv[++i], NULL);
-            if (!(b.surface_scale > 0.0)) b.surface_scale = 1.0;
+            const char *sarg = argv[++i];
+            char *sendp = NULL;
+            b.surface_scale = strtod(sarg, &sendp);
+            if (sendp == sarg || *sendp != '\0' || !isfinite(b.surface_scale) || !(b.surface_scale > 0.0))
+                b.surface_scale = 1.0;
         } else if (strcmp(argv[i], "--no-wayland") == 0) {
             b.no_wayland = true;
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
@@ -1437,6 +1535,7 @@ int main(int argc, char **argv) {
                 b.client_fd = cfd;
                 b.client_in.len = 0;
                 b.client_out.len = 0;
+                b.client_in_discard = false;
                 b.android_has_preedit = false;
                 if (b.verbose) {
                     fprintf(stderr, "wc-android-ime-bridge: accepted Android IME client\n");
@@ -1448,7 +1547,8 @@ int main(int argc, char **argv) {
         if (idx_client >= 0 && b.client_fd >= 0) {
             short re = fds[idx_client].revents;
             if (re & POLLIN) {
-                drain_lines(&b, &b.client_fd, &b.client_in, handle_android_line, "android-ime");
+                drain_lines(&b, &b.client_fd, &b.client_in, &b.client_out,
+                            &b.client_in_discard, handle_android_line, "android-ime");
                 if (b.client_fd < 0 && b.android_enabled) {
                     b.android_enabled = false;
                     b.android_has_preedit = false;
@@ -1463,6 +1563,7 @@ int main(int argc, char **argv) {
                 b.client_fd = -1;
                 b.client_in.len = 0;
                 b.client_out.len = 0;
+                b.client_in_discard = false;
                 if (b.android_enabled) {
                     b.android_enabled = false;
                     b.android_has_preedit = false;
@@ -1476,7 +1577,8 @@ int main(int argc, char **argv) {
         if (idx_holes >= 0 && b.holes_fd >= 0) {
             short re = fds[idx_holes].revents;
             if (re & POLLIN) {
-                drain_lines(&b, &b.holes_fd, &b.holes_in, handle_holes_line, ".holes");
+                drain_lines(&b, &b.holes_fd, &b.holes_in, &b.holes_out,
+                            &b.holes_in_discard, handle_holes_line, ".holes");
             }
             if (b.holes_fd >= 0 && (re & POLLOUT)) {
                 flush_fd_outbuf(&b.holes_fd, &b.holes_out, &b.holes_in, b.verbose, ".holes");
@@ -1485,6 +1587,7 @@ int main(int argc, char **argv) {
                 b.holes_fd = -1;
                 b.holes_in.len = 0;
                 b.holes_out.len = 0;
+                b.holes_in_discard = false;
             }
         }
 

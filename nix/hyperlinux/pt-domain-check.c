@@ -80,6 +80,22 @@ static void *stress_reader(void *unused) {
     }
     return NULL;
 }
+static void *nested_reader_with_waiting_writer(void *unused) {
+    (void)unused;
+    HL_PT_READ_SCOPE;
+    pthread_mutex_lock(&gate);
+    reader_inside = 1;
+    pthread_cond_broadcast(&changed);
+    while (!release_reader) pthread_cond_wait(&changed, &gate);
+    pthread_mutex_unlock(&gate);
+    {
+        /* Must NOT deadlock even when a writer is queued on hl_pt_domain_lock. */
+        HL_PT_READ_SCOPE;
+        uint64_t ipa = 0;
+        assert(!translate(0, &ipa) && ipa == 0x800123);
+    }
+    return NULL;
+}
 static void *stress_writer(void *unused) {
     (void)unused;
     for (int i = 0; i < 5000; i++) {
@@ -109,5 +125,19 @@ int main(void) {
     assert(!pthread_create(&writer, NULL, stress_writer, NULL));
     for (int i = 0; i < 2; i++) assert(!pthread_join(readers[i], NULL));
     assert(!pthread_join(writer, NULL));
+    /* Audit #7: nested HL_PT_READ_SCOPE while a writer is queued must not deadlock. */
+    publish_rw();
+    reader_inside = 0; writer_started = 0; release_reader = 0;
+    assert(!pthread_create(&reader, NULL, nested_reader_with_waiting_writer, NULL));
+    pthread_mutex_lock(&gate);
+    while (!reader_inside) pthread_cond_wait(&changed, &gate);
+    pthread_mutex_unlock(&gate);
+    assert(!pthread_create(&writer, NULL, first_writer, NULL));
+    pthread_mutex_lock(&gate);
+    while (!writer_started) pthread_cond_wait(&changed, &gate);
+    release_reader = 1;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&gate);
+    assert(!pthread_join(reader, NULL) && !pthread_join(writer, NULL));
     puts("pt-domain-check: parked L3 reader excludes reclamation, nested writers and 50000 concurrent permission/unmap/reuse snapshots passed");
 }

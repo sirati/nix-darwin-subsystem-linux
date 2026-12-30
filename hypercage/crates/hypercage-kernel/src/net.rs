@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use hypercage_abi::errno::{
     from_io_error, EAFNOSUPPORT, EAGAIN, EBADF, ECONNREFUSED, ECONNRESET, EFAULT, EINTR, EINVAL,
-    EPERM, EPIPE,
+    EMFILE, EPERM, EPIPE,
 };
 use hypercage_abi::memory::GuestMemory;
 use hypercage_abi::syscall::{AF_INET, AF_INET6};
@@ -69,12 +69,16 @@ pub fn parse_tcp_unix_proxy_spec(raw: &str) -> Result<TcpUnixProxySpec, String> 
             "invalid --tcp-unix-proxy '{raw}': guest port must be non-zero"
         ));
     }
-    if guest_addr.ip().is_unspecified() {
+    if guest_addr.ip().is_unspecified()
+        || matches!(guest_addr.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()))
+    {
         return Err(format!(
-            "invalid --tcp-unix-proxy '{raw}': guest IP must not be unspecified (0.0.0.0 / ::)"
+            "invalid --tcp-unix-proxy '{raw}': guest IP must not be unspecified (0.0.0.0 / :: / ::ffff:0.0.0.0)"
         ));
     }
-    if guest_addr.ip().is_loopback() {
+    if guest_addr.ip().is_loopback()
+        || matches!(guest_addr.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
+    {
         return Err(format!(
             "invalid --tcp-unix-proxy '{raw}': guest IP must not be loopback (use a non-loopback address such as 169.254.1.1 so in-guest 127.0.0.1 stays isolated)"
         ));
@@ -83,6 +87,19 @@ pub fn parse_tcp_unix_proxy_spec(raw: &str) -> Result<TcpUnixProxySpec, String> 
     if !host_unix_path.is_absolute() {
         return Err(format!(
             "invalid --tcp-unix-proxy '{raw}': host Unix socket path '{host_part}' must be absolute"
+        ));
+    }
+    if host_unix_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "invalid --tcp-unix-proxy '{raw}': host Unix socket path '{host_part}' must not contain '..'"
+        ));
+    }
+    if host_part.len() > 107 {
+        return Err(format!(
+            "invalid --tcp-unix-proxy '{raw}': host Unix socket path exceeds 107-byte AF_UNIX sun_path limit"
         ));
     }
     if host_unix_path
@@ -105,6 +122,13 @@ struct UnixBridgeStream {
     peek_buf: VecDeque<u8>,
 }
 
+/// Compute the host-socket concurrency cap scaled to live `RLIMIT_NOFILE`
+/// (`host_nofile_cur / 2`, clamped to `[1024, 65_536]`).
+pub fn host_socket_budget_from_rlimit() -> usize {
+    let (host_cur, _host_max) = hypercage_container::host_nofile_limits();
+    ((host_cur / 2) as usize).clamp(1024, 65_536)
+}
+
 /// Pure-safe (`#![forbid(unsafe_code)]`) `HostNetGateway` bridging exact allowlisted
 /// guest TCP destinations (`<guest-ip>:<guest-port>`) to host `AF_UNIX` `SOCK_STREAM`
 /// sockets while denying all unmapped TCP and all UDP destinations with `-EPERM`.
@@ -118,6 +142,7 @@ pub struct UnixBridgeHostGateway {
     next_ephemeral_port: u16,
     streams: BTreeMap<HostSocketHandle, UnixBridgeStream>,
     call_count: usize,
+    max_host_sockets: usize,
 }
 
 impl UnixBridgeHostGateway {
@@ -132,7 +157,17 @@ impl UnixBridgeHostGateway {
             next_ephemeral_port: 40000,
             streams: BTreeMap::new(),
             call_count: 0,
+            max_host_sockets: host_socket_budget_from_rlimit(),
         }
+    }
+
+    pub fn with_max_host_sockets(mut self, max_host_sockets: usize) -> Self {
+        self.max_host_sockets = max_host_sockets.max(1);
+        self
+    }
+
+    pub const fn max_host_sockets(&self) -> usize {
+        self.max_host_sockets
     }
 
     pub const fn call_count(&self) -> usize {
@@ -187,6 +222,9 @@ impl HostNetGateway for UnixBridgeHostGateway {
         let Some(host_path) = self.routes.get(&remote).cloned() else {
             return Err(EPERM);
         };
+        if self.streams.len() >= self.max_host_sockets {
+            return Err(EMFILE);
+        }
         // Dial fresh by path on every guest connect() so host unlink+rebind reloads succeed.
         let stream = UnixStream::connect(&host_path).map_err(|e| map_unix_connect_error(&e))?;
         stream

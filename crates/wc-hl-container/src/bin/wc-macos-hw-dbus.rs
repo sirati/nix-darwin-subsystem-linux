@@ -2125,6 +2125,104 @@ fn serve_with_locale_timedate<
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EnabledServices {
+    wifi: bool,
+    bluetooth: bool,
+    fingerprint: bool,
+    location: bool,
+    login1: bool,
+    upower: bool,
+    udisks2: bool,
+    hardware: bool,
+    locale: bool,
+    timedate: bool,
+    print: bool,
+    dictation: bool,
+}
+
+impl EnabledServices {
+    const fn all() -> Self {
+        Self {
+            wifi: true,
+            bluetooth: true,
+            fingerprint: true,
+            location: true,
+            login1: true,
+            upower: true,
+            udisks2: true,
+            hardware: true,
+            locale: true,
+            timedate: true,
+            print: true,
+            dictation: true,
+        }
+    }
+
+    const fn none() -> Self {
+        Self {
+            wifi: false,
+            bluetooth: false,
+            fingerprint: false,
+            location: false,
+            login1: false,
+            upower: false,
+            udisks2: false,
+            hardware: false,
+            locale: false,
+            timedate: false,
+            print: false,
+            dictation: false,
+        }
+    }
+
+    fn set_by_name(&mut self, name: &str, enabled: bool) -> io::Result<()> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "all" => {
+                *self = if enabled { Self::all() } else { Self::none() };
+            }
+            "wifi" | "nm" | "networkmanager" => self.wifi = enabled,
+            "bluetooth" | "bluez" => self.bluetooth = enabled,
+            "fingerprint" | "fprint" | "fprintd" => self.fingerprint = enabled,
+            "location" | "geoclue" | "geoclue2" => self.location = enabled,
+            "login1" | "logind" => self.login1 = enabled,
+            "upower" => self.upower = enabled,
+            "udisks" | "udisks2" => self.udisks2 = enabled,
+            "hardware" | "hw" | "power" | "brightness" => self.hardware = enabled,
+            "locale" | "locale1" => self.locale = enabled,
+            "timedate" | "timedate1" => self.timedate = enabled,
+            "print" | "cups" => self.print = enabled,
+            "dictation" => self.dictation = enabled,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("wc-macos-hw-dbus: unknown service in --services/--disable-services: {other:?}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_list(&mut self, csv: &str, enabled: bool) -> io::Result<()> {
+        let mut any = false;
+        for token in csv.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            self.set_by_name(trimmed, enabled)?;
+            any = true;
+        }
+        if !any {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "wc-macos-hw-dbus: --services/--disable-services requires a non-empty comma-separated list",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum CliMode {
     Serve {
@@ -2138,13 +2236,14 @@ enum CliMode {
         container_socket: Option<PathBuf>,
         no_login1: bool,
         upower_stub: bool,
+        services: EnabledServices,
     },
     PrintDialog {
         path: PathBuf,
     },
 }
 
-const USAGE: &str = "usage: wc-macos-hw-dbus --system-bus PATH [--hw-helper-socket PATH] [--cups-socket PATH] [--dictation-endpoint DIR] [--dictation-host-endpoint PATH] [--dictation-session-bus PATH] [--dictation-focus-socket PATH] [--container-socket PATH] [--no-login1] [--upower-stub | --no-upower-stub]\n       wc-macos-hw-dbus --print-dialog PATH";
+const USAGE: &str = "usage: wc-macos-hw-dbus --system-bus PATH [--hw-helper-socket PATH] [--cups-socket PATH] [--dictation-endpoint DIR] [--dictation-host-endpoint PATH] [--dictation-session-bus PATH] [--dictation-focus-socket PATH] [--container-socket PATH] [--no-login1] [--upower-stub | --no-upower-stub] [--services LIST] [--disable-services LIST]\n       wc-macos-hw-dbus --print-dialog PATH";
 
 fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
     let mut system_bus: Option<PathBuf> = None;
@@ -2158,6 +2257,8 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
     let mut print_dialog: Option<PathBuf> = None;
     let mut no_login1 = false;
     let mut upower_stub_override: Option<bool> = None;
+    let mut services_allow: Option<Vec<String>> = None;
+    let mut services_disable: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--system-bus" && i + 1 < args.len() {
@@ -2193,6 +2294,13 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
         } else if args[i] == "--no-upower-stub" {
             upower_stub_override = Some(false);
             i += 1;
+        } else if args[i] == "--services" && i + 1 < args.len() {
+            let raw = args[i + 1].to_string_lossy().into_owned();
+            services_allow.get_or_insert_with(Vec::new).push(raw);
+            i += 2;
+        } else if args[i] == "--disable-services" && i + 1 < args.len() {
+            services_disable.push(args[i + 1].to_string_lossy().into_owned());
+            i += 2;
         } else if args[i] == "--print-dialog" && i + 1 < args.len() {
             print_dialog = Some(PathBuf::from(&args[i + 1]));
             i += 2;
@@ -2211,6 +2319,8 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
             || container_socket.is_some()
             || no_login1
             || upower_stub_override.is_some()
+            || services_allow.is_some()
+            || !services_disable.is_empty()
         {
             return Err(io::Error::other(USAGE));
         }
@@ -2219,6 +2329,18 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
     let Some(system_bus) = system_bus else {
         return Err(io::Error::other(USAGE));
     };
+    let mut services = if let Some(allow_lists) = services_allow {
+        let mut s = EnabledServices::none();
+        for csv in allow_lists {
+            s.apply_list(&csv, true)?;
+        }
+        s
+    } else {
+        EnabledServices::all()
+    };
+    for csv in services_disable {
+        services.apply_list(&csv, false)?;
+    }
     let upower_stub = upower_stub_override.unwrap_or(!no_login1);
     Ok(CliMode::Serve {
         system_bus,
@@ -2231,6 +2353,7 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
         container_socket,
         no_login1,
         upower_stub,
+        services,
     })
 }
 
@@ -2251,6 +2374,7 @@ fn main() -> io::Result<()> {
         container_socket,
         no_login1,
         upower_stub,
+        services,
     ) = match parse_args()? {
         CliMode::PrintDialog { path } => {
             #[cfg(target_os = "macos")]
@@ -2277,6 +2401,7 @@ fn main() -> io::Result<()> {
             container_socket,
             no_login1,
             upower_stub,
+            services,
         } => (
             system_bus,
             helper_socket,
@@ -2288,6 +2413,7 @@ fn main() -> io::Result<()> {
             container_socket,
             no_login1,
             upower_stub,
+            services,
         ),
     };
     // Background jobs can inherit SIG_IGN for SIGINT. Both default actions
@@ -2298,7 +2424,9 @@ fn main() -> io::Result<()> {
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
     }
 
-    let _print_server = if let Some(cups_path) = cups_socket {
+    let _print_server = if services.print
+        && let Some(cups_path) = cups_socket
+    {
         let spool_dir = cups_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -2319,7 +2447,9 @@ fn main() -> io::Result<()> {
         None
     };
 
-    let (_dictation_bridge, _dictation_focus_server) = if let Some(guest_dir) = dictation_endpoint {
+    let (_dictation_bridge, _dictation_focus_server) = if services.dictation
+        && let Some(guest_dir) = dictation_endpoint
+    {
         let host_ep = dictation_host_endpoint.unwrap_or_else(dictation::default_host_endpoint_path);
         match dictation::DictationBridgeServer::start(guest_dir.clone(), host_ep, None) {
             Ok(bridge) => {
@@ -2468,56 +2598,74 @@ fn main() -> io::Result<()> {
         sidecar_client,
     ));
 
-    let wifi_sock = match register(path, nm::NM_SERVICE) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            eprintln!(
-                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
-                nm::NM_SERVICE
-            );
-            None
+    let wifi_sock = if services.wifi {
+        match register(path, nm::NM_SERVICE) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                    nm::NM_SERVICE
+                );
+                None
+            }
         }
+    } else {
+        None
     };
-    let bt_sock = match register(path, bt::BLUEZ_SERVICE) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            eprintln!(
-                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
-                bt::BLUEZ_SERVICE
-            );
-            None
+    let bt_sock = if services.bluetooth {
+        match register(path, bt::BLUEZ_SERVICE) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                    bt::BLUEZ_SERVICE
+                );
+                None
+            }
         }
+    } else {
+        None
     };
-    let fp_sock = match register_with_match(
-        path,
-        fp::FPRINT_SERVICE,
-        Some(fp::DBUS_NAME_OWNER_CHANGED_MATCH),
-    ) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            eprintln!(
-                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
-                fp::FPRINT_SERVICE
-            );
-            None
+    let fp_sock = if services.fingerprint {
+        match register_with_match(
+            path,
+            fp::FPRINT_SERVICE,
+            Some(fp::DBUS_NAME_OWNER_CHANGED_MATCH),
+        ) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                    fp::FPRINT_SERVICE
+                );
+                None
+            }
         }
+    } else {
+        None
     };
-    let loc_sock = match register_with_match(
-        path,
-        loc::GEOCLUE_SERVICE,
-        Some(loc::DBUS_NAME_OWNER_CHANGED_MATCH),
-    ) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            eprintln!(
-                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
-                loc::GEOCLUE_SERVICE
-            );
-            None
+    let loc_sock = if services.location {
+        match register_with_match(
+            path,
+            loc::GEOCLUE_SERVICE,
+            Some(loc::DBUS_NAME_OWNER_CHANGED_MATCH),
+        ) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                    loc::GEOCLUE_SERVICE
+                );
+                None
+            }
         }
+    } else {
+        None
     };
 
-    let (login1_sock, login1_mirror_sock) = if no_login1 {
+    let (login1_sock, login1_mirror_sock) = if !services.login1 {
+        (None, None)
+    } else if no_login1 {
         let mirror = match register_login1_mirror(path) {
             Ok(m) => Some(m),
             Err(err) => {
@@ -2542,7 +2690,7 @@ fn main() -> io::Result<()> {
         (owned, None)
     };
 
-    let upower_sock = if upower_stub {
+    let upower_sock = if services.upower && upower_stub {
         match register(path, UPOWER_SERVICE) {
             Ok(s) => Some(s),
             Err(err) => {
@@ -2556,45 +2704,61 @@ fn main() -> io::Result<()> {
     } else {
         None
     };
-    let udisks2_sock = match register(path, udisks::UDISKS2_SERVICE) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            eprintln!(
-                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
-                udisks::UDISKS2_SERVICE
-            );
-            None
+    let udisks2_sock = if services.udisks2 {
+        match register(path, udisks::UDISKS2_SERVICE) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                    udisks::UDISKS2_SERVICE
+                );
+                None
+            }
         }
+    } else {
+        None
     };
-    let hw_sock = match register(path, br::HARDWARE_DBUS_SERVICE) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            eprintln!(
-                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
-                br::HARDWARE_DBUS_SERVICE
-            );
-            None
+    let hw_sock = if services.hardware {
+        match register(path, br::HARDWARE_DBUS_SERVICE) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                    br::HARDWARE_DBUS_SERVICE
+                );
+                None
+            }
         }
+    } else {
+        None
     };
-    let locale1_sock = match register(path, lt::LOCALE1_SERVICE) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            eprintln!(
-                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
-                lt::LOCALE1_SERVICE
-            );
-            None
+    let locale1_sock = if services.locale {
+        match register(path, lt::LOCALE1_SERVICE) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                    lt::LOCALE1_SERVICE
+                );
+                None
+            }
         }
+    } else {
+        None
     };
-    let timedate1_sock = match register(path, lt::TIMEDATE1_SERVICE) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            eprintln!(
-                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
-                lt::TIMEDATE1_SERVICE
-            );
-            None
+    let timedate1_sock = if services.timedate {
+        match register(path, lt::TIMEDATE1_SERVICE) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                    lt::TIMEDATE1_SERVICE
+                );
+                None
+            }
         }
+    } else {
+        None
     };
 
     if wifi_sock.is_none()
@@ -3221,6 +3385,7 @@ mod tests {
                 container_socket: Some(PathBuf::from("/run/user/501/wc-hl-desktop.mgr.sock")),
                 no_login1: false,
                 upower_stub: true,
+                services: EnabledServices::all(),
             }
         );
 
@@ -3251,6 +3416,7 @@ mod tests {
                 container_socket: None,
                 no_login1: false,
                 upower_stub: true,
+                services: EnabledServices::all(),
             }
         );
 
@@ -3272,6 +3438,7 @@ mod tests {
                 container_socket: None,
                 no_login1: true,
                 upower_stub: false,
+                services: EnabledServices::all(),
             }
         );
 
@@ -3294,6 +3461,7 @@ mod tests {
                 container_socket: None,
                 no_login1: true,
                 upower_stub: true,
+                services: EnabledServices::all(),
             }
         );
 
@@ -3315,7 +3483,82 @@ mod tests {
                 container_socket: None,
                 no_login1: false,
                 upower_stub: false,
+                services: EnabledServices::all(),
             }
+        );
+
+        // Explicit --services allowlist enables only listed services.
+        let mut expected_allow = EnabledServices::none();
+        expected_allow.wifi = true;
+        expected_allow.locale = true;
+        expected_allow.timedate = true;
+        assert_eq!(
+            parse_args_from(&to_os(&[
+                "--system-bus",
+                "/run/dbus/system_bus_socket",
+                "--services",
+                "wifi,locale,timedate",
+            ]))
+            .unwrap(),
+            CliMode::Serve {
+                system_bus: PathBuf::from("/run/dbus/system_bus_socket"),
+                helper_socket: None,
+                cups_socket: None,
+                dictation_endpoint: None,
+                dictation_host_endpoint: None,
+                dictation_session_bus: None,
+                dictation_focus_socket: None,
+                container_socket: None,
+                no_login1: false,
+                upower_stub: true,
+                services: expected_allow,
+            }
+        );
+
+        // --disable-services subtracts from all-enabled default.
+        let mut expected_disable = EnabledServices::all();
+        expected_disable.udisks2 = false;
+        expected_disable.location = false;
+        assert_eq!(
+            parse_args_from(&to_os(&[
+                "--system-bus",
+                "/run/dbus/system_bus_socket",
+                "--disable-services",
+                "udisks2,geoclue2",
+            ]))
+            .unwrap(),
+            CliMode::Serve {
+                system_bus: PathBuf::from("/run/dbus/system_bus_socket"),
+                helper_socket: None,
+                cups_socket: None,
+                dictation_endpoint: None,
+                dictation_host_endpoint: None,
+                dictation_session_bus: None,
+                dictation_focus_socket: None,
+                container_socket: None,
+                no_login1: false,
+                upower_stub: true,
+                services: expected_disable,
+            }
+        );
+
+        assert!(
+            parse_args_from(&to_os(&[
+                "--system-bus",
+                "/run/dbus/system_bus_socket",
+                "--services",
+                "bogus_service",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args_from(&to_os(&[
+                "--print-dialog",
+                "/tmp/job-1.pdf",
+                "--services",
+                "wifi",
+            ]))
+            .is_err()
         );
 
         assert_eq!(

@@ -47,6 +47,7 @@
 static int linux_errno(void) { return -errno; }
 
 #define LINUX_O_RDONLY      0
+#define LINUX_O_APPEND      0x0400
 #define LINUX_O_DIRECTORY   0x4000
 #define LINUX_O_NOFOLLOW    0x8000
 #define LINUX_O_CLOEXEC     0x80000
@@ -133,6 +134,9 @@ typedef struct {
     int      is_passthrough;
     int      owner_sock;
     uint32_t dev_minor;
+    uint64_t pt_cursor;
+    uint8_t  pt_append;
+    pthread_mutex_t pt_lock;
     char     guest_path[LINUX_PATH_MAX];
 } hl_fuse_file_state_t;
 
@@ -445,6 +449,16 @@ static int hl_fuse_readlink(const char *path, char *buf, size_t bufsiz) {
         target = "loop2";
     else if (strcmp(path, "/system/bin/loop2") == 0)
         target = "loop1";
+    else if (strcmp(path, "/system/bin/huge") == 0) {
+        /* Return a symlink target large enough that joined overflows LINUX_PATH_MAX. */
+        static char big[LINUX_PATH_MAX];
+        if (big[0] == '\0') {
+            big[0] = '/';
+            memset(big + 1, 'a', sizeof(big) - 2);
+            big[sizeof(big) - 1] = '\0';
+        }
+        target = big;
+    }
     else {
         errno = EINVAL;
         return -1;
@@ -590,19 +604,35 @@ static void test_fd_lifecycle_and_dup_fork_exec(void) {
         assert(strcmp(out, "/system/lib64/libsqlite.so") == 0);
     }
 
-    /* Fork export & restore into a new slot. */
+    /* Fork export & restore into a new slot (including pt_cursor & pt_append). */
     char exp_path[LINUX_PATH_MAX];
     int is_pt = 0, is_dir = 0;
+    uint64_t exp_cursor = 0;
+    int exp_append = 0;
+    {
+        hl_fuse_file_state_t *fst = (hl_fuse_file_state_t *)fd_table[fd_fdup].of->state;
+        pthread_mutex_init(&fst->pt_lock, NULL);
+        fst->pt_cursor = 4096U;
+        fst->pt_append = 1U;
+    }
     assert(hl_fuse_fd_fork_export(fd_fdup, exp_path, sizeof(exp_path), &is_pt, &is_dir) == 1);
     assert(strcmp(exp_path, "/system/lib64/libsqlite.so") == 0);
     assert(is_pt == 1 && is_dir == 0);
+    assert(hl_fuse_fd_fork_export_ex(fd_fdup, exp_path, sizeof(exp_path), &is_pt, &is_dir,
+                                     &exp_cursor, &exp_append) == 1);
+    assert(exp_cursor == 4096U && exp_append == 1);
 
     /* Simulate child table holding transferred host_fd before fork restore. */
     int child_slot = 30;
     fd_table[child_slot].type = FD_FUSE_FILE;
     fd_table[child_slot].host_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     assert(fd_table[child_slot].host_fd >= 0);
-    assert(hl_fuse_fd_fork_restore(child_slot, exp_path, LINUX_O_RDONLY, is_pt, is_dir) == 0);
+    assert(hl_fuse_fd_fork_restore_ex(child_slot, exp_path, LINUX_O_RDONLY, is_pt, is_dir,
+                                      exp_cursor, exp_append) == 0);
+    {
+        hl_fuse_file_state_t *cst = (hl_fuse_file_state_t *)fd_table[child_slot].of->state;
+        assert(cst->pt_cursor == 4096U && cst->pt_append == 1U);
+    }
     assert(hl_fuse_fd_guest_path(child_slot, out, sizeof(out), 1) == 1);
     assert(strcmp(out, "/system/lib64/libsqlite.so") == 0);
     assert(fd_table[child_slot].of && fd_table[child_slot].of->guest_path_hint &&
@@ -645,6 +675,28 @@ static void test_readlink_and_exe_and_mmap_names(void) {
     assert(hl_fuse_canonicalize_guest_path("/system/bin/sh", canon, sizeof(canon), 0) == 1);
     assert(strcmp(canon, "/system/bin/sh") == 0);
     assert(hl_fuse_canonicalize_guest_path("/system/bin/loop1", canon, sizeof(canon), 1) == 1);
+    {
+        int looped = 0;
+        assert(hl_fuse_canonicalize_guest_path_ex("/system/bin/sh", canon, sizeof(canon), 1, &looped) == 1);
+        assert(looped == 0 && strcmp(canon, "/system/bin/toybox") == 0);
+        assert(hl_fuse_canonicalize_guest_path_ex("/system/bin/loop1", canon, sizeof(canon), 1, &looped) == 1);
+        assert(looped == 1);
+    }
+    /* fuse_normalize_abs_path must not corrupt output on overflow and must reject >256 segments. */
+    {
+        char sentinel[8] = "KEEPME!";
+        assert(fuse_normalize_abs_path("/alpha/beta/gamma", sentinel, sizeof(sentinel)) == 0);
+        assert(strcmp(sentinel, "KEEPME!") == 0);
+        char deep[1024];
+        size_t dp = 0;
+        for (int i = 0; i < 260 && dp + 3 < sizeof(deep); i++) {
+            deep[dp++] = '/';
+            deep[dp++] = 'a';
+        }
+        deep[dp] = '\0';
+        char norm_deep[1024];
+        assert(fuse_normalize_abs_path(deep, norm_deep, sizeof(norm_deep)) == 0);
+    }
 
     /* Open symlink without O_NOFOLLOW vs O_PATH|O_NOFOLLOW vs O_PATH (follow). */
     int fd_follow = install_fake_fuse_fd("/system/bin/sh", LINUX_O_RDONLY, 1, 0);
@@ -870,12 +922,28 @@ static void test_root_fuse_virtual_proc_sys_precedence(void) {
     assert(hl_fuse_path_is_mounted("/etc/hosts") == 1);
 }
 
+static void test_canonicalize_truncation_returns_zero(void) {
+    g_fuse_mount_count = 1;
+    snprintf(g_fuse_mounts[0], sizeof(g_fuse_mounts[0]), "/system");
+    g_bind_mounts[0] = "/";
+    g_bind_mount_count = 1;
+
+    /* Symlink expansion hits joined >= LINUX_PATH_MAX fallback:
+     * must return 0 when caller output buffer is too small for cur, and 1 when it fits. */
+    char tiny[8];
+    assert(hl_fuse_canonicalize_guest_path("/system/bin/huge/tail", tiny, sizeof(tiny), 1) == 0);
+    char full[LINUX_PATH_MAX];
+    assert(hl_fuse_canonicalize_guest_path("/system/bin/huge/tail", full, sizeof(full), 1) == 1);
+    assert(strcmp(full, "/system/bin/huge/tail") == 0);
+}
+
 int main(void) {
     for (int i = 0; i < FD_TABLE_SIZE; i++) fd_table[i].host_fd = -1;
     test_fd_lifecycle_and_dup_fork_exec();
     test_readlink_and_exe_and_mmap_names();
     test_proc_open_exe_independent_offsets_and_fork();
     test_root_fuse_virtual_proc_sys_precedence();
+    test_canonicalize_truncation_returns_zero();
     printf("PASS: wave93.2 fuse passthrough guest-path tracking + /proc/self/exe + mmap VMA + /proc /sys precedence\n");
     return 0;
 }

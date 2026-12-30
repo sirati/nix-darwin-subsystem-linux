@@ -58,6 +58,7 @@ const REQUEST_NAME_REPLY_PRIMARY_OWNER: u32 = 1;
 const REQUEST_NAME_REPLY_ALREADY_OWNER: u32 = 4;
 
 const MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+const MAX_DBUS_TYPE_DEPTH: usize = 64;
 const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
 const INTROSPECT_XML: &str = concat!(
@@ -493,6 +494,14 @@ impl<'a> DbusReader<'a> {
         self.pos
     }
 
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
     pub fn align(&mut self, align: usize) -> io::Result<()> {
         let next = align_up(self.pos, align);
         if next > self.buf.len() {
@@ -702,7 +711,7 @@ impl<'a> DbusReader<'a> {
     pub fn skip_variant(&mut self) -> io::Result<()> {
         let inner = self.get_signature()?;
         let mut idx = 0;
-        self.skip_single_complete_type(inner.as_bytes(), &mut idx)
+        self.skip_single_complete_type(inner.as_bytes(), &mut idx, 0)
     }
 
     fn get_numeric_as_i32(&mut self, type_code: u8) -> io::Result<i32> {
@@ -758,7 +767,18 @@ impl<'a> DbusReader<'a> {
         Ok(())
     }
 
-    fn skip_single_complete_type(&mut self, sig: &[u8], idx: &mut usize) -> io::Result<()> {
+    fn skip_single_complete_type(
+        &mut self,
+        sig: &[u8],
+        idx: &mut usize,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth >= MAX_DBUS_TYPE_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "D-Bus type nesting depth exceeded",
+            ));
+        }
         let Some(&code) = sig.get(*idx) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -785,7 +805,7 @@ impl<'a> DbusReader<'a> {
             b'v' => {
                 let inner = self.get_signature()?;
                 let mut inner_idx = 0;
-                self.skip_single_complete_type(inner.as_bytes(), &mut inner_idx)
+                self.skip_single_complete_type(inner.as_bytes(), &mut inner_idx, depth + 1)
             }
             b'a' => {
                 let elem_code = *sig.get(*idx).ok_or_else(|| {
@@ -795,12 +815,12 @@ impl<'a> DbusReader<'a> {
                 let byte_len = self.get_u32()? as usize;
                 self.align(elem_align)?;
                 self.skip_bytes(byte_len)?;
-                advance_type_sig(sig, idx)
+                advance_type_sig(sig, idx, depth + 1)
             }
             b'(' => {
                 self.align(8)?;
                 while *idx < sig.len() && sig[*idx] != b')' {
-                    self.skip_single_complete_type(sig, idx)?;
+                    self.skip_single_complete_type(sig, idx, depth + 1)?;
                 }
                 if sig.get(*idx) != Some(&b')') {
                     return Err(io::Error::new(
@@ -813,8 +833,8 @@ impl<'a> DbusReader<'a> {
             }
             b'{' => {
                 self.align(8)?;
-                self.skip_single_complete_type(sig, idx)?;
-                self.skip_single_complete_type(sig, idx)?;
+                self.skip_single_complete_type(sig, idx, depth + 1)?;
+                self.skip_single_complete_type(sig, idx, depth + 1)?;
                 if sig.get(*idx) != Some(&b'}') {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -845,7 +865,13 @@ fn type_alignment(code: u8) -> io::Result<usize> {
     }
 }
 
-fn advance_type_sig(sig: &[u8], idx: &mut usize) -> io::Result<()> {
+fn advance_type_sig(sig: &[u8], idx: &mut usize, depth: usize) -> io::Result<()> {
+    if depth >= MAX_DBUS_TYPE_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "D-Bus signature nesting depth exceeded",
+        ));
+    }
     let Some(&code) = sig.get(*idx) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -856,10 +882,10 @@ fn advance_type_sig(sig: &[u8], idx: &mut usize) -> io::Result<()> {
     match code {
         b'y' | b'b' | b'n' | b'q' | b'i' | b'u' | b'x' | b't' | b'd' | b's' | b'o' | b'g'
         | b'v' | b'h' => Ok(()),
-        b'a' => advance_type_sig(sig, idx),
+        b'a' => advance_type_sig(sig, idx, depth + 1),
         b'(' => {
             while *idx < sig.len() && sig[*idx] != b')' {
-                advance_type_sig(sig, idx)?;
+                advance_type_sig(sig, idx, depth + 1)?;
             }
             if sig.get(*idx) != Some(&b')') {
                 return Err(io::Error::new(
@@ -871,8 +897,8 @@ fn advance_type_sig(sig: &[u8], idx: &mut usize) -> io::Result<()> {
             Ok(())
         }
         b'{' => {
-            advance_type_sig(sig, idx)?;
-            advance_type_sig(sig, idx)?;
+            advance_type_sig(sig, idx, depth + 1)?;
+            advance_type_sig(sig, idx, depth + 1)?;
             if sig.get(*idx) != Some(&b'}') {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1137,6 +1163,13 @@ impl DbusMessage {
                 .map_err(|_| io::ErrorKind::InvalidData)?,
         ) as usize;
 
+        if fields_len > MAX_MESSAGE_SIZE || body_len > MAX_MESSAGE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "D-Bus message exceeds max size",
+            ));
+        }
+
         let fields_end = 16usize
             .checked_add(fields_len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "header fields overflow"))?;
@@ -1184,7 +1217,7 @@ impl DbusMessage {
                 (FIELD_SIGNATURE, "g") => signature = Some(r.get_signature()?),
                 (_, sig_str) => {
                     let mut idx = 0;
-                    r.skip_single_complete_type(sig_str.as_bytes(), &mut idx)?;
+                    r.skip_single_complete_type(sig_str.as_bytes(), &mut idx, 0)?;
                 }
             }
         }
@@ -1441,6 +1474,12 @@ fn decode_window_state_args(
                 let end = r.position().checked_add(byte_len).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "occluders length overflow")
                 })?;
+                if end > r.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated occluders array",
+                    ));
+                }
                 let mut rects = Vec::new();
                 while r.position() < end {
                     r.align(8)?;
@@ -1453,6 +1492,12 @@ fn decode_window_state_args(
                         rects.push(rect);
                     }
                 }
+                if r.position() != end {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "occluders array boundary mismatch",
+                    ));
+                }
                 rects
             }
             "ai" => {
@@ -1461,9 +1506,21 @@ fn decode_window_state_args(
                 let end = r.position().checked_add(byte_len).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "occluders length overflow")
                 })?;
+                if end > r.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated occluders array",
+                    ));
+                }
                 let mut vals = Vec::new();
                 while r.position() < end {
                     vals.push(r.get_i32()?);
+                }
+                if r.position() != end {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "occluders array boundary mismatch",
+                    ));
                 }
                 vals.as_chunks::<4>().0.iter()
                     .map(|c| Rect::new(c[0], c[1], c[2], c[3]))
@@ -2462,11 +2519,21 @@ pub fn call_systemd_start_transient_unit(
                 };
             }
         }
-        let n = stream.read(&mut chunk)?;
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "session D-Bus closed before StartTransientUnit reply",
+            ));
+        }
+        if rx.len().saturating_add(n) > MAX_MESSAGE_SIZE * 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "session D-Bus reply exceeded max buffer size",
             ));
         }
         rx.extend_from_slice(&chunk[..n]);
@@ -3494,5 +3561,33 @@ mod tests {
         assert_eq!(r.position(), props_end);
         // Empty aux array
         assert_eq!(r.get_u32().unwrap(), 0);
+    }
+
+    #[test]
+    fn dbus_reader_rejects_deeply_nested_variants_and_signatures_without_stack_overflow() {
+        // 128 nested variants (`\x01v\0` repeated 128 times, ending in `\x01y\0\0`)
+        let mut payload = Vec::new();
+        for _ in 0..128 {
+            payload.extend_from_slice(&[1, b'v', 0]);
+        }
+        payload.extend_from_slice(&[1, b'y', 0, 0]);
+        let mut r = DbusReader::new(&payload, Endian::Little);
+        let err = r.skip_variant().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Deeply nested array-of-arrays signature inside a variant.
+        let mut sig_payload = Vec::new();
+        let nested_sig = format!("{}y", "a".repeat(80));
+        sig_payload.push(nested_sig.len() as u8);
+        sig_payload.extend_from_slice(nested_sig.as_bytes());
+        sig_payload.push(0);
+        // Align to 4 and write 0-length outer array.
+        while !sig_payload.len().is_multiple_of(4) {
+            sig_payload.push(0);
+        }
+        sig_payload.extend_from_slice(&0u32.to_le_bytes());
+        let mut r2 = DbusReader::new(&sig_payload, Endian::Little);
+        let err2 = r2.skip_variant().unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
     }
 }

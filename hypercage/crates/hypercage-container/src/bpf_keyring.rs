@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hypercage_abi::errno::{
-    EACCES, EEXIST, EINVAL, EKEYEXPIRED, EKEYREVOKED, ENOENT, ENOKEY, ENOMEM, ENOSPC, ENOTDIR,
-    EOPNOTSUPP, EPERM,
+    EACCES, EEXIST, EINVAL, EKEYEXPIRED, EKEYREVOKED, EMSGSIZE, ENOENT, ENOKEY, ENOMEM, ENOSPC,
+    ENOTDIR, EOPNOTSUPP, EOVERFLOW, EPERM,
 };
 use hypercage_safety::ValidatedPath;
 
@@ -130,6 +130,12 @@ pub struct BpfSubsystem {
     mounted_bpffs: bool,
 }
 
+const MAX_BPF_MAPS: usize = 1024;
+const MAX_BPF_PROGS: usize = 1024;
+const MAX_BPF_PINS: usize = 4096;
+const MAX_RINGBUF_SAMPLES: usize = 4096;
+const MAX_RINGBUF_SAMPLE_BYTES: usize = 1024 * 1024;
+
 impl BpfSubsystem {
     pub fn new() -> Self {
         Self {
@@ -169,6 +175,9 @@ impl BpfSubsystem {
         max_entries: u32,
         name: &str,
     ) -> Result<u32, i32> {
+        if self.maps.len() >= MAX_BPF_MAPS {
+            return Err(ENOMEM);
+        }
         let map_type = BpfMapType::from_raw(map_type_raw);
         if max_entries == 0 || max_entries > 1_048_576 {
             return Err(EINVAL);
@@ -225,6 +234,9 @@ impl BpfSubsystem {
         let map = self.maps.get_mut(&map_id).ok_or(ENOENT)?;
         if map.info.map_type != BpfMapType::RingBuf {
             return Err(EINVAL);
+        }
+        if sample.len() > MAX_RINGBUF_SAMPLE_BYTES || map.ringbuf_samples.len() >= MAX_RINGBUF_SAMPLES {
+            return Err(ENOSPC);
         }
         map.ringbuf_samples.push_back(sample);
         if let Some(ref pipe) = map.ringbuf_pipe {
@@ -358,6 +370,9 @@ impl BpfSubsystem {
 
     /// `BPF_PROG_LOAD`: registers a validated eBPF program object.
     pub fn prog_load(&mut self, prog_type: u32, insn_count: u32, name: &str) -> Result<u32, i32> {
+        if self.progs.len() >= MAX_BPF_PROGS {
+            return Err(ENOMEM);
+        }
         if insn_count == 0 || insn_count > 1_000_000 {
             return Err(EINVAL);
         }
@@ -385,6 +400,9 @@ impl BpfSubsystem {
         insns: Vec<[u8; 8]>,
         name: &str,
     ) -> Result<u32, i32> {
+        if self.progs.len() >= MAX_BPF_PROGS {
+            return Err(ENOMEM);
+        }
         let insn_count = insns.len() as u32;
         if insn_count == 0 || insn_count > 1_000_000 {
             return Err(EINVAL);
@@ -872,6 +890,9 @@ impl BpfSubsystem {
         if self.pinned.contains_key(&pb) {
             return Err(EEXIST);
         }
+        if self.pinned.len() >= MAX_BPF_PINS {
+            return Err(ENOSPC);
+        }
         self.pinned.insert(pb, handle);
         Ok(())
     }
@@ -911,6 +932,7 @@ pub const KEYCTL_SET_TIMEOUT: u32 = 15;
 pub const KEYCTL_GET_SECURITY: u32 = 17;
 pub const KEYCTL_SESSION_TO_PARENT: u32 = 18;
 pub const KEYCTL_INVALIDATE: u32 = 21;
+pub const KEYCTL_DH_COMPUTE: u32 = 23;
 pub const KEYCTL_RESTRICT_KEYRING: u32 = 29;
 pub const KEYCTL_MOVE: u32 = 30;
 pub const KEYCTL_CAPABILITIES: u32 = 31;
@@ -980,6 +1002,11 @@ pub struct KeyringSubsystem {
     default_reqkey_keyring: i32,
     owner_uid: u32,
     owner_gid: u32,
+    root_maxkeys: u32,
+    maxkeys: u32,
+    root_maxbytes: u32,
+    maxbytes: u32,
+    gc_delay: u32,
 }
 
 impl Default for KeyringSubsystem {
@@ -1001,6 +1028,11 @@ impl KeyringSubsystem {
             default_reqkey_keyring: 0, // KEY_REQKEY_DEFL_DEFAULT
             owner_uid: 0,
             owner_gid: 0,
+            root_maxkeys: 1_000_000,
+            maxkeys: 200,
+            root_maxbytes: 25_000_000,
+            maxbytes: 20_000,
+            gc_delay: 300,
         };
         s.thread_keyring = s.create_keyring("_tid");
         s.process_keyring = s.create_keyring("_pid");
@@ -1008,6 +1040,80 @@ impl KeyringSubsystem {
         s.user_keyring = s.create_keyring("_uid.0");
         s.user_session_keyring = s.create_keyring("_uid_ses.0");
         s
+    }
+
+    /// Synchronize guest `/proc/sys/kernel/keys/*` sysctl limits into the keyring.
+    pub fn set_sysctl_limits(
+        &mut self,
+        gc_delay: u32,
+        root_maxkeys: u32,
+        maxkeys: u32,
+        root_maxbytes: u32,
+        maxbytes: u32,
+    ) {
+        self.gc_delay = gc_delay;
+        self.root_maxkeys = root_maxkeys;
+        self.maxkeys = maxkeys;
+        self.root_maxbytes = root_maxbytes;
+        self.maxbytes = maxbytes;
+    }
+
+    /// Reap unlinked/revoked non-builtin keys so quota reflects live keys cleanly.
+    fn gc_unreferenced_keys(&mut self) {
+        let builtins = [
+            self.thread_keyring,
+            self.process_keyring,
+            self.session_keyring,
+            self.user_keyring,
+            self.user_session_keyring,
+        ];
+        let mut reachable = std::collections::BTreeSet::new();
+        let mut stack: Vec<i32> = builtins.to_vec();
+        while let Some(id) = stack.pop() {
+            if !reachable.insert(id) {
+                continue;
+            }
+            if let Some(entry) = self.keys.get(&id) {
+                for &child in &entry.links {
+                    if !reachable.contains(&child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        self.keys.retain(|id, _| reachable.contains(id));
+    }
+
+    fn check_quota(&mut self, add_bytes: usize) -> Result<(), i32> {
+        const EDQUOT: i32 = 122;
+        self.gc_unreferenced_keys();
+        let (max_k, max_b) = if self.owner_uid == 0 {
+            (self.root_maxkeys as usize, self.root_maxbytes as usize)
+        } else {
+            (self.maxkeys as usize, self.maxbytes as usize)
+        };
+        let builtins = [
+            self.thread_keyring,
+            self.process_keyring,
+            self.session_keyring,
+            self.user_keyring,
+            self.user_session_keyring,
+        ];
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for (id, entry) in &self.keys {
+            if builtins.contains(id) {
+                continue;
+            }
+            if entry.uid == self.owner_uid && !entry.revoked && !entry.is_expired() {
+                count += 1;
+                bytes = bytes.saturating_add(entry.description.len() + entry.payload.len() + 16);
+            }
+        }
+        if count.saturating_add(1) > max_k || bytes.saturating_add(add_bytes) > max_b {
+            return Err(EDQUOT);
+        }
+        Ok(())
     }
 
     /// Update default owner UID/GID for newly created keys and built-in keyrings.
@@ -1034,9 +1140,17 @@ impl KeyringSubsystem {
     }
 
     fn alloc_serial(&mut self) -> i32 {
-        let id = self.next_serial;
-        self.next_serial = self.next_serial.saturating_add(1);
-        id
+        loop {
+            let id = self.next_serial;
+            self.next_serial = if self.next_serial == i32::MAX {
+                100
+            } else {
+                self.next_serial + 1
+            };
+            if !self.keys.contains_key(&id) {
+                return id;
+            }
+        }
     }
 
     fn create_keyring(&mut self, name: &str) -> i32 {
@@ -1097,6 +1211,18 @@ impl KeyringSubsystem {
         if key_type.starts_with('.') {
             return Err(EPERM);
         }
+        if (key_type == "user" || key_type == "logon") && description.len() > 4095 {
+            return Err(EINVAL);
+        }
+        if (key_type == "user" || key_type == "logon") && payload.len() > 32767 {
+            return Err(EINVAL);
+        }
+        if key_type == "big_key" && payload.len() >= 1024 * 1024 {
+            return Err(EINVAL);
+        }
+        if key_type == "keyring" && !payload.is_empty() {
+            return Err(EINVAL);
+        }
         let ring_id = self.resolve_keyring_id(dest_keyring, true)?;
         {
             let ring = self.keys.get(&ring_id).ok_or(ENOKEY)?;
@@ -1118,6 +1244,7 @@ impl KeyringSubsystem {
                 return Ok(existing_id);
             }
         }
+        self.check_quota(description.len() + payload.len() + 16)?;
         let id = self.alloc_serial();
         self.keys.insert(
             id,
@@ -1213,6 +1340,7 @@ impl KeyringSubsystem {
                     return Err(EPERM);
                 }
             }
+            self.check_quota(description.len() + 16)?;
             let neg_id = self.alloc_serial();
             self.keys.insert(
                 neg_id,
@@ -1238,6 +1366,10 @@ impl KeyringSubsystem {
     }
 
     pub fn join_session_keyring(&mut self, name: Option<&str>) -> i32 {
+        const MAX_TOTAL_KEYS: usize = 65_536;
+        if self.keys.len() >= MAX_TOTAL_KEYS {
+            self.gc_unreferenced_keys();
+        }
         let label = name.unwrap_or("_ses");
         let id = self.create_keyring(label);
         self.session_keyring = id;
@@ -1262,15 +1394,31 @@ impl KeyringSubsystem {
     }
 
     pub fn update(&mut self, serial: i32, payload: &[u8]) -> Result<(), i32> {
+        if payload.len() > 1024 * 1024 {
+            return Err(EINVAL);
+        }
         let id = self.resolve_existing_id(serial)?;
+        let (key_type, old_len) = {
+            let entry = self.keys.get(&id).ok_or(ENOKEY)?;
+            entry.check_state()?;
+            if entry.key_type == "keyring" {
+                return Err(EOPNOTSUPP);
+            }
+            if !entry.has_perm(KEY_POS_WRITE, KEY_USR_WRITE) {
+                return Err(EACCES);
+            }
+            (entry.key_type.clone(), entry.payload.len())
+        };
+        if (key_type == "user" || key_type == "logon") && payload.len() > 32767 {
+            return Err(EINVAL);
+        }
+        if key_type == "big_key" && payload.len() >= 1024 * 1024 {
+            return Err(EINVAL);
+        }
+        if payload.len() > old_len {
+            self.check_quota(payload.len() - old_len)?;
+        }
         let entry = self.keys.get_mut(&id).ok_or(ENOKEY)?;
-        entry.check_state()?;
-        if entry.key_type == "keyring" {
-            return Err(EOPNOTSUPP);
-        }
-        if !entry.has_perm(KEY_POS_WRITE, KEY_USR_WRITE) {
-            return Err(EACCES);
-        }
         entry.payload = payload.to_vec();
         entry.negative = false;
         Ok(())
@@ -1515,8 +1663,100 @@ impl KeyringSubsystem {
     }
 
     pub fn capabilities(&self) -> [u8; 2] {
-        // KEYCTL_CAPS0_CAPABILITIES (0x01) | KEYCTL_CAPS0_MOVE (0x20)
-        [0x01 | 0x20, 0x00]
+        // KEYCTL_CAPS0_CAPABILITIES (0x01) | KEYCTL_CAPS0_DIFFIE_HELLMAN (0x04) | KEYCTL_CAPS0_MOVE (0x20)
+        [0x01 | 0x04 | 0x20, 0x00]
+    }
+
+    /// Compute Diffie-Hellman shared secret `base^private mod prime` (and optional
+    /// NIST SP800-56A single-step Counter-KDF when `kdf` is `Some((hashname, otherinfo))`).
+    ///
+    /// Matches Linux `security/keys/dh.c`:
+    /// - All three keys must exist (`ENOKEY`), be `"user"` (or `"logon"`) type (`EOPNOTSUPP`),
+    ///   and be readable (`EACCES`).
+    /// - Raw DH (`kdf == None`) returns the big-endian secret left-zero-padded to `prime_len`.
+    /// - With `kdf == Some((hashname, otherinfo))`, validates `out_len <= 1024` (`EMSGSIZE`),
+    ///   `otherinfo.len() <= 64` (`EMSGSIZE`), and supported hash algorithm (`ENOENT`).
+    pub fn dh_compute(
+        &self,
+        private_id: i32,
+        prime_id: i32,
+        base_id: i32,
+        out_len: usize,
+        buf_is_null: bool,
+        kdf: Option<(&str, &[u8])>,
+    ) -> Result<(usize, Option<Vec<u8>>), i32> {
+        const KEYCTL_KDF_MAX_OUTPUT_LEN: usize = 1024;
+        const KEYCTL_KDF_MAX_OI_LEN: usize = 64;
+
+        if buf_is_null && out_len != 0 {
+            return Err(EINVAL);
+        }
+        if let Some((hashname, otherinfo)) = kdf {
+            if out_len > KEYCTL_KDF_MAX_OUTPUT_LEN || otherinfo.len() > KEYCTL_KDF_MAX_OI_LEN {
+                return Err(EMSGSIZE);
+            }
+            if !matches!(hashname, "sha256" | "sha1") {
+                return Err(ENOENT);
+            }
+            if buf_is_null || out_len == 0 {
+                return Err(EINVAL);
+            }
+        }
+
+        let read_dh_key = |serial: i32| -> Result<Vec<u8>, i32> {
+            let id = self.resolve_existing_id(serial)?;
+            let entry = self.keys.get(&id).ok_or(ENOKEY)?;
+            entry.check_state()?;
+            if entry.key_type != "user" && entry.key_type != "logon" {
+                return Err(EOPNOTSUPP);
+            }
+            if entry.key_type == "user"
+                && !entry.has_perm(KEY_POS_READ, KEY_USR_READ)
+            {
+                return Err(EACCES);
+            }
+            Ok(entry.payload.clone())
+        };
+
+        let priv_bytes = read_dh_key(private_id)?;
+        let prime_bytes = read_dh_key(prime_id)?;
+        let base_bytes = read_dh_key(base_id)?;
+
+        // Strip leading zeros from prime to determine canonical byte length (`crypto_kpp_maxsize`).
+        let prime_trim = match prime_bytes.iter().position(|&b| b != 0) {
+            Some(pos) => &prime_bytes[pos..],
+            None => return Err(EINVAL),
+        };
+        let prime_len = prime_trim.len();
+        const MAX_DH_KEY_BYTES: usize = 1024; // 8192-bit cap prevents O(n^3) VMM CPU DoS
+        if prime_len == 0
+            || (prime_len == 1 && prime_trim[0] <= 1)
+            || prime_len > MAX_DH_KEY_BYTES
+            || priv_bytes.len() > MAX_DH_KEY_BYTES
+            || base_bytes.len() > MAX_DH_KEY_BYTES
+        {
+            return Err(EINVAL);
+        }
+        if priv_bytes.is_empty() || base_bytes.is_empty() {
+            return Err(EINVAL);
+        }
+
+        // Size probe without KDF (`buf == NULL && buflen == 0`): return required output length.
+        if kdf.is_none() && buf_is_null && out_len == 0 {
+            return Ok((prime_len, None));
+        }
+        if kdf.is_none() && out_len < prime_len {
+            return Err(EOVERFLOW);
+        }
+
+        let secret = dh_modpow_be(&base_bytes, &priv_bytes, prime_trim, prime_len);
+
+        if let Some((hashname, otherinfo)) = kdf {
+            let derived = sp800_56a_kdf_ctr(hashname, &secret, otherinfo, out_len)?;
+            Ok((derived.len(), Some(derived)))
+        } else {
+            Ok((secret.len(), Some(secret)))
+        }
     }
 
     pub fn revoke(&mut self, serial: i32) -> Result<(), i32> {
@@ -1634,6 +1874,402 @@ impl KeyringSubsystem {
         }
         Err(last_err)
     }
+}
+
+// ==================== Pure-Safe Diffie-Hellman & SP800-56A CTR-KDF ====================
+
+fn big_trim(a: &mut Vec<u32>) {
+    while a.last() == Some(&0) {
+        a.pop();
+    }
+}
+
+fn big_from_be(bytes: &[u8]) -> Vec<u32> {
+    let mut limbs = Vec::with_capacity(bytes.len().div_ceil(4));
+    let mut i = bytes.len();
+    while i >= 4 {
+        i -= 4;
+        limbs.push(u32::from_be_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+        ]));
+    }
+    if i > 0 {
+        let mut tmp = [0u8; 4];
+        tmp[4 - i..].copy_from_slice(&bytes[..i]);
+        limbs.push(u32::from_be_bytes(tmp));
+    }
+    big_trim(&mut limbs);
+    limbs
+}
+
+fn big_to_be_padded(limbs: &[u32], out_len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; out_len];
+    for (idx, &limb) in limbs.iter().enumerate() {
+        let be = limb.to_be_bytes();
+        for b in 0..4 {
+            let byte_pos_from_lsb = idx * 4 + (3 - b);
+            if byte_pos_from_lsb < out_len {
+                out[out_len - 1 - byte_pos_from_lsb] = be[b];
+            }
+        }
+    }
+    out
+}
+
+fn big_cmp(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
+    let al = a.iter().rposition(|&x| x != 0).map_or(0, |p| p + 1);
+    let bl = b.iter().rposition(|&x| x != 0).map_or(0, |p| p + 1);
+    if al != bl {
+        return al.cmp(&bl);
+    }
+    for i in (0..al).rev() {
+        if a[i] != b[i] {
+            return a[i].cmp(&b[i]);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn big_sub_in_place(a: &mut Vec<u32>, b: &[u32]) {
+    let mut borrow = 0u64;
+    for i in 0..a.len() {
+        let av = u64::from(a[i]);
+        let bv = u64::from(b.get(i).copied().unwrap_or(0)) + borrow;
+        if av >= bv {
+            a[i] = (av - bv) as u32;
+            borrow = 0;
+        } else {
+            a[i] = ((1u64 << 32) + av - bv) as u32;
+            borrow = 1;
+        }
+    }
+    big_trim(a);
+}
+
+fn big_shl1_mod(a: &mut Vec<u32>, m: &[u32]) {
+    let mut carry = 0u32;
+    for limb in a.iter_mut() {
+        let next_carry = *limb >> 31;
+        *limb = (*limb << 1) | carry;
+        carry = next_carry;
+    }
+    if carry != 0 {
+        a.push(carry);
+    }
+    if big_cmp(a, m) != std::cmp::Ordering::Less {
+        big_sub_in_place(a, m);
+    }
+}
+
+fn big_rem(a: &[u32], m: &[u32]) -> Vec<u32> {
+    if big_cmp(a, m) == std::cmp::Ordering::Less {
+        let mut r = a.to_vec();
+        big_trim(&mut r);
+        return r;
+    }
+    let mut rem: Vec<u32> = Vec::with_capacity(m.len() + 1);
+    let al = a.iter().rposition(|&x| x != 0).map_or(0, |p| p + 1);
+    for i in (0..al).rev() {
+        let limb = a[i];
+        for bit in (0..32).rev() {
+            let mut carry = (limb >> bit) & 1;
+            for r in rem.iter_mut() {
+                let nc = *r >> 31;
+                *r = (*r << 1) | carry;
+                carry = nc;
+            }
+            if carry != 0 {
+                rem.push(carry);
+            }
+            if big_cmp(&rem, m) != std::cmp::Ordering::Less {
+                big_sub_in_place(&mut rem, m);
+            }
+        }
+    }
+    big_trim(&mut rem);
+    rem
+}
+
+fn mont_mul(a: &[u32], b: &[u32], m: &[u32], m0_neg_inv: u32) -> Vec<u32> {
+    let n = m.len();
+    let mut t = vec![0u32; 2 * n + 2];
+    for (i, &ai) in a.iter().enumerate() {
+        let mut carry = 0u64;
+        for (j, &bj) in b.iter().enumerate() {
+            let sum = u64::from(t[i + j]) + u64::from(ai) * u64::from(bj) + carry;
+            t[i + j] = sum as u32;
+            carry = sum >> 32;
+        }
+        let mut k = i + b.len();
+        while carry != 0 {
+            let sum = u64::from(t[k]) + carry;
+            t[k] = sum as u32;
+            carry = sum >> 32;
+            k += 1;
+        }
+    }
+    for i in 0..n {
+        let q = t[i].wrapping_mul(m0_neg_inv);
+        let mut carry = 0u64;
+        for (j, &mj) in m.iter().enumerate() {
+            let sum = u64::from(t[i + j]) + u64::from(q) * u64::from(mj) + carry;
+            t[i + j] = sum as u32;
+            carry = sum >> 32;
+        }
+        let mut k = i + n;
+        while carry != 0 {
+            let sum = u64::from(t[k]) + carry;
+            t[k] = sum as u32;
+            carry = sum >> 32;
+            k += 1;
+        }
+    }
+    let mut res = t[n..=2 * n].to_vec();
+    big_trim(&mut res);
+    if big_cmp(&res, m) != std::cmp::Ordering::Less {
+        big_sub_in_place(&mut res, m);
+    }
+    res
+}
+
+fn dh_modpow_be(base_be: &[u8], exp_be: &[u8], mod_be: &[u8], out_len: usize) -> Vec<u8> {
+    let m = big_from_be(mod_be);
+    if m.is_empty() || (m.len() == 1 && m[0] <= 1) {
+        return vec![0u8; out_len];
+    }
+    let base = big_rem(&big_from_be(base_be), &m);
+    let exp = big_from_be(exp_be);
+    if exp.is_empty() {
+        return big_to_be_padded(&[1], out_len);
+    }
+    let res = if (m[0] & 1) == 1 {
+        // Odd modulus: fast Montgomery modular exponentiation.
+        let m0 = m[0];
+        let mut inv = 1u32;
+        for _ in 0..5 {
+            inv = inv.wrapping_mul(2u32.wrapping_sub(m0.wrapping_mul(inv)));
+        }
+        let m0_neg_inv = inv.wrapping_neg();
+        // r2 = 2^(64 * m.len()) mod m
+        let mut r2 = vec![1u32];
+        for _ in 0..(64 * m.len()) {
+            big_shl1_mod(&mut r2, &m);
+        }
+        let mut base_m = mont_mul(&base, &r2, &m, m0_neg_inv);
+        let mut acc_m = mont_mul(&[1], &r2, &m, m0_neg_inv);
+        for &limb in &exp {
+            for bit in 0..32 {
+                if ((limb >> bit) & 1) != 0 {
+                    acc_m = mont_mul(&acc_m, &base_m, &m, m0_neg_inv);
+                }
+                base_m = mont_mul(&base_m, &base_m, &m, m0_neg_inv);
+            }
+        }
+        mont_mul(&acc_m, &[1], &m, m0_neg_inv)
+    } else {
+        // Even modulus fallback: binary square-and-multiply with exact remainder.
+        let mul_mod = |x: &[u32], y: &[u32]| -> Vec<u32> {
+            let mut prod = vec![0u32; x.len() + y.len()];
+            for (i, &xi) in x.iter().enumerate() {
+                let mut carry = 0u64;
+                for (j, &yj) in y.iter().enumerate() {
+                    let sum = u64::from(prod[i + j]) + u64::from(xi) * u64::from(yj) + carry;
+                    prod[i + j] = sum as u32;
+                    carry = sum >> 32;
+                }
+                if carry != 0 {
+                    prod[i + y.len()] = carry as u32;
+                }
+            }
+            big_rem(&prod, &m)
+        };
+        let mut b = base;
+        let mut acc = vec![1u32];
+        for &limb in &exp {
+            for bit in 0..32 {
+                if ((limb >> bit) & 1) != 0 {
+                    acc = mul_mod(&acc, &b);
+                }
+                b = mul_mod(&b, &b);
+            }
+        }
+        acc
+    };
+    big_to_be_padded(&res, out_len)
+}
+
+fn sha256_digest(msg: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (msg.len() as u64) * 8;
+    let mut padded = Vec::with_capacity((msg.len() + 9 + 63) & !63);
+    padded.extend_from_slice(msg);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.chunks_exact(64) {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn sha1_digest(msg: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let bit_len = (msg.len() as u64) * 8;
+    let mut padded = Vec::with_capacity((msg.len() + 9 + 63) & !63);
+    padded.extend_from_slice(msg);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in padded.chunks_exact(64) {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32),
+                _ => (b ^ c ^ d, 0xca62c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn sp800_56a_kdf_ctr(
+    hashname: &str,
+    shared_secret: &[u8],
+    otherinfo: &[u8],
+    out_len: usize,
+) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::with_capacity(out_len);
+    let mut counter: u32 = 1;
+    let mut input = Vec::with_capacity(4 + shared_secret.len() + otherinfo.len());
+    while out.len() < out_len {
+        input.clear();
+        input.extend_from_slice(&counter.to_be_bytes());
+        input.extend_from_slice(shared_secret);
+        input.extend_from_slice(otherinfo);
+        match hashname {
+            "sha256" => {
+                let d = sha256_digest(&input);
+                let take = (out_len - out.len()).min(d.len());
+                out.extend_from_slice(&d[..take]);
+            }
+            "sha1" => {
+                let d = sha1_digest(&input);
+                let take = (out_len - out.len()).min(d.len());
+                out.extend_from_slice(&d[..take]);
+            }
+            _ => return Err(ENOENT),
+        }
+        counter = counter.checked_add(1).ok_or(EINVAL)?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1805,6 +2441,84 @@ mod tests {
         assert_eq!(
             kr.request_key_with_callout("user", "missing", Some("info"), r_ro),
             Err(EACCES)
+        );
+    }
+
+    #[test]
+    fn keyctl_dh_compute_raw_kdf_and_errors() {
+        // FIPS 180-4 SHA-256("abc")
+        assert_eq!(
+            sha256_digest(b"abc"),
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad,
+            ]
+        );
+        // Classic DH check: 5^6 mod 23 == 8; 5^15 mod 23 == 19; 19^6 mod 23 == 8^15 mod 23 == 2.
+        assert_eq!(dh_modpow_be(&[5], &[6], &[23], 1), vec![8]);
+        assert_eq!(dh_modpow_be(&[19], &[6], &[23], 1), vec![2]);
+        assert_eq!(dh_modpow_be(&[8], &[15], &[23], 1), vec![2]);
+
+        let mut kr = KeyringSubsystem::new();
+        let priv_k = kr.add_key("user", "priv", &[6], KEY_SPEC_SESSION_KEYRING).unwrap();
+        let prime_k = kr.add_key("user", "prime", &[23], KEY_SPEC_SESSION_KEYRING).unwrap();
+        let base_k = kr.add_key("user", "base", &[5], KEY_SPEC_SESSION_KEYRING).unwrap();
+        let ring_k = kr.add_key("keyring", "not_user", &[], KEY_SPEC_SESSION_KEYRING).unwrap();
+
+        // Probe size with NULL, 0
+        assert_eq!(kr.dh_compute(priv_k, prime_k, base_k, 0, true, None), Ok((1, None)));
+        // Raw DH
+        assert_eq!(
+            kr.dh_compute(priv_k, prime_k, base_k, 1, false, None),
+            Ok((1, Some(vec![8])))
+        );
+        // KDF with sha256
+        let (klen, kout) = kr
+            .dh_compute(priv_k, prime_k, base_k, 32, false, Some(("sha256", b"INFO")))
+            .unwrap();
+        assert_eq!(klen, 32);
+        let expected_kdf = sha256_digest(&[0, 0, 0, 1, 8, b'I', b'N', b'F', b'O']);
+        assert_eq!(kout.unwrap(), expected_kdf.to_vec());
+
+        // Error cases (`keyctl28`)
+        assert_eq!(kr.dh_compute(priv_k, prime_k, base_k, 0, false, None), Err(EOVERFLOW));
+        assert_eq!(kr.dh_compute(priv_k, 999_999, base_k, 1, false, None), Err(ENOKEY));
+        assert_eq!(kr.dh_compute(priv_k, ring_k, base_k, 1, false, None), Err(EOPNOTSUPP));
+        assert_eq!(kr.dh_compute(priv_k, prime_k, base_k, 1, true, None), Err(EINVAL));
+        assert_eq!(
+            kr.dh_compute(priv_k, prime_k, base_k, 1025, false, Some(("sha256", b""))),
+            Err(EMSGSIZE)
+        );
+        assert_eq!(
+            kr.dh_compute(priv_k, prime_k, base_k, 32, false, Some(("sha256", &[0u8; 65]))),
+            Err(EMSGSIZE)
+        );
+        assert_eq!(
+            kr.dh_compute(priv_k, prime_k, base_k, 32, false, Some(("sha9000", b""))),
+            Err(ENOENT)
+        );
+    }
+
+    #[test]
+    fn m5w_logon_key_payload_and_description_limits() {
+        let mut kr = KeyringSubsystem::new();
+        // Max valid logon payload (32767 bytes) succeeds
+        let max_ok = vec![b'a'; 32767];
+        assert!(kr
+            .add_key("logon", "svc:ok", &max_ok, KEY_SPEC_SESSION_KEYRING)
+            .is_ok());
+        // 32768-byte logon payload is rejected with EINVAL (`add_key01`)
+        let too_big = vec![b'b'; 32768];
+        assert_eq!(
+            kr.add_key("logon", "svc:big", &too_big, KEY_SPEC_SESSION_KEYRING),
+            Err(EINVAL)
+        );
+        // 4096-byte description is rejected with EINVAL
+        let long_desc = format!("svc:{}", "x".repeat(4092));
+        assert_eq!(
+            kr.add_key("logon", &long_desc, b"secret", KEY_SPEC_SESSION_KEYRING),
+            Err(EINVAL)
         );
     }
 }

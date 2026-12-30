@@ -2,7 +2,9 @@
 //! carry magic/version, opcode, status, request ID, body length and namespace.
 //! Netlink bodies start with a u32 count of (u32 guest fd, u64 namespace)
 //! pairs. Ioctl bodies start with u32 request. Socket bodies use one address,
-//! or source then destination for UDP_SEND. TCP forwards use host then target.
+//! or source then destination for UDP_SEND. TCP forwards require `frame.ns == 0`
+//! and carry host, target, and an optional trailing u64 LE target container
+//! namespace (defaulting to 0 for 48-byte bodies).
 //! Negative status is Linux errno. HOST_PLAN requires execution by hl under
 //! the calling identity, followed by HOST_REFRESH on success. A descriptor
 //! accompanies successful TCP_CONNECT, TCP_ACCEPT, UDP_OPEN and host ICMP_OPEN.
@@ -49,6 +51,10 @@ pub const OP_NET_UDP_SOCKET: u16 = 23;
 pub const MAX_FRAME: usize = 65535;
 /// Host fd is nonblocking. Complete Linux EINPROGRESS via writability and SO_ERROR.
 pub const CONNECTING: i16 = 2;
+/// Pure host `ns == 0` TCP listen fast-path: the returned fd is the real
+/// nonblocking `TcpListener` transferred directly via SCM_RIGHTS with zero
+/// central broker retention. Never used for virtual root IPs or port forwards.
+pub const DIRECT_LISTENER: i16 = 3;
 pub const HOST_PLAN: i16 = 1;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Frame {

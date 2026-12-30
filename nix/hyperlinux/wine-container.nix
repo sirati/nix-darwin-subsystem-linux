@@ -174,11 +174,13 @@ let
       set -euo pipefail
       session=''${1:?native session directory}
       shift
+      [[ $# -gt 0 ]] || { echo 'usage: wc-hl-wine-runner SESSION CMD [ARGS...]' >&2; exit 2; }
       uid=$(id -u)
       gid=$(id -g)
       user=$(id -un)
       group=$(id -gn)
-      [[ -d "$session" && -O "$session" ]]
+      [[ -d "$session" && ! -L "$session" && -O "$session" ]]
+      [[ ! -L "$session/tmp" && ! -L "$session/shm" && ! -L "$session/run" ]]
       mkdir -p "$session/tmp" "$session/shm" "$session/run/user/$uid" "$session/run/opengl-driver"
 
       # Populate synthetic Linux /sys/devices/system/cpu topology matching host
@@ -192,9 +194,7 @@ let
       (( ncpu > 64 )) && ncpu=64
       sys_cpu="$session/sys-cpu"
       if [[ ! -f "$sys_cpu/.ncpu" || "$(cat "$sys_cpu/.ncpu" 2>/dev/null || true)" != "$ncpu" ]]; then
-        sys_cpu_tmp="$session/sys-cpu.tmp.$$"
-        rm -rf "$sys_cpu_tmp"
-        mkdir -p "$sys_cpu_tmp"
+        sys_cpu_tmp=$(mktemp -d "$session/sys-cpu.tmp.XXXXXX")
         if (( ncpu == 1 )); then
           printf '0\n' > "$sys_cpu_tmp/present"
           printf '0\n' > "$sys_cpu_tmp/online"
@@ -215,17 +215,27 @@ let
           printf '0x00000000610f0000\n' > "$sys_cpu_tmp/cpu$i/regs/identification/midr_el1"
         done
         printf '%s\n' "$ncpu" > "$sys_cpu_tmp/.ncpu"
-        rm -rf "$sys_cpu"
-        mv "$sys_cpu_tmp" "$sys_cpu"
+        if [[ -e "$sys_cpu" || -L "$sys_cpu" ]]; then
+          sys_cpu_old=$(mktemp -d "$session/sys-cpu.old.XXXXXX")
+          mv -- "$sys_cpu" "$sys_cpu_old/old" 2>/dev/null || true
+          rm -rf -- "$sys_cpu_old"
+        fi
+        if [[ ! -e "$sys_cpu" ]]; then
+          mv -- "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null || rm -rf -- "$sys_cpu_tmp"
+        else
+          rm -rf -- "$sys_cpu_tmp"
+        fi
       fi
-      passwd_tmp="$session/wine-passwd.$$"
+      passwd_tmp=$(mktemp "$session/.wine-passwd.XXXXXX")
       printf 'root:x:0:0:root:/var/root:/bin/sh\n%s:x:%s:%s:%s:%s:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n' \
-        "$user" "$uid" "$gid" "$user" "$HOME" > "$passwd_tmp"
-      mv -f "$passwd_tmp" "$session/wine-passwd"
-      group_tmp="$session/wine-group.$$"
+        "$user" "$uid" "$gid" "$user" "$HOME" > "$passwd_tmp" || { rm -f -- "$passwd_tmp"; exit 1; }
+      chmod 644 "$passwd_tmp"
+      mv -f -- "$passwd_tmp" "$session/wine-passwd"
+      group_tmp=$(mktemp "$session/.wine-group.XXXXXX")
       printf 'root:x:0:\n%s:x:%s:%s\nnogroup:x:65534:\n' \
-        "$group" "$gid" "$user" > "$group_tmp"
-      mv -f "$group_tmp" "$session/wine-group"
+        "$group" "$gid" "$user" > "$group_tmp" || { rm -f -- "$group_tmp"; exit 1; }
+      chmod 644 "$group_tmp"
+      mv -f -- "$group_tmp" "$session/wine-group"
 
       guest_runtime="/run/user/$uid"
       guest_cwd="$PWD"
@@ -267,6 +277,12 @@ let
 
       wl_sock="''${WAYLAND_DISPLAY:-wayland-0}"
       gpu_sock="''${HL_GPU_SOCKET:-sv-gpu}"
+      [[ "$wl_sock" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ && "$wl_sock" != "." && "$wl_sock" != ".." ]] || {
+        echo "wc-hl-wine-runner: invalid WAYLAND_DISPLAY='$wl_sock'" >&2; exit 2;
+      }
+      [[ "$gpu_sock" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ && "$gpu_sock" != "." && "$gpu_sock" != ".." ]] || {
+        echo "wc-hl-wine-runner: invalid HL_GPU_SOCKET='$gpu_sock'" >&2; exit 2;
+      }
       [[ -S "$session/$wl_sock.prime" ]] && export WC_HL_PRIME="$session/$wl_sock.prime"
       [[ -S "$session/$gpu_sock.relay" ]] && export WC_HL_RELAY="$session/$gpu_sock.relay"
       [[ -S "$session/$gpu_sock" ]] && export SV_SOCKET="$guest_runtime/$gpu_sock"
@@ -274,6 +290,9 @@ let
 
       timeout_args=()
       if [[ -n "''${HL_TIMEOUT:-}" ]]; then
+        [[ "$HL_TIMEOUT" =~ ^[0-9]+$ ]] || {
+          echo "wc-hl-wine-runner: invalid HL_TIMEOUT='$HL_TIMEOUT'" >&2; exit 2;
+        }
         timeout_args=(--timeout "$HL_TIMEOUT")
       fi
 
@@ -297,12 +316,17 @@ let
       [[ -d /Users ]] && binds+=(--bind "/Users:/Users")
       [[ -d /Applications ]] && binds+=(--bind "/Applications:/Applications:ro")
       [[ -d /Volumes ]] && binds+=(--bind "/Volumes:/Volumes")
-      if [[ -d "$HOME" && "$HOME" != /Users/* && "$HOME" != /tmp && "$HOME" != /tmp/* ]]; then
+      if [[ -d "$HOME" && "$HOME" != /Users/* && "$HOME" != /tmp && "$HOME" != /tmp/* && "$HOME" != *:* ]]; then
         binds+=(--bind "$HOME:$HOME")
       fi
       case "$wine_prefix" in
         "$HOME"|"$HOME"/*|/Users/*|/tmp|/tmp/*|/Volumes/*) ;;
-        *) binds+=(--bind "$wine_prefix:$wine_prefix") ;;
+        *)
+          [[ "$wine_prefix" != *:* ]] || {
+            echo "wc-hl-wine-runner: WINEPREFIX cannot contain ':' when outside standard mounts" >&2; exit 2;
+          }
+          binds+=(--bind "$wine_prefix:$wine_prefix")
+          ;;
       esac
       host_localtime=""
       host_localtime_link=""
@@ -317,7 +341,7 @@ let
           host_localtime=$(readlink -f /etc/localtime 2>/dev/null || echo /etc/localtime)
         fi
       fi
-      if [[ -n "$host_localtime" && -f "$host_localtime" ]]; then
+      if [[ -n "$host_localtime" && -f "$host_localtime" && "$host_localtime" != *:* ]]; then
         binds+=(--bind "$host_localtime:/etc/localtime:ro")
         export TZDIR=/usr/share/zoneinfo
         if [[ -z "''${TZ:-}" ]]; then
@@ -333,26 +357,27 @@ let
       child_pid=
       cleanup() {
         local status=$?
+        local _i p
         set +e
         trap - EXIT INT TERM
-        if [[ -n "$child_pid" ]]; then
+        if [[ "$child_pid" =~ ^[1-9][0-9]*$ ]]; then
           kill -TERM "$child_pid" 2>/dev/null || true
-          for _ in $(seq 1 15); do
+          for (( _i = 0; _i < 15; _i++ )); do
             kill -0 "$child_pid" 2>/dev/null || break
             sleep 0.1
           done
           kill -KILL "$child_pid" 2>/dev/null || true
         fi
-        if [[ -n "$xws_pid" ]]; then
+        if [[ "$xws_pid" =~ ^[1-9][0-9]*$ ]]; then
           kill -TERM "$xws_pid" 2>/dev/null || true
-          for _ in $(seq 1 10); do
+          for (( _i = 0; _i < 10; _i++ )); do
             kill -0 "$xws_pid" 2>/dev/null || break
             sleep 0.1
           done
           kill -KILL "$xws_pid" 2>/dev/null || true
         fi
         for p in "$child_pid" "$xws_pid"; do
-          [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+          [[ "$p" =~ ^[1-9][0-9]*$ ]] && wait "$p" 2>/dev/null || true
         done
         exit "$status"
       }
@@ -360,7 +385,7 @@ let
       trap 'exit 130' INT
       trap 'exit 143' TERM
 
-      cmd_base="$(basename "''${1:-}")"
+      cmd_base="''${1##*/}"
       is_wineserver=0
       if [[ "$cmd_base" == "wineserver" ]] || [[ "$cmd_base" == "wine" && "''${2:-}" == "wineserver" ]]; then
         is_wineserver=1
@@ -373,9 +398,25 @@ let
       guest_env_args=(PATH="$guest_path")
       if [[ "$is_wineserver" -eq 0 && "''${HL_WINE_DRIVER:-wayland}" == "x11" ]]; then
         xdisp_num="''${HL_WINE_XDISPLAY:-9}"
+        if [[ ! "$xdisp_num" =~ ^[0-9]{1,4}$ ]]; then
+          echo "darwin-subsystem-linux-wine: invalid HL_WINE_XDISPLAY='$xdisp_num' (expected decimal display number)" >&2
+          exit 2
+        fi
         xdisp=":$xdisp_num"
+        [[ ! -L /tmp/.X11-unix ]] || {
+          echo "darwin-subsystem-linux-wine: /tmp/.X11-unix is a symlink" >&2
+          exit 1
+        }
         mkdir -p /tmp/.X11-unix
-        rm -f "/tmp/.X11-unix/X$xdisp_num" "/tmp/.X$xdisp_num-lock"
+        for stale_x in "/tmp/.X11-unix/X$xdisp_num" "/tmp/.X$xdisp_num-lock"; do
+          if [[ -e "$stale_x" || -L "$stale_x" ]]; then
+            [[ -O "$stale_x" ]] || {
+              echo "darwin-subsystem-linux-wine: refusing to remove non-owned $stale_x" >&2
+              exit 1
+            }
+            rm -f -- "$stale_x"
+          fi
+        done
         env -u DISPLAY -u XAUTHORITY WAYLAND_DISPLAY="$wl_sock" \
           ${hl}/bin/hl --audio-backend null --fs-mode=rooted --isolated --sysroot ${wineSysroot} \
             --guest-home "$HOME" --guest-cwd "$guest_cwd" \
@@ -384,12 +425,12 @@ let
             ${guestApps.xwayland-satellite}/bin/xwayland-satellite "$xdisp" \
             >"$session/hl-wine-xwayland.log" 2>&1 &
         xws_pid=$!
-        for _ in $(seq 1 100); do
-          [[ -S "/tmp/.X11-unix/X$xdisp_num" ]] && break
+        for (( _i = 0; _i < 100; _i++ )); do
+          [[ -S "/tmp/.X11-unix/X$xdisp_num" && ! -L "/tmp/.X11-unix/X$xdisp_num" ]] && break
           kill -0 "$xws_pid" 2>/dev/null || break
           sleep 0.1
         done
-        [[ -S "/tmp/.X11-unix/X$xdisp_num" ]] || {
+        [[ -S "/tmp/.X11-unix/X$xdisp_num" && ! -L "/tmp/.X11-unix/X$xdisp_num" ]] || {
           echo "darwin-subsystem-linux-wine: xwayland-satellite failed to open $xdisp" >&2
           exit 1
         }
@@ -419,12 +460,18 @@ let
               "${fexWineDlls}/lib/$dll" \
               "${fexWineDlls}/$dll"; do
               if [[ -f "$candidate" ]]; then
-                cp -f "$candidate" "$wine_prefix/drive_c/windows/system32/$dll"
+                dll_tmp=$(mktemp "$wine_prefix/drive_c/windows/system32/.$dll.XXXXXX")
+                cp -f -- "$candidate" "$dll_tmp" || { rm -f -- "$dll_tmp"; exit 1; }
+                chmod 644 "$dll_tmp"
+                mv -f -- "$dll_tmp" "$wine_prefix/drive_c/windows/system32/$dll"
                 break
               fi
             done
           done
-          printf '%s\n' "${fexWineDlls}" > "$fex_stamp"
+          stamp_tmp=$(mktemp "$wine_prefix/.hl-fex-dlls.XXXXXX")
+          printf '%s\n' "${fexWineDlls}" > "$stamp_tmp" || { rm -f -- "$stamp_tmp"; exit 1; }
+          chmod 644 "$stamp_tmp"
+          mv -f -- "$stamp_tmp" "$fex_stamp"
         fi
       fi
       ''}
@@ -452,7 +499,7 @@ let
       uid=$(id -u)
       session="$HOME/Library/Caches/waycompose/session-$uid"
       ${sessionServices}/bin/wc-macos-session-services --ensure
-      [[ -d "$session" && -O "$session" && -f "$session/ready" ]] || {
+      [[ -d "$session" && ! -L "$session" && -O "$session" && -f "$session/ready" ]] || {
         echo 'Hyper Linux native session services are not ready' >&2; exit 1;
       }
 
@@ -487,11 +534,12 @@ let
       child_pid=
       cleanup() {
         local status=$?
+        local _i
         set +e
         trap - EXIT INT TERM
-        if [[ -n "$child_pid" ]]; then
+        if [[ "$child_pid" =~ ^[1-9][0-9]*$ ]]; then
           kill -TERM "$child_pid" 2>/dev/null || true
-          for _ in $(seq 1 15); do
+          for (( _i = 0; _i < 15; _i++ )); do
             kill -0 "$child_pid" 2>/dev/null || break
             sleep 0.1
           done
@@ -532,11 +580,17 @@ let
     wc_check_live_idle_cpu() {
       local label="''${1:?idle-cpu label}"
       if [[ -n "''${WC_IDLE_CPU_REQUEST_FILE:-}" && -n "''${WC_IDLE_CPU_RESULT_FILE:-}" ]]; then
-        local req_tmp="''${WC_IDLE_CPU_REQUEST_FILE}.tmp.$$"
-        rm -f "$WC_IDLE_CPU_RESULT_FILE" "$req_tmp"
-        printf '%s\n' "$label" > "$req_tmp"
-        mv -f "$req_tmp" "$WC_IDLE_CPU_REQUEST_FILE"
+        local req_dir req_tmp
+        req_dir=$(dirname -- "$WC_IDLE_CPU_REQUEST_FILE")
+        rm -f -- "$WC_IDLE_CPU_RESULT_FILE"
+        req_tmp=$(mktemp "$req_dir/.idle-cpu-req.XXXXXX")
+        printf '%s\n' "$label" > "$req_tmp" || { rm -f -- "$req_tmp"; return 1; }
+        mv -f -- "$req_tmp" "$WC_IDLE_CPU_REQUEST_FILE"
         local wait_secs="''${WC_IDLE_CPU_WAIT_SECS:-60}"
+        if [[ ! "$wait_secs" =~ ^[0-9]+$ ]]; then
+          echo "[live-idle-cpu] ERROR: invalid WC_IDLE_CPU_WAIT_SECS='$wait_secs'" >&2
+          return 1
+        fi
         local deadline=$((SECONDS + wait_secs))
         while [[ ! -f "$WC_IDLE_CPU_RESULT_FILE" ]]; do
           if (( SECONDS >= deadline )); then
@@ -652,9 +706,9 @@ let
             done < <(ps -axo pid=,pgid=,state= 2>/dev/null || true)
           fi
           # Match any process whose command line still references this test's $T.
-          pgrep -f "$T/" 2>/dev/null || true
+          pgrep -f -- "''${T//./\\.}/" 2>/dev/null || true
           if [[ "$T_real" != "$T" ]]; then
-            pgrep -f "$T_real/" 2>/dev/null || true
+            pgrep -f -- "''${T_real//./\\.}/" 2>/dev/null || true
           fi
         } | while IFS= read -r pid; do
           case "$pid" in
@@ -677,11 +731,9 @@ let
         pid=$!
         set +m
         child_pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)
-        if [[ -n "$child_pgid" ]]; then
-          if [[ "$child_pgid" != "$self_pgid" ]]; then
-            wine_pgids+=("$child_pgid")
-          fi
-        elif [[ "$pid" != "$self_pgid" ]]; then
+        if [[ "$child_pgid" =~ ^[1-9][0-9]*$ && "$child_pgid" != "1" && "$child_pgid" != "$self_pgid" ]]; then
+          wine_pgids+=("$child_pgid")
+        elif [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != "1" && "$pid" != "$self_pgid" ]]; then
           wine_pgids+=("$pid")
         fi
         wait "$pid" || rc=$?
@@ -717,11 +769,11 @@ let
         #    belonging strictly to this test's temporary $T.
         if (( ''${#wine_pgids[@]} )); then
           for pgid in "''${wine_pgids[@]}"; do
-            [[ -n "$pgid" && "$pgid" != "$self_pgid" ]] && kill -TERM -- "-$pgid" 2>/dev/null || true
+            [[ "$pgid" =~ ^[1-9][0-9]*$ && "$pgid" != "1" && "$pgid" != "$self_pgid" ]] && kill -TERM -- "-$pgid" 2>/dev/null || true
           done
         fi
         for p in "$comp" "$broker"; do
-          [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
+          [[ "$p" =~ ^[1-9][0-9]*$ ]] && kill -TERM "$p" 2>/dev/null || true
         done
         while IFS= read -r pid; do
           [[ -n "$pid" ]] && leftovers+=("$pid")
@@ -730,10 +782,11 @@ let
           kill -TERM -- "''${leftovers[@]}" 2>/dev/null || true
         fi
 
-        for _ in $(seq 1 20); do
+        local _i
+        for (( _i = 0; _i < 20; _i++ )); do
           alive=0
           for p in "$comp" "$broker"; do
-            [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null && alive=1
+            [[ "$p" =~ ^[1-9][0-9]*$ ]] && kill -0 "$p" 2>/dev/null && alive=1
           done
           leftovers=()
           while IFS= read -r pid; do
@@ -749,15 +802,15 @@ let
 
         # 3. Force-kill any stragglers that ignored SIGTERM (e.g. wedged wine-preloader
         #    or services.exe) and re-verify until zero processes for $T remain.
-        for _ in $(seq 1 5); do
+        for (( _i = 0; _i < 5; _i++ )); do
           still_alive=0
           if (( ''${#wine_pgids[@]} )); then
             for pgid in "''${wine_pgids[@]}"; do
-              [[ -n "$pgid" && "$pgid" != "$self_pgid" ]] && kill -KILL -- "-$pgid" 2>/dev/null || true
+              [[ "$pgid" =~ ^[1-9][0-9]*$ && "$pgid" != "1" && "$pgid" != "$self_pgid" ]] && kill -KILL -- "-$pgid" 2>/dev/null || true
             done
           fi
           for p in "$comp" "$broker"; do
-            if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
+            if [[ "$p" =~ ^[1-9][0-9]*$ ]] && kill -0 "$p" 2>/dev/null; then
               kill -KILL "$p" 2>/dev/null || true
               still_alive=1
             fi
@@ -775,7 +828,7 @@ let
         done
 
         for p in "$comp" "$broker"; do
-          [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+          [[ "$p" =~ ^[1-9][0-9]*$ ]] && wait "$p" 2>/dev/null || true
         done
         if [[ "$status" -ne 0 ]]; then
           for f in broker.log comp.log ver.err probe-i386.err probe-x86_64.err; do
@@ -786,11 +839,13 @@ let
           done
         fi
         for srv_dir in "$wine_srv_dir_real" "$wine_srv_dir"; do
-          if [[ -n "$srv_dir" && "$srv_dir" == */.wine-*/server-* && -d "$srv_dir" ]]; then
-            find "$srv_dir" -delete 2>/dev/null || true
+          if [[ -n "$srv_dir" && "$srv_dir" == */.wine-*/server-* && -d "$srv_dir" && ! -L "$srv_dir" && -O "$srv_dir" ]]; then
+            find "$srv_dir" -depth -delete 2>/dev/null || true
           fi
         done
-        rm -rf -- "$T"
+        if [[ -n "$T" && "$T" == /tmp/hl-wine-test.* && ! -L "$T" ]]; then
+          rm -rf -- "$T"
+        fi
         exit "$status"
       }
       trap cleanup EXIT

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Usage: CC=clang PYTHON=python3 bash fd-authority-check.sh /patched/hl/source
 set -euo pipefail
-src=$(realpath "$1")
+src=$(realpath "${1:?usage: fd-authority-check.sh PATCHED_HL_SOURCE}")
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d)
-trap 'rm -rf "$out"' EXIT
+trap 'rm -rf -- "$out" || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 "${PYTHON:-python3}" - "$src" "$out" <<'PY'
 from pathlib import Path
 import sys
